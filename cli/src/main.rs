@@ -356,6 +356,12 @@ fn main() {
         }
     };
     let mode = args[1].as_str();
+    // What `webp_decode_rgba` and `webp_anim_decoder_get_next` require. Nothing checks a `requires`
+    // in a .rs file, so it is tested here. (libwebp asserts it in VP8InitBitReader.)
+    if (mode == "still" || mode == "anim") && data.len() >= (1usize << 31) {
+        eprintln!("{} is 2 GiB or more", args[2]);
+        std::process::exit(2);
+    }
     if mode == "info" {
         info(&data, &mut out);
     } else if mode == "still" {

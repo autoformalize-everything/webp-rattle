@@ -16,9 +16,9 @@ has the form
 > wherever the specification accepts, the port gives what the specification gives.
 
 Nothing is claimed about inputs that the specification refuses, beyond what the Rust dialect's
-verdict already gives (memory safety). A function has no `requires`: it also runs on streams that
-break every assumption, and a caller could not prove a `requires` there. Its `ensures` is an
-implication:
+verdict already gives (memory safety). What is true only of a valid stream is never a `requires`: a
+function also runs on streams that break it, and a caller could not prove it there. So the
+`ensures` about the specification is an implication:
 
 ```rattle
 pub fn read_bits(&mut self, n_bits: u32) -> u32
@@ -38,6 +38,11 @@ Reads old n new result =
 `8 * (pos - 8) + bit_pos`). The hypothesis `position old + n ≤ ..` is "the specification's read
 succeeds". Every stage has such a pair: a relation between the port's state and the
 specification's, and the hypothesis that the specification succeeds from there.
+
+What a function needs so as not to panic is a `requires`, and the function is `#[total]`. These
+conditions (`specs/NoPanic.antt` in each crate: a reader's position is inside its buffer, a table
+has every key) hold on every stream, corrupted or not, so each caller proves them, and the
+`ensures` that keeps them has no hypothesis about the stream.
 
 Small helpers get an exact, unconditional `ensures` instead (`prefetch_bits`,
 `is_end_of_stream`, `set_end_of_stream` in the pilot): the default tactic proves those alone, and

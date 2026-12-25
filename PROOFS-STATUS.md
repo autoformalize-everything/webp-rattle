@@ -40,7 +40,9 @@ and one whose lossy frame has alpha. libwebp, the Lean decoder and the port show
 **Not proved:**
 
 - **that the calls do not panic.** Every function is proved free of undefined behaviour and proved to end, but it may end with
-  a panic (an index out of range, an overflow, no memory). None of the tests had one;
+  a panic (an index out of range, an overflow, no memory). None of the tests had one. `utils_vp8` is done, the rest is open:
+  see "Panics" below;
+- files of 2 GiB and more: `webp_decode_rgba`, and `get_next` for its decoder's input, require less (see "Panics");
 - anything about files that the specification refuses, or that the conditions leave out;
 - a still image given to the animation decoder;
 - `has_alpha`, times, loop counts and the background colour are not in this statement (for `has_alpha` and
@@ -64,6 +66,19 @@ file, valid or not, a call ends. It may end with a panic; that is the other half
   the demuxer's chunk loop counts the bytes that are left. `ReadHuffmanCodes`, `ReadTransform` and `DecodeImageStream`, which call
   one another, have sizes that go down with the level.
 - libwebp's `assert`s that the port keeps are `std::process::abort()`, which counts as a panic.
+
+## Panics
+
+What a function needs so as not to panic is a `requires`, which each caller proves, and the function is `#[total]`. (Before, these
+conditions stood in `panics_only_if` clauses, which no caller had to meet.) They hold on every stream, corrupted or not.
+
+- `utils_vp8`, the boolean decoder: every function is `#[total]`. A reader has to be `Sound` (`utils_vp8/specs/NoPanic.antt`).
+- `dec_vp8` proves that its readers are `Sound` at every call: the header's, and each token partition's (`Readable`,
+  `dec_vp8/specs/NoPanic.antt`). Its own functions are not yet proved free of panics.
+- `VP8InitBitReader` asserts that its input is shorter than 2^31 bytes. That is a `requires` of `decode_into`, `webp_decode`,
+  `webp_decode_rgba` and `webp_anim_decoder_get_next`, for lossless files too, where libwebp has no such limit. `cli/src/main.rs`
+  is plain Rust, where no `requires` is checked, so it tests the size itself.
+- Open: `utils_vp8l`, `dsp_yuv` (in part), `dsp_dec`, `dsp_lossless`, `dec_common`, and the decoders above them.
 
 ## Proved
 
