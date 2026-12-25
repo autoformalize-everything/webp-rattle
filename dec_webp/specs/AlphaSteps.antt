@@ -1,0 +1,228 @@
+-- The steps of `emit_alpha_rgb`: the alpha bytes of the rows that the upsampler finished in the same
+-- call. Pure AnTT; `proofs/Output.antt` cites it.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.dec_common.types use VP8Io
+from Rattle.dec_webp.specs.AlphaRows use plane_length, plane_off, plane_on
+from Rattle.dec_webp.specs.Emit use
+    AlphaRow, Band, Cut, Holds, NotAlpha, WholePicture, finished, source_back, source_rows, source_start
+from Rattle.dec_webp.specs.FancySteps use
+    Copying, copy_row, cut_below, cut_end, finished_before, finished_end, row_inside, rows_apart
+from Rattle.dsp_yuv.specs.Sample use alpha_plane
+from Rattle.webp_spec_vp8.specs.ToRGBA use rd_plane
+from native.List use get_or
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The alpha bytes of the rows `d0 .. d1 - 1` of `out` are the plane's, and nothing else of `old` has
+-- changed.
+abbrev pub AlphaProgress : (plane : List ℕ) (w s : ℕ) (old out : List ℕ) (d0 d1 : ℕ) → Type 0
+AlphaProgress plane w s old out d0 d1 =
+    ((j x : ℕ) → d0 ≤ j → j < d1 → x < w → get_or out (j * s + 4 * x + 3) 0 ≡ rd_plane plane (j * w + x))
+    × (length out ≡ length old)
+    × ((k : ℕ) → NotAlpha s w d0 d1 k → get_or out k 0 ≡ get_or old k 0)
+
+pub alpha_start : (plane : List ℕ) (w s : ℕ) (old : List ℕ) (d : ℕ) → AlphaProgress plane w s old old d d
+alpha_start plane w s old d = ((λ j x lo hi lt. absurd (omega only (lo, hi))), refl, (λ k off. refl))
+
+sum_row : (d r s : ℕ) → (d + r) * s ≡ d * s + r * s
+sum_row d r s = grind
+
+-- `n` more rows, by one call of `dispatch_alpha`.
+pub alpha_more : (plane rows : List ℕ) (aw w n s : ℕ) (old out new : List ℕ) (d0 d1 o : ℕ)
+    → AlphaProgress plane w s old out d0 d1 → d0 ≤ d1 → 4 * w ≤ s → (n ≢ 0 → (d1 + (n - 1)) * s + 4 * w ≤ length old)
+    → o ≡ d1 * s + 3 → new ≡ alpha_plane rows aw w n out o s
+    → ((r x : ℕ) → r < n → x < w → rd_plane rows (r * aw + x) ≡ rd_plane plane ((d1 + r) * w + x))
+    → AlphaProgress plane w s old new d0 (d1 + n)
+alpha_more plane rows aw w n s old out new d0 d1 o h le fits room eo made band =
+    ( (λ j x lo hi lt.
+        let cases : (j < d1) ⊎ (d1 ≤ j) = omega in
+        elim cases [
+          inl less ↦
+            ap (λ l. get_or l (j * s + 4 * x + 3) 0) made
+            ∙ plane_off rows aw w n out o s (j * s + 4 * x + 3)
+                (λ r y lr ly e.
+                  let apart = rows_apart j (d1 + r) s (omega only (less)) in
+                  let sum = sum_row d1 r s in
+                  absurd (omega only (e, apart, sum, eo, fits, lt)))
+            ∙ h.0 j x lo less lt
+        | inr more ↦
+            let r : ℕ = j - d1 in
+            let is : d1 + r ≡ j = omega only (more) in
+            let lr : r < n = omega only (hi, is) in
+            let sum = sum_row d1 r s in
+            let last = sum_row d1 (n - 1) s in
+            let at : j * s + 4 * x + 3 ≡ o + r * s + 4 * x =
+                let a : j * s ≡ (d1 + r) * s = ap (λ j. j * s) (sym is) in omega only (a, sum, eo) in
+            ap (λ l. get_or l (j * s + 4 * x + 3) 0) made
+            ∙ ap (λ p. get_or (alpha_plane rows aw w n out o s) p 0) at
+            ∙ plane_on rows aw w n out o s r x lr lt fits
+                (let a = room (omega only (lr)) in omega only (a, last, eo, h.1))
+            ∙ band r x lr lt
+            ∙ ap (λ j. rd_plane plane (j * w + x)) is
+        ])
+    , ap (λ l. length l) made ∙ plane_length rows aw w n out o s ∙ h.1
+    , (λ k off.
+        ap (λ l. get_or l k 0) made
+        ∙ plane_off rows aw w n out o s k
+            (λ r x lr lx e.
+              let sum = sum_row d1 r s in off (d1 + r) x (omega only (le)) (omega only (lr)) lx (omega only (e, sum, eo)))
+        ∙ h.2 k (λ j x lo hi lx. off j x lo (omega only (hi)) lx)) )
+
+-- ---- The rows that `get_alpha_source_row` chooses
+
+pub source_is : (w h : ℕ) (io : VP8Io) → WholePicture w h io → Cut h io
+    → (source_start io ≡ finished h io.mb_y)
+      × (source_rows io ≡ finished h (io.mb_y + io.mb_h) - finished h io.mb_y)
+      × (source_back io ≡ true → io.mb_y ≢ 0) × (source_back io ≡ false → io.mb_y ≡ 0)
+source_is w h io whole cut =
+    let high = cut_below h io cut in
+    let end = cut_end h io cut in
+    let d0 = finished_before h io.mb_y high in
+    let fancy = whole.3 in
+    let start : source_start io ≡ io.mb_y - 1 = ap (λ b. cond b (io.mb_y - 1) io.mb_y) fancy in
+    let back : source_back io ≡ not (eqb io.mb_y 0) = ap (λ b. b && not (eqb io.mb_y 0)) fancy in
+    let inner =
+        cond (eqb (io.crop_top + io.mb_y + io.mb_h) io.crop_bottom) (io.crop_bottom - io.crop_top - (io.mb_y - 1))
+          (cond (eqb io.mb_y 0) (io.mb_h - 1) io.mb_h) in
+    let rows : source_rows io ≡ inner = ap (λ b. cond b inner io.mb_h) fancy in
+    let cases : (io.mb_y + io.mb_h ≡ h) ⊎ (io.mb_y + io.mb_h < h) = omega only (end) in
+    let count : inner ≡ finished h (io.mb_y + io.mb_h) - (io.mb_y - 1) =
+        elim cases [
+          inl last ↦
+            let t : eqb (io.crop_top + io.mb_y + io.mb_h) io.crop_bottom ≡ true =
+                let e : io.crop_top + io.mb_y + io.mb_h ≡ io.crop_bottom = omega only (last, whole.1, whole.2) in
+                grind only (e) in
+            let d1 = finished_end h (io.mb_y + io.mb_h) last in
+            ap (λ b. cond b (io.crop_bottom - io.crop_top - (io.mb_y - 1)) (cond (eqb io.mb_y 0) (io.mb_h - 1) io.mb_h)) t
+            ∙ omega only (d1, whole.1, whole.2)
+        | inr below ↦
+            let t : eqb (io.crop_top + io.mb_y + io.mb_h) io.crop_bottom ≡ false =
+                let e : io.crop_top + io.mb_y + io.mb_h ≢ io.crop_bottom =
+                    λ e. omega only (e, below, whole.1, whole.2) in
+                grind only (e) in
+            let d1 = finished_before h (io.mb_y + io.mb_h) below in
+            let top : (io.mb_y ≡ 0) ⊎ (io.mb_y ≢ 0) = omega in
+            ap (λ b. cond b (io.crop_bottom - io.crop_top - (io.mb_y - 1)) (cond (eqb io.mb_y 0) (io.mb_h - 1) io.mb_h)) t
+            ∙ elim top [
+                inl z ↦
+                  let t : eqb io.mb_y 0 ≡ true = grind only (z) in
+                  ap (λ b. cond b (io.mb_h - 1) io.mb_h) t ∙ omega only (d1, z)
+              | inr nz ↦
+                  let t : eqb io.mb_y 0 ≡ false = grind only (nz) in
+                  ap (λ b. cond b (io.mb_h - 1) io.mb_h) t ∙ omega only (d1, nz)
+              ]
+        ] in
+    ( start ∙ sym d0, rows ∙ count ∙ ap (λ d. finished h (io.mb_y + io.mb_h) - d) (sym d0)
+    , (λ t z.
+        let e : eqb io.mb_y 0 ≡ true = grind only (z) in
+        let f : false ≡ true = ap (λ b. not b) (sym e) ∙ sym back ∙ t in grind only (f))
+    , (λ t.
+        let cases : (io.mb_y ≡ 0) ⊎ (io.mb_y ≢ 0) = omega in
+        elim cases [
+          inl z ↦ z
+        | inr nz ↦
+            let e : eqb io.mb_y 0 ≡ false = grind only (nz) in
+            let f : true ≡ false = ap (λ b. not b) (sym e) ∙ sym back ∙ t in absurd (grind only (f))
+        ]) )
+
+pub finished_grows : (w h : ℕ) (io : VP8Io) → Cut h io
+    → (finished h io.mb_y ≤ finished h (io.mb_y + io.mb_h)) × (finished h (io.mb_y + io.mb_h) ≤ h)
+      × (io.mb_y ≢ 0 → finished h io.mb_y + 1 ≡ io.mb_y)
+finished_grows w h io cut =
+    let high = cut_below h io cut in
+    let d0 = finished_before h io.mb_y high in
+    let cases : (io.mb_y + io.mb_h ≡ h) ⊎ (io.mb_y + io.mb_h < h) = let e = cut_end h io cut in omega only (e) in
+    elim cases [
+      inl last ↦ let d1 = finished_end h (io.mb_y + io.mb_h) last in
+        (omega only (d0, d1, high), omega only (d1), (λ nz. omega only (d0, nz)))
+    | inr below ↦ let d1 = finished_before h (io.mb_y + io.mb_h) below in
+        (omega only (d0, d1), omega only (d1, below), (λ nz. omega only (d0, nz)))
+    ]
+
+-- ---- The two ways of `emit_alpha_rgb`
+
+-- At the top of the picture.
+pub alpha_top : (io : VP8Io) (s : ℕ) (old new rows plane : List ℕ) (w h start num o : ℕ) (back : Bool)
+    → WholePicture w h io → Cut h io → Holds w h s old → Band rows plane io.width w io.mb_y io.mb_h
+    → start ≡ source_start io → back ≡ source_back io → num ≡ source_rows io → back ≡ false → o ≡ start * s + 3
+    → new ≡ alpha_plane rows io.width io.mb_w num old o s
+    → AlphaProgress plane w s old new (finished h io.mb_y) (finished h (io.mb_y + io.mb_h))
+alpha_top io s old new rows plane w h start num o back whole cut holds band es eb en off eo made =
+    let is = source_is w h io whole cut in
+    let grows = finished_grows w h io cut in
+    let z : io.mb_y ≡ 0 = is.3 (sym eb ∙ off) in
+    let d0 = finished_before h io.mb_y (cut_below h io cut) in
+    let count : num ≡ finished h (io.mb_y + io.mb_h) - finished h io.mb_y = en ∙ is.1 in
+    let sum : finished h io.mb_y + num ≡ finished h (io.mb_y + io.mb_h) = omega only (count, grows.0) in
+    let few : num ≤ io.mb_h =
+        let cases : (io.mb_y + io.mb_h ≡ h) ⊎ (io.mb_y + io.mb_h < h) = let e = cut_end h io cut in omega only (e) in
+        elim cases [
+          inl last ↦ let d1 = finished_end h (io.mb_y + io.mb_h) last in omega only (sum, d1, last, z)
+        | inr below ↦ let d1 = finished_before h (io.mb_y + io.mb_h) below in omega only (sum, d1, z)
+        ] in
+    subst (λ d. AlphaProgress plane w s old new (finished h io.mb_y) d) sum
+      (alpha_more plane rows io.width w num s old old new (finished h io.mb_y) (finished h io.mb_y) o
+        (alpha_start plane w s old (finished h io.mb_y)) omega holds.0
+        (λ nz. row_inside w h s (finished h io.mb_y + (num - 1)) old holds (omega only (nz, sum, grows.1)))
+        (eo ∙ ap (λ d. d * s + 3) (es ∙ is.0)) (made ∙ ap (λ m. alpha_plane rows io.width m num old o s) whole.0)
+        (λ r x lr lx.
+          band r x (omega only (lr, few)) lx
+          ∙ ap (λ m. rd_plane plane ((m + r) * w + x)) (omega only (z, d0))))
+
+-- Further down: the row that was kept, and then those of the slice.
+pub alpha_below : (io : VP8Io) (s : ℕ) (old tmp_a mid new rows plane : List ℕ) (w h start num o : ℕ) (back : Bool)
+    → WholePicture w h io → Cut h io → Holds w h s old → AlphaRow plane w io.mb_y tmp_a
+    → Band rows plane io.width w io.mb_y io.mb_h
+    → start ≡ source_start io → back ≡ source_back io → num ≡ source_rows io → back ≡ true → o ≡ start * s + 3
+    → mid ≡ alpha_plane tmp_a io.width io.mb_w 1 old o s
+    → new ≡ alpha_plane rows io.width io.mb_w (num - 1) mid (o + s) s
+    → AlphaProgress plane w s old new (finished h io.mb_y) (finished h (io.mb_y + io.mb_h))
+alpha_below io s old tmp_a mid new rows plane w h start num o back whole cut holds kept band es eb en on eo made1 made2 =
+    let is = source_is w h io whole cut in
+    let grows = finished_grows w h io cut in
+    let nz : io.mb_y ≢ 0 = is.2 (sym eb ∙ on) in
+    let high = cut_below h io cut in
+    let d0 = finished_before h io.mb_y high in
+    let next : finished h io.mb_y + 1 ≡ io.mb_y = grows.2 nz in
+    let count : num ≡ finished h (io.mb_y + io.mb_h) - finished h io.mb_y = en ∙ is.1 in
+    let cases : (io.mb_y + io.mb_h ≡ h) ⊎ (io.mb_y + io.mb_h < h) = let e = cut_end h io cut in omega only (e) in
+    let some : (num - 1 ≤ io.mb_h) × (finished h io.mb_y + 1 + (num - 1) ≡ finished h (io.mb_y + io.mb_h)) =
+        elim cases [
+          inl last ↦ let d1 = finished_end h (io.mb_y + io.mb_h) last in
+            (omega only (count, d1, d0, last, nz), omega only (count, d1, next, last, cut.1))
+        | inr below ↦ let d1 = finished_before h (io.mb_y + io.mb_h) below in
+            (omega only (count, d1, d0, nz), omega only (count, d1, next, cut.1))
+        ] in
+    let at : o ≡ finished h io.mb_y * s + 3 = eo ∙ ap (λ d. d * s + 3) (es ∙ is.0) in
+    let one =
+        alpha_more plane tmp_a io.width w 1 s old old mid (finished h io.mb_y) (finished h io.mb_y) o
+          (alpha_start plane w s old (finished h io.mb_y)) omega holds.0
+          (λ _. row_inside w h s (finished h io.mb_y + (1 - 1)) old holds (omega only (next, high)))
+          at (made1 ∙ ap (λ m. alpha_plane tmp_a io.width m 1 old o s) whole.0)
+          (λ r x lr lx.
+            let z : r ≡ 0 = omega only (lr) in
+            let e : r * io.width + x ≡ x =
+                let m : r * io.width ≡ 0 * io.width = ap (λ r. r * io.width) z in omega only (m) in
+            let row : io.mb_y - 1 ≡ finished h io.mb_y + r = omega only (d0, z) in
+            ap (λ p. rd_plane tmp_a p) e ∙ kept nz x lx ∙ ap (λ m. rd_plane plane (m * w + x)) row) in
+    let at2 : o + s ≡ (finished h io.mb_y + 1) * s + 3 =
+        let a = sum_row (finished h io.mb_y) 1 s in omega only (at, a) in
+    subst (λ d. AlphaProgress plane w s old new (finished h io.mb_y) d) some.1
+      (alpha_more plane rows io.width w (num - 1) s old mid new (finished h io.mb_y) (finished h io.mb_y + 1) (o + s)
+        one omega holds.0
+        (λ more. row_inside w h s (finished h io.mb_y + 1 + (num - 1 - 1)) old holds (omega only (more, some.1, grows.1)))
+        at2 (made2 ∙ ap (λ m. alpha_plane rows io.width m (num - 1) mid (o + s) s) whole.0)
+        (λ r x lr lx.
+          band r x (omega only (lr, some.0)) lx ∙ ap (λ m. rd_plane plane ((m + r) * w + x)) (sym next)))
+
+-- The row that is kept.
+pub alpha_keep : (io : VP8Io) (rows plane tmp : List ℕ) (w h last i : ℕ) → WholePicture w h io → Cut h io
+    → Band rows plane io.width w io.mb_y io.mb_h → last ≡ (io.mb_h - 1) * io.width → io.mb_w ≤ i
+    → Copying rows tmp last i → AlphaRow plane w (io.mb_y + io.mb_h) tmp
+alpha_keep io rows plane tmp w h last i whole cut band el hi copied _ =
+    copy_row rows plane tmp io.width w io.mb_y io.mb_h (io.mb_h - 1) last (io.mb_y + io.mb_h - 1) i band
+      (omega only (cut.1)) el (omega only (cut.1)) (omega only (hi, whole.0)) copied

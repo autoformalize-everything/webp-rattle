@@ -1,0 +1,119 @@
+-- The quirks option (specs/AnimQuirks.antt, specs/DecodeQuirks.antt) changes nothing by default:
+-- with `no_quirks` every definition "under quirks" is the specification's own, for all inputs.
+-- No counterpart in webp-lean.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], false, refl, ℕ, ◌*◌, ◌∷◌, ◌≡◌
+from Rattle.webp_spec.specs.Anim use compose, compose_go, dispose_frame
+from Rattle.webp_spec.specs.AnimQuirks use
+    AlphaReport, Blending, Quirks, compose_go_with, compose_with, disposed_canvas, lib_key_frame, no_quirks, step_with
+from Rattle.webp_spec.specs.Basic use RGBAImage
+from Rattle.webp_spec.specs.Container use Demux, FrameInfo, Layout
+from Rattle.webp_spec.specs.Core use if◌then◌else◌
+from Rattle.webp_spec.specs.Decode use Components, Decodes, Output, decode_layout, spec_components
+from Rattle.webp_spec.specs.DecodeQuirks use
+    Decodes_with, decode_layout_with, lib_features_alpha, lib_has_alpha, report_alpha, spec_components_with
+from native.List use replicate
+from std.Option use none-ne-some, some-injective
+from std.Path use ap, fun_ext, sym, ◌∙◌
+
+-- `disposed_canvas` is the `disposed` of `Anim.compose_go`.
+disposed_same : (W : ℕ) (canvas : List ℕ) (prev : Option FrameInfo)
+    → disposed_canvas W canvas prev
+      ≡ elim prev [
+          Some p ↦ if p.dispose then dispose_frame W canvas p else canvas
+        | None ↦ canvas
+        ]
+disposed_same W canvas None = refl
+disposed_same W canvas (Some p) = refl
+
+-- With `no_quirks`, `compose_go_with` is `Anim.compose_go`: from every canvas and previous frame,
+-- whatever the key-frame flag and the `has_alpha` flags are.
+pub compose_go_with_exact :
+    (has_alpha : FrameInfo → Bool) (W H : ℕ) (canvas : List ℕ) (prev : Option FrameInfo) (prev_key : Bool)
+    (frames : List (FrameInfo × List ℕ))
+    → compose_go_with no_quirks has_alpha W H canvas prev prev_key frames ≡ compose_go W canvas prev frames
+unfolding compose_go_with compose_go
+compose_go_with_exact has_alpha W H canvas prev prev_key [] = refl
+compose_go_with_exact has_alpha W H canvas None prev_key (frame ∷ rest) =
+    ap (λ t. step_with no_quirks W H canvas None prev_key frame.0 (has_alpha frame.0) frame.1 ∷ t)
+      (compose_go_with_exact has_alpha W H
+        (step_with no_quirks W H canvas None prev_key frame.0 (has_alpha frame.0) frame.1) (Some frame.0)
+        (lib_key_frame W H None prev_key frame.0 (has_alpha frame.0)) rest)
+compose_go_with_exact has_alpha W H canvas (Some p) prev_key (frame ∷ rest) =
+    ap (λ t. step_with no_quirks W H canvas (Some p) prev_key frame.0 (has_alpha frame.0) frame.1 ∷ t)
+      (compose_go_with_exact has_alpha W H
+        (step_with no_quirks W H canvas (Some p) prev_key frame.0 (has_alpha frame.0) frame.1) (Some frame.0)
+        (lib_key_frame W H (Some p) prev_key frame.0 (has_alpha frame.0)) rest)
+
+-- **The default is the specification.** With `no_quirks`, `compose_with` is `Anim.compose`, for
+-- every canvas size, every list of frames and every `has_alpha`.
+pub compose_with_exact :
+    (has_alpha : FrameInfo → Bool) (W H : ℕ) (frames : List (FrameInfo × List ℕ))
+    → compose_with no_quirks has_alpha W H frames ≡ compose W H frames
+unfolding compose_with compose
+compose_with_exact has_alpha W H frames =
+    compose_go_with_exact has_alpha W H (replicate (W * H * 4) 0) None false frames
+
+-- With `no_quirks` the components are the reference components, for every file.
+pub spec_components_exact :
+    (vp8 : List ℕ → Option RGBAImage) (d : List ℕ) → spec_components_with no_quirks vp8 d ≡ spec_components vp8
+spec_components_exact vp8 d =
+    let same : compose_with no_quirks (lib_has_alpha d) ≡ compose =
+      fun_ext (λ W. fun_ext (λ H. fun_ext (λ frames. compose_with_exact (lib_has_alpha d) W H frames))) in
+    ap (λ c. record (spec_components vp8) { compose = c }) same
+
+-- With `no_quirks`, `decode_layout_with` is `decode_layout` of the reference components.
+pub decode_layout_exact :
+    (vp8 : List ℕ → Option RGBAImage) (d : List ℕ) (L : Layout)
+    → decode_layout_with no_quirks vp8 d L ≡ decode_layout (spec_components vp8) d L
+decode_layout_exact vp8 d L = ap (λ C. decode_layout C d L) (spec_components_exact vp8 d)
+
+-- `Decodes` over any components.
+abbrev DecodesOf : Components → List ℕ → Output → Type 0
+DecodesOf C d out = (L : Layout) × Demux d L × (decode_layout C d L ≡ Some out)
+
+-- With `no_quirks`, `Decodes_with` is `Decodes`: the same type, hence the same derivations.
+pub decodes_exact :
+    (vp8 : List ℕ → Option RGBAImage) (d : List ℕ) (out : Output)
+    → Decodes_with no_quirks vp8 d out ≡ Decodes vp8 d out
+decodes_exact vp8 d out = ap (λ C. DecodesOf C d out) (spec_components_exact vp8 d)
+
+-- ---- The field `alpha_flag`
+
+-- An output without its `has_alpha`.
+abbrev pub but_alpha : Option Output → Option Output
+but_alpha None = None
+but_alpha (Some out) = Some (record out { has_alpha = false })
+
+report_only : (m : AlphaReport) (d : List ℕ) (L : Layout) (o : Option Output)
+    → but_alpha (report_alpha m d L o) ≡ but_alpha o
+report_only AlphaReport.exact d L o = refl
+report_only AlphaReport.libwebp d L None = refl
+report_only AlphaReport.libwebp d L (Some out) = refl
+
+-- Nothing but `has_alpha` depends on `alpha_flag`: under any two values of it the same files
+-- decode, to the same outputs up to `has_alpha`.
+pub alpha_flag_only :
+    (b : Blending) (m n : AlphaReport) (vp8 : List ℕ → Option RGBAImage) (d : List ℕ) (L : Layout)
+    → but_alpha (decode_layout_with (record { blending = b; alpha_flag = m }) vp8 d L)
+      ≡ but_alpha (decode_layout_with (record { blending = b; alpha_flag = n }) vp8 d L)
+unfolding compose_with compose_go_with
+alpha_flag_only b m n vp8 d L =
+    let o = decode_layout (spec_components_with (record { blending = b; alpha_flag = m }) vp8 d) d L in
+    report_only m d L o ∙ sym (report_only n d L o)
+
+report_value : (d : List ℕ) (L : Layout) (o : Option Output) (out : Output)
+    → report_alpha AlphaReport.libwebp d L o ≡ Some out → out.has_alpha ≡ lib_features_alpha d L
+report_value d L None out h = absurd (none-ne-some out h)
+report_value d L (Some o) out h = sym (ap (λ x. x.has_alpha) (some-injective _ out h))
+
+-- In the libwebp mode `has_alpha` is `lib_features_alpha`.
+pub alpha_flag_libwebp :
+    (b : Blending) (vp8 : List ℕ → Option RGBAImage) (d : List ℕ) (L : Layout) (out : Output)
+    → decode_layout_with (record { blending = b; alpha_flag = AlphaReport.libwebp }) vp8 d L ≡ Some out
+    → out.has_alpha ≡ lib_features_alpha d L
+alpha_flag_libwebp b vp8 d L out h =
+    report_value d L
+      (decode_layout (spec_components_with (record { blending = b; alpha_flag = AlphaReport.libwebp }) vp8 d) d L) out h

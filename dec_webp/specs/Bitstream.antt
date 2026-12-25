@@ -1,0 +1,165 @@
+-- The header of a bitstream chunk as the specification reads it, and what `VP8GetInfo` and
+-- `VP8LGetInfo` return on data that starts with that chunk's payload.
+--
+-- The specification's decoders see the payload only; libwebp's two functions are given the data
+-- from the payload's start to the end of the file (FINDINGS.md 9). `lossless_same` and
+-- `lossy_same` say that this makes no difference for the header.
+
+from Rattle.dec_vp8.specs.Info use GetsInfo
+from Rattle.dec_vp8l.specs.Header use InfoGot, header_read
+from Rattle.dec_vp8l.specs.Monad use rb_is, run_some
+from Rattle.webp_spec.specs.Basic use RGBAImage
+from Rattle.webp_spec.specs.Bits use VP8, VP8L, bit, byte, read_bits_val
+from Rattle.webp_spec.specs.Container use Chunk
+from Rattle.webp_spec.specs.Core use if◌then◌else◌
+from Rattle.webp_spec.specs.Lossless use
+    M, and_then, pure, rb, read_header, read_header_only, run, spec_prims, throw_if
+from Rattle.webp_spec_vp8.specs.BoolDecoder use byte_at
+from Rattle.webp_spec_vp8.specs.Header use FrameHdr, parse_frame_header
+from native.Bool use eqb-eq-true_iff
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use elements, get_or, lengths
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The specification reads a header from the payload `pay` of a 'VP8L' chunk: width, height and
+-- the `alpha_is_used` bit.
+abbrev pub LosslessHead : (pay : List ℕ) (w h : ℕ) (a : Bool) → Type 0
+LosslessHead pay w h a = read_header_only pay ≡ Some (w, h, a)
+
+-- The specification reads a header from the payload `pay` of a 'VP8 ' chunk: of a key frame that
+-- is shown and not experimental (`decode_headers` refuses any other).
+abbrev pub LossyHead : (pay : List ℕ) (w h : ℕ) → Type 0
+LossyHead pay w h =
+    (hdr : FrameHdr) × (parse_frame_header pay (length pay) ≡ Some hdr) × (hdr.is_keyframe ≡ true)
+    × (hdr.is_experimental ≡ false) × (hdr.is_shown ≡ true) × (hdr.w ≡ w) × (hdr.h ≡ h)
+
+-- The header of a bitstream chunk with tag `tag`: the size, and the alpha bit (false for
+-- 'VP8 ').
+abbrev pub Head : (tag : ℕ) (pay : List ℕ) (w h : ℕ) (a : Bool) → Type 0
+Head tag pay w h a =
+    ((tag ≡ VP8L) × LosslessHead pay w h a) ⊎ ((tag ≡ VP8) × LossyHead pay w h × (a ≡ false))
+
+-- The specification's header has ten bytes.
+pub lossy_long : (pay : List ℕ) (w h : ℕ) → LossyHead pay w h → 10 ≤ length pay
+unfolding parse_frame_header
+lossy_long pay w h hd = long (length pay) _ hd.0 hd.1
+  where
+    long : (n : ℕ) (X : Option FrameHdr) (r : FrameHdr) → (if ltb n 10 then None else X) ≡ Some r → 10 ≤ n
+    long n X r e = grind
+
+-- ---- The first bytes of a payload are those of the data from its start on
+
+pub front_length : (n : ℕ) (l : List ℕ) → n ≤ length l → length (take n l) ≡ n
+front_length n l h = grind (lengths)
+
+pub front_byte : (n : ℕ) (l : List ℕ) (i : ℕ) → i < n → byte (take n l) i ≡ byte l i
+front_byte n l i h = grind (elements)
+
+-- Equal bytes give equal bit fields.
+same_bits : (d e : List ℕ) (p n : ℕ) → ((i : ℕ) → i < (p + n + 7) / 8 → byte d i ≡ byte e i)
+    → read_bits_val d p n ≡ read_bits_val e p n
+unfolding read_bits_val
+same_bits d e p zero h = refl
+same_bits d e p (suc n) h =
+    let b : bit d p ≡ bit e p = ap (λ v. v / 2 ^ (p % 8) % 2) (h (p / 8) omega) in
+    let rest = same_bits d e (suc p) n (λ i lt. h i (omega (lt))) in
+    λ j. b j + 2 * rest j
+
+-- One `ReadBits(n)` of two readers on data with the same bits there, and then the rest.
+bind_same : {B : Type 0} → (d e : List ℕ) (n at : ℕ) (f g : ℕ → M B) → at + n ≤ 8 * length d
+    → at + n ≤ 8 * length e → read_bits_val d at n ≡ read_bits_val e at n
+    → f (read_bits_val d at n) (at + n) ≡ g (read_bits_val d at n) (at + n)
+    → and_then (rb spec_prims e n at) f ≡ and_then (rb spec_prims d n at) g
+bind_same d e n at f g id ie v h =
+    ap (λ o. and_then o f) (rb_is e n at ie) ∙ ap (λ x. f x (at + n)) (sym v) ∙ h
+    ∙ sym (ap (λ o. and_then o g) (rb_is d n at id))
+
+-- The same after a line `throw_if c`.
+guard_same : {B : Type 0} → (c : Bool) (at : ℕ) (f g : Unit → M B) → f tt at ≡ g tt at
+    → and_then (throw_if c at) f ≡ and_then (throw_if c at) g
+guard_same true at f g h = refl
+guard_same false at f g h = h
+
+-- The lines of `read_header` after each read.
+abbrev after_version : (w h : ℕ) (a : Bool) (v : ℕ) → M (ℕ × ℕ × Bool)
+after_version w h a v = λ at. and_then (throw_if (not (eqb v 0)) at) (λ _. pure (w, h, a))
+
+abbrev after_alpha : List ℕ → (w h a1 : ℕ) → M (ℕ × ℕ × Bool)
+after_alpha d w h a1 = λ at. and_then (rb spec_prims d 3 at) (after_version w h (eqb a1 1))
+
+abbrev after_height : List ℕ → (w h1 : ℕ) → M (ℕ × ℕ × Bool)
+after_height d w h1 = λ at. and_then (rb spec_prims d 1 at) (after_alpha d w (h1 + 1))
+
+abbrev after_width : List ℕ → (w1 : ℕ) → M (ℕ × ℕ × Bool)
+after_width d w1 = λ at. and_then (rb spec_prims d 14 at) (after_height d (w1 + 1))
+
+abbrev after_signature : List ℕ → ⊤ → M (ℕ × ℕ × Bool)
+after_signature d _ = λ at. and_then (rb spec_prims d 14 at) (after_width d)
+
+abbrev after_first : List ℕ → (s : ℕ) → M (ℕ × ℕ × Bool)
+after_first d s = λ at. and_then (throw_if (not (eqb s 47)) at) (after_signature d)
+
+read_header_same : (d e : List ℕ) → 40 ≤ 8 * length d → 40 ≤ 8 * length e
+    → ((p n : ℕ) → p + n ≤ 40 → read_bits_val d p n ≡ read_bits_val e p n)
+    → read_header spec_prims e 0 ≡ read_header spec_prims d 0
+unfolding read_header
+read_header_same d e ld le v =
+    let s0 = read_bits_val d 0 8 in
+    let w1 = read_bits_val d 8 14 in
+    let h1 = read_bits_val d 22 14 in
+    let a1 = read_bits_val d 36 1 in
+    let s4 : after_alpha e (w1 + 1) (h1 + 1) a1 37 ≡ after_alpha d (w1 + 1) (h1 + 1) a1 37 =
+        bind_same d e 3 37 (after_version (w1 + 1) (h1 + 1) (eqb a1 1)) (after_version (w1 + 1) (h1 + 1) (eqb a1 1))
+          (omega (ld)) (omega (le)) (v 37 3 omega) refl in
+    let s3 : after_height e (w1 + 1) h1 36 ≡ after_height d (w1 + 1) h1 36 =
+        bind_same d e 1 36 (after_alpha e (w1 + 1) (h1 + 1)) (after_alpha d (w1 + 1) (h1 + 1)) (omega (ld))
+          (omega (le)) (v 36 1 omega) s4 in
+    let s2 : after_width e w1 22 ≡ after_width d w1 22 =
+        bind_same d e 14 22 (after_height e (w1 + 1)) (after_height d (w1 + 1)) (omega (ld)) (omega (le))
+          (v 22 14 omega) s3 in
+    let s1 : after_signature e tt 8 ≡ after_signature d tt 8 =
+        bind_same d e 14 8 (after_width e) (after_width d) (omega (ld)) (omega (le)) (v 8 14 omega) s2 in
+    bind_same d e 8 0 (after_first e) (after_first d) (omega (ld)) (omega (le)) (v 0 8 omega)
+      (guard_same (not (eqb s0 47)) 8 (after_signature e) (after_signature d) s1)
+
+-- The specification's header has five bytes.
+pub head_long : (d : List ℕ) (r : ℕ × ℕ × Bool) → read_header_only d ≡ Some r → 5 ≤ length d
+unfolding read_header_only
+head_long d r given =
+    let ran = run_some (read_header spec_prims d) 0 r given in
+    omega ((header_read d 0 (r, ran.0) ran.1).0)
+
+-- A header read from the payload is read from any data that starts with it.
+pub header_grows : (d e : List ℕ) (r : ℕ × ℕ × Bool) → length d ≤ length e
+    → ((i : ℕ) → i < length d → byte d i ≡ byte e i) → read_header_only d ≡ Some r → read_header_only e ≡ Some r
+unfolding read_header_only
+header_grows d e r long same given =
+    let l5 = head_long d r given in
+    let eq =
+        read_header_same d e (omega (l5)) (omega (l5, long))
+          (λ p n h. same_bits d e p n (λ i lt. same i (omega (lt, h, l5)))) in
+    ap (λ o. run (λ _. o) 0) eq ∙ given
+
+-- ---- The two calls
+
+-- `VP8LGetInfo(data)` where `data` starts with the payload: the specification's header.
+pub lossless_same : (e : List ℕ) (n w h : ℕ) (a : Bool) (result : Option (ℕ × ℕ × Bool)) → n ≤ length e
+    → LosslessHead (take n e) w h a → InfoGot e result → result ≡ Some (w, h, a)
+lossless_same e n w h a result fits hd got =
+    let ln = front_length n e fits in
+    got (w, h, a)
+      (header_grows (take n e) e (w, h, a) (omega (ln, fits)) (λ i lt. front_byte n e i (omega (lt, ln))) hd)
+
+-- `VP8GetInfo(data, n)` where `data` starts with the payload, of `n` bytes.
+pub lossy_same : (e : List ℕ) (n w h : ℕ) (result : Option (ℕ × ℕ)) → n ≤ length e
+    → LossyHead (take n e) w h → GetsInfo e n result → result ≡ Some (w, h)
+lossy_same e n w h result fits hd got =
+    let ln = front_length n e fits in
+    let l10 = lossy_long (take n e) w h hd in
+    got (take n e) hd.0 (omega (l10, ln, fits)) (λ i lt. front_byte n e i (omega (lt, l10, ln)))
+      (ap (λ m. parse_frame_header (take n e) m) (sym ln) ∙ hd.1) hd.2 hd.3 hd.4
+    ∙ ap (λ x. Some (x, hd.0.h)) hd.5 ∙ ap (λ y. Some (w, y)) hd.6

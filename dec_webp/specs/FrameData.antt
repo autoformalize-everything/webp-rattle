@@ -1,0 +1,291 @@
+-- `webp_decode` on the data of one animation frame, as `webp_demux_get_frame` gives them: no RIFF header, an
+-- optional 'ALPH' chunk, then a 'VP8 ' or 'VP8L' chunk and its padding byte (`FrameAt`, Headers.antt).
+--
+-- The two clauses `frame_lossless` and `frame_lossy` hand out a record of the very calls that were made:
+-- `LosslessCall` and `LossyCall`. What the two calls of the lossy decoder come to is `LossyDone`, which `lossy_joined`
+-- (LossyJoin.antt) proves from conditions on the bytes of the chunks.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.dec_common.types use VP8Io, VP8StatusCode, WebPCspMode, WebPDecBuffer
+from Rattle.dec_vp8.specs.Decode use DecodeRuns, headers_io
+from Rattle.dec_vp8.specs.Filter use FreshDeltas
+from Rattle.dec_vp8.specs.Headers use GetsHeaders, SizesRead
+from Rattle.dec_vp8.specs.Info use Bytes
+from Rattle.dec_vp8.specs.LoopRow use AlphaFresh
+from Rattle.dec_vp8.types use vp8i_dec-VP8Decoder as LossyDecoder
+from Rattle.dec_vp8l.specs.Main use Task
+from Rattle.dec_vp8l.specs.Whole use Coded, ImageMade, held_length
+from native.Nat use mul_comm
+from Rattle.dec_vp8l.specs.Linked use OutRows
+from Rattle.dec_vp8l.specs.Elems use or_of_elem
+from Rattle.dec_vp8l.specs.Output use RestKept as BytesKept
+from Rattle.dec_vp8l.types use vp8l_dec-VP8LDecoder as Decoder, vp8l_dec-VP8LDecodeState as DecodeState
+from Rattle.dec_webp.specs.Bitstream use Head, LossyHead, front_length
+from Rattle.dec_webp.specs.Buffer use Allocates, Usable, allocated_holds
+from Rattle.dec_webp.specs.Calls use HookPuts, HookSets, HookTears, picture
+from Rattle.dec_webp.specs.Decoded use lossless_head
+from Rattle.dec_webp.specs.Emit use RestKept, RowsAre
+from Rattle.dec_webp.specs.Headers use FrameAt
+from Rattle.dec_webp.specs.Into use LossyRun, Provided, lossy_output, provided_ok
+from Rattle.dec_webp.specs.Opening use DescribesFrame, RawFound
+from Rattle.dec_webp.types use
+    webp_dec-WebPDecParams as Params, webp_dec-WebPHeaderStructure as Headers
+from Rattle.dsp_yuv.specs.Upsample use row_now
+from Rattle.webp_spec.specs.Bits use VP8, VP8L, u32
+from Rattle.webp_spec.specs.Container use Chunk
+from Rattle.webp_spec.specs.Core use if◌then◌else◌, of_fn, range_from
+from std.List use map
+from Rattle.webp_spec.specs.Decode use argb_to_rgba, payload
+from Rattle.webp_spec.specs.Lossless use Image, Transform
+use Rattle.webp_spec.specs.Lossless
+from Rattle.webp_spec_vp8.specs.Frame use Frame
+from native.List use
+    drop-take, get_elem?, get_or, get_or-drop, get_or-eq_default, get_or-take, length-drop, length-take, take_of_length-le
+from std.Option use none-ne-some, some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- The parts of the data
+
+-- The payload of the bitstream chunk at `q`.
+abbrev pub frame_payload : (d : List ℕ) (q : ℕ) → List ℕ
+frame_payload d q = take (u32 d (q + 4)) (drop (q + 8) d)
+
+-- The alpha data: the payload of the 'ALPH' chunk, if there is one.
+abbrev pub frame_alpha : (d : List ℕ) → Option Chunk → Option (List ℕ)
+frame_alpha d alph = elim alph [ None ↦ None | Some a ↦ Some (payload d a) ]
+
+-- `webp_parse_headers` there: status OK, and the header structure describes the two chunks.
+abbrev pub FrameHeaders : List ℕ → Headers → VP8StatusCode → Type 0
+FrameHeaders d h r =
+    (q : ℕ) (alph : Option Chunk) (w ht : ℕ) (a : Bool) → FrameAt d q alph → Head (u32 d q) (frame_payload d q) w ht a
+    → (r ≡ VP8StatusCode.Ok) × DescribesFrame d h q alph
+
+-- The slice for the decoders is the payload.
+pub frame_slice : (d part : List ℕ) (h : Headers) (q : ℕ) (alph : Option Chunk) → DescribesFrame d h q alph
+    → part ≡ drop h.offset (take (h.offset + h.compressed_size) d) → part ≡ frame_payload d q
+frame_slice d part h q alph of cut =
+    cut ∙ drop-take h.offset (h.offset + h.compressed_size) d
+    ∙ ap (λ n. take n (drop h.offset d)) (let e : h.offset + h.compressed_size - h.offset ≡ h.compressed_size = omega in e)
+    ∙ (λ j. take (of.1 j) (drop (of.0 j) d))
+
+pub frame_alpha_is : (d : List ℕ) (h : Headers) (q : ℕ) (alph : Option Chunk) (alpha : Option (List ℕ))
+    → DescribesFrame d h q alph
+    → alpha ≡ elim h.alpha_data [ None ↦ None | Some p ↦ Some (drop p (take (p + h.alpha_data_size) d)) ]
+    → alpha ≡ frame_alpha d alph
+frame_alpha_is d h q None alpha of cut =
+    cut ∙ ap (λ o. elim o as (λ _. Option (List ℕ)) [ None ↦ None | Some p ↦ Some (drop p (take (p + h.alpha_data_size) d)) ]) of.3
+frame_alpha_is d h q (Some a) alpha of cut =
+    cut
+    ∙ ap (λ o. elim o as (λ _. Option (List ℕ)) [ None ↦ None | Some p ↦ Some (drop p (take (p + h.alpha_data_size) d)) ]) of.3
+    ∙ ap (λ s. Some (drop a.off (take (a.off + s) d))) of.4
+    ∙ ap (λ l. Some l) (drop-take a.off (a.off + a.size) d)
+
+-- A part of a list of bytes.
+pub bytes_cut : (d part : List ℕ) (a b : ℕ) → Bytes d → part ≡ drop a (take b d) → Bytes part
+bytes_cut d part a b bytes cut i lt =
+    let len : length part ≡ length (take b d) - a = ap length cut ∙ length-drop a (take b d) in
+    let l2 = length-take b d in
+    let inside : a + i < length d = omega (lt, len, l2) in
+    let before : a + i < b = omega (lt, len, l2) in
+    subst (λ v. v < 256)
+      (sym (ap (λ l. get_or l i 0) cut ∙ get_or-drop a (take b d) i 0 ∙ get_or-take b d (a + i) 0 before))
+      (bytes (a + i) inside)
+
+-- ---- A lossless frame
+
+-- The pixels of an image that the decoder stands for.
+pub coded_length : (part : List ℕ) (D : Decoder) (w h : ℕ) (px : List ℕ) (S : Task) (ts : List Transform) → Coded part D w h px S ts
+    → length S.R.0 ≡ S.w * S.h → length px ≡ h * w
+coded_length part D w h px S ts C all =
+    ap (λ l. length l) C.16
+    ∙ held_length D.transforms h 0 ts w S.w S.R.0 C.15 (all ∙ ap (λ x. S.w * x) C.1 ∙ mul_comm S.w h)
+
+-- The calls that `decode_into` makes for a lossless bitstream `part` of the image `img`: `D` is the decoder after
+-- `vp8l_decode_header`, `given` the output buffer after `webp_allocate_dec_buffer`; with them it calls
+-- `vp8l_decode_image`, which leaves the output buffer `b1` (its clause `whole`: an image of any size).
+pub record LosslessCall (part : List ℕ) (img : Image) (external : Bool) (b0 b1 : WebPDecBuffer) : Type 0 where
+  pub D : Decoder
+  pub S : Task
+  pub ts : List Transform
+  pub coded : Coded part D img.width img.height img.pixels S ts
+  pub ready : D.state ≢ DecodeState.ReadData
+  pub size : (1 ≤ img.width) × (length img.pixels ≡ img.height * img.width)
+  pub given : WebPDecBuffer
+  pub allocated : Allocates img.width img.height external b0 given VP8StatusCode.Ok
+  pub wrote : given.colorspace ≡ WebPCspMode.Rgba → img.width * 4 ≤ given.stride
+      → OutRows img.pixels img.width img.height given.stride b1.rgba × (b1 ≡ record given { rgba = b1.rgba })
+        × (length b1.rgba ≡ length given.rgba) × BytesKept given.rgba b1.rgba given.stride img.width img.height
+
+-- The clause `frame_lossless`: status OK for every lossless image that fits the buffer. No hypothesis on a decoder.
+abbrev pub FrameLossless : (d : List ℕ) (external : Bool) (b0 b1 : WebPDecBuffer) → VP8StatusCode → Type 0
+FrameLossless d external b0 b1 r =
+    (q : ℕ) (alph : Option Chunk) (img : Image) → FrameAt d q alph → u32 d q ≡ VP8L
+    → Lossless.decode (frame_payload d q) ≡ Some img
+    → Provided external b0 img.width img.height
+    → (r ≡ VP8StatusCode.Ok) × LosslessCall (frame_payload d q) img external b0 b1
+
+-- ---- A lossy frame
+
+-- The calls that `decode_into` makes for a lossy bitstream `pay` with alpha data `alpha`: `dec1`, `io` and `got` are what
+-- `vp8_get_headers` leaves and returns; `p0` the parameters after `webp_allocate_dec_buffer`, with its status `room`; `p1`
+-- and `done` what `vp8_decode` leaves and returns.
+pub record LossyCall (pay : List ℕ) (alpha : Option (List ℕ)) (external : Bool) (b0 b1 : WebPDecBuffer) (r : VP8StatusCode)
+    : Type 0 where
+  pub dec0 : LossyDecoder
+  pub dec1 : LossyDecoder
+  pub io : VP8Io
+  pub got : Bool
+  -- `dec0` is a new decoder, but for the alpha data
+  pub new : (dec0.ready ≡ false) × FreshDeltas dec0.filter_hdr
+  pub alpha_is : row_now dec0.alpha_data ≡ alpha
+  -- and so is its alpha decoder; `vp8_get_headers` leaves it alone (its clause `state`)
+  pub fresh : AlphaFresh dec0.alpha
+  pub same_state : dec1.alpha ≡ dec0.alpha
+  pub bytes : Bytes pay
+  pub headers : GetsHeaders dec0 pay dec1 got
+  -- the clauses `given`, `alpha` and `sizes` of `vp8_get_headers`
+  pub io0 : VP8Io
+  pub given : got ≡ true → io ≡ headers_io dec1.pic_hdr.width dec1.pic_hdr.height io0
+  pub same_alpha : dec1.alpha_data ≡ dec0.alpha_data
+  pub sizes : got ≡ true → SizesRead pay dec1
+  pub p0 : Params
+  pub room : VP8StatusCode
+  pub allocated : got ≡ true → Allocates io.width io.height external b0 p0.output room
+  pub p1 : Params
+  pub done : Bool
+  -- the clause `runs` of `vp8_decode`, for this call: what `whole_lossy` (dec_vp8/specs/Whole.antt) starts from
+  pub runs : got ≡ true → room ≡ VP8StatusCode.Ok → DecodeRuns HookSets HookPuts HookTears dec1 io p0 p1 done
+  pub ends : got ≡ true → room ≡ VP8StatusCode.Ok → done ≡ true → (r ≡ VP8StatusCode.Ok) × (b1 ≡ p1.output)
+  -- the status is OK only if all went well: `vp8_get_headers` gave true, the buffer was accepted, and `vp8_decode` gave true
+  pub sure : r ≡ VP8StatusCode.Ok → (got ≡ true) × (room ≡ VP8StatusCode.Ok) × (done ≡ true)
+
+-- The clause `frame_lossy`.
+abbrev pub FrameLossy : (d : List ℕ) (external : Bool) (b0 b1 : WebPDecBuffer) → VP8StatusCode → Type 0
+FrameLossy d external b0 b1 r =
+    (q : ℕ) (alph : Option Chunk) (w h : ℕ) → FrameAt d q alph → u32 d q ≡ VP8 → LossyHead (frame_payload d q) w h
+    → LossyCall (frame_payload d q) (frame_alpha d alph) external b0 b1 r
+
+-- ---- The output of a lossless frame
+
+-- Byte `j` of pixel `p` in the order r, g, b, a (`rgba_of` of wip/dsp_lossless).
+abbrev pub rgba_byte : (p j : ℕ) → ℕ
+rgba_byte p j =
+    cond (eqb j 0) (p / 2 ^ 16 % 256)
+      (cond (eqb j 1) (p / 2 ^ 8 % 256) (cond (eqb j 2) (p % 256) (p / 2 ^ 24 % 256)))
+
+-- The buffer holds a picture `rgba` of `w` times `h` in its rows, and is otherwise as it was: for a buffer that was
+-- handed in, only the size is written.
+abbrev pub Painted : (external : Bool) (b0 b1 : WebPDecBuffer) (w h : ℕ) (rgba : List ℕ) → Type 0
+Painted external b0 b1 w h rgba =
+    external ≡ true
+    → (b1 ≡ record b0 { width = w; height = h; rgba = b1.rgba }) × RowsAre b1.rgba rgba b0.stride w 0 h
+      × RestKept b0.rgba b1.rgba b0.stride w 0 h
+
+byte_at : (px : List ℕ) (k : ℕ) → get_or (argb_to_rgba px) k 0 ≡ rgba_byte (get_or px (k / 4) 0) (k % 4)
+unfolding argb_to_rgba
+byte_at px k =
+    let f : ℕ → ℕ = λ k.
+            let p = get_or px (k / 4) 0 in
+            if eqb (k % 4) 0 then p / 2 ^ 16 % 256
+            else if eqb (k % 4) 1 then p / 2 ^ 8 % 256
+            else if eqb (k % 4) 2 then p % 256
+            else p / 2 ^ 24 % 256 in
+    let cases : (k < length px * 4) ⊎ (length px * 4 ≤ k) = omega in
+    elim cases [
+      inl lt ↦ from_at f (length px * 4) 0 k lt ∙ ap f (let e : 0 + k ≡ k = omega in e)
+    | inr ge ↦
+        get_or-eq_default _ 0 {n = k} (omega (ge, from_length f (length px * 4) 0))
+        ∙ sym (ap (λ p. rgba_byte p (k % 4)) (get_or-eq_default px 0 {n = k / 4} (omega (ge))) ∙ black (k % 4))
+    ]
+  where
+    from_at : (f : ℕ → ℕ) (n lo i : ℕ) → i < n → get_or (map f (range_from lo n)) i 0 ≡ f (lo + i)
+    from_at f zero lo i h = absurd (omega (h))
+    from_at f (suc n) lo zero h = ap f (let e : lo ≡ lo + 0 = omega in e)
+    from_at f (suc n) lo (suc i) h =
+        from_at f n (suc lo) i (omega (h)) ∙ ap f (let e : suc lo + i ≡ lo + suc i = omega in e)
+    from_length : (f : ℕ → ℕ) (n lo : ℕ) → length (map f (range_from lo n)) ≡ n
+    from_length f zero lo = refl
+    from_length f (suc n) lo = omega (from_length f n (suc lo))
+    black : (j : ℕ) → rgba_byte 0 j ≡ 0
+    black j = grind
+
+some_get : (l : List ℕ) (k v : ℕ) → get_elem? l k ≡ Some v → get_or l k 0 ≡ v
+some_get [] k v e = absurd (none-ne-some v e)
+some_get (x ∷ l) zero v e = some-injective x v e
+some_get (x ∷ l) (suc k) v e = some_get l k v e
+
+-- Everything but `rgba` in the buffer, and what the clause `whole` gives.
+pub lossless_rows : {part : List ℕ} {img : Image} {external : Bool} {b0 b1 : WebPDecBuffer}
+    (c : LosslessCall part img external b0 b1) → b0.colorspace ≡ WebPCspMode.Rgba → external ≡ true
+    → (c.given ≡ record b0 { width = img.width; height = img.height })
+      × (b1 ≡ record b0 { width = img.width; height = img.height; rgba = b1.rgba })
+      × OutRows img.pixels img.width img.height c.given.stride b1.rgba
+      × RestKept c.given.rgba b1.rgba c.given.stride img.width 0 img.height
+lossless_rows {part} {img} {external} {b0} {b1} c mode ext =
+    let w = img.width in
+    let is : c.given ≡ record b0 { width = w; height = img.height } = (c.allocated.1 (inl ext)).1 refl in
+    let us : Usable w img.height b0.stride b0.rgba = ((c.allocated.1 (inl ext)).0.0 refl).1 in
+    let s = c.wrote (ap (λ b. b.colorspace) is ∙ mode)
+              (subst (λ s. w * 4 ≤ s) (sym (ap (λ b. b.stride) is)) (omega (us.1.0))) in
+    ( is, s.1 ∙ ap (λ b. record b { rgba = b1.rgba }) is, s.0
+    , (s.2, λ k off. or_of_elem b1.rgba c.given.rgba k
+        (s.3 k (λ j lt. elim (off j omega lt) [ inl a ↦ inl a | inr a ↦ inr (omega (a)) ]))) )
+
+-- **A lossless frame, from the call to the buffer.**
+pub lossless_painted : {part : List ℕ} {img : Image} {external : Bool} {b0 b1 : WebPDecBuffer}
+    (c : LosslessCall part img external b0 b1) → b0.colorspace ≡ WebPCspMode.Rgba
+    → Painted external b0 b1 img.width img.height (argb_to_rgba img.pixels)
+lossless_painted {part} {img} {external} {b0} {b1} c mode ext =
+    let w = img.width in
+    let h = img.height in
+    let s = lossless_rows c mode ext in
+    let is = s.0 in
+    ( s.1
+    , (λ j i lo hi lt.
+        let a : get_elem? b1.rgba (j * c.given.stride + i) ≡ Some (rgba_byte (get_or img.pixels (j * w + i / 4) 0) (i % 4)) =
+            s.2 j i hi (omega (lt)) in
+        let n : (4 * (j * w) + i) / 4 ≡ j * w + i / 4 = omega in
+        let m : (4 * (j * w) + i) % 4 ≡ i % 4 = omega in
+        ap (λ s. get_or b1.rgba (j * s + i) 0) (sym (ap (λ b. b.stride) is)) ∙ some_get b1.rgba (j * c.given.stride + i) (rgba_byte (get_or img.pixels (j * w + i / 4) 0) (i % 4)) a
+        ∙ sym (byte_at img.pixels (4 * (j * w) + i) ∙ (λ t. rgba_byte (get_or img.pixels (n t) 0) (m t))))
+    , subst (λ b. RestKept b.rgba b1.rgba b.stride w 0 h) is s.3 )
+
+-- ---- The output of a lossy frame
+
+-- What `vp8_get_headers` and `vp8_decode` do in these very calls, if all goes well: the headers are read, `io` has the
+-- frame's size, the frame is decoded, and the calls of the hooks are those of `LossyRun` (Into.antt) for the
+-- specification's frame `f` and alpha plane `plane`. Proved by `lossy_joined` (LossyJoin.antt).
+abbrev pub LossyDone : {pay : List ℕ} {alpha : Option (List ℕ)} {external : Bool} {b0 b1 : WebPDecBuffer} {r : VP8StatusCode}
+    (f : Frame) (plane : Option (List ℕ)) → LossyCall pay alpha external b0 b1 r → Type 0
+LossyDone f plane c =
+    (c.got ≡ true) × (c.io.width ≡ f.width) × (c.io.height ≡ f.height)
+    × (c.room ≡ VP8StatusCode.Ok → (c.done ≡ true) × LossyRun f plane c.p0 c.p1)
+
+-- **A lossy frame, from the call to the status and the buffer.**
+pub lossy_painted : {pay : List ℕ} {alpha : Option (List ℕ)} {external : Bool} {b0 b1 : WebPDecBuffer} {r : VP8StatusCode}
+    (f : Frame) (plane : Option (List ℕ)) (c : LossyCall pay alpha external b0 b1 r) → LossyDone f plane c
+    → Provided external b0 f.width f.height
+    → (r ≡ VP8StatusCode.Ok) × Painted external b0 b1 f.width f.height (picture f plane)
+lossy_painted {pay} {alpha} {external} {b0} {b1} {r} f plane c done room =
+    let w = f.width in
+    let h = f.height in
+    let post : Allocates w h external b0 c.p0.output c.room =
+        subst (λ w. Allocates w h external b0 c.p0.output c.room) done.1
+          (subst (λ h. Allocates c.io.width h external b0 c.p0.output c.room) done.2 (c.allocated done.0)) in
+    let ok : c.room ≡ VP8StatusCode.Ok = provided_ok w h external b0 c.p0.output c.room post room in
+    let run = done.3 ok in
+    let e = c.ends done.0 ok run.0 in
+    let out = lossy_output f plane external b0 c.p0 c.p1 c.room post ok run.1 in
+    ( e.0
+    , (λ ext.
+        let is : c.p0.output ≡ record b0 { width = w; height = h } = (post.1 (inl ext)).1 ok in
+        let l : b1.rgba ≡ c.p1.output.rgba = ap (λ b. b.rgba) e.1 in
+        ( e.1 ∙ out.0 ∙ (λ j. record (is j) { rgba = sym l j })
+        , subst (λ l. RowsAre l (picture f plane) b0.stride w 0 h) (sym l)
+            (subst (λ b. RowsAre c.p1.output.rgba (picture f plane) b.stride w 0 h) is out.2)
+        , subst (λ l. RestKept b0.rgba l b0.stride w 0 h) (sym l)
+            (subst (λ b. RestKept b.rgba c.p1.output.rgba b.stride w 0 h) is out.3) )) )

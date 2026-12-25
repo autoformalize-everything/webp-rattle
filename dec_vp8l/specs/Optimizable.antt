@@ -1,0 +1,63 @@
+-- `Is8bOptimizable` (src/dec/vp8l_dec.c): no color cache, and in every group the red, blue and alpha symbols take no bits
+-- (P18; notes/P18.md, C).
+
+from Rattle.dec_vp8l.specs.Shortcut use trivial_at
+from Rattle.dec_vp8l.specs.Symbol use CodeAt
+from Rattle.dec_vp8l.specs.Tables use code_held
+from Rattle.dec_vp8l.specs.Tables use GroupHeld, code_of
+from Rattle.dec_vp8l.specs.Window use max_distance_rows, window_rows
+from Rattle.dec_vp8l.types use vp8l_dec-VP8LDecoder as Decoder
+from Rattle.dec_vp8l.types use vp8l_dec-VP8LMetadata as Metadata
+from Rattle.utils_vp8l.types use huffman_utils-HTreeGroup as HTreeGroup
+from Rattle.utils_vp8l.types use huffman_utils-HTreeRef as HTreeRef
+from Rattle.utils_vp8l.types use huffman_utils-HuffmanCode as HuffmanCode
+from Rattle.webp_spec.specs.Lossless use Group
+from RattleGenerated.Prelude use Bool, List, Some, [], inl, inr, length, true, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, replicate
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The first entry of tree `k` takes no bits.
+abbrev pub FreeTree : Metadata → HTreeGroup → ℕ → Type 0
+FreeTree hdr hg k =
+    (ref : HTreeRef) × (h : HuffmanCode) × (get_elem? hg.htrees k ≡ Some ref) × CodeAt hdr.huffman_tables ref 0 h × (h.bits ≡ 0)
+
+-- The groups below `n`.
+abbrev pub FreeBelow : Metadata → ℕ → Type 0
+FreeBelow hdr n =
+    (i : ℕ) (hg : HTreeGroup) → i < n → get_elem? hdr.htree_groups i ≡ Some hg
+    → FreeTree hdr hg 1 × FreeTree hdr hg 2 × FreeTree hdr hg 3
+
+abbrev pub NoBits : Metadata → ℕ → Type 0
+NoBits hdr n = (hdr.color_cache_size ≡ 0) × FreeBelow hdr n
+
+-- What `ReadHuffmanCodes` and `UpdateDecoder` leave: as many groups as `num_htree_groups` says, and a mask that is not `~0`
+-- where there are tiles.
+abbrev pub Counted : Metadata → Type 0
+Counted hdr =
+    (length hdr.htree_groups ≡ hdr.num_htree_groups)
+    × ((hdr.huffman_subsample_bits ≡ 0) ⊎ (hdr.huffman_mask + 2 ≤ 2 ^ 64))
+
+-- Then a decoded red, blue or alpha symbol is the same at every position.
+pub free_symbols : (d : List ℕ) (hdr : Metadata) (hg : HTreeGroup) (g : Group) → GroupHeld d hdr.huffman_tables hg g
+    → FreeTree hdr hg 1 × FreeTree hdr hg 2 × FreeTree hdr hg 3
+    → (rv : ℕ) × (bv : ℕ) × (av : ℕ)
+      × ((at : ℕ) → (g.red.decode at ≡ Some (rv, at)) × (g.blue.decode at ≡ Some (bv, at)) × (g.alpha.decode at ≡ Some (av, at)))
+free_symbols d hdr hg g held free =
+    let one = λ (k : ℕ) (small : k < 5) (f : FreeTree hdr hg k).
+        let tree = held.2 k small in
+        let ref_is : f.0 ≡ tree.0 = cc (sym f.2 ∙ tree.1) in
+        let code = code_held hdr.huffman_tables tree.0 0 f.1 (held.0 k) (held.1 k)
+            (subst (λ r. CodeAt hdr.huffman_tables r 0 f.1) ref_is f.3) tree.2 (omega (tree.2.2.0)) in
+        trivial_at _ _ 8 d (held.0 k) (code_of g k) tree.3 tree.2.2.1 (code.0 ∙ f.4) in
+    let r = one 1 omega free.0 in
+    let b = one 2 omega free.1 in
+    let a = one 3 omega free.2 in
+    (_, _, _, (λ at. (r.1 at, b.1 at, a.1 at)))
+
+-- `AllocateInternalBuffers8b`.
+abbrev pub BytesMade : Decoder → Decoder → Bool → Type 0
+BytesMade old new result =
+    (result ≡ true) × (new.num_window_rows ≡ window_rows old.width old.height (max_distance_rows old.width))
+    × (length new.pixels8 ≡ old.width * new.num_window_rows)
+    × (new ≡ record old { pixels = []; pixels8 = new.pixels8; argb_cache = 0; num_window_rows = new.num_window_rows;
+                          window_start_row = 0 })

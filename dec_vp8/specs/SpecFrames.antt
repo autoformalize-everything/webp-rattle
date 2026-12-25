@@ -1,0 +1,144 @@
+-- The specification's frames, row by row: what `decode_rows_with libwebp_quirks` (spec_vp8,
+-- specs/Quirks.antt) has in the frame buffer before and after each turn of its row loop, and the
+-- lines that later turns leave alone.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, transport, ◌∙◌
+from native.List use length-replicate
+from std.List use map
+from Rattle.dec_vp8.specs.FrameStep use Holds, Layout, lines_above, spec_filter
+from Rattle.dec_vp8.specs.LoopRow use for_last
+from Rattle.dec_vp8.specs.RowPlanes use times_up
+from Rattle.dec_vp8.specs.TokenLaws use bool_cases
+from Rattle.webp_spec_vp8.specs.Basics use for_count, for_range, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.BoolDecoder use BoolDecoder, Prims, init_bool_decoder
+from Rattle.webp_spec_vp8.specs.Dixie use Headers, RowsState, run_b
+from Rattle.webp_spec_vp8.specs.Header use dequant_init
+from Rattle.webp_spec_vp8.specs.LoopFilter use loopfilter_process_row
+from Rattle.webp_spec_vp8.specs.ModeMV use MbInfo, mb_info_zero, modemv_process_row
+from Rattle.webp_spec_vp8.specs.Predict use Geom, Img, geom_of_mbs, img_alloc, predict_process_row, zeros
+from Rattle.webp_spec_vp8.specs.Quirks use QuirkState, decode_rows_with, filter_info, lib_row, libwebp_quirks, row_step
+from Rattle.webp_spec_vp8.specs.Tokens use tokens_process_row
+
+-- The loop's state before its first turn.
+abbrev pub rows_begin : (P : Prims) (buf : List ℕ) (H : Headers) (n h : ℕ) → QuirkState
+rows_begin P buf H n h =
+    record {
+      st = record {
+        img = img_alloc n h;
+        bool = H.bool;
+        token_bools = map {B = BoolDecoder} (λ os. init_bool_decoder buf os.0 os.1) H.parts;
+        above = replicate n mb_info_zero;
+        above_ctx = replicate (9 * n) 0;
+        partition = 0;
+      };
+      seen = replicate n mb_info_zero;
+    }
+
+abbrev pub one_row : (P : Prims) (buf : List ℕ) (H : Headers) (n row : ℕ) → QuirkState → QuirkState
+one_row P buf H n = row_step libwebp_quirks P H (geom_of_mbs n) (dequant_init H.seg H.quant) (length H.parts) (init_bool_decoder buf 0 0) n
+
+-- The loop's state before row `row`.
+abbrev pub state_at : (P : Prims) (buf : List ℕ) (H : Headers) (n h row : ℕ) → QuirkState
+state_at P buf H n h row = for_count row 0 (rows_begin P buf H n h) (one_row P buf H n)
+
+-- The modes and the coefficients that the specification reads for a row: `modemv_process_row` and
+-- `tokens_process_row`, from the state before the row.
+abbrev pub row_parsed : (P : Prims) (buf : List ℕ) (H : Headers) (n : ℕ) (st : RowsState) → List MbInfo × List (List ℤ)
+row_parsed P buf H n st =
+    let mbi : List MbInfo = (run_b (modemv_process_row P H.seg H.ent st.above n) st.bool).0 in
+    let r = (run_b (tokens_process_row P H.ent.coeff_probs (dequant_init H.seg H.quant) mbi st.above_ctx)
+               (get_or st.token_bools st.partition (init_bool_decoder buf 0 0))).0 in
+    (r.1, r.0)
+
+mod _ (P : Prims) (buf : List ℕ) (H : Headers) (n h : ℕ) where
+
+  abbrev pub mbi_at : (row : ℕ) → List MbInfo
+  mbi_at row = (row_parsed P buf H n (state_at P buf H n h row).st).0
+  abbrev pub coeffs_at_row : (row : ℕ) → List (List ℤ)
+  coeffs_at_row row = (row_parsed P buf H n (state_at P buf H n h row).st).1
+  -- The row as the loop filter sees it.
+  abbrev pub seen_at : (row : ℕ) → List MbInfo
+  seen_at row = lib_row (mbi_at row) (coeffs_at_row row)
+
+  -- The frame before row `row`, and after its prediction.
+  abbrev pub frame_at : (row : ℕ) → Img
+  frame_at row = (state_at P buf H n h row).st.img
+  abbrev pub predicted : (row : ℕ) → Img
+  predicted row =
+      predict_process_row (geom_of_mbs n) (frame_at row).y (frame_at row).u (frame_at row).v row (mbi_at row) (coeffs_at_row row)
+
+  pub state_next : (row : ℕ) → state_at P buf H n h (suc row) ≡ one_row P buf H n row (state_at P buf H n h row)
+  state_next row =
+      let e : 0 + row ≡ row = omega in
+      for_last row 0 (rows_begin P buf H n h) (one_row P buf H n) ∙ ap (λ k. one_row P buf H n k (state_at P buf H n h row)) e
+
+  step_img : (row : ℕ) (q : QuirkState) → (one_row P buf H n row q).st.img
+      ≡ (let r = row_parsed P buf H n q.st in
+         let p : Img = predict_process_row (geom_of_mbs n) q.st.img.y q.st.img.u q.st.img.v row r.0 r.1 in
+         if not (eqb H.lf.level 0) && not (eqb row 0) then
+           loopfilter_process_row (geom_of_mbs n) p.y p.u p.v H.seg H.lf (row - 1) q.seen
+         else p)
+  unfolding row_step
+  step_img row q = refl
+
+  step_seen : (row : ℕ) (q : QuirkState) → (one_row P buf H n row q).seen ≡ (let r = row_parsed P buf H n q.st in lib_row r.0 r.1)
+  unfolding row_step
+  step_seen row q = refl
+
+  pub frame_zero : frame_at 0 ≡ img_alloc n h
+  unfolding for_count
+  frame_zero = refl
+
+  -- After the first row nothing is filtered yet.
+  pub frame_first : frame_at 1 ≡ predicted 0
+  frame_first =
+      ap (λ q. q.st.img) (state_next 0) ∙ step_img 0 (state_at P buf H n h 0)
+      ∙ elim (bool_cases (eqb H.lf.level 0)) [ inl on ↦ simp (on) refl | inr off ↦ simp (off) refl ]
+
+  -- Every other turn predicts its row and then filters the one before.
+  pub frame_next : (row : ℕ) → frame_at (suc (suc row)) ≡ spec_filter (geom_of_mbs n) H.seg H.lf row (seen_at row) (predicted (suc row))
+  frame_next row =
+      let later : eqb (suc row) 0 ≡ false = grind in
+      let back : suc row - 1 ≡ row = omega in
+      ap (λ q. q.st.img) (state_next (suc row)) ∙ step_img (suc row) (state_at P buf H n h (suc row))
+      ∙ elim (bool_cases (eqb H.lf.level 0)) [ inl on ↦ simp (on) refl | inr off ↦ simp (off, later, back) refl ]
+      ∙ ap (λ seen. spec_filter (geom_of_mbs n) H.seg H.lf row seen (predicted (suc row)))
+          (ap (λ q. q.seen) (state_next row) ∙ step_seen row (state_at P buf H n h row))
+
+  -- The last row is filtered after the loop.
+  pub frame_last : (last : ℕ) → h ≡ suc last
+      → decode_rows_with libwebp_quirks P buf H n h ≡ spec_filter (geom_of_mbs n) H.seg H.lf last (seen_at last) (frame_at h)
+  unfolding decode_rows_with
+  frame_last last e =
+      let turns : h - 0 ≡ h = omega in
+      let before : h - 1 ≡ last = omega (e) in
+      let final : QuirkState → ℕ → Img =
+          λ q l. if not (eqb H.lf.level 0) then loopfilter_process_row (geom_of_mbs n) q.st.img.y q.st.img.u q.st.img.v H.seg H.lf l q.seen
+                 else q.st.img in
+      (λ i. final (for_count (turns i) 0 (rows_begin P buf H n h) (one_row P buf H n)) (before i))
+      ∙ ap (λ seen. spec_filter (geom_of_mbs n) H.seg H.lf last seen (frame_at h))
+          (ap (λ m. (state_at P buf H n h m).seen) e ∙ ap (λ q. q.seen) (state_next last) ∙ step_seen last (state_at P buf H n h last))
+
+-- The frame buffer is as large as `img_alloc` makes it.
+pub alloc_sizes : (n h : ℕ)
+    → (length (img_alloc n h).y ≡ (h * 16 + 32) * (geom_of_mbs n).stride)
+      × (length (img_alloc n h).u ≡ (h * 8 + 16) * (geom_of_mbs n).uv_stride)
+      × (length (img_alloc n h).v ≡ (h * 8 + 16) * (geom_of_mbs n).uv_stride)
+unfolding img_alloc geom_of_mbs replicate zeros
+alloc_sizes n h =
+    let half : (h * 16 + 32) / 2 ≡ h * 8 + 16 = omega in
+    ( length-replicate _ _
+    , length-replicate _ _ ∙ ap (λ k. k * (geom_of_mbs n).uv_stride) half
+    , length-replicate _ _ ∙ ap (λ k. k * (geom_of_mbs n).uv_stride) half )
+
+pub geom_facts : (n : ℕ) → let g : Geom = geom_of_mbs n in
+    (g.stride ≡ 16 * n + 32) × (g.uv_stride ≡ 8 * n + 16) × (g.y_origin ≡ 16 + 16 * g.stride) × (g.uv_origin ≡ 8 + 8 * g.uv_stride)
+unfolding geom_of_mbs
+geom_facts n = (omega, omega, refl, refl)

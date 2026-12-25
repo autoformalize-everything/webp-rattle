@@ -1,0 +1,162 @@
+-- The clip tables of `dec_clip_tables.c` and the scalar helpers of `dec.c`, against the
+-- specification's saturations.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.dsp_dec.types use tables-ABS0 as ABS0, tables-CLIP1 as CLIP1, tables-SCLIP1 as SCLIP1, tables-SCLIP2 as SCLIP2
+from Rattle.dsp_dec.specs.Ints use I32, index_of, wrapped32_fits
+from Rattle.core.specs.Numbers.Int use wrapped
+from RattleIntegers.Integer use
+    difference, eqb_ℤ, floor_div, leb_ℤ, ltb_ℤ, modulo, neg_ℤ, negative_part, negsuc, positive_part
+from RattleIntegers.Proofs.Integer use eq_of_parts, integers
+from RattleLanguage.Operators use bitwise, wrap
+from RattleLanguage.Syntax use i32, i8
+from Rattle.webp_spec_vp8.specs.Basics use asr, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.IdctAdd use clamp255, cospi8sqrt2minus1, sinpi8sqrt2
+from Rattle.webp_spec_vp8.specs.LoopFilter use iabs, saturate_int8, saturate_uint8
+from native.Bits use bit_and-bit_not-add, bit_and-two-pow-sub-one
+from native.Bool use all_below, of_all_below
+
+-- ---- The tables
+
+-- A byte of a table that the C reads through `const int8_t*` (`as i8`).
+abbrev pub as_i8 : ℕ → ℤ
+as_i8 v = wrap i8 (pos v)
+
+-- What `VP8ksclip2` does: it "clips [-112, 112] to [-16, 15]". The specification has no name for
+-- it; `tap_is` below says where it stands in `filter_common`.
+unfoldable pub saturate_int5 : ℤ → ℤ
+saturate_int5 x =
+    if ltb_ℤ x (negsuc 15) then negsuc 15 else if ltb_ℤ (pos 15) x then pos 15 else x
+
+pub eqb_ℤ_true : (a b : ℤ) → eqb_ℤ a b ≡ true → a ≡ b
+eqb_ℤ_true a b same = eq_of_parts a b grind
+
+-- `VP8ksclip1[i]`, for every `i` that the table holds, [-893, 892]: entry `k` is for `k - 893`.
+pub sclip1_at : (k : ℕ) → k < 1786 → as_i8 (get_or SCLIP1 k 0) ≡ saturate_int8 (difference k 893)
+unfolding saturate_int8
+sclip1_at k inside =
+    eqb_ℤ_true _ _
+      (of_all_below 1786 (λ j. eqb_ℤ (as_i8 (get_or SCLIP1 j 0)) (saturate_int8 (difference j 893))) refl k inside)
+
+-- `VP8ksclip2[i]`, for `i` in [-112, 112].
+pub sclip2_at : (k : ℕ) → k < 225 → as_i8 (get_or SCLIP2 k 0) ≡ saturate_int5 (difference k 112)
+unfolding saturate_int5
+sclip2_at k inside =
+    eqb_ℤ_true _ _
+      (of_all_below 225 (λ j. eqb_ℤ (as_i8 (get_or SCLIP2 j 0)) (saturate_int5 (difference j 112))) refl k inside)
+
+-- `VP8kclip1[i]`, for `i` in [-255, 511].
+pub clip1_at : (k : ℕ) → k < 767 → pos (get_or CLIP1 k 0) ≡ saturate_uint8 (difference k 255)
+unfolding saturate_uint8
+clip1_at k inside =
+    eqb_ℤ_true _ _
+      (of_all_below 767 (λ j. eqb_ℤ (pos (get_or CLIP1 j 0)) (saturate_uint8 (difference j 255))) refl k inside)
+
+-- `VP8kabs0[i]`, for `i` in [-255, 255].
+pub abs0_at : (k : ℕ) → k < 511 → pos (get_or ABS0 k 0) ≡ iabs (difference k 255)
+unfolding iabs
+abs0_at k inside =
+    eqb_ℤ_true _ _
+      (of_all_below 511 (λ j. eqb_ℤ (pos (get_or ABS0 j 0)) (iabs (difference j 255))) refl k inside)
+
+-- A lookup `TABLE[(mid + i) as usize]` that did not abort read entry `k` with `i = k - mid`.
+pub lookup : (table : List ℕ) (mid : ℕ) (i : ℤ) (space v : ℕ) → space ≡ 2 ^ 64 → length table < 2 ^ 31
+    → I32 (pos mid +ℤ i) → get_elem? table (modulo (pos mid +ℤ i) space) ≡ Some v
+    → (k : ℕ) × (k < length table) × (i ≡ difference k mid) × (v ≡ get_or table k 0)
+lookup table mid i space v wide short fits at =
+    let k = modulo (pos mid +ℤ i) (2 ^ 64) in
+    let here : get_elem? table k ≡ Some v = subst (λ n. get_elem? table (modulo (pos mid +ℤ i) n) ≡ Some v) wide at in
+    let inside : k < length table = at_bound table k here in
+    let whole : pos mid +ℤ i ≡ pos k = index_of (pos mid +ℤ i) k fits refl omega in
+    let read : get_elem? table k ≡ Some (get_or table k 0) = get_elem?-eq-get_or table 0 inside in
+    (k, inside, eq_of_parts _ _ (grind integers), cc (here, read))
+
+-- ---- `clip_8b`
+
+-- `v & !0xff` on an `i32`.
+abbrev pub high_bits : ℤ → ℤ
+high_bits v = bitwise bit_and i32 v (negsuc 255)
+
+-- Clearing the low byte of a 32-bit word.
+pub high_mask : (n : ℕ) → n < 2 ^ 32 → bit_and n 4294967040 ≡ n - n % 256
+high_mask n small =
+    let split : bit_and n 4294967040 + bit_and n 255 % 2 ^ 32 ≡ n % 2 ^ 32 = bit_and-bit_not-add 32 n 255 in
+    let low : bit_and n 255 ≡ n % 256 = bit_and-two-pow-sub-one 8 n in
+    omega (split, low)
+
+-- `clip_8b`, first way: no bit above the low byte is set, and the value is that byte.
+pub clip_8b_inside : (v : ℤ) → I32 v → high_bits v ≡ pos 0 → pos (modulo v 256) ≡ clamp255 v
+unfolding clamp255
+clip_8b_inside (pos n) fits none =
+    let mask = high_mask (n % 2 ^ 32) omega in
+    grind integers
+clip_8b_inside (negsuc n) fits none =
+    let mask = high_mask (2 ^ 32 - suc (n % 2 ^ 32)) omega in
+    absurd (grind integers)
+
+-- Second way: a negative value.
+pub clip_8b_below : (v : ℤ) → v <ℤ pos 0 → pos 0 ≡ clamp255 v
+unfolding clamp255
+clip_8b_below (pos n) negative = absurd (grind integers)
+clip_8b_below (negsuc n) negative = grind
+
+-- Third way: a bit above the low byte is set, and the value is not negative.
+pub clip_8b_above : (v : ℤ) → I32 v → ¬ (high_bits v ≡ pos 0) → pos 0 ≤ℤ v → pos 255 ≡ clamp255 v
+unfolding clamp255
+clip_8b_above (pos n) fits some at_least =
+    let mask = high_mask (n % 2 ^ 32) omega in
+    let cases : (n < 256) ⊎ (256 ≤ n) = omega in
+    elim cases [
+      inl small ↦ absurd (some (grind integers))
+    | inr large ↦ grind integers
+    ]
+clip_8b_above (negsuc n) fits some at_least = absurd (grind integers)
+
+-- ---- `WEBP_TRANSFORM_AC3_MUL1`, `WEBP_TRANSFORM_AC3_MUL2`
+
+-- The hypothesis under which libwebp's 32-bit product is the specification's: it does not
+-- overflow an `int`. (Where it does, C's behaviour is undefined, and the x86-64 build wraps.)
+abbrev pub NoOverflow : ℤ → Type 0
+NoOverflow x = I32 x
+
+-- Every `short` can be multiplied by the two constants in 32 bits.
+pub short_product : (a : ℤ) (c : ℕ) → (negsuc 32767 ≤ℤ a) × (a ≤ℤ pos 32767) → c ≤ 65535 → NoOverflow (a *ℤ pos c)
+short_product (pos n) c short small = (grind integers, grind integers)
+short_product (negsuc n) c short small = (grind integers, grind integers)
+
+-- The four accessors: a lookup that did not abort gives the saturation of its index.
+pub ksclip1_is : (i : ℤ) (space v : ℕ) → space ≡ 2 ^ 64 → I32 (pos 893 +ℤ i)
+    → get_elem? SCLIP1 (modulo (pos 893 +ℤ i) space) ≡ Some v → as_i8 v ≡ saturate_int8 i
+ksclip1_is i space v wide fits at =
+    let found = lookup SCLIP1 893 i space v wide omega fits at in
+    ap as_i8 found.3 ∙ sclip1_at found.0 found.1 ∙ ap saturate_int8 (sym found.2)
+
+pub ksclip2_is : (i : ℤ) (space v : ℕ) → space ≡ 2 ^ 64 → I32 (pos 112 +ℤ i)
+    → get_elem? SCLIP2 (modulo (pos 112 +ℤ i) space) ≡ Some v → as_i8 v ≡ saturate_int5 i
+ksclip2_is i space v wide fits at =
+    let found = lookup SCLIP2 112 i space v wide omega fits at in
+    ap as_i8 found.3 ∙ sclip2_at found.0 found.1 ∙ ap saturate_int5 (sym found.2)
+
+pub kclip1_is : (i : ℤ) (space v : ℕ) → space ≡ 2 ^ 64 → I32 (pos 255 +ℤ i)
+    → get_elem? CLIP1 (modulo (pos 255 +ℤ i) space) ≡ Some v → pos v ≡ saturate_uint8 i
+kclip1_is i space v wide fits at =
+    let found = lookup CLIP1 255 i space v wide omega fits at in
+    ap pos found.3 ∙ clip1_at found.0 found.1 ∙ ap saturate_uint8 (sym found.2)
+
+pub kabs0_is : (i : ℤ) (space v : ℕ) → space ≡ 2 ^ 64 → I32 (pos 255 +ℤ i)
+    → get_elem? ABS0 (modulo (pos 255 +ℤ i) space) ≡ Some v → pos v ≡ iabs i
+kabs0_is i space v wide fits at =
+    let found = lookup ABS0 255 i space v wide omega fits at in
+    ap pos found.3 ∙ abs0_at found.0 found.1 ∙ ap iabs (sym found.2)

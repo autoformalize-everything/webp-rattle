@@ -1,0 +1,843 @@
+-- `DecodeAlphaData` (src/dec/vp8l_dec.c): the pixel loop that keeps one byte per packed pixel, against the
+-- specification's `decode_pixels` (P18; notes/P18.md, C). The buffer holds the green channels.
+
+from Prim.Native.Nat use min
+from Rattle.dec_vp8l.specs.Main use Bound
+from Rattle.dec_vp8l.specs.Main use Near
+from Rattle.dec_vp8l.specs.Main use TallWindow
+from Rattle.dec_vp8l.specs.Main use Turned
+from Rattle.dec_vp8l.specs.Main use here
+from Rattle.dec_vp8l.specs.Main use tall_less
+from Rattle.dec_vp8l.specs.Main use turned
+from Rattle.dec_vp8l.specs.Main use turned_none
+from Rattle.dec_vp8l.specs.PalettedRows use PalettedIs
+from Rattle.dec_vp8l.specs.Shift use Free, Still, free_back, free_call, free_row, free_start, gap, gap_wide, reach, room_after
+from Rattle.dec_vp8l.specs.Window use WindowLimit, WindowShifted, max_distance_rows
+from Rattle.dec_vp8l.types use vp8l_dec-ProcessRowsFunc as RowsFunc
+from Rattle.dec_vp8l.specs.AlphaRows use AlphaJob, OutputOnly, raw_of
+from Rattle.dec_vp8l.specs.Block use Copied, copied_spec_at, copy_pixels_length
+from Rattle.dec_vp8l.specs.Copy use PlaneDistance, PrefixRead
+from Rattle.dec_vp8l.specs.Elems use or_of_elem
+from Rattle.dec_vp8l.specs.Main use row_before, row_last, HeaderHeld, Masked, Task, held_bytes, literal_free, literal_of, copy_of
+from Rattle.dec_vp8l.specs.Meta use MetaIndex
+from Rattle.dec_vp8l.specs.Optimizable use NoBits, free_symbols
+from Rattle.dec_vp8l.specs.PalettedRows use PalettedAt, PalettedCall, PalettedExtracted, PalettedFixed
+from Rattle.dec_vp8l.specs.Pixels use
+    GreenRead, Pending, PixelsAt, PrefixRoom, copy_reads, green_read, pixels_settled, pixels_step, row_below, row_col, tree_read
+from Rattle.dec_vp8l.specs.Plane use AlphHeld
+from Rattle.dec_vp8l.specs.Reader use InPlace, room_less
+from Rattle.dec_vp8l.specs.Symbol use SymbolReadAt
+from Rattle.dec_vp8l.specs.Tables use GroupHeld
+from Rattle.dec_vp8l.types use alpha_dec-ALPHDecoder as Alph
+from Rattle.dec_vp8l.types use vp8l_dec-VP8LDecoder as Decoder
+from Rattle.dec_vp8l.types use vp8l_dec-VP8LMetadata as Metadata
+from Rattle.dsp_lossless.specs.PixelLaws use argb_sum, ch_g_is
+from Rattle.dsp_lossless.specs.Rows use at_get_or
+from Rattle.dsp_lossless.types use lossless-VP8LTransform as PortTransform
+from Rattle.utils_vp8l.specs.BitReader use Filled, Loaded, Room, is_end_of_stream, loaded_not_eos, position
+from Rattle.utils_vp8l.types use bit_reader_utils-VP8LBitReader as BitReader
+from Rattle.utils_vp8l.types use huffman_utils-HTreeGroup as HTreeGroup
+from Rattle.utils_vp8l.types use huffman_utils-HTreeRef as HTreeRef
+from Rattle.webp_spec.specs.Lossless use Group, argb, cache_insert, cache_size, ch_g, copy_pixels, group_index
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_other, at_set_same
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, false, inl, inr, length, refl, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌,
+    ◌≤◌, ◌⊎◌, bit_and
+from native.Bits use bit_and-two-pow-sub-one, two-pow-pos
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, get_or-set-ne, get_or-set_same, length-set, set
+from native.Nat use add-mul-div_left, div-add-mod', div-eq_of_lt, mod-add-div, mod-eq_of_lt, mod-lt, mul-le-mul_right, mul_comm
+from Prim.Native.Nat use suc, zero
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The port at offset `src` in the window, whose first byte is pixel `S.s`: the bytes below `src` are the green channels of
+-- the pixels there, and the specification goes on from there.
+abbrev pub BytesAt : Task → (src : ℕ) → (px cache : List ℕ) → BitReader → (dat : List ℕ) → Type 0
+BytesAt S src px cache br dat =
+    (S.s + src ≤ S.w * S.h) × (length px ≡ S.w * S.h) × ((src ≤ S.cap) × (S.cap ≤ length dat))
+    × ((k : ℕ) → k < src → get_elem? dat k ≡ Some (ch_g (get_or px (S.s + k) 0)))
+    × (br.buf.now ≡ S.d) × InPlace br
+    × Pending S.d S.w S.h S.cb S.groups S.mi (S.s + src) px cache (position br) S.R
+
+-- `DecodeAlphaData` always hands its rows on: as a row function, for `Free` (specs/Shift.antt).
+abbrev pub lend : Alph → RowsFunc
+lend A = RowsFunc.ExtractAlphaRows (record { old = A; new = A })
+
+-- NAMED HYPOTHESIS: the call goes on at `dec->last_pixel`, up to row `S.last`, for a header that `Is8bOptimizable`
+-- accepts; the window holds the whole plane, or it is as `AllocateInternalBuffers8b` makes it for a taller one.
+abbrev pub BytesFrom : Task → (px0 cache0 : List ℕ) → Decoder → Alph → (dat0 : List ℕ) → (width height last_row : ℕ) → Type 0
+BytesFrom S px0 cache0 dec0 A0 dat0 width height last_row =
+    (width ≡ S.w) × (height ≡ S.h) × (last_row ≡ S.last) × (S.w < 2 ^ 31)
+    × (dec0.width ≡ S.w) × (S.last ≤ S.h)
+    × Free (lend A0) S.w S.h S.cap S.last dec0.window_start_row dec0.last_row (dec0.last_pixel / S.w)
+    × (((S.h ≤ dec0.num_window_rows) × (S.cap ≡ S.w * S.h)) ⊎ TallWindow S.w S.h S.cap dec0.num_window_rows)
+    × HeaderHeld S dec0.hdr × (S.cb ≡ 0) × NoBits dec0.hdr (length dec0.hdr.htree_groups)
+    × ((dec0.hdr.huffman_subsample_bits ≡ 0) ⊎ (dec0.hdr.huffman_mask + 2 ≤ 2 ^ 64))
+    × BytesAt (here S dec0) (dec0.last_pixel - dec0.window_start_row * S.w) px0 cache0 dec0.br dat0
+    × Near (here S dec0) (dec0.last_pixel - dec0.window_start_row * S.w) (dec0.last_pixel % S.w)
+    × (dec0.window_start_row * S.w ≤ dec0.last_pixel)
+
+-- NAMED HYPOTHESIS on the rows: the only transform is the palette `T`, the rows of the calls before are in the alpha
+-- window, and the rows up to the last one asked for fit it.
+abbrev pub RowsFrom : Task → AlphaJob → PortTransform → (pal : List ℕ) → Decoder → Alph → Type 0
+RowsFrom S J T pal dec0 A0 =
+    (J.px ≡ S.R.0) × (J.h ≡ S.h) × PalettedFixed J T pal dec0 A0
+    × PalettedIs J A0 dec0.last_row A0.min_needed_row × (dec0.last_out_row ≡ dec0.last_row)
+    × ((S.last ≤ A0.min_needed_row + A0.num_output_rows) ⊎ (S.last ≤ A0.num_output_rows))
+    × (dec0.last_row ≤ dec0.last_pixel / S.w) × (dec0.last_row ≤ S.last)
+
+-- The rows handed on so far, where `row` is the current row.
+abbrev pub RowsLinked : Task → Decoder → Alph → Decoder → Alph → (row : ℕ) → Type 0
+RowsLinked S dec0 A0 dec A row =
+    (J : AlphaJob) (T : PortTransform) (pal : List ℕ) → RowsFrom S J T pal dec0 A0
+    → PalettedIs J A dec.last_row A0.min_needed_row × (length A.output ≡ length A0.output)
+      × (dec.last_out_row ≡ dec.last_row) × (dec.last_row ≤ row) × (dec.last_row ≤ S.last)
+
+-- The decoder but for the reader, the two rows and the window's first row.
+abbrev pub OnlyRows : Decoder → Decoder → Type 0
+OnlyRows dec0 dec =
+    dec ≡ record dec0 { br = dec.br; last_row = dec.last_row; last_out_row = dec.last_out_row;
+                        window_start_row = dec.window_start_row }
+
+abbrev pub RowAt : Task → Decoder → Alph → Decoder → Alph → (dat : List ℕ) → (src row col src_end src_last : ℕ) → Type 0
+RowAt S dec0 A0 dec A dat src row col src_end src_last =
+    ((px : List ℕ) × (cache : List ℕ) × BytesAt (here S dec) src px cache dec.br dat)
+    × (dec.window_start_row * S.w + src ≡ row * S.w + col) × (dec.window_start_row * S.w + src_end ≡ S.w * S.h)
+    × (dec.window_start_row * S.w + src_last ≡ S.w * S.last)
+    × OnlyRows dec0 dec × OutputOnly A0 A × RowsLinked S dec0 A0 dec A row
+    × Free (lend A0) S.w S.h S.cap S.last dec.window_start_row dec.last_row row
+
+-- The first part of `Near`: no further past row `last` than one backward reference.
+abbrev pub Over : Task → (src : ℕ) → Type 0
+Over S src = ((S.s ≡ 0) × (S.cap ≡ S.w * S.h)) ⊎ (S.s + src ≤ S.w * S.last + 4095)
+
+-- The room in the window while the rows of a block are counted: as at the block's start, where `row` is still below
+-- `last`; or `src` is below the limit; or the window was shifted for the last row handed on.
+abbrev pub Roomy : Task → (start lr src row col : ℕ) → Type 0
+Roomy S start lr src row col =
+    ((S.s ≡ 0) × (S.cap ≡ S.w * S.h))
+    ⊎ ((S.s + src ≤ S.w * S.last + 4095)
+       × (((row < S.last) × (src + 4095 + S.w < S.cap + col))
+          ⊎ ((src + 4095 + S.w < S.cap) ⊎ ((lr ≤ start + max_distance_rows S.w) × (lr ≡ min row S.last)))))
+
+-- The loops over blocks (`col < w`), over the symbols of a block, and over the rows that a block ended.
+abbrev pub BlocksLoop : Decoder → Alph → (dat0 : List ℕ) → (width height last_row : ℕ) → Decoder → Alph → (dat : List ℕ)
+    → (src row col src_end src_last : ℕ) → Type 0
+BlocksLoop dec0 A0 dat0 width height last_row dec A dat src row col src_end src_last =
+    (S : Task) (px0 cache0 : List ℕ) → BytesFrom S px0 cache0 dec0 A0 dat0 width height last_row
+    → RowAt S dec0 A0 dec A dat src row col src_end src_last × (col < S.w) × Near (here S dec) src col
+
+abbrev pub SymbolsLoop : Decoder → Alph → (dat0 : List ℕ) → (width height last_row : ℕ) → (dec1 dec : Decoder)
+    → (dat : List ℕ) → (start src : ℕ) → Type 0
+SymbolsLoop dec0 A0 dat0 width height last_row dec1 dec dat start src =
+    (start ≤ src) × (dec ≡ record dec1 { br = dec.br })
+    × ((S : Task) (px0 cache0 : List ℕ) → BytesFrom S px0 cache0 dec0 A0 dat0 width height last_row
+       → ((px : List ℕ) × (cache : List ℕ) × BytesAt (here S dec1) src px cache dec.br dat) × Over (here S dec1) src)
+
+abbrev pub RowsLoop : Decoder → Alph → (dat0 : List ℕ) → (width height last_row : ℕ) → Decoder → Alph → (dat : List ℕ)
+    → (src row col src_end src_last : ℕ) → Type 0
+RowsLoop dec0 A0 dat0 width height last_row dec A dat src row col src_end src_last =
+    (S : Task) (px0 cache0 : List ℕ) → BytesFrom S px0 cache0 dec0 A0 dat0 width height last_row
+    → RowAt S dec0 A0 dec A dat src row col src_end src_last
+      × Roomy (here S dec) dec.window_start_row dec.last_row src row col
+
+-- What the call leaves: all that the next call needs, and the rows up to `S.last` in the alpha window.
+abbrev pub BytesLeft : Task → Decoder → Alph → Decoder → Alph → (dat : List ℕ) → Bool → Type 0
+BytesLeft S dec0 A0 dec A dat result =
+    (result ≡ true)
+    × ((px : List ℕ) × (cache : List ℕ)
+       × BytesAt (here S dec) (dec.last_pixel - dec.window_start_row * S.w) px cache dec.br dat)
+    × (S.w * S.last ≤ dec.last_pixel) × OutputOnly A0 A × (dec.last_row ≡ S.last)
+    × (dec ≡ record dec0 { br = dec.br; last_row = dec.last_row; last_out_row = dec.last_out_row;
+                           last_pixel = dec.last_pixel; status = dec.status; window_start_row = dec.window_start_row })
+    × RowsLinked S dec0 A0 dec A S.last
+    × Free (lend A0) S.w S.h S.cap S.last dec.window_start_row dec.last_row S.last
+    × Near (here S dec) (dec.last_pixel - dec.window_start_row * S.w) (dec.last_pixel % S.w)
+    × (dec.window_start_row * S.w ≤ dec.last_pixel)
+
+abbrev pub BytesAdvanced : Decoder → Alph → (dat0 : List ℕ) → (width height last_row : ℕ) → Decoder → Alph → (dat : List ℕ)
+    → Bool → Type 0
+BytesAdvanced dec0 A0 dat0 width height last_row dec A dat result =
+    (S : Task) (px0 cache0 : List ℕ) → BytesFrom S px0 cache0 dec0 A0 dat0 width height last_row
+    → BytesLeft S dec0 A0 dec A dat result
+
+-- ---- The start
+
+pub blocks_start : (dec0 : Decoder) (A0 : Alph) (dat0 : List ℕ) (width height last_row row col src src_end src_last off : ℕ)
+    → 0 < width → row ≡ dec0.last_pixel / width → col ≡ dec0.last_pixel % width
+    → off ≡ dec0.window_start_row * dec0.width → src ≡ dec0.last_pixel - off
+    → src_end ≡ (height - dec0.window_start_row) * dec0.width
+    → src_last ≡ (last_row - dec0.window_start_row) * dec0.width
+    → BlocksLoop dec0 A0 dat0 width height last_row dec0 A0 dat0 src row col src_end src_last
+blocks_start dec0 A0 dat0 width height last_row row col src src_end src_last off some row_is col_is off_is src_is end_is
+    last_is S px0 cache0 given =
+    let p = dec0.last_pixel in
+    let st = dec0.window_start_row in
+    let start_le : st ≤ dec0.last_row =
+        free_start (lend A0) S.w S.h S.cap S.last st dec0.last_row (p / S.w) given.6 in
+    let low : st ≤ S.last = elim given.6 [ inl fit ↦ omega (fit.0) | inr s ↦ omega (s.3.0, start_le) ] in
+    let src_p : src ≡ p - st * S.w = src_is ∙ ap (λ x. p - x) (off_is ∙ ap (λ x. st * x) given.4) in
+    let place : st * S.w + src ≡ p = omega (src_p, given.14) in
+    let row_w : row ≡ p / S.w = row_is ∙ ap (λ w. p / w) given.0 in
+    let col_w : col ≡ p % S.w = col_is ∙ ap (λ w. p % w) given.0 in
+    let parts : row * S.w + col ≡ p =
+        ap (λ r. r * S.w + col) row_w ∙ ap (λ c. p / S.w * S.w + c) col_w ∙ div-add-mod' p S.w in
+    let size : (h k : ℕ) → h ≡ k → st ≤ k → st * S.w + (h - st) * dec0.width ≡ S.w * k = λ h k h_is le.
+        (let e : k ≡ st + (k - st) = omega (le) in
+         ap (λ x. st * S.w + (x - st) * dec0.width) h_is ∙ ap (λ x. st * S.w + (k - st) * x) given.4
+         ∙ sym (ap (λ x. S.w * x) e ∙ grind)) in
+    ( ( (px0, cache0, subst (λ i. BytesAt (here S dec0) i px0 cache0 dec0.br dat0) (sym src_p) given.12)
+      , place ∙ sym parts
+      , ap (λ x. st * S.w + x) end_is ∙ size height S.h given.1 (omega (low, given.5))
+      , ap (λ x. st * S.w + x) last_is ∙ size last_row S.last given.2 low
+      , refl, refl
+      , (λ J T pal R. (R.3, refl, R.4, subst (λ r. dec0.last_row ≤ r) (sym row_w) R.6, R.7))
+      , subst (λ r. Free (lend A0) S.w S.h S.cap S.last st dec0.last_row r) (sym row_w) given.6 )
+    , subst (λ c. c < S.w) (sym col_is) (subst (λ w. p % width < w) given.0 (mod-lt p some))
+    , subst (λ c. Near (here S dec0) src c) (sym col_w)
+        (subst (λ x. Near (here S dec0) x (p % S.w)) (sym src_p) given.13) )
+
+-- `GetWindowLimit(dec, height, 1)`.
+pub bytes_bound : (S : Task) (px0 cache0 : List ℕ) (dec0 : Decoder) (A0 : Alph) (dat0 : List ℕ) (width height last_row limit : ℕ)
+    → BytesFrom S px0 cache0 dec0 A0 dat0 width height last_row → 1 ≤ S.w
+    → WindowLimit dec0.num_window_rows dec0.width height true limit → Bound S limit
+bytes_bound S px0 cache0 dec0 A0 dat0 width height last_row limit given wide is =
+    elim given.7 [
+      inl whole ↦ inl (is.0 (inr (omega (whole.0, given.1))), whole.1)
+    | inr T ↦
+        let rows = dec0.num_window_rows in
+        let tall = tall_less S.w S.h S.cap rows wide T in
+        let limit_is : limit ≡ (rows - 1) * S.w - 4095 =
+            is.1 refl (omega (T.2, given.1)) ∙ ap (λ w. (rows - 1) * w - 4095) given.4 in
+        let split : (rows - 1) * S.w + S.w ≡ rows * S.w =
+            let e : rows ≡ (rows - 1) + 1 = omega (T.1) in
+            sym (ap (λ x. x * S.w) e ∙ grind) in
+        let big : 2 * (4095 + S.w) ≤ rows * S.w =
+            let e : rows * S.w ≡ 2 * (gap S.w * S.w) + 2 * ((max_distance_rows S.w + 18) * S.w) =
+                ap (λ x. x * S.w) T.1 ∙ grind in
+            omega (e, gap_wide S.w wide) in
+        inr (tall, omega (limit_is, split, big, T.0), omega (limit_is, split, big, wide), rows, T, limit_is)
+    ]
+
+-- ---- A block: its pixels have one group
+
+abbrev pub OneGroup : Metadata → (w start stop tree : ℕ) → Type 0
+OneGroup hdr w start stop tree =
+    (i : ℕ) → start ≤ i → i < stop
+    → MetaIndex hdr.huffman_image hdr.huffman_xsize hdr.huffman_subsample_bits (i % w) (i / w) tree
+
+-- How the port finds the block's end: up to `src_last` where there are no tiles and no limit, else the tile's or the row's end.
+abbrev pub BlockEnd : (limit mask width col src src_last stop : ℕ) → Type 0
+BlockEnd limit mask width col src src_last stop =
+    ((mask ≡ 2 ^ 64 - 1) × (limit ≡ 0) × (stop ≡ src_last))
+    ⊎ ((mask ≢ 2 ^ 64 - 1) × (stop ≤ src + (mask + 1 - bit_and col mask)) × (stop ≤ src + (width - col)))
+    ⊎ ((mask ≡ 2 ^ 64 - 1) × (limit ≢ 0) × (stop ≤ src + (width - col)))
+
+-- The same for the pixels of the image, where the window starts at pixel `s`.
+block_shift : (s limit mask width col src src_last stop : ℕ) → BlockEnd limit mask width col src src_last stop
+    → BlockEnd limit mask width col (s + src) (s + src_last) (s + stop)
+block_shift s limit mask width col src src_last stop end =
+    elim end [
+      inl whole ↦ inl (whole.0, whole.1, ap (λ x. s + x) whole.2)
+    | inr rest ↦
+        elim rest [
+          inl tile ↦ inr (inl (tile.0, omega (tile.1), omega (tile.2)))
+        | inr line ↦ inr (inr (line.0, line.1, omega (line.2)))
+        ]
+    ]
+
+pub block_group : (hdr : Metadata) (limit mask w row col src src_last stop tree : ℕ)
+    → BlockEnd limit mask w col src src_last stop → mask ≡ hdr.huffman_mask
+    → Masked hdr.huffman_subsample_bits hdr.huffman_mask
+    → (hdr.huffman_subsample_bits ≡ 0) ⊎ (hdr.huffman_mask + 2 ≤ 2 ^ 64)
+    → src ≡ row * w + col → col < w
+    → MetaIndex hdr.huffman_image hdr.huffman_xsize hdr.huffman_subsample_bits col row tree
+    → OneGroup hdr w src stop tree
+block_group hdr limit mask w row col src src_last stop tree end mask_is masked small src_is lt meta i low high =
+    let bits = hdr.huffman_subsample_bits in
+    elim meta [
+      inl free ↦ inl free
+    | inr some ↦
+        let m_is : mask ≡ 2 ^ bits - 1 =
+            mask_is ∙ elim masked [ inl z ↦ absurd (some.0 z) | inr is ↦ is.1 ] in
+        let m_lt : mask + 2 ≤ 2 ^ 64 = elim small [ inl z ↦ absurd (some.0 z) | inr is ↦ omega (is, mask_is) ] in
+        elim end [
+          inl whole ↦ absurd (omega (whole.0, m_lt))
+        | inr rest ↦
+            elim rest [
+              inr line ↦ absurd (omega (line.0, m_lt))
+            | inl tile ↦
+                let t = i - src in
+                let i_is : i ≡ row * w + (col + t) = omega (low, src_is) in
+                let in_row : col + t < w = omega (high, low, tile.2, lt) in
+                let n = 2 ^ bits in
+                let pos_n : 0 < n = two-pow-pos bits in
+                let rem_is : bit_and col mask ≡ col % n =
+                    ap (λ m. bit_and col m) m_is ∙ bit_and-two-pow-sub-one bits col in
+                let c_lt : col % n < n = mod-lt col pos_n in
+                let in_tile : col % n + t < n = omega (high, low, tile.1, rem_is, m_is, c_lt, pos_n) in
+                let split : col % n + n * (col / n) ≡ col = mod-add-div col n in
+                let over : col + t ≡ (col % n + t) + n * (col / n) = omega (split) in
+                let same : (col + t) / n ≡ col / n =
+                    ap (λ v. v / n) over ∙ add-mul-div_left (col % n + t) (col / n) pos_n
+                    ∙ ap (λ z. z + col / n) (div-eq_of_lt in_tile) ∙ omega in
+                let rc = row_col i w row (col + t) i_is in_row in
+                inr ( some.0
+                    , ap (λ x. get_elem? hdr.huffman_image (hdr.huffman_xsize * (i / w / n) + x / n)) rc.0
+                      ∙ ap (λ y. get_elem? hdr.huffman_image (hdr.huffman_xsize * (y / n) + (col + t) / n)) rc.1
+                      ∙ ap (λ v. get_elem? hdr.huffman_image (hdr.huffman_xsize * (row / n) + v)) same ∙ some.1 )
+            ]
+        ]
+    ]
+
+-- ---- One symbol
+
+green_of : (a r s b : ℕ) → a < 256 → r < 256 → s < 256 → b < 256 → ch_g (argb a r s b) ≡ s
+green_of a r s b a_lt r_lt s_lt b_lt = ch_g_is (argb a r s b) ∙ omega (argb_sum a r s b, a_lt, r_lt, s_lt, b_lt)
+
+-- Without a color cache, all codes are below 280.
+cache_none : cache_size 0 ≡ 0
+unfolding cache_size
+cache_none = refl
+
+-- The group at pixel `src`, and the green symbol read there.
+pub green_at : (S : Task) (hdr : Metadata) (src stop start tree : ℕ) (px cache dat : List ℕ) (br b1 b2 : BitReader)
+    (hg : HTreeGroup) (r0 : HTreeRef) (code : ℕ)
+    → BytesAt S src px cache br dat → HeaderHeld S hdr → S.cb ≡ 0 → OneGroup hdr S.w start stop tree → start ≤ S.s + src → S.s + src < stop
+    → S.s + src < S.w * S.h → get_elem? hdr.htree_groups tree ≡ Some hg → (Loaded br → Filled br b1) → get_elem? hg.htrees 0 ≡ Some r0
+    → SymbolReadAt hdr.huffman_tables r0 b1 b2 code
+    → (g : Group) × GroupHeld S.d hdr.huffman_tables hg g
+      × GreenRead S.d S.w S.h S.cb S.groups S.mi S.R (S.s + src) px cache g code b2 × (code < 280)
+green_at S hdr src stop start tree px cache dat br b1 b2 hg r0 code at held none one low high inside tree_at fill at0 read =
+    let i = S.s + src in
+    let step = pixels_step S.d S.w S.h S.cb S.groups S.mi i px cache (position br) S.R at.6 inside in
+    let w_pos : 0 < S.w =
+        (let cases : (0 < S.w) ⊎ (S.w ≡ 0) = omega in
+         elim cases [ inl p ↦ p | inr z ↦ absurd (omega (inside, ap (λ x. x * S.h) z)) ]) in
+    let got = held.3 (i % S.w) (i / S.w) tree (mod-lt i w_pos) (row_below i S.w S.h inside) (one i low high)
+        step.0 step.1 in
+    let hg_is : got.0 ≡ hg = cc (sym got.1 ∙ tree_at) in
+    let group = subst (λ x. GroupHeld S.d hdr.huffman_tables x step.0) hg_is got.2 in
+    let pixels : PixelsAt S.d S.w S.h S.cb S.groups S.mi S.R 0 i px cache br hdr.color_cache px i i =
+        ( omega, at.0, at.1, omega (at.1)
+        , (λ k lt. get_elem?-eq-get_or px 0 (omega (lt, at.0, at.1)) ∙ ap (λ j. Some (get_or px j 0)) (let e : k ≡ 0 + k = omega in e))
+        , (omega, inl none), at.4, at.5, at.6 ) in
+    let green = green_read S.d S.w S.h S.cb S.groups S.mi S.R 0 i px cache br b1 b2 hdr.color_cache px i i step.0
+        hdr.huffman_tables hg r0 code pixels inside step.1 group fill at0 read in
+    let filled = fill at.5.0 in
+    let here = position b1 in
+    let rest1 = subst (λ q. Pending S.d S.w S.h S.cb S.groups S.mi i px cache q S.R) (sym filled.1) at.6 in
+    let next = pixels_step S.d S.w S.h S.cb S.groups S.mi i px cache here S.R rest1 inside in
+    let same : next.0 ≡ step.0 = cc (next.1, step.1) in
+    let symbol : step.0.green.decode here ≡ Some (next.2, next.3) =
+        ap (λ x. x.green.decode here) (sym same) ∙ next.4 in
+    let is = tree_read S.d hdr.huffman_tables hg step.0 0 omega group r0 at0 b1 b2 code read (filled.2 ∙ at.4)
+        filled.0 32 filled.3 omega next.2 next.3 symbol in
+    let limit : cache_size S.cb ≡ 0 = ap cache_size none ∙ cache_none in
+    ( step.0, group, green
+    , elim green.3 [
+        inl way ↦ omega (way.0)
+      | inr other ↦ elim other [ inl way ↦ way.1 | inr way ↦ omega (got.3 here next.2 next.3 symbol, is.0, limit) ]
+      ] )
+
+-- `*src = code; ++src`.
+pub literal_put : (S : Task) (hdr : Metadata) (tree src : ℕ) (px cache dat : List ℕ) (br b2 : BitReader) (hg : HTreeGroup)
+    (g : Group) (code v : ℕ)
+    → BytesAt S src px cache br dat → NoBits hdr (length hdr.htree_groups) → get_elem? hdr.htree_groups tree ≡ Some hg
+    → GroupHeld S.d hdr.huffman_tables hg g → GreenRead S.d S.w S.h S.cb S.groups S.mi S.R (S.s + src) px cache g code b2
+    → S.s + src < S.w * S.h → src < S.cap → code < 256 → v ≡ code % 2 ^ 8
+    → (px' : List ℕ) × (cache' : List ℕ) × BytesAt S (src + 1) px' cache' b2 (set dat src v)
+literal_put S hdr tree src px cache dat br b2 hg g code v at free tree_at held green inside room small v_is =
+    let i = S.s + src in
+    let f = free_symbols S.d hdr hg g held (free.1 tree hg (at_bound hdr.htree_groups tree tree_at) tree_at) in
+    let codes = held_bytes S.d hdr.huffman_tables hg g held in
+    let rest = literal_free S i px cache g code (position b2) f.0 f.1 f.2 (literal_of S i px cache g code b2 green small) f.3 in
+    let p = argb f.2 f.0 code f.1 in
+    let in_px : i < length px = omega (inside, at.1) in
+    let v_at : v ≡ ch_g p = v_is ∙ mod-eq_of_lt small ∙ sym (green_of f.2 f.0 code f.1 (codes.0.2 0 _ _ (f.3 0).2) (codes.0.0 0 _ _ (f.3 0).0) small (codes.0.1 0 _ _ (f.3 0).1)) in
+    ( set px i p, cache_insert S.cb cache p
+    , ( omega (inside), length-set px i p ∙ at.1, omega (at.2, length-set dat src v, room)
+      , (λ k lt.
+          let cases : (k < src) ⊎ (k ≡ src) = omega (lt) in
+          elim cases [
+            inl before ↦
+              at_set_other dat src k v (omega (before)) ∙ at.3 k before
+              ∙ ap (λ x. Some (ch_g x)) (sym (get_or-set-ne px i (S.s + k) p 0 (omega (before))))
+          | inr same ↦
+              ap (λ j. get_elem? (set dat src v) j) same ∙ at_set_same dat src v (omega (room, at.2))
+              ∙ ap (λ x. Some x) v_at ∙ ap (λ x. Some (ch_g x)) (sym (get_or-set_same px i p 0 in_px))
+              ∙ ap (λ j. Some (ch_g (get_or (set px i p) (S.s + j) 0))) (sym same)
+          ])
+      , green.0, (green.1, room_less b2 17 1 green.2 omega)
+      , subst (λ j. Pending S.d S.w S.h S.cb S.groups S.mi j (set px i p) (cache_insert S.cb cache p) (position b2) S.R)
+          (let e : suc i ≡ S.s + (src + 1) = omega in e) rest ) )
+
+-- A backward reference: the distance and the length are in range, and after `CopyBlock8b` the bytes are the
+-- specification's again.
+pub copy_put : (S : Task) (hdr : Metadata) (src : ℕ) (px cache dat dat' : List ℕ) (br : BitReader) (hg : HTreeGroup)
+    (g : Group) (code len ds dc dist width : ℕ) (r4 : HTreeRef) (b2 b3 b4 b5 b6 : BitReader)
+    → BytesAt S src px cache br dat → GroupHeld S.d hdr.huffman_tables hg g
+    → GreenRead S.d S.w S.h S.cb S.groups S.mi S.R (S.s + src) px cache g code b2
+    → S.w < 2 ^ 31 → width ≡ S.w → 256 ≤ code → code < 280
+    → PrefixRead (code - 256) b2 b3 len → PrefixRoom (code - 256) b2 b3
+    → get_elem? hg.htrees 4 ≡ Some r4 → SymbolReadAt hdr.huffman_tables r4 b3 b4 ds
+    → (Loaded b4 → Filled b4 b5) → PrefixRead ds b5 b6 dc → PlaneDistance width dc dist
+    → S.s + src < S.w * S.last → ((S.s ≡ 0) × (S.cap ≡ S.w * S.h)) ⊎ (src + 4096 ≤ S.cap) → (S.s ≡ 0) ⊎ (reach S.w ≤ src)
+    → (1 ≤ dist) × (dist ≤ src) × (S.s + src + len ≤ S.w * S.h)
+      × (Copied dist len src dat dat'
+         → (px' : List ℕ) × (cache' : List ℕ) × BytesAt S (src + len) px' cache' b6 dat')
+      × Over S (src + len)
+copy_put S hdr src px cache dat dat' br hg g code len ds dc dist width r4 b2 b3 b4 b5 b6 at held green narrow width_is ge lt
+    len_read room at4 dist_read fill ext_read plane more near back =
+    let i = S.s + src in
+    let codes = held_bytes S.d hdr.huffman_tables hg g held in
+    let c = copy_reads S.d S.w S.h S.cb S.groups S.mi S.R i px cache g hdr.huffman_tables hg code b2 b3 b4 b5 b6
+        r4 len ds dc dist held codes.1 narrow green.0 green.1 green.2 ge lt
+        (copy_of S i px cache g code b2 green ge lt) len_read room at4 dist_read fill ext_read
+        (subst (λ w. PlaneDistance w dc dist) width_is plane) in
+    let n = c.0 in
+    let n_is : len ≡ n = c.1 in
+    let back_in : dist ≤ src = elim back [ inl z ↦ omega (z, c.4) | inr r ↦ omega (r, c.9) ] in
+    let room_in : src + n ≤ S.cap = elim near [ inl fit ↦ omega (fit, c.5) | inr r ↦ omega (r, c.10) ] in
+    ( c.3, back_in, omega (n_is, c.5)
+    , (λ copied0.
+        let copied = subst (λ m. Copied dist m src dat dat') n_is copied0 in
+        let px' = (copy_pixels S.cb dist n i px cache).0 in
+        ( px', (copy_pixels S.cb dist n i px cache).1
+        , subst (λ m. BytesAt S (src + m) px' (copy_pixels S.cb dist n i px cache).1 b6 dat') (sym n_is)
+            ( omega (c.5), copy_pixels_length S.cb dist n i px cache ∙ at.1, omega (at.2, copied.0, room_in)
+            , (λ k below.
+                copied_spec_at ch_g S.cb dist S.s dat' n src i dat px cache copied refl c.3 back_in (omega (room_in, at.2))
+                  (omega (c.5, at.1)) at.3 k below)
+            , c.6, c.7
+            , subst (λ j. Pending S.d S.w S.h S.cb S.groups S.mi j px' (copy_pixels S.cb dist n i px cache).1 (position b6) S.R)
+                (let e : i + n ≡ S.s + (src + n) = omega in e) c.8 ) ))
+    , elim near [ inl fit ↦ inl fit | inr r ↦ inr (omega (more, n_is, c.10)) ] )
+
+-- ---- The rows
+
+-- `ExtractPalettedAlphaRows` up to `row`.
+pub bytes_call : (S : Task) (dec0 : Decoder) (A0 : Alph) (dec dec' : Decoder) (A A' : Alph) (dat : List ℕ)
+    (row0 row src : ℕ) (px cache : List ℕ) (br : BitReader)
+    → RowsLinked S dec0 A0 dec A row0 → OnlyRows dec0 dec → OutputOnly A0 A → dec0.width ≡ S.w
+    → Free (lend A0) S.w S.h S.cap S.last dec.window_start_row dec.last_row row0
+    → BytesAt (here S dec) src px cache br dat → (dec.last_row ≤ row0 → dec.last_row ≤ S.last → dec.last_row ≤ row)
+    → row ≤ S.last → S.last ≤ S.h → row * S.w ≤ dec.window_start_row * S.w + src → PalettedExtracted dec dec' A A' dat row
+    → OnlyRows dec0 dec' × OutputOnly A0 A' × RowsLinked S dec0 A0 dec' A' row × (dec'.last_row ≡ row)
+      × (dec'.window_start_row ≡ dec.window_start_row)
+bytes_call S dec0 A0 dec dec' A A' dat row0 row src px cache br linked only out width_is free at order le inside there ext =
+    let same : dec'.last_row ≡ row = ap (λ d. d.last_row) ext.0 in
+    let to : Decoder → Decoder = λ d.
+        record d { br = dec'.br; last_row = dec'.last_row; last_out_row = dec'.last_out_row;
+                   window_start_row = dec'.window_start_row } in
+    ( ap to ext.0 ∙ ap to only
+    , ext.1 ∙ ap (λ a. record a { output = A'.output; prev_line = A'.prev_line; output_start_row = A'.output_start_row }) out
+    , (λ J T pal R.
+        let L = linked J T pal R in
+        let P = L.0 in
+        let F = R.2 in
+        let W : dec.width ≡ dec0.width = ap (λ d. d.width) only in
+        let w_is : dec.width ≡ S.w = W ∙ width_is in
+        let st = dec.window_start_row in
+        let need : A.min_needed_row ≡ A0.min_needed_row = ap (λ a. a.min_needed_row) out in
+        let total : A.num_output_rows ≡ A0.num_output_rows = ap (λ a. a.num_output_rows) out in
+        let fixed : PalettedFixed J T pal dec A =
+            ( ap (λ d. get_elem? d.transforms 0) only ∙ F.0, F.1, F.2, F.3, F.4, W ∙ F.5
+            , free_start (lend A0) S.w S.h S.cap S.last st dec.last_row row0 free
+            , ap (λ a. a.io.crop_top) out ∙ F.7, F.8, F.9, F.10 ) in
+        let up : row * dec.width ≤ st * S.w + src = omega (ap (λ x. row * x) w_is, there) in
+        let st_w : st * dec.width ≡ st * S.w = ap (λ x. st * x) w_is in
+        let bytes_at : PalettedAt J dec A dat dec.last_row row A.min_needed_row =
+            ( P.0, P.1, subst (λ m. AlphHeld A (raw_of J) dec.last_row m true) (sym need) P.2, P.3, order L.3 L.4
+            , omega (le, inside, R.1)
+            , (λ k lt.
+                let k_lt : k < src = omega (lt, up, st_w) in
+                at_get_or dat k _ (at.3 k k_lt)
+                ∙ ap ch_g (sym (pixels_settled S.d S.w S.h S.cb S.groups S.mi (st * S.w + src) px cache (position br) S.R at.6
+                                  (st * S.w + k) (omega (k_lt))))
+                ∙ ap (λ i. ch_g (get_or S.R.0 (i + k) 0)) (sym st_w)
+                ∙ ap (λ l. ch_g (get_or l (st * dec.width + k) 0)) (sym R.0)) ) in
+        let room : (row ≤ A.min_needed_row + A.num_output_rows) ⊎ (row ≤ A.num_output_rows) =
+            elim R.5 [ inl a ↦ inl (omega (a, le, need, total)) | inr a ↦ inr (omega (a, le, total)) ] in
+        let N = ext.2 J T pal (fixed, bytes_at, room, L.2) in
+        let Q = N.0 in
+        ( ( Q.0, Q.1
+          , subst (λ r. AlphHeld A' (raw_of J) r A0.min_needed_row true) (sym same)
+              (subst (λ m. AlphHeld A' (raw_of J) row m true) need Q.2)
+          , Q.3, omega (same, Q.4) )
+        , N.1 ∙ L.1, N.2 ∙ sym same, omega (same), omega (same, le) ))
+    , same, ap (λ d. d.window_start_row) ext.0 )
+
+-- A block ends at the last row asked for, or before.
+pub block_inside : (limit mask w row col src src_last stop last : ℕ) → BlockEnd limit mask w col src src_last stop
+    → src ≡ row * w + col → col < w → src < src_last → src_last ≡ w * last → stop ≤ w * last
+block_inside limit mask w row col src src_last stop last end src_is lt more last_is =
+    elim end [
+      inl whole ↦ omega (whole.2, last_is)
+    | inr rest ↦
+        let line : stop ≤ src + (w - col) = elim rest [ inl tile ↦ tile.2 | inr only ↦ only.2 ] in
+        let low : row < last = row_before row w last col src src_is (omega (more, last_is)) in
+        let next : (row + 1) * w ≡ row * w + w = grind in
+        let top : (row + 1) * w ≤ last * w = mul-le-mul_right w (let t : row + 1 ≤ last = omega (low) in t) in
+        omega (line, src_is, lt, next, top, mul_comm last w)
+    ]
+
+-- The symbol at `src` in the loop over a block's symbols: there is room for one more, and all that a backward reference can
+-- name is in the window.
+pub symbol_ready : (S : Task) (px0 cache0 : List ℕ) (dec0 : Decoder) (A0 : Alph) (dat0 : List ℕ) (width height last_row : ℕ)
+    (dec1 : Decoder) (A1 : Alph) (dat1 dat : List ℕ) (start row col src_end src_last tree limit stop src : ℕ)
+    (px cache : List ℕ) (br b1 b2 : BitReader) (hg : HTreeGroup) (r0 : HTreeRef) (code : ℕ)
+    → BytesFrom S px0 cache0 dec0 A0 dat0 width height last_row
+    → RowAt S dec0 A0 dec1 A1 dat1 start row col src_end src_last → col < S.w → Near (here S dec1) start col
+    → MetaIndex dec1.hdr.huffman_image dec1.hdr.huffman_xsize dec1.hdr.huffman_subsample_bits col row tree
+    → BlockEnd limit dec0.hdr.huffman_mask S.w col start src_last stop → Bound S limit → start < src_last
+    → BytesAt (here S dec1) src px cache br dat → start ≤ src → src < stop
+    → get_elem? dec1.hdr.htree_groups tree ≡ Some hg → (Loaded br → Filled br b1) → get_elem? hg.htrees 0 ≡ Some r0
+    → SymbolReadAt dec1.hdr.huffman_tables r0 b1 b2 code
+    → (g : Group) × GroupHeld S.d dec1.hdr.huffman_tables hg g
+      × GreenRead S.d S.w S.h S.cb S.groups S.mi S.R (dec1.window_start_row * S.w + src) px cache g code b2 × (code < 280)
+      × (dec1.window_start_row * S.w + src < S.w * S.h) × NoBits dec1.hdr (length dec1.hdr.htree_groups) × (src < S.cap)
+      × (dec1.window_start_row * S.w + src < S.w * S.last)
+      × (((dec1.window_start_row * S.w ≡ 0) × (S.cap ≡ S.w * S.h)) ⊎ (src + 4096 ≤ S.cap))
+      × ((dec1.window_start_row * S.w ≡ 0) ⊎ (reach S.w ≤ src))
+symbol_ready S px0 cache0 dec0 A0 dat0 width height last_row dec1 A1 dat1 dat start row col src_end src_last tree limit stop
+    src px cache br b1 b2 hg r0 code given here_ col_lt near meta end bound more at low high tree_at fill at0 read =
+    let T = here S dec1 in
+    let st = dec1.window_start_row * S.w in
+    let some : 1 ≤ S.w = omega (col_lt) in
+    let hdr_is : dec1.hdr ≡ dec0.hdr = ap (λ d. d.hdr) here_.4 in
+    let held = subst (λ x. HeaderHeld S x) (sym hdr_is) given.8 in
+    let free = subst (λ x. NoBits x (length x.htree_groups)) (sym hdr_is) given.10 in
+    let small = subst (λ x. (x.huffman_subsample_bits ≡ 0) ⊎ (x.huffman_mask + 2 ≤ 2 ^ 64)) (sym hdr_is) given.11 in
+    let mask_is : dec0.hdr.huffman_mask ≡ dec1.hdr.huffman_mask = ap (λ x. x.huffman_mask) (sym hdr_is) in
+    let end' = block_shift st limit dec0.hdr.huffman_mask S.w col start src_last stop end in
+    let one = block_group dec1.hdr limit dec0.hdr.huffman_mask S.w row col (st + start) (st + src_last) (st + stop) tree end'
+        mask_is held.1 small here_.1 col_lt meta in
+    let past = block_inside limit dec0.hdr.huffman_mask S.w row col (st + start) (st + src_last) (st + stop) S.last end' here_.1
+        col_lt (omega (more)) here_.3 in
+    let top : S.last * S.w ≤ S.h * S.w = mul-le-mul_right S.w given.5 in
+    let before : st + src < S.w * S.last = omega (high, past) in
+    let inside : st + src < S.w * S.h = omega (before, top, mul_comm S.last S.w, mul_comm S.h S.w) in
+    let got = green_at T dec1.hdr src (st + stop) (st + start) tree px cache dat br b1 b2 hg r0 code at held given.9 one
+        (omega (low)) (omega (high)) inside tree_at fill at0 read in
+    let fit : S.cap ≡ S.w * S.h → st ≡ 0 = λ all.
+        elim here_.7 [ inl f ↦ ap (λ x. x * S.w) f.0 ∙ omega | inr s ↦ absurd (omega (s.0, all)) ] in
+    let room : ((st ≡ 0) × (S.cap ≡ S.w * S.h)) ⊎ (src + 4096 ≤ S.cap) =
+        elim near [
+          inl f ↦ inl f
+        | inr n ↦
+            elim end [
+              inl whole ↦
+                elim bound [
+                  inl b ↦ inl (fit b.1, b.1)
+                | inr b ↦ absurd (omega (whole.1, b.2))
+                ]
+            | inr rest ↦
+                let line : stop ≤ start + (S.w - col) = elim rest [ inl tile ↦ tile.2 | inr only ↦ only.2 ] in
+                inr (omega (n.1, line, high, col_lt))
+            ]
+        ] in
+    ( got.0, got.1, got.2, got.3, inside, free
+    , elim room [ inl f ↦ omega (f, inside) | inr r ↦ omega (r) ], before, room
+    , elim (free_back (lend A0) S.w S.h S.cap S.last dec1.window_start_row dec1.last_row row col start some here_.7 here_.1) [
+        inl z ↦ inl z
+      | inr r ↦ inr (omega (r, low))
+      ] )
+
+-- Before a block's first symbol.
+pub over_start : (S : Task) (src col : ℕ) → Near S src col → Over S src
+over_start S src col near = elim near [ inl fit ↦ inl fit | inr n ↦ inr n.0 ]
+
+-- The pixels of a block are counted to `col`.
+pub block_done : (S : Task) (dec0 : Decoder) (A0 : Alph) (dec : Decoder) (A : Alph) (dat dat' : List ℕ)
+    (start src row col col' src_end src_last : ℕ) (b : BitReader)
+    → RowAt S dec0 A0 dec A dat start row col src_end src_last → Near (here S dec) start col → start < src_last
+    → (px : List ℕ) × (cache : List ℕ) × BytesAt (here S dec) src px cache b dat' → Over (here S dec) src
+    → start ≤ src → col' ≡ col + (src - start)
+    → RowAt S dec0 A0 (record dec { br = b }) A dat' src row col' src_end src_last
+      × Roomy (here S dec) dec.window_start_row dec.last_row src row col'
+block_done S dec0 A0 dec A dat dat' start src row col col' src_end src_last b at0 near more at over le col_is =
+    let st = dec.window_start_row * S.w in
+    let low : row < S.last = row_before row S.w S.last col (st + start) at0.1 (omega (more, at0.3)) in
+    ( ( at, omega (at0.1, le, col_is), at0.2, at0.3, ap (λ d. record d { br = b }) at0.4, at0.5, at0.6, at0.7 )
+    , elim near [
+        inl fit ↦ inl fit
+      | inr n ↦ elim over [ inl fit ↦ inl fit | inr o ↦ inr (o, inl (low, omega (n.1, le, col_is))) ]
+      ] )
+
+abbrev pub RowsCounted : Task → Decoder → Alph → Decoder → Alph → (dat : List ℕ) → (src row col src_end src_last : ℕ) → Type 0
+RowsCounted S dec0 A0 dec A dat src row col src_end src_last =
+    RowAt S dec0 A0 dec A dat src row col src_end src_last × Roomy (here S dec) dec.window_start_row dec.last_row src row col
+
+pub rows_at_is : (S : Task) (dec0 : Decoder) (A0 : Alph) (dec dec' : Decoder) (A A' : Alph) (dat dat' : List ℕ)
+    (src src' row col send send' slast slast' : ℕ) → RowsCounted S dec0 A0 dec A dat src row col send slast
+    → dec' ≡ dec → A' ≡ A → dat' ≡ dat → src' ≡ src → send' ≡ send → slast' ≡ slast
+    → RowsCounted S dec0 A0 dec' A' dat' src' row col send' slast'
+rows_at_is S dec0 A0 dec dec' A A' dat dat' src src' row col send send' slast slast' at e0 e1 e2 e3 e4 e5 =
+    subst (λ x. RowsCounted S dec0 A0 dec' A' dat' src' row col send' x) (sym e5)
+      (subst (λ x. RowsCounted S dec0 A0 dec' A' dat' src' row col x slast) (sym e4)
+        (subst (λ x. RowsCounted S dec0 A0 dec' A' dat' x row col send slast) (sym e3)
+          (subst (λ x. RowsCounted S dec0 A0 dec' A' x src row col send slast) (sym e2)
+            (subst (λ x. RowsCounted S dec0 A0 dec' x dat src row col send slast) (sym e1)
+              (subst (λ x. RowsCounted S dec0 A0 x A dat src row col send slast) (sym e0) at)))))
+
+-- The bytes after the window moved by `n`.
+bytes_turned : (S : Task) (s' n src src' : ℕ) (px cache : List ℕ) (br : BitReader) (dat dat' : List ℕ)
+    → BytesAt S src px cache br dat → s' ≡ S.s + n → n ≤ src → src' ≡ src - n
+    → ((k : ℕ) → k < src - n → get_elem? dat' k ≡ get_elem? dat (n + k)) → length dat' ≡ length dat
+    → BytesAt (record S { s = s' }) src' px cache br dat'
+bytes_turned S s' n src src' px cache br dat dat' at s_is some src_is kept len =
+    let same : s' + src' ≡ S.s + src = omega (s_is, src_is, some) in
+    ( omega (at.0, same), at.1, omega (at.2, src_is, len)
+    , (λ k lt. kept k (omega (lt, src_is)) ∙ at.3 (n + k) (omega (lt, src_is))
+               ∙ ap (λ i. Some (ch_g (get_or px i 0))) (omega (s_is)))
+    , at.4, at.5
+    , subst (λ i. Pending S.d S.w S.h S.cb S.groups S.mi i px cache (position br) S.R) (sym same) at.6 )
+
+-- `col -= width; ++row`, with the rows handed on and the window shifted, or neither.
+pub row_turned : (S : Task) (px0 cache0 : List ℕ) (dec0 : Decoder) (A0 : Alph) (dat0 : List ℕ) (width height last_row : ℕ)
+    (dec dec1 dec' : Decoder) (A A' : Alph) (dat dat' : List ℕ)
+    (src src' row col row' col' src_end src_end' src_last src_last' limit : ℕ)
+    → BytesFrom S px0 cache0 dec0 A0 dat0 width height last_row → Bound S limit → 1 ≤ S.w
+    → RowsCounted S dec0 A0 dec A dat src row col src_end src_last → S.w ≤ col → row' ≡ row + 1 → col' ≡ col - S.w
+    → ((row' ≤ last_row) × PalettedExtracted dec dec1 A A' dat row'
+       × WindowShifted limit dec1.last_row dec1.width dec1.window_start_row dec'.window_start_row dat dat' src src' src src'
+           src_end src_end' src_last src_last'
+       × (dec' ≡ record dec1 { window_start_row = dec'.window_start_row }))
+      ⊎ ((dec' ≡ dec) × (A' ≡ A) × (dat' ≡ dat) × (src' ≡ src) × (src_end' ≡ src_end) × (src_last' ≡ src_last)
+         × ((last_row < row') ⊎ ((row' % 16 ≢ 0) × ((limit ≤ 0) ⊎ (src < limit)))))
+    → RowsCounted S dec0 A0 dec' A' dat' src' row' col' src_end' src_last'
+row_turned S px0 cache0 dec0 A0 dat0 width height last_row dec dec1 dec' A A' dat dat' src src' row col row' col' src_end src_end'
+    src_last src_last' limit given bound some state ge row_is col_is which =
+    let at0 = state.0 in
+    let roomy = state.1 in
+    let st = dec.window_start_row * S.w in
+    let pf = lend A0 in
+    let next : (row + 1) * S.w ≡ row * S.w + S.w = grind in
+    let turn : row' * S.w ≡ row * S.w + S.w = ap (λ r. r * S.w) row_is ∙ next in
+    let place : st + src ≡ row' * S.w + col' = omega (at0.1, turn, ge, col_is) in
+    let px = at0.0.0 in
+    let cache = at0.0.1 in
+    let has : pf ≢ RowsFunc.None = λ nul. cc (nul) in
+    let still : Still pf pf = ((λ z. z), (λ z. z)) in
+    elim which [
+      inl call ↦
+        let asked : row' ≤ S.last = omega (call.0, given.2) in
+        let C = bytes_call S dec0 A0 dec dec1 A A' dat row row' src px cache dec.br at0.6 at0.4 at0.5 given.4 at0.7
+            at0.0.2 (λ a b. omega (a, row_is)) asked given.5 (omega (place)) call.1 in
+        let lr = dec1.last_row in
+        let st1 = dec1.window_start_row in
+        let st' = dec'.window_start_row in
+        let free1 : Free pf S.w S.h S.cap S.last st1 lr row' =
+            subst (λ s. Free pf S.w S.h S.cap S.last s lr row') (sym C.4)
+              (free_call pf pf S.w S.h S.cap S.last dec.window_start_row dec.last_row lr row row' false at0.7 (omega (row_is))
+                 asked (inl refl) still (λ z. ((λ e. absurd (cc (e.0))), (λ e. C.3)))) in
+        let br1 : dec1.br ≡ dec.br = ap (λ d. d.br) call.1.0 in
+        let at1 : BytesAt (here S dec1) src px cache dec1.br dat =
+            subst (λ s. BytesAt (record S { s = s * S.w }) src px cache dec1.br dat) (sym C.4)
+              (subst (λ b. BytesAt (here S dec) src px cache b dat) (sym br1) at0.0.2) in
+        let st_same : st1 * S.w ≡ st = ap (λ x. x * S.w) C.4 in
+        let wide : dec1.width ≡ S.w = ap (λ d. d.width) C.0 ∙ given.4 in
+        let W : WindowShifted limit lr S.w st1 st' dat dat' src src' src src' src_end src_end' src_last src_last' =
+            subst (λ x. WindowShifted limit lr x st1 st' dat dat' src src' src src' src_end src_end' src_last src_last') wide
+              call.2 in
+        let T : Turned S.w st1 st' dat dat' src src' src src' src_end src_end' src_last src_last' lr
+                  × (S.cap < S.w * S.h → ((src' ≡ src) × (src < limit)) ⊎ (lr ≤ st' + max_distance_rows S.w)) =
+            elim bound [
+              inl none ↦
+                ( turned_none S.w st1 st' dat dat' src src' src src' src_end src_end' src_last src_last' lr (W.0 (inl none.0))
+                , (λ tall. absurd (omega (tall, none.1))) )
+            | inr B ↦
+                elim free1 [
+                  inl fit ↦ absurd (omega (fit.1, B.0))
+                | inr s ↦
+                    let X = turned S.w S.h S.cap B.3 limit lr st1 st' dat dat' src src' src src' src_end src_end' src_last
+                        src_last' row' col' some B.4 B.5 W (omega (B.2)) at1.2.0 (omega (at1.2)) (omega (s.3.0, given.5))
+                        (omega (s.2, s.3.0)) in
+                    (X.0, (λ tall. X.1))
+                ]
+            ] in
+        let R = T.0 in
+        let n = R.0 in
+        let dX : Decoder = record dec1 { window_start_row = st' } in
+        let free3 : Free pf S.w S.h S.cap S.last st' lr row' =
+            elim free1 [
+              inl fit ↦
+                elim bound [
+                  inl none ↦ inl ((W.0 (inl none.0)).0 ∙ fit.0, fit.1)
+                | inr B ↦ absurd (omega (fit.1, B.0))
+                ]
+            | inr s ↦
+                inr ( s.0, s.1
+                    , elim R.10 [ inl same ↦ omega (same, s.2) | inr k ↦ inr k ]
+                    , s.3 )
+            ] in
+        let moved_to : st' * S.w + src' ≡ st + src = omega (R.1, R.2, R.3, st_same) in
+        let ready : RowsCounted S dec0 A0 dX A' dat' src' row' col' src_end' src_last' =
+            ( ( (px, cache, bytes_turned (here S dec1) (st' * S.w) n src src' px cache dec1.br dat dat' at1 R.1 R.2 R.3 R.7 R.9)
+              , moved_to ∙ place, omega (R.1, R.5, at0.2, st_same), omega (R.1, R.6, at0.3, st_same)
+              , ap (λ d. record d { window_start_row = st' }) C.0, C.1, C.2, free3 )
+            , elim free3 [
+                inl fit ↦ inl (ap (λ x. x * S.w) fit.0 ∙ omega, fit.1)
+              | inr s ↦
+                  let o : st + src ≤ S.w * S.last + 4095 =
+                      elim roomy [ inl fit ↦ absurd (omega (fit.1, s.0)) | inr r ↦ r.0 ] in
+                  let B : limit + 4095 + S.w ≡ S.cap =
+                      elim bound [ inl z ↦ absurd (omega (z.1, s.0)) | inr b ↦ b.1 ] in
+                  inr ( omega (o, moved_to)
+                      , inr (elim (T.1 s.0) [
+                          inl same ↦ inl (omega (same, B))
+                        | inr close ↦ inr (close, omega (C.3, asked))
+                        ]) )
+              ] ) in
+        subst (λ d. RowsCounted S dec0 A0 d A' dat' src' row' col' src_end' src_last') (sym call.3) ready
+    | inr none ↦
+        let weak : RowsLinked S dec0 A0 dec A row' = λ J T pal R.
+            (let L = at0.6 J T pal R in (L.0, L.1, L.2, omega (L.3, row_is), L.4)) in
+        let lr = dec.last_row in
+        let cases : (S.last < row') ⊎ (row' ≤ S.last) = omega in
+        let quiet : row' ≤ S.last → (row' % 16 ≢ 0) × ((limit ≤ 0) ⊎ (src < limit)) = λ le.
+            elim none.6 [ inl far ↦ absurd (omega (far, le, given.2)) | inr q ↦ q ] in
+        let free1 : Free pf S.w S.h S.cap S.last dec.window_start_row lr row' =
+            elim cases [
+              inl far ↦
+                free_row pf S.w S.h S.cap S.last dec.window_start_row lr row row' at0.7 (omega (far, row_is)) (omega (far))
+            | inr le ↦
+                free_call pf pf S.w S.h S.cap S.last dec.window_start_row lr lr row row' true at0.7 (omega (row_is)) le
+                  (inr (omega (row_is))) still
+                  (λ z. ((λ e. refl), (λ e. elim e [ inl f ↦ absurd (cc f) | inr m ↦ absurd ((quiet le).0 m) ])))
+            ] in
+        let ready : RowsCounted S dec0 A0 dec A dat src row' col' src_end src_last =
+            ( (at0.0, place, at0.2, at0.3, at0.4, at0.5, weak, free1)
+            , elim free1 [
+                inl fit ↦ inl (ap (λ x. x * S.w) fit.0 ∙ omega, fit.1)
+              | inr s ↦
+                  elim roomy [
+                    inl fit ↦ inl fit
+                  | inr r ↦
+                      inr ( r.0
+                          , elim cases [
+                              inl far ↦
+                                elim r.1 [
+                                  inl a ↦ absurd (omega (a.0, far, row_is))
+                                | inr m ↦
+                                    elim m [ inl b ↦ inr (inl b) | inr c ↦ inr (inr (c.0, omega (c.1, far, row_is))) ]
+                                ]
+                            | inr le ↦
+                                elim bound [
+                                  inl z ↦ absurd (omega (z.1, s.0))
+                                | inr b ↦ inr (inl (omega (b.1, b.2, (quiet le).1)))
+                                ]
+                            ] )
+                  ]
+              ] ) in
+        rows_at_is S dec0 A0 dec dec' A A' dat dat' src src' row' col' src_end src_end' src_last src_last' ready none.0 none.1
+          none.2 none.3 none.4 none.5
+    ]
+
+-- After the rows of a block: room for the next symbol again.
+pub rows_near : (S : Task) (dec0 : Decoder) (A0 : Alph) (dec : Decoder) (A : Alph) (dat : List ℕ)
+    (src row col src_end src_last limit : ℕ) → Bound S limit → RowsCounted S dec0 A0 dec A dat src row col src_end src_last → col < S.w
+    → Near (here S dec) src col
+rows_near S dec0 A0 dec A dat src row col src_end src_last limit bound state lt =
+    let st = dec.window_start_row * S.w in
+    let place = state.0.1 in
+    let some : 1 ≤ S.w = omega (lt) in
+    elim state.1 [
+      inl fit ↦ inl fit
+    | inr r ↦
+        elim state.0.7 [
+          inl fit ↦ inl (ap (λ x. x * S.w) fit.0 ∙ omega, fit.1)
+        | inr s ↦
+            inr ( r.0
+                , elim r.1 [
+                    inl a ↦ a.1
+                  | inr m ↦
+                      elim m [
+                        inl b ↦ omega (b)
+                      | inr c ↦
+                          let B : (S.cap < S.w * S.h) × (limit + 4095 + S.w ≡ S.cap) × (1 ≤ limit)
+                                  × (rows : ℕ) × TallWindow S.w S.h S.cap rows × (limit ≡ (rows - 1) * S.w - 4095) =
+                              elim bound [ inl z ↦ absurd (omega (z.1, s.0)) | inr b ↦ b ] in
+                          let near_end : row ≤ S.last + gap S.w =
+                              (let cases : (row ≤ S.last + gap S.w) ⊎ (S.last + gap S.w < row) = omega in
+                               elim cases [
+                                 inl x ↦ x
+                               | inr far ↦
+                                   let a : (S.last + gap S.w) * S.w ≤ row * S.w = mul-le-mul_right S.w (omega (far)) in
+                                   let b : (S.last + gap S.w) * S.w ≡ S.last * S.w + gap S.w * S.w = grind in
+                                   absurd (omega (a, b, gap_wide S.w some, r.0, place, mul_comm S.last S.w, some))
+                               ]) in
+                          let wide : src < limit + col =
+                              room_after S.w B.3 limit dec.window_start_row dec.last_row row col src some B.4.1 B.5 place
+                                (omega (c.1, near_end)) c.0 in
+                          omega (wide, B.1)
+                      ]
+                  ] )
+        ]
+    ]
+
+-- `br->eos = VP8LIsEndOfStream(br)` changes nothing.
+pub eos_kept : (b : BitReader) (r : Bool) → Loaded b → r ≡ is_end_of_stream b → record b { eos = r } ≡ b
+eos_kept b r loaded is =
+    let n = loaded_not_eos b loaded in
+    ap (λ e. record b { eos = e }) (is ∙ n.1 ∙ sym n.0)
+
+-- After the loops: the last rows, and `dec->last_pixel`.
+pub bytes_done : (S : Task) (px0 cache0 : List ℕ) (dec0 : Decoder) (A0 : Alph) (dat0 : List ℕ) (width height last_row : ℕ)
+    (dec dec1 dec2 : Decoder) (A A1 : Alph) (dat : List ℕ) (src row col src_end src_last r : ℕ) (eos result : Bool)
+    → BytesFrom S px0 cache0 dec0 A0 dat0 width height last_row
+    → RowAt S dec0 A0 dec A dat src row col src_end src_last → col < S.w → Near (here S dec) src col → src_last ≤ src
+    → ((last_row < row) × (r ≡ last_row)) ⊎ ((row ≤ last_row) × (r ≡ row))
+    → PalettedExtracted dec dec1 A A1 dat r → eos ≡ is_end_of_stream dec1.br
+    → dec2 ≡ record dec1 { br = record (dec1.br) { eos = eos }; last_pixel = dec2.last_pixel }
+    → dec2.last_pixel ≡ src + dec1.window_start_row * dec1.width → result ≡ true
+    → BytesLeft S dec0 A0 dec2 A1 dat result
+bytes_done S px0 cache0 dec0 A0 dat0 width height last_row dec dec1 dec2 A A1 dat src row col src_end src_last r eos result
+    given at0 lt near past which ext eos_is whole last_is ok =
+    let st = dec.window_start_row * S.w in
+    let pf = lend A0 in
+    let i = st + src in
+    let full : S.w * S.last ≤ i = omega (past, at0.3) in
+    let row_in : S.last ≤ row = row_last row S.w S.last col i at0.1 lt full in
+    let r_is : r ≡ S.last = elim which [ inl a ↦ a.1 ∙ given.2 | inr b ↦ omega (b.0, b.1, given.2, row_in) ] in
+    let C = bytes_call S dec0 A0 dec dec1 A A1 dat row r src at0.0.0 at0.0.1 dec.br at0.6 at0.4 at0.5 given.4 at0.7
+        at0.0.2 (λ a b. omega (b, r_is)) (omega (r_is)) given.5 (omega (full, ap (λ x. x * S.w) r_is, mul_comm S.last S.w)) ext in
+    let br1 : dec1.br ≡ dec.br = ap (λ d. d.br) ext.0 in
+    let loaded1 = subst (λ b. Loaded b) (sym br1) at0.0.2.5.0 in
+    let br2 : dec2.br ≡ dec1.br = ap (λ d. d.br) whole ∙ eos_kept dec1.br eos loaded1 eos_is in
+    let start2 : dec2.window_start_row ≡ dec.window_start_row = ap (λ d. d.window_start_row) whole ∙ C.4 in
+    let wide : dec1.width ≡ S.w = ap (λ d. d.width) C.0 ∙ given.4 in
+    let src_at : dec2.last_pixel ≡ i =
+        last_is ∙ ap (λ s. src + s * dec1.width) C.4 ∙ ap (λ w. src + dec.window_start_row * w) wide ∙ omega in
+    let st2 : dec2.window_start_row * S.w ≡ st = ap (λ x. x * S.w) start2 in
+    let off2 : dec2.last_pixel - dec2.window_start_row * S.w ≡ src = omega (src_at, st2) in
+    let to : Decoder → Decoder = λ d.
+        record d { br = dec2.br; last_row = dec2.last_row; last_out_row = dec2.last_out_row; last_pixel = dec2.last_pixel;
+                   status = dec2.status; window_start_row = dec2.window_start_row } in
+    let lr : dec2.last_row ≡ dec1.last_row = ap (λ d. d.last_row) whole in
+    let lo : dec2.last_out_row ≡ dec1.last_out_row = ap (λ d. d.last_out_row) whole in
+    let lr_last : dec1.last_row ≡ S.last = C.3 ∙ r_is in
+    let low : Free pf S.w S.h S.cap S.last dec.window_start_row dec.last_row S.last =
+        free_row pf S.w S.h S.cap S.last dec.window_start_row dec.last_row row S.last at0.7 row_in omega in
+    let free1 = free_call pf pf S.w S.h S.cap S.last dec.window_start_row dec.last_row dec1.last_row S.last S.last false low omega
+        omega (inl refl) ((λ z. z), (λ z. z)) (λ z. ((λ e. absurd (cc (e.0))), (λ e. lr_last))) in
+    let rc = row_col i S.w row col at0.1 lt in
+    ( ok
+    , ( at0.0.0, at0.0.1
+      , subst (λ s. BytesAt (record S { s = s * S.w }) (dec2.last_pixel - dec2.window_start_row * S.w) at0.0.0 at0.0.1 dec2.br dat)
+          (sym start2)
+          (subst (λ j. BytesAt (here S dec) j at0.0.0 at0.0.1 dec2.br dat) (sym off2)
+            (subst (λ b. BytesAt (here S dec) src at0.0.0 at0.0.1 b dat) (sym (br2 ∙ br1)) at0.0.2)) )
+    , omega (src_at, full), C.1, lr ∙ lr_last
+    , ap to whole ∙ ap to C.0
+    , (λ J T pal R.
+        let L = C.2 J T pal R in
+        ( subst (λ n. PalettedIs J A1 n A0.min_needed_row) (sym lr) L.0, L.1, lo ∙ L.2 ∙ sym lr
+        , omega (lr, L.4), omega (lr, L.4) ))
+    , subst (λ s. Free pf S.w S.h S.cap S.last s dec2.last_row S.last) (sym start2)
+        (subst (λ n. Free pf S.w S.h S.cap S.last dec.window_start_row n S.last) (sym lr) free1)
+    , subst (λ c. Near (here S dec2) (dec2.last_pixel - dec2.window_start_row * S.w) c)
+        (sym (ap (λ x. x % S.w) src_at ∙ rc.0))
+        (subst (λ x. Near (here S dec2) x col) (sym off2)
+          (subst (λ s. Near (record S { s = s * S.w }) src col) (sym start2) near))
+    , omega (src_at, st2) )

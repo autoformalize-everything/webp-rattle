@@ -1,0 +1,86 @@
+-- The 'ALPH' chunk.
+-- Translated from webp-lean/WebP/Spec/Alpha.lean (RFC 9649 §2.7.1.2).
+--
+-- Header byte `|Rsv(2)|P(2)|F(2)|C(2)|` (MSB first): reserved bits and the preprocessing hint are
+-- ignored ("Readers MUST ignore this field", "Decoders are not required to use this
+-- information"); compression `C` is 0 (raw) or 1 (lossless); filtering `F` selects the predictor.
+--
+-- The reconstructed alpha plane is defined *declaratively* here, pixel by pixel, by the equations
+-- of §2.7.1.2 (`alpha = (predictor + X) % 256`, with predictors over already reconstructed
+-- neighbors). A decoder computes it in place in one pass.
+--
+-- An alpha plane is a `List ℕ` of numbers below 256, as a `ByteArray` is; `Except String` is
+-- `Option`, with `Some` for `pure` and `None` for `throw` (the message is in a comment).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    List, None, Option, Some, eqb, length, ltb, pos, ℕ, ℤ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌,
+    ◌^◌
+from RattleIntegers.Integer use ltb_ℤ, positive_part
+from Rattle.webp_spec.specs.Bits use byte
+from Rattle.webp_spec.specs.Core use extract, of_fn, if◌then◌else◌, ◌>>=◌
+from std.List use map
+
+-- Lean `Alpha.clip`: §2.7.1.2 `clip(v)`.
+unfoldable pub clip : ℤ → ℕ
+clip v = if ltb_ℤ v (pos 0) then 0 else if ltb_ℤ (pos 255) v then 255 else positive_part v
+
+-- Lean `Alpha.predictor`: §2.7.1.2 Figure 11 predictor for pixel `i = y * w + x` of filtering
+-- method `m`, where `get j` is the reconstructed alpha of pixel `j` (only pixels before `i` are
+-- consulted). `A` = left, `B` = above, `C` = above-left.
+unfoldable pub predictor : (m w : ℕ) → (ℕ → ℕ) → ℕ → ℕ
+predictor m w get i =
+    let x = i % w in
+    let y = i / w in
+    if eqb x 0 && eqb y 0 then 0                 -- "the top-left value at location (0, 0) uses 0"
+    else if eqb m 0 then 0                       -- Method 0: predictor = 0
+    else if eqb m 1 then                         -- Method 1: predictor = A
+      (if eqb x 0 then get (i - w) else get (i - 1))   -- left-most column: pixel above
+    else if eqb m 2 then                         -- Method 2: predictor = B
+      (if eqb y 0 then get (i - 1) else get (i - w))   -- top row: pixel on the left
+    else                                         -- Method 3: predictor = clip(A + B - C)
+      (if eqb x 0 then get (i - w)
+       else if eqb y 0 then get (i - 1)
+       else clip (pos (get (i - 1)) +ℤ pos (get (i - w)) -ℤ pos (get (i - w - 1))))
+
+-- Lean `Alpha.value`, with fuel for its `termination_by i`.
+-- The reconstructed alpha value of pixel `i`: `alpha = (predictor + X) % 256`.
+-- Fuel: `value_fuel fuel m w raw i` is the Lean's `value m w raw i` whenever `i < fuel`: the
+-- calls inside are at pixels `j < i`, with one unit less, so they have enough too, and the
+-- clause for no fuel is never reached.
+unfoldable pub value_fuel : ℕ → (m w : ℕ) → List ℕ → ℕ → ℕ
+value_fuel zero m w raw i = 0
+value_fuel (suc fuel) m w raw i =
+    (predictor m w (λ j. if ltb j i then value_fuel fuel m w raw j else 0) i + byte raw i) % 256
+
+-- Lean `Alpha.value` as it is called: pixel `i` needs `i + 1` units.
+abbrev pub value : (m w : ℕ) → List ℕ → ℕ → ℕ
+value m w raw i = value_fuel (suc i) m w raw i
+
+-- Lean `Alpha.unfilter`: the reconstructed `w × h` alpha plane. (`.toUInt8` is `% 256`.)
+unfoldable pub unfilter : (m w h : ℕ) → List ℕ → List ℕ
+unfilter m w h raw = of_fn (w * h) (λ i. value m w raw i % 256)
+
+-- Lean `Alpha.decodeWith`: decoding of an 'ALPH' payload for a `w × h` frame, given a decoder for
+-- headerless lossless image streams (§2.7.1.2 "Lossless format compression": "image-stream ...
+-- of implicit dimensions width x height", alpha taken "from the green channel"). Raw data
+-- "consists of a byte sequence of length = width * height".
+unfoldable pub decode_with :
+    (unfilt : ℕ → ℕ → ℕ → List ℕ → List ℕ) (lossless : List ℕ → ℕ → ℕ → Option (List ℕ))
+      (payload : List ℕ) (w h : ℕ) → Option (List ℕ)
+decode_with unfilt lossless payload w h =
+    if ltb (length payload) 1 then None  -- "empty ALPH chunk"
+    else do
+      let hdr = byte payload 0
+      let compression = hdr % 4
+      let filtering = hdr / 4 % 4
+      let body = extract payload 1 (length payload)  -- Lean `data`, a reserved word here
+      raw ← (if eqb compression 0 then
+          (if eqb (length body) (w * h) then Some body else None)  -- "raw alpha size mismatch"
+        else if eqb compression 1 then (do
+          px ← lossless body w h
+          Some (map (λ p. p / 2 ^ 8 % 256) px))
+        else None)  -- "invalid alpha compression method"
+      Some (unfilt filtering w h raw)
+
+pub unfolding alpha_defs = (clip, predictor, value_fuel, unfilter, decode_with)

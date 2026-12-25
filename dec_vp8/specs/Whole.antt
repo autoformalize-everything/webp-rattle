@@ -1,0 +1,430 @@
+-- **The whole lossy image**: from the bytes of a 'VP8 ' chunk to the planes handed to `io->put`. What
+-- is left to ask is about the stream (`StreamFits`), about `setup` (`PlainIo`), and that
+-- `VP8Decode` gave true.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, transport, ◌∙◌
+from Rattle.dec_common.types use VP8Io
+from Rattle.dec_vp8.types use vp8i_dec-VP8Decoder as VP8Decoder
+from Rattle.dec_vp8.specs.Decode use DecodeRuns, Opened, SetsRel, Stages, TearsRel, headers_io
+from Rattle.dec_vp8.specs.Filter use FreshDeltas
+from Rattle.dec_vp8.specs.Frame use FrameRun, RowParsed, WholeFrame, shape_of
+from Rattle.dec_vp8.specs.FrameDone use Given, Runs, frame_run, ran_of, runs_of
+from Rattle.dec_vp8.specs.FrameRows use ModesEnd, RanRows, TokensEnd, refused_read, turn_read
+from Rattle.dec_vp8.specs.FrameStep use Layout
+from Rattle.dec_vp8.specs.Headers use GetsHeaders, SameHeaders, SizesRead, accepted, head_facts
+from Rattle.dec_vp8.specs.Info use Bytes
+from Rattle.dec_vp8.specs.Partitions use LastNotEmpty, NoFirstFF
+from Rattle.dec_vp8.specs.LoopRow use PutsRel, extra_rows, rows_from, rows_to
+from RattleOwnership.References use RefValue
+from Rattle.dec_vp8.specs.ParseRows use Head, Sync, head_of, row_is_parsed, rows_sync
+from Rattle.dec_vp8.specs.Picture use CallsFrom, all_calls, cropped
+from Rattle.dec_vp8.specs.Refuse use AlphaFails, CallsRefused, given_of, parsed_at, ran_head, refused_calls, was_open, was_open_at
+from Rattle.dec_vp8.specs.Setup use Entered, Inited
+from Rattle.dec_vp8.specs.SpecFrames use coeffs_at_row, geom_facts, mbi_at, seen_at, state_at
+from Rattle.dec_vp8.specs.Start use
+    PlainIo, StreamFits, kind_is, long_is, some_h, some_n, start_sync, whole_is, wide_is
+from Rattle.dec_vp8.specs.TokenLaws use bool_cases
+from Rattle.dec_vp8.specs.TokenRow use Z
+from Rattle.webp_spec_vp8.specs.Basics use and_then
+from Rattle.webp_spec_vp8.specs.BoolDecoder use byte_at as spec_byte, spec_prims
+from Rattle.webp_spec_vp8.specs.Dixie use Headers, decode_headers
+from Rattle.webp_spec_vp8.specs.Frame use Frame
+from Rattle.webp_spec_vp8.specs.Predict use geom_of_mbs
+from Rattle.webp_spec_vp8.specs.Quirks use decode_quirks, decode_with_quirks, libwebp_quirks
+
+-- ---- The start
+
+-- The decoder `d` and `i` as `VP8GetHeaders(d, i, dat)` leaves them where it gives true, called on a
+-- decoder without loop filter deltas (a new one).
+abbrev pub HeadersRead : (dat : List ℕ) (d : VP8Decoder) (i : VP8Io) → Type 0
+HeadersRead dat d i =
+    (dz : VP8Decoder) × (iz : VP8Io) × FreshDeltas dz.filter_hdr × GetsHeaders dz dat d true × SizesRead dat d
+    × (i ≡ headers_io d.pic_hdr.width d.pic_hdr.height iz)
+
+-- `VP8Decode` starts after `VP8GetHeaders` of the chunk, or on a new decoder that holds the chunk.
+abbrev pub Starts : (dat : List ℕ) (d : VP8Decoder) (i : VP8Io) → Type 0
+Starts dat d i =
+    ((d.ready ≡ true) × HeadersRead dat d i) ⊎ ((d.ready ≡ false) × (d.data.now ≡ dat) × FreshDeltas d.filter_hdr)
+
+then_some : {A B : Type 0} (X : Option A) (f : A → Option B) (x : A) → X ≡ Some x → and_then X f ≡ f x
+then_some X f x is = ap (λ o. and_then o f) is
+
+-- ---- The theorem
+
+mod _ {S : Type 0} (Puts : PutsRel S) (dat : List ℕ) (H : Headers) (bytes : Bytes dat) (accepts : decode_headers spec_prims dat ≡ Some H)
+      (d1 : VP8Decoder) (i1 i2 : VP8Io) (read : HeadersRead dat d1 i1) (plain : PlainIo H.hdr.w H.hdr.h i2) (Tears : TearsRel S) (h2 h9 : S)
+      (stages : Stages Puts Tears d1 i2 h2 h9 true) where
+
+  abbrev n : ℕ
+  n = (H.hdr.w + 15) / 16
+  abbrev h : ℕ
+  h = (H.hdr.h + 15) / 16
+  abbrev d2 : VP8Decoder
+  d2 = stages.d2
+  abbrev d3 : VP8Decoder
+  d3 = stages.d3
+  abbrev i3 : VP8Io
+  i3 = record i2 { mb_y = 0; y_stride = d3.cache_y_stride; uv_stride = d3.cache_uv_stride }
+
+  E : Entered d1 i2 d2
+  E = stages.entered
+  I : Inited d2 d3
+  I = stages.inited
+
+  facts : (H.hdr.h ≡ Rattle.dec_vp8.specs.Info.height_of (Rattle.webp_spec_vp8.specs.BoolDecoder.byte_at dat)) × (0 < h)
+  facts = let f = head_facts dat H bytes (accepted dat H accepts) in (f.2, omega (f.2, f.0.8))
+
+  high : d1.mb_h ≡ h
+  high = read.4.2 ∙ ap (λ k. (k + 15) / 16) (sym facts.0)
+
+  rows_are : d3.br_mb_y ≡ h
+  rows_are = ap (λ d. d.br_mb_y) I.only ∙ E.bottom (omega (high, plain.bottom)) ∙ high
+
+  ran : RanRows Puts h d3 stages.d4 i3 stages.i4 h2 stages.h4
+  ran = subst (λ k. RanRows Puts k d3 stages.d4 i3 stages.i4 h2 stages.h4) rows_are (stages.rows refl)
+
+  -- The headers' reader was not at `eof`: a row was parsed after it.
+  open1 : d1.br.eof ≡ false
+  open1 =
+      let some : h ≡ suc (h - 1) = omega (facts.1) in
+      sym (ap (λ d. d.br.eof) I.only ∙ ap (λ d. d.br.eof) E.only)
+      ∙ was_open Puts (h - 1) d3 stages.d4 i3 stages.i4 h2 stages.h4
+          (subst (λ k. RanRows Puts k d3 stages.d4 i3 stages.i4 h2 stages.h4) some ran)
+
+  pub same : SameHeaders dat H d1
+  same = ((read.3 H accepts read.2).0 open1).1 refl
+
+  mod _ (fits : StreamFits dat H n h) where
+
+    seq : (D : ℕ → VP8Decoder) × (M : ℕ → VP8Decoder) × (E' : ℕ → VP8Decoder) × Runs Puts h d3 stages.d4 i3 stages.i4 h2 stages.h4 D M E'
+    seq = runs_of Puts h d3 stages.d4 i3 stages.i4 h2 stages.h4 ran
+    abbrev D : ℕ → VP8Decoder
+    D = seq.0
+    R : Runs Puts h d3 stages.d4 i3 stages.i4 h2 stages.h4 seq.0 seq.1 seq.2
+    R = seq.3
+
+    -- `RowParsed` for every row, from the parser's contracts.
+    parsed : (r : ℕ) → r < h
+        → RowParsed H.seg H.lf (D r) r (mbi_at spec_prims dat H n h r) (coeffs_at_row spec_prims dat H n h r) (seen_at spec_prims dat H n h r)
+    parsed r lt =
+        let w = R.turn r lt in
+        subst (λ d. RowParsed H.seg H.lf d r (mbi_at spec_prims dat H n h r) (coeffs_at_row spec_prims dat H n h r) (seen_at spec_prims dat H n h r))
+          (sym w.8)
+          (parsed_at dat H i2 d1 d2 d3 bytes accepts same E I plain n h refl refl fits h2 Puts r lt w.0 w.2 w.4 w.6
+            (turn_read Puts w.0 w.1 w.2 w.3 w.4 w.5 w.7))
+
+    given : Given spec_prims dat H n h h d3.thread_ctx.id d3.cache_y_stride d3.cache_uv_stride d3.cache_y_off d3.cache_u_off d3.cache_v_off d3.filter_type d3 D
+    given = given_of dat H i2 d1 d2 d3 bytes accepts same E I plain n h refl refl fits h2 h facts.1 omega D parsed
+
+    run : FrameRun spec_prims dat H n h h d3.thread_ctx.id d3.cache_y_stride d3.cache_uv_stride d3.cache_y_off d3.cache_u_off d3.cache_v_off d3.filter_type
+            seq.0 seq.1 seq.2
+    run = frame_run spec_prims dat H n h h d3.thread_ctx.id d3.cache_y_stride d3.cache_uv_stride d3.cache_y_off d3.cache_u_off
+            d3.cache_v_off d3.filter_type d3 seq.0 seq.1 seq.2
+            (ran_of Puts h d3 stages.d4 i3 stages.i4 h2 stages.h4 seq.0 seq.1 seq.2 facts.1 R) given
+
+    -- The specification's frame in libwebp mode.
+    pub picture : Frame
+    picture = cropped spec_prims dat H n h h d3.thread_ctx.id d3.cache_y_stride d3.cache_uv_stride d3.cache_y_off d3.cache_u_off d3.cache_v_off d3.filter_type
+                seq.0 seq.1 seq.2 run H.hdr.w H.hdr.h refl refl facts.1
+
+    pub is_decoded : decode_quirks libwebp_quirks dat ≡ Some picture
+    unfolding decode_quirks decode_with_quirks picture
+    is_decoded = then_some _ _ H accepts
+
+    pub calls : CallsFrom Puts d1.alpha_data picture i3 h 0 h2 stages.h4
+    unfolding picture
+    calls =
+        all_calls spec_prims dat H n h h d3.thread_ctx.id d3.cache_y_stride d3.cache_uv_stride d3.cache_y_off d3.cache_u_off d3.cache_v_off d3.filter_type
+          seq.0 seq.1 seq.2 run H.hdr.w H.hdr.h refl refl facts.1 Puts i3 h2 plain.left plain.top plain.right plain.bottom refl refl d1.alpha_data
+          (λ r lt.
+            (let w = R.turn r lt in
+             ap (λ d. d.alpha_data) w.8 ∙ ap (λ d. d.alpha_data) w.7.parses ∙ (ran_head Puts r d3 w.0 i3 w.2 h2 w.4 w.6).1
+             ∙ ap (λ d. d.alpha_data) I.only ∙ ap (λ d. d.alpha_data) E.only))
+          refl stages.i4 stages.h4 R.hands
+
+-- `setup` gave true and left `i2`, for which `plain` is asked; `put` was called once for each
+-- macroblock row, from top to bottom, with the rows of the specification's frame in libwebp mode, and
+-- gave true each time; then `teardown` was called.
+pub record ImageHanded {S : Type 0} (Sets : SetsRel S) (Puts : PutsRel S) (Tears : TearsRel S) (dat : List ℕ) (d0 : VP8Decoder) (i1 : VP8Io)
+    (h0 h9 : S) : Type 0 where
+  pub picture : Frame
+  pub is_decoded : decode_quirks libwebp_quirks dat ≡ Some picture
+  -- `i1` is what `setup` is called with: the whole picture, not scaled
+  pub came : (iz : VP8Io) × (i1 ≡ headers_io picture.width picture.height iz)
+  pub i2 : VP8Io
+  pub h2 : S
+  pub i4 : VP8Io
+  pub h4 : S
+  pub y_stride : ℕ
+  pub uv_stride : ℕ
+  pub sets : Sets h0 i1 true h2 i2
+  pub calls : CallsFrom Puts d0.alpha_data picture (record i2 { mb_y = 0; y_stride = y_stride; uv_stride = uv_stride })
+      ((picture.height + 15) / 16) 0 h2 h4
+  pub tears : Tears h4 i4 h9
+
+pub opened_read : (dat : List ℕ) (d0 d1 : VP8Decoder) (i0 i1 : VP8Io) → Starts dat d0 i0 → Opened d0 d1 i0 i1
+    → HeadersRead dat d1 i1 × (d1.alpha_data ≡ d0.alpha_data)
+opened_read dat d0 d1 i0 i1 starts opened =
+    elim opened [
+      inl was ↦ (elim starts [
+          inl s ↦ (transport (λ i. HeadersRead dat (sym was.1 i) (sym was.2 i)) s.1, ap (λ d. d.alpha_data) was.1)
+        | inr s ↦ absurd (grind (was.0, s.0)) ])
+    | inr now ↦ (elim starts [
+          inl s ↦ absurd (grind (now.0, s.0))
+        | inr s ↦
+            ( (d0, i0, s.2, subst (λ b. GetsHeaders d0 b d1 true) s.1 now.1, subst (λ b. SizesRead b d1) s.1 now.4, now.2)
+            , now.3 ) ])
+    ]
+
+pub read_io : (dat : List ℕ) (H : Headers) → Bytes dat → decode_headers spec_prims dat ≡ Some H → (d1 : VP8Decoder) (i1 : VP8Io)
+    → (read : HeadersRead dat d1 i1) → i1 ≡ headers_io H.hdr.w H.hdr.h read.1
+read_io dat H bytes accepts d1 i1 read =
+    let hf = head_facts dat H bytes (accepted dat H accepts) in
+    let w_is : d1.pic_hdr.width ≡ H.hdr.w = read.4.0 ∙ sym hf.1 in
+    let h_is : d1.pic_hdr.height ≡ H.hdr.h = read.4.1 ∙ sym hf.2 in
+    read.5 ∙ (λ i. headers_io (w_is i) (h_is i) read.1)
+
+pub whole_image : {S : Type 0} (Sets : SetsRel S) (Puts : PutsRel S) (Tears : TearsRel S) (dat : List ℕ) (H : Headers) (d0 : VP8Decoder)
+    (i0 : VP8Io) (h0 h9 : S) → Bytes dat → decode_headers spec_prims dat ≡ Some H → Starts dat d0 i0
+    → DecodeRuns Sets Puts Tears d0 i0 h0 h9 true
+    → StreamFits dat H ((H.hdr.w + 15) / 16) ((H.hdr.h + 15) / 16)
+    → ((iz i2 : VP8Io) (h2 : S) → Sets h0 (headers_io H.hdr.w H.hdr.h iz) true h2 i2 → PlainIo H.hdr.w H.hdr.h i2)
+    → (i1 : VP8Io) × ImageHanded Sets Puts Tears dat d0 i1 h0 h9
+unfolding picture
+whole_image Sets Puts Tears dat H d0 i0 h0 h9 bytes accepts starts runs fits asked =
+    elim runs [
+      inl refused ↦ absurd (grind (refused.1))
+    | inr go ↦
+        (let d1 = go.0 in
+         let i1 = go.1 in
+         let i2 = go.2 in
+         let h2 = go.3 in
+         let read = opened_read dat d0 d1 i0 i1 starts go.4 in
+         let i1_is = read_io dat H bytes accepts d1 i1 read.0 in
+         elim go.5 [
+           inl bad ↦ absurd (grind (bad.0))
+         | inr yes' ↦
+             (let plain = asked read.0.1 i2 h2 (subst (λ i. Sets h0 i true h2 i2) i1_is yes'.0) in
+              let st = yes'.1 in
+              (i1, record {
+                picture = picture Puts dat H bytes accepts d1 i1 i2 read.0 plain Tears h2 h9 st fits;
+                is_decoded = is_decoded Puts dat H bytes accepts d1 i1 i2 read.0 plain Tears h2 h9 st fits;
+                came = (read.0.1, i1_is);
+                i2 = i2; h2 = h2; i4 = st.i4; h4 = st.h4;
+                y_stride = st.d3.cache_y_stride; uv_stride = st.d3.cache_uv_stride;
+                sets = yes'.0;
+                calls = subst (λ al. CallsFrom Puts al (picture Puts dat H bytes accepts d1 i1 i2 read.0 plain Tears h2 h9 st fits)
+                                  (record i2 { mb_y = 0; y_stride = st.d3.cache_y_stride; uv_stride = st.d3.cache_uv_stride }) ((H.hdr.h + 15) / 16) 0 h2 st.h4)
+                          read.1 (calls Puts dat H bytes accepts d1 i1 i2 read.0 plain Tears h2 h9 st fits);
+                tears = st.torn;
+              }))
+         ])
+    ]
+
+-- ---- What `VP8Decode` gives
+
+-- HYPOTHESES about the headers that only libwebp makes (FINDINGS.md, 3 and 4): no partition of two
+-- bytes or more starts with 0xff, and the last one is not empty.
+abbrev pub HeadersPass : (dat : List ℕ) (H : Headers) → Type 0
+HeadersPass dat H = (2 ≤ H.hdr.part0_sz → spec_byte dat 10 ≢ 255) × NoFirstFF dat H.parts × LastNotEmpty H.parts
+
+-- HYPOTHESIS about the hooks: `setup` never gives false.
+abbrev pub SetupAccepts : {S : Type 0} (Sets : SetsRel S) → Type 0
+SetupAccepts {S} Sets = (h h' : S) (io io' : VP8Io) → Sets h io false h' io' → false ≡ true
+
+-- HYPOTHESIS about the hooks: `setup`, called with a picture `w` x `h`, asks for all of it, filtered.
+abbrev pub SetupPlain : {S : Type 0} (Sets : SetsRel S) (w h : ℕ) (h0 : S) → Type 0
+SetupPlain {S} Sets w h h0 = (iz i2 : VP8Io) (h2 : S) → Sets h0 (headers_io w h iz) true h2 i2 → PlainIo w h i2
+
+-- A reader of the port is at its end (`eof`) where the decoder tests it: after the headers; or in row
+-- `k`, after the modes, or after a macroblock. `p` is the decoder that the stages before have made.
+pub record RowEnds {S : Type 0} (Sets : SetsRel S) (Puts : PutsRel S) (d0 : VP8Decoder) (i0 : VP8Io) (h0 : S) : Type 0 where
+  pub d1 : VP8Decoder
+  pub d2 : VP8Decoder
+  pub d3 : VP8Decoder
+  pub i1 : VP8Io
+  pub i2 : VP8Io
+  pub h2 : S
+  pub opened : Opened d0 d1 i0 i1
+  pub sets : Sets h0 i1 true h2 i2
+  pub entered : Entered d1 i2 d2
+  pub inited : Inited d2 d3
+  pub k : ℕ
+  pub p : VP8Decoder
+  pub ip : VP8Io
+  pub hp : S
+  pub row : k < d3.br_mb_y
+  pub before : RanRows Puts k d3 p (record i2 { mb_y = 0; y_stride = d3.cache_y_stride; uv_stride = d3.cache_uv_stride }) ip h2 hp
+  pub ended : ModesEnd p ⊎ TokensEnd p
+
+abbrev pub ReaderEnds : {S : Type 0} (Sets : SetsRel S) (Puts : PutsRel S) (d0 : VP8Decoder) (i0 : VP8Io) (h0 : S) → Type 0
+ReaderEnds Sets Puts d0 i0 h0 =
+    ((d0.ready ≡ false) × ((d1 : VP8Decoder) × GetsHeaders d0 d0.data.now d1 false × (d1.br.eof ≡ true))) ⊎ RowEnds Sets Puts d0 i0 h0
+
+-- `put` gave false in a call, after `k` calls that gave true: together they hand over the first rows of the
+-- specification's frame of `dat` (`w` x `h`), cut as they are to be. Then `teardown` was called.
+pub record PutRefused {S : Type 0} (Sets : SetsRel S) (Puts : PutsRel S) (Tears : TearsRel S) (dat : List ℕ) (al : Option (RefValue (List ℕ))) (w h : ℕ) (h0 h9 : S) : Type 0 where
+  pub i1 : VP8Io
+  pub i2 : VP8Io
+  pub h2 : S
+  pub i4 : VP8Io
+  pub h4 : S
+  pub came : (iz : VP8Io) × (i1 ≡ headers_io w h iz)
+  pub sets : Sets h0 i1 true h2 i2
+  pub picture : Frame
+  pub is_decoded : decode_quirks libwebp_quirks dat ≡ Some picture
+  pub wide : picture.width ≡ w
+  pub high : picture.height ≡ h
+  pub k : ℕ
+  pub y_stride : ℕ
+  pub uv_stride : ℕ
+  pub calls : CallsRefused Puts al picture (record i2 { mb_y = 0; y_stride = y_stride; uv_stride = uv_stride }) k 0 h2 h4
+  pub tears : Tears h4 i4 h9
+
+-- `put` is not called for row `k`, after `k` rows whose calls gave true: the decoder has an alpha chunk, and
+-- `VP8DecompressAlphaRows` gives nothing for the lines of the call. Then `teardown` was called.
+pub record AlphaRefused {S : Type 0} (Sets : SetsRel S) (Puts : PutsRel S) (Tears : TearsRel S) (ht : ℕ) (d0 : VP8Decoder) (i0 : VP8Io) (h0 h9 : S) : Type 0 where
+  pub d1 : VP8Decoder
+  pub d2 : VP8Decoder
+  pub d3 : VP8Decoder
+  pub i1 : VP8Io
+  pub i2 : VP8Io
+  pub h2 : S
+  pub i4 : VP8Io
+  pub h4 : S
+  pub opened : Opened d0 d1 i0 i1
+  pub sets : Sets h0 i1 true h2 i2
+  pub entered : Entered d1 i2 d2
+  pub inited : Inited d2 d3
+  pub k : ℕ
+  pub p : VP8Decoder
+  pub ip : VP8Io
+  pub hp : S
+  pub row : k < (ht + 15) / 16
+  pub before : RanRows Puts k d3 p (record i2 { mb_y = 0; y_stride = d3.cache_y_stride; uv_stride = d3.cache_uv_stride }) ip h2 hp
+  pub fails : (let first : ℕ = rows_from (extra_rows d3.filter_type) k in
+               AlphaFails d0.alpha_data first (rows_to (extra_rows d3.filter_type) k ((ht + 15) / 16) ht - first) p ip hp h4)
+  pub tears : Tears h4 i4 h9
+
+pub whole_returns : {S : Type 0} (Sets : SetsRel S) (Puts : PutsRel S) (Tears : TearsRel S) (dat : List ℕ) (H : Headers) (d0 : VP8Decoder)
+    (i0 : VP8Io) (h0 h9 : S) (r : Bool) → Bytes dat → decode_headers spec_prims dat ≡ Some H → Starts dat d0 i0 → HeadersPass dat H
+    → StreamFits dat H ((H.hdr.w + 15) / 16) ((H.hdr.h + 15) / 16)
+    → SetupAccepts Sets → SetupPlain Sets H.hdr.w H.hdr.h h0
+    → DecodeRuns Sets Puts Tears d0 i0 h0 h9 r
+    → (r ≡ true)
+      ⊎ ((r ≡ false) × (ReaderEnds Sets Puts d0 i0 h0 ⊎ PutRefused Sets Puts Tears dat d0.alpha_data H.hdr.w H.hdr.h h0 h9
+                        ⊎ AlphaRefused Sets Puts Tears H.hdr.h d0 i0 h0 h9))
+whole_returns Sets Puts Tears dat H d0 i0 h0 h9 r bytes accepts starts pass fits never asked runs =
+    elim runs [
+      inl bad ↦
+        (let d1 = bad.3.0 in
+         elim (bool_cases d1.br.eof) [
+           inl shut ↦ inr (bad.1, inl (inl (bad.0, (d1, bad.3.1, shut))))
+         | inr open_ ↦
+             (elim starts [
+               inl s ↦ absurd (grind (bad.0, s.0))
+             | inr s ↦
+                 (let gets : GetsHeaders d0 dat d1 false = subst (λ b. GetsHeaders d0 b d1 false) s.1 bad.3.1 in
+                  let yes' : false ≡ true = ((gets H accepts s.2).0 open_).0 pass.0 pass.1 pass.2 in
+                  absurd (grind (yes'))) ])
+         ])
+    | inr go ↦
+        (let d1 = go.0 in
+         let i1 = go.1 in
+         let i2 = go.2 in
+         let h2 = go.3 in
+         elim go.5 [
+           inl bad ↦ absurd (grind (never h0 h2 i1 i2 bad.1))
+         | inr on ↦
+             (let st = on.1 in
+              elim (bool_cases r) [
+                inl t ↦ inl t
+              | inr f ↦
+                  (let stop = st.stops f in
+                   let k = stop.0 in
+                   let p = stop.1 in
+                   let ends : ModesEnd p ⊎ TokensEnd p → ReaderEnds Sets Puts d0 i0 h0 =
+                       λ e. inr (record {
+                         d1 = d1; d2 = st.d2; d3 = st.d3; i1 = i1; i2 = i2; h2 = h2; opened = go.4; sets = on.0;
+                         entered = st.entered; inited = st.inited; k = k; p = p; ip = stop.2; hp = stop.3; row = stop.4;
+                         before = stop.5; ended = e }) in
+                   elim stop.6 [
+                     inl m ↦ inr (f, inl (ends (inl m.0)))
+                   | inr more ↦
+                       (elim more [
+                         inl t ↦ inr (f, inl (ends (inr t.0)))
+                       | inr x ↦
+                           (let read = opened_read dat d0 d1 i0 i1 starts go.4 in
+                            let i1_is = read_io dat H bytes accepts d1 i1 read.0 in
+                            let plain = asked read.0.1 i2 h2 (subst (λ i. Sets h0 i true h2 i2) i1_is on.0) in
+                            let open1 : d1.br.eof ≡ false =
+                                sym (ap (λ d. d.br.eof) st.inited.only ∙ ap (λ d. d.br.eof) st.entered.only)
+                                ∙ was_open_at Puts k st.d3 p x.b _ stop.2 h2 stop.3 stop.5 x.modes in
+                            let same : SameHeaders dat H d1 = ((read.0.3 H accepts read.0.2).0 open1).1 refl in
+                            let al_is : st.d3.alpha_data ≡ d0.alpha_data =
+                                ap (λ d. d.alpha_data) st.inited.only ∙ ap (λ d. d.alpha_data) st.entered.only ∙ read.1 in
+                            let high : st.d3.br_mb_y ≡ (H.hdr.h + 15) / 16 =
+                                (whole_is dat H i2 d1 st.d2 st.d3 bytes accepts same st.entered st.inited plain _ _ refl refl fits).bottom
+                                ∙ (wide_is dat H i2 d1 st.d2 st.d3 bytes accepts same st.entered st.inited plain _ _ refl refl fits).1 in
+                            let lt : k < (H.hdr.h + 15) / 16 = omega (stop.4, high) in
+                            elim (refused_calls dat H i2 d1 st.d2 st.d3 bytes accepts same st.entered st.inited plain
+                                      ((H.hdr.w + 15) / 16) ((H.hdr.h + 15) / 16) refl refl fits h2 Puts k lt
+                                      p stop.2 stop.3 st.h4 stop.5 x) [
+                              inl bad ↦ inr (f, inr (inr (record {
+                                d1 = d1; d2 = st.d2; d3 = st.d3; i1 = i1; i2 = i2; h2 = h2; i4 = st.i4; h4 = st.h4; opened = go.4; sets = on.0;
+                                entered = st.entered; inited = st.inited; k = k; p = p; ip = stop.2; hp = stop.3; row = lt;
+                                before = stop.5; fails = (bad.0, sym al_is ∙ bad.1, bad.2, bad.3); tears = st.torn; })))
+                            | inr c ↦ inr (f, inr (inl (record {
+                                i1 = i1; i2 = i2; h2 = h2; i4 = st.i4; h4 = st.h4; came = (read.0.1, i1_is); sets = on.0; picture = c.0; is_decoded = c.3; wide = c.1; high = c.2; k = k;
+                                y_stride = st.d3.cache_y_stride; uv_stride = st.d3.cache_uv_stride;
+                                calls = subst (λ al. CallsRefused Puts al c.0 (record i2 { mb_y = 0; y_stride = st.d3.cache_y_stride; uv_stride = st.d3.cache_uv_stride }) k 0 h2 st.h4)
+                                          al_is c.4;
+                                tears = st.torn; })))
+                            ])
+                       ])
+                   ])
+              ])
+         ])
+    ]
+
+-- **The theorem.** `dat` is a chunk whose headers `H` the specification accepts. `VP8Decode` gives true and has
+-- handed over the specification's frame in libwebp mode; or it gives false, and then one of its readers was at
+-- its end, or `put` gave false in a call for the next rows of that frame, or there is an alpha
+-- chunk and its rows cannot be decoded. What the alpha rows of the calls hold: specs/Alpha.antt.
+pub whole_any : {S : Type 0} (Sets : SetsRel S) (Puts : PutsRel S) (Tears : TearsRel S) (dat : List ℕ) (H : Headers) (d0 : VP8Decoder)
+    (i0 : VP8Io) (h0 h9 : S) (r : Bool) → Bytes dat → decode_headers spec_prims dat ≡ Some H → Starts dat d0 i0 → HeadersPass dat H
+    → StreamFits dat H ((H.hdr.w + 15) / 16) ((H.hdr.h + 15) / 16)
+    → SetupAccepts Sets → SetupPlain Sets H.hdr.w H.hdr.h h0
+    → DecodeRuns Sets Puts Tears d0 i0 h0 h9 r
+    → ((r ≡ true) × ((i1 : VP8Io) × ImageHanded Sets Puts Tears dat d0 i1 h0 h9))
+      ⊎ ((r ≡ false) × (ReaderEnds Sets Puts d0 i0 h0 ⊎ PutRefused Sets Puts Tears dat d0.alpha_data H.hdr.w H.hdr.h h0 h9
+                        ⊎ AlphaRefused Sets Puts Tears H.hdr.h d0 i0 h0 h9))
+whole_any Sets Puts Tears dat H d0 i0 h0 h9 r bytes accepts starts pass fits never asked runs =
+    elim (whole_returns Sets Puts Tears dat H d0 i0 h0 h9 r bytes accepts starts pass fits never asked runs) [
+      inl t ↦ inl (t, whole_image Sets Puts Tears dat H d0 i0 h0 h9 bytes accepts starts
+                        (subst (DecodeRuns Sets Puts Tears d0 i0 h0 h9) t runs) fits asked)
+    | inr e ↦ inr e
+    ]
+
+-- The same without an alpha chunk: there are no alpha rows to refuse.
+pub whole_lossy : {S : Type 0} (Sets : SetsRel S) (Puts : PutsRel S) (Tears : TearsRel S) (dat : List ℕ) (H : Headers) (d0 : VP8Decoder)
+    (i0 : VP8Io) (h0 h9 : S) (r : Bool) → Bytes dat → decode_headers spec_prims dat ≡ Some H → Starts dat d0 i0 → HeadersPass dat H
+    → StreamFits dat H ((H.hdr.w + 15) / 16) ((H.hdr.h + 15) / 16) → d0.alpha_data ≡ None
+    → SetupAccepts Sets → SetupPlain Sets H.hdr.w H.hdr.h h0
+    → DecodeRuns Sets Puts Tears d0 i0 h0 h9 r
+    → ((r ≡ true) × ((i1 : VP8Io) × ImageHanded Sets Puts Tears dat d0 i1 h0 h9))
+      ⊎ ((r ≡ false) × (ReaderEnds Sets Puts d0 i0 h0 ⊎ PutRefused Sets Puts Tears dat d0.alpha_data H.hdr.w H.hdr.h h0 h9))
+whole_lossy Sets Puts Tears dat H d0 i0 h0 h9 r bytes accepts starts pass fits gone never asked runs =
+    elim (whole_any Sets Puts Tears dat H d0 i0 h0 h9 r bytes accepts starts pass fits never asked runs) [
+      inl t ↦ inl t
+    | inr e ↦ inr (e.0, (elim e.1 [
+        inl ends ↦ inl ends
+      | inr more ↦ (elim more [ inl put ↦ inr put | inr al ↦ absurd (grind (al.fails.1, gone)) ]) ]))
+    ]

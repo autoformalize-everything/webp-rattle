@@ -1,0 +1,203 @@
+-- The "has non-zero data" flags of the row above, nine for each column: `above[9 * x ..]` of the
+-- specification against `mb_info[x + 1]` of libwebp, and what a macroblock without coefficients does to them.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from native.List use
+    get_or-append, get_or-append_right, get_or-drop, get_or-eq_default, get_or-set-ne, get_or-set_same, get_or-take,
+    length-append, length-drop, length-set, length-take_of_le, take-append-drop
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.webp_spec_vp8.specs.Basics use for_count, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.ModeMV use B_PRED
+from Rattle.webp_spec_vp8.specs.Tokens use TokenCtx, reset_mb_context
+from Rattle.dec_vp8.types use vp8i_dec-VP8MB as VP8MB
+from Rattle.dec_vp8.specs.TokenLaws use bool_cases
+from Rattle.dec_vp8.specs.Residuals use Bits, SameCtx, pack8
+from Rattle.dec_vp8.specs.MbInfo use without
+
+abbrev pub slice9 : (l : List ℕ) (x : ℕ) → List ℕ
+slice9 l x = take 9 (drop (9 * x) l)
+
+pub slice_get : (l : List ℕ) (x k : ℕ) → k < 9 → get_or (slice9 l x) k 0 ≡ get_or l (9 * x + k) 0
+slice_get l x k lt = get_or-take 9 (drop (9 * x) l) k 0 lt ∙ get_or-drop (9 * x) l k 0
+
+pub slice_len : (l : List ℕ) (x : ℕ) → 9 * x + 9 ≤ length l → length (slice9 l x) ≡ 9
+slice_len l x room = length-take_of_le 9 (drop (9 * x) l) (omega (length-drop (9 * x) l, room))
+
+-- The array around the nine flags of column `x`.
+pub around : (l : List ℕ) (x : ℕ) → l ≡ take (9 * x) l ++ (slice9 l x ++ drop 9 (drop (9 * x) l))
+around l x =
+    sym (take-append-drop (9 * x) l) ∙ ap (λ r. take (9 * x) l ++ r) (sym (take-append-drop 9 (drop (9 * x) l)))
+
+-- Other flags there leave the rest.
+pub mid_same : (pre a a' post : List ℕ) (j : ℕ) → length a ≡ length a' → (j < length pre) ⊎ (length pre + length a ≤ j)
+    → get_or (pre ++ (a' ++ post)) j 0 ≡ get_or (pre ++ (a ++ post)) j 0
+mid_same [] a a' post j len where_ = in_front a a' post j len (elim where_ [ inl near ↦ absurd (omega (near)) | inr far ↦ omega (far) ])
+  where
+    in_front : (a a' post : List ℕ) (j : ℕ) → length a ≡ length a' → length a ≤ j → get_or (a' ++ post) j 0 ≡ get_or (a ++ post) j 0
+    in_front [] [] post j len far = refl
+    in_front [] (x ∷ a') post j len far = absurd (omega (len))
+    in_front (x ∷ a) [] post j len far = absurd (omega (len))
+    in_front (x ∷ a) (x' ∷ a') post zero len far = absurd (omega (far))
+    in_front (x ∷ a) (x' ∷ a') post (suc j) len far = in_front a a' post j (omega (len)) (omega (far))
+mid_same (x ∷ pre) a a' post zero len where_ = refl
+mid_same (x ∷ pre) a a' post (suc j) len where_ =
+    mid_same pre a a' post j len (elim where_ [ inl near ↦ inl (omega (near)) | inr far ↦ inr (omega (far)) ])
+
+pub mid_at : (pre a post : List ℕ) (k : ℕ) → k < length a → get_or (pre ++ (a ++ post)) (length pre + k) 0 ≡ get_or a k 0
+mid_at [] a post k lt = let e : 0 + k ≡ k = omega in ap (λ j. get_or (a ++ post) j 0) e ∙ here a k lt
+  where
+    here : (a : List ℕ) (k : ℕ) → k < length a → get_or (a ++ post) k 0 ≡ get_or a k 0
+    here [] k lt = absurd (omega (lt))
+    here (x ∷ a) zero lt = refl
+    here (x ∷ a) (suc k) lt = here a k (omega (lt))
+mid_at (x ∷ pre) a post k lt =
+    let e : suc (length pre) + k ≡ suc (length pre + k) = omega in
+    ap (λ j. get_or (x ∷ (pre ++ (a ++ post))) j 0) e ∙ mid_at pre a post k lt
+
+-- ---- `SameCtx` looks at the nine values only
+
+pub ctx_same : (m : VP8MB) (C C' : List ℕ) → length C' ≡ 9 → ((k : ℕ) → k < 9 → get_or C' k 0 ≡ get_or C k 0)
+    → SameCtx m C → SameCtx m C'
+ctx_same m C C' len same c =
+    ( len, (λ k lt. omega (same k lt, c.1 k lt))
+    , omega (c.2, same 0 omega, same 1 omega, same 2 omega, same 3 omega, same 4 omega, same 5 omega, same 6 omega, same 7 omega)
+    , c.3 ∙ sym (same 8 omega) )
+
+-- A macroblock without coefficients: eight flags cleared, the ninth only if it has a Y2 block.
+pub ctx_clear : (i4 : Bool) (m : VP8MB) (C C' : List ℕ) → SameCtx m C → length C' ≡ 9
+    → ((k : ℕ) → k < 8 → get_or C' k 0 ≡ 0) → get_or C' 8 0 ≡ cond i4 (get_or C 8 0) 0 → SameCtx (without i4 m) C'
+ctx_clear i4 m C C' c len zeros last =
+    ( len
+    , (λ k lt.
+        let ways : (k < 8) ⊎ (k ≡ 8) = omega (lt) in
+        elim ways [
+          inl low ↦ omega (zeros k low)
+        | inr e ↦ subst (λ j. get_or C' j 0 ≤ 1) (sym e) (subst (λ v. v ≤ 1) (sym last) (small i4))
+        ])
+    , omega (zeros 0 omega, zeros 1 omega, zeros 2 omega, zeros 3 omega, zeros 4 omega, zeros 5 omega, zeros 6 omega, zeros 7 omega)
+    , ap (λ v. cond i4 v 0) c.3 ∙ sym last )
+  where
+    small : (b : Bool) → cond b (get_or C 8 0) 0 ≤ 1
+    small true = c.1 8 omega
+    small false = omega
+
+-- ---- `reset_mb_context`, one of its two arrays: the places `g 0 .. g 7` are cleared, then `g 8` unless `B_PRED`
+
+abbrev pub wipe : (g : ℕ → ℕ) (n i : ℕ) (l : List ℕ) → List ℕ
+wipe g n i l = for_count n i l (λ k l. set l (g k) 0)
+
+abbrev cleared : (g : ℕ → ℕ) (mode : ℕ) (l : List ℕ) → List ℕ
+cleared g mode l = if not (eqb mode B_PRED) then set (wipe g 8 0 l) (g 8) 0 else wipe g 8 0 l
+
+set_zero : (l : List ℕ) (i j : ℕ) → (get_or l j 0 ≡ 0) ⊎ (i ≡ j) → get_or (set l i 0) j 0 ≡ 0
+set_zero l i j ways =
+    let same : (i ≡ j) ⊎ (i ≢ j) = omega in
+    elim same [
+      inr ne ↦ get_or-set-ne l i j 0 0 ne ∙ elim ways [ inl z ↦ z | inr e ↦ absurd (ne e) ]
+    | inl e ↦
+        let len : (j < length l) ⊎ (length l ≤ j) = omega in
+        elim len [
+          inl inside ↦ ap (λ i. get_or (set l i 0) j 0) e ∙ get_or-set_same l j 0 0 inside
+        | inr out ↦ (let far : length (set l i 0) ≤ j = omega (length-set l i 0, out) in get_or-eq_default (set l i 0) 0 far)
+        ]
+    ]
+
+wipe_len : (g : ℕ → ℕ) (n i : ℕ) (l : List ℕ) → length (wipe g n i l) ≡ length l
+unfolding for_count
+wipe_len g zero i l = refl
+wipe_len g (suc n) i l = wipe_len g n (suc i) (set l (g i) 0) ∙ length-set l (g i) 0
+
+pub wipe_in : (g : ℕ → ℕ) (n i j : ℕ) (l : List ℕ) → (get_or l j 0 ≡ 0) ⊎ ((k : ℕ) × (i ≤ k) × (k < i + n) × (g k ≡ j))
+    → get_or (wipe g n i l) j 0 ≡ 0
+unfolding for_count
+wipe_in g zero i j l ways = elim ways [ inl z ↦ z | inr w ↦ absurd (omega (w.1, w.2)) ]
+wipe_in g (suc n) i j l ways =
+    wipe_in g n (suc i) j (set l (g i) 0)
+      (elim ways [
+        inl z ↦ inl (set_zero l (g i) j (inl z))
+      | inr w ↦
+          (let first : (w.0 ≡ i) ⊎ (suc i ≤ w.0) = omega (w.1) in
+           elim first [
+             inl e ↦ inl (set_zero l (g i) j (inr (ap g (sym e) ∙ w.3)))
+           | inr later ↦ inr (w.0, later, omega (w.2), w.3)
+           ])
+      ])
+
+wipe_out : (g : ℕ → ℕ) (n i j : ℕ) (l : List ℕ) → ((k : ℕ) → i ≤ k → k < i + n → g k ≢ j)
+    → get_or (wipe g n i l) j 0 ≡ get_or l j 0
+unfolding for_count
+wipe_out g zero i j l none = refl
+wipe_out g (suc n) i j l none =
+    wipe_out g n (suc i) j (set l (g i) 0) (λ k lo hi. none k (omega (lo)) (omega (hi)))
+    ∙ get_or-set-ne l (g i) j 0 0 (none i omega omega)
+
+-- What is asked of the places.
+Clears : (g : ℕ → ℕ) (i4 : Bool) (l l' : List ℕ) → Type 0
+Clears g i4 l l' =
+    (length l' ≡ length l) × ((k : ℕ) → k < 8 → get_or l' (g k) 0 ≡ 0)
+    × (get_or l' (g 8) 0 ≡ cond i4 (get_or l (g 8) 0) 0)
+    × ((j : ℕ) → ((k : ℕ) → k < 9 → g k ≢ j) → get_or l' j 0 ≡ get_or l j 0)
+
+cleared_is : (g : ℕ → ℕ) (mode : ℕ) (l : List ℕ) → ((k : ℕ) → k < 8 → g k ≢ g 8) → Clears g (eqb mode 4) l (cleared g mode l)
+unfolding Clears
+cleared_is g mode l apart =
+    let w : List ℕ = wipe g 8 0 l in
+    let eight : get_or w (g 8) 0 ≡ get_or l (g 8) 0 = wipe_out g 8 0 (g 8) l (λ k lo hi. apart k hi) in
+    elim (eqb mode 4) as (λ b. Clears g b l (if not b then set w (g 8) 0 else w)) [
+      true ↦
+        ( wipe_len g 8 0 l
+        , (λ k lt. wipe_in g 8 0 (g k) l (inr (k, omega, lt, refl)))
+        , eight
+        , (λ j none. wipe_out g 8 0 j l (λ k lo hi. none k (omega (hi)))) )
+    | false ↦
+        ( length-set w (g 8) 0 ∙ wipe_len g 8 0 l
+        , (λ k lt. set_zero w (g 8) (g k) (inl (wipe_in g 8 0 (g k) l (inr (k, omega, lt, refl)))))
+        , set_zero w (g 8) (g 8) (inr refl)
+        , (λ j none. get_or-set-ne w (g 8) j 0 0 (none 8 omega) ∙ wipe_out g 8 0 j l (λ k lo hi. none k (omega (hi)))) )
+    ]
+
+reset_is : (left above : TokenCtx) (a mode : ℕ)
+    → (reset_mb_context left above a mode).0 ≡ cleared (λ k. k) mode left
+      × (reset_mb_context left above a mode).1 ≡ cleared (λ k. a + k) mode above
+unfolding reset_mb_context for_count
+reset_is left above a mode =
+    let L : List ℕ = wipe (λ k. k) 8 0 left in
+    let A : List ℕ = wipe (λ k. a + k) 8 0 above in
+    elim (eqb mode 4) as
+      (λ b. let r : TokenCtx × TokenCtx = if not b then (set L 8 0, set A (a + 8) 0) else (L, A) in
+            (r.0 ≡ (if not b then set L 8 0 else L)) × (r.1 ≡ (if not b then set A (a + 8) 0 else A))) [
+      true ↦ (refl, refl)
+    | false ↦ (refl, refl) ]
+
+-- The context to the left.
+pub reset_left : (lm : VP8MB) (left above : TokenCtx) (a mode : ℕ) → SameCtx lm left
+    → SameCtx (without (eqb mode 4) lm) (reset_mb_context left above a mode).0
+unfolding Clears
+reset_left lm left above a mode c =
+    let k = cleared_is (λ k. k) mode left (λ k lt e. omega (lt, e)) in
+    subst (SameCtx (without (eqb mode 4) lm)) (sym (reset_is left above a mode).0)
+      (ctx_clear (eqb mode 4) lm left (cleared (λ k. k) mode left) c (k.0 ∙ c.0) k.1 k.2)
+
+-- The context above column `x`, and the others.
+pub reset_above : (am : VP8MB) (left above : TokenCtx) (x mode : ℕ) → 9 * x + 9 ≤ length above → SameCtx am (slice9 above x)
+    → let above' : TokenCtx = (reset_mb_context left above (9 * x) mode).1 in
+      (length above' ≡ length above) × SameCtx (without (eqb mode 4) am) (slice9 above' x)
+      × ((j : ℕ) → (j < 9 * x) ⊎ (9 * x + 9 ≤ j) → get_or above' j 0 ≡ get_or above j 0)
+unfolding Clears
+reset_above am left above x mode room c =
+    let l' : List ℕ = cleared (λ k. 9 * x + k) mode above in
+    let k = cleared_is (λ k. 9 * x + k) mode above (λ k lt e. omega (lt, e)) in
+    subst (λ a. (length a ≡ length above) × SameCtx (without (eqb mode 4) am) (slice9 a x)
+                × ((j : ℕ) → (j < 9 * x) ⊎ (9 * x + 9 ≤ j) → get_or a j 0 ≡ get_or above j 0))
+      (sym (reset_is left above (9 * x) mode).1)
+      ( k.0
+      , ctx_clear (eqb mode 4) am (slice9 above x) (slice9 l' x) c (slice_len l' x (omega (k.0, room)))
+          (λ i lt. slice_get l' x i (omega (lt)) ∙ k.1 i lt)
+          (slice_get l' x 8 omega ∙ k.2 ∙ ap (λ v. cond (eqb mode 4) v 0) (sym (slice_get above x 8 omega)))
+      , (λ j far. k.3 j (λ i lt e. elim far [ inl near ↦ omega (near, e) | inr past ↦ omega (past, e, lt) ])) )

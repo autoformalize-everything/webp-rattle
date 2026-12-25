@@ -1,0 +1,413 @@
+-- Laws of the specification's token reader (spec_vp8/specs/Tokens.antt) alone: no code here.
+-- `token_value` cut at its nodes, the extra bits of a category as a Horner sum over libwebp's
+-- `kCat3456` tables, and `block_tokens` one step at a time.
+
+from Rattle.webp_spec_vp8.specs.Basics use bool_to_nat, to_nat, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.BoolDecoder use
+    BoolDecoder, BoolM, bool_get, for_count_m, get, get_bit, pure, spec_prims, ◌>>=◌
+from Rattle.webp_spec_vp8.specs.Tables use bands_x, extrabits_length, extrabits_min_val, extrabits_probs, zigzag
+from Rattle.webp_spec_vp8.specs.Tokens use ENTROPY_NODES, block_tokens, extra_bits, to_short, token_value
+from RattleIntegers.Integer use neg_ℤ
+from RattleLanguage.Operators use wrap
+from RattleLanguage.Syntax use i16
+from RattleIntegers.Proofs.Integer use integers
+from native.Nat use pow-suc
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Small things
+
+pub bool_cases : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+bool_cases true = inl refl
+bool_cases false = inr refl
+
+pub pos_add : (a b : ℕ) → pos a +ℤ pos b ≡ pos (a + b)
+pos_add a b = grind integers
+
+-- One bool of the specification, then the rest.
+pub bind_get : {A : Type 0} (q : ℕ) (f : Bool → BoolM A) (d : BoolDecoder)
+    → (get spec_prims q >>= f) d ≡ f (bool_get d q).0 (bool_get d q).1
+unfolding spec_prims
+bind_get q f d = refl
+
+pub branch_zero : {A : Type 0} (b : Bool) (x y : A) → bool_to_nat b ≡ 0 → (if not b then x else y) ≡ x
+branch_zero true x y h = absurd (omega (h))
+branch_zero false x y h = refl
+
+pub branch_one : {A : Type 0} (b : Bool) (x y : A) → bool_to_nat b ≢ 0 → (if not b then x else y) ≡ y
+branch_one true x y h = refl
+branch_one false x y h = absurd (h refl)
+
+-- ---- `token_value`, node by node (the labels of `decode_mb_tokens`)
+
+-- `DCT_VAL_CATEGORYt`: its extra bits.
+abbrev pub tv_cat : (t : ℕ) → BoolM (ℤ × Bool)
+tv_cat t = do
+    v ← extra_bits spec_prims t
+    pure (v, false)
+
+-- After `TWO_CONTEXT_NODE` gave a one.
+abbrev pub tv_three : (p : List ℕ) → BoolM (ℤ × Bool)
+tv_three p = do
+    b ← get spec_prims (get_or p 5 0)
+    if not b then pure (pos 3, false) else pure (pos 4, false)
+
+-- `LOW_VAL_CONTEXT_NODE_0_`.
+abbrev pub tv_low : (p : List ℕ) → BoolM (ℤ × Bool)
+tv_low p = do
+    b ← get spec_prims (get_or p 4 0)
+    if not b then pure (pos 2, false) else tv_three p
+
+-- `HIGH_LOW_CONTEXT_NODE_0_`.
+abbrev pub tv_cat12 : (p : List ℕ) → BoolM (ℤ × Bool)
+tv_cat12 p = do
+    b ← get spec_prims (get_or p 7 0)
+    if not b then tv_cat 5 else tv_cat 6
+
+-- `CAT_THREEFOUR_CONTEXT_NODE_0_`.
+abbrev pub tv_cat34 : (p : List ℕ) → BoolM (ℤ × Bool)
+tv_cat34 p = do
+    b ← get spec_prims (get_or p 9 0)
+    if not b then tv_cat 7 else tv_cat 8
+
+abbrev pub tv_cat56 : (p : List ℕ) → BoolM (ℤ × Bool)
+tv_cat56 p = do
+    b ← get spec_prims (get_or p 10 0)
+    if not b then tv_cat 9 else tv_cat 10
+
+abbrev pub tv_cat3456 : (p : List ℕ) → BoolM (ℤ × Bool)
+tv_cat3456 p = do
+    b ← get spec_prims (get_or p 8 0)
+    if not b then tv_cat34 p else tv_cat56 p
+
+abbrev pub tv_high : (p : List ℕ) → BoolM (ℤ × Bool)
+tv_high p = do
+    b ← get spec_prims (get_or p 6 0)
+    if not b then tv_cat12 p else tv_cat3456 p
+
+-- After `ONE_CONTEXT_NODE` gave a one: what libwebp's `GetLargeValue` reads.
+abbrev pub tv_large : (p : List ℕ) → BoolM (ℤ × Bool)
+tv_large p = do
+    b ← get spec_prims (get_or p 3 0)
+    if not b then tv_low p else tv_high p
+
+-- `token_value` with the probabilities `p[0 .. 11)` is these nodes.
+pub token_value_is : (p : List ℕ)
+    → token_value spec_prims p 0
+      ≡ (get spec_prims (get_or p 2 0) >>= λ b. if not b then pure (pos 1, true) else tv_large p)
+unfolding token_value
+token_value_is p = refl
+
+-- ---- The extra bits of a category, as libwebp reads them
+
+-- One turn of the loop of `extra_bits t`, where `len` is `extrabits[t].length`.
+abbrev pub extra_step : (t len : ℕ) → ℕ → ℤ → BoolM ℤ
+extra_step t len k val = do
+    bit ← get spec_prims (get_or extrabits_probs (12 * t + (len - k)) 0)
+    pure (val +ℤ pos (bool_to_nat bit * 2 ^ (len - k)))
+
+-- The same bits as a Horner sum, `v = 2 * v + bit`: `n` turns from the turn `i`.
+unfoldable pub bits_ix : (t len n i v : ℕ) → BoolM ℕ
+bits_ix t len zero i v = pure v
+bits_ix t len (suc n) i v = do
+    b ← get spec_prims (get_or extrabits_probs (12 * t + (len - i)) 0)
+    bits_ix t len n (suc i) (2 * v + bool_to_nat b)
+
+pub horner : (t len n i m v : ℕ) (d : BoolDecoder) → i + n ≡ len + 1
+    → for_count_m n i (pos (m + v * 2 ^ n)) (extra_step t len) d
+      ≡ (pos (m + (bits_ix t len n i v d).0), (bits_ix t len n i v d).1)
+unfolding for_count_m bits_ix spec_prims
+horner t len zero i m v d eq =
+    let same : m + v * 2 ^ 0 ≡ m + v = omega in
+    ap (λ x. (pos x, d)) same
+horner t len (suc n) i m v d eq =
+    let r = bool_get d (get_or extrabits_probs (12 * t + (len - i)) 0) in
+    let bt = bool_to_nat r.0 in
+    let same : len - i ≡ n = omega (eq) in
+    let sum : m + v * 2 ^ suc n + bt * 2 ^ n ≡ m + (2 * v + bt) * 2 ^ n = grind (pow-suc 2 n) in
+    let val : pos (m + v * 2 ^ suc n) +ℤ pos (bt * 2 ^ (len - i)) ≡ pos (m + (2 * v + bt) * 2 ^ n) =
+        ap (λ x. pos (m + v * 2 ^ suc n) +ℤ pos (bt * 2 ^ x)) same
+        ∙ pos_add (m + v * 2 ^ suc n) (bt * 2 ^ n)
+        ∙ ap (λ x. pos x) sum in
+    ap (λ x. for_count_m n (suc i) x (extra_step t len) r.1) val
+    ∙ horner t len n (suc i) m (2 * v + bt) r.1 (omega (eq))
+
+-- libwebp's loop over a table of probabilities that ends with a zero (`kCat3` .. `kCat6`):
+-- `v += v + VP8GetBit(br, *tab)`.
+unfoldable pub bits_m : List ℕ → ℕ → BoolM ℕ
+bits_m [] v = pure v
+bits_m (q ∷ qs) v =
+    if eqb q 0 then pure v else (get spec_prims q >>= λ b. bits_m qs (2 * v + bool_to_nat b))
+
+-- `kCat3456[cat]`.
+abbrev pub cat_tab : ℕ → List ℕ
+cat_tab cat =
+    cond (eqb cat 0) [ 173, 148, 140, 0 ]
+      (cond (eqb cat 1) [ 176, 155, 140, 135, 0 ]
+        (cond (eqb cat 2) [ 180, 157, 141, 134, 130, 0 ]
+          [ 254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129, 0 ]))
+
+-- What is left of `token_value` in libwebp's loop over `kCat3456[cat]`, with `v` read so far
+-- and `qs` the rest of the table: the value is `3 + (8 << cat) + v`.
+abbrev pub cat_rest : (cat : ℕ) (qs : List ℕ) (v : ℕ) → BoolM (ℤ × Bool)
+cat_rest cat qs v = λ d. ((pos (3 + 8 * 2 ^ cat + (bits_m qs v d).0), false), (bits_m qs v d).1)
+
+cat3_is : (d : BoolDecoder) → tv_cat 7 d ≡ cat_rest 0 (cat_tab 0) 0 d
+unfolding extra_bits extrabits_length extrabits_min_val extrabits_probs bits_m bits_ix spec_prims
+cat3_is d = ap (λ r. ((r.0, false), r.1)) (horner 7 2 3 0 11 0 d refl)
+
+cat4_is : (d : BoolDecoder) → tv_cat 8 d ≡ cat_rest 1 (cat_tab 1) 0 d
+unfolding extra_bits extrabits_length extrabits_min_val extrabits_probs bits_m bits_ix spec_prims
+cat4_is d = ap (λ r. ((r.0, false), r.1)) (horner 8 3 4 0 19 0 d refl)
+
+cat5_is : (d : BoolDecoder) → tv_cat 9 d ≡ cat_rest 2 (cat_tab 2) 0 d
+unfolding extra_bits extrabits_length extrabits_min_val extrabits_probs bits_m bits_ix spec_prims
+cat5_is d = ap (λ r. ((r.0, false), r.1)) (horner 9 4 5 0 35 0 d refl)
+
+cat6_is : (d : BoolDecoder) → tv_cat 10 d ≡ cat_rest 3 (cat_tab 3) 0 d
+unfolding extra_bits extrabits_length extrabits_min_val extrabits_probs bits_m bits_ix spec_prims
+cat6_is d = ap (λ r. ((r.0, false), r.1)) (horner 10 10 11 0 67 0 d refl)
+
+-- The categories 3 to 6 are libwebp's `cat` 0 to 3.
+pub cat_is : (cat : ℕ) → cat ≤ 3 → (d : BoolDecoder) → tv_cat (7 + cat) d ≡ cat_rest cat (cat_tab cat) 0 d
+cat_is zero le d = cat3_is d
+cat_is (suc zero) le d = cat4_is d
+cat_is (suc (suc zero)) le d = cat5_is d
+cat_is (suc (suc (suc zero))) le d = cat6_is d
+cat_is (suc (suc (suc (suc n)))) le d = absurd (omega (le))
+
+-- One turn of libwebp's loop, and its end at the zero.
+bits_cons : (q : ℕ) (qs : List ℕ) (v : ℕ) (d : BoolDecoder) → q ≢ 0
+    → bits_m (q ∷ qs) v d ≡ bits_m qs (2 * v + bool_to_nat (bool_get d q).0) (bool_get d q).1
+unfolding bits_m spec_prims
+bits_cons q qs v d some =
+    let test : eqb q 0 ≡ false = grind in
+    ap (λ c. (if c then pure v else (get spec_prims q >>= λ b. bits_m qs (2 * v + bool_to_nat b))) d) test
+
+bits_end : (qs : List ℕ) (v : ℕ) (d : BoolDecoder) → bits_m (0 ∷ qs) v d ≡ (v, d)
+unfolding bits_m
+bits_end qs v d = refl
+
+pub bits_step : (tab : List ℕ) (i i' q v : ℕ) (d : BoolDecoder) → get_elem? tab i ≡ Some q → q ≢ 0 → i' ≡ i + 1
+    → bits_m (drop i tab) v d ≡ bits_m (drop i' tab) (2 * v + bool_to_nat (bool_get d q).0) (bool_get d q).1
+bits_step tab i i' q v d at some next =
+    ap (λ l. bits_m l v d) (drop_next tab i at)
+    ∙ bits_cons q (drop (i + 1) tab) v d some
+    ∙ ap (λ k. bits_m (drop k tab) (2 * v + bool_to_nat (bool_get d q).0) (bool_get d q).1) (sym next)
+
+pub bits_stop : (tab : List ℕ) (i q v : ℕ) (d : BoolDecoder) → get_elem? tab i ≡ Some q → q ≡ 0
+    → bits_m (drop i tab) v d ≡ (v, d)
+bits_stop tab i q v d at none =
+    ap (λ l. bits_m l v d) (drop_next tab i at)
+    ∙ ap (λ x. bits_m (x ∷ drop (i + 1) tab) v d) none
+    ∙ bits_end (drop (i + 1) tab) v d
+
+-- A node of the token tree: `DECODE_AND_BRANCH_IF_ZERO`, on the number that libwebp's
+-- `VP8GetBit` returns.
+pick : {A : Type 0} (b : Bool) (x y : A) → (if not b then x else y) ≡ cond (eqb (bool_to_nat b) 0) x y
+pick true x y = refl
+pick false x y = refl
+
+pub node_eq : {A : Type 0} (q : ℕ) (x y : BoolM A) (d : BoolDecoder)
+    → (get spec_prims q >>= λ b. if not b then x else y) d
+      ≡ cond (eqb (bool_to_nat (bool_get d q).0) 0) x y (bool_get d q).1
+node_eq q x y d =
+    bind_get q (λ b. if not b then x else y) d
+    ∙ ap (λ f. f (bool_get d q).1) (pick (bool_get d q).0 x y)
+
+-- Category 1: one extra bit at probability 159 (`v = 5 + VP8GetBit(br, 159)`).
+pub cat1_eq : (d : BoolDecoder)
+    → tv_cat 5 d ≡ ((pos (5 + bool_to_nat (bool_get d 159).0), false), (bool_get d 159).1)
+unfolding extra_bits extrabits_length extrabits_min_val extrabits_probs bits_ix spec_prims
+cat1_eq d =
+    let bt = bool_to_nat (bool_get d 159).0 in
+    let same : 5 + (2 * 0 + bt) ≡ 5 + bt = omega in
+    ap (λ r. ((r.0, false), r.1)) (horner 5 0 1 0 5 0 d refl)
+    ∙ ap (λ x. ((pos x, false), (bool_get d 159).1)) same
+
+-- Category 2: two extra bits, at 165 and 145 (`v = 7 + 2 * VP8GetBit(br, 165)`, then
+-- `v += VP8GetBit(br, 145)`): what is left after the first.
+abbrev pub cat2_rest : (n : ℕ) → BoolM (ℤ × Bool)
+cat2_rest n = λ d. ((pos (7 + 2 * n + bool_to_nat (bool_get d 145).0), false), (bool_get d 145).1)
+
+pub cat2_eq : (d : BoolDecoder) → tv_cat 6 d ≡ cat2_rest (bool_to_nat (bool_get d 165).0) (bool_get d 165).1
+unfolding extra_bits extrabits_length extrabits_min_val extrabits_probs bits_ix spec_prims
+cat2_eq d =
+    let r1 = bool_get d 165 in
+    let b1 = bool_to_nat r1.0 in
+    let b0 = bool_to_nat (bool_get r1.1 145).0 in
+    let same : 7 + (2 * (2 * 0 + b1) + b0) ≡ 7 + 2 * b1 + b0 = omega in
+    ap (λ r. ((r.0, false), r.1)) (horner 6 1 2 0 7 0 d refl)
+    ∙ ap (λ x. ((pos x, false), (bool_get r1.1 145).1)) same
+
+-- ---- `block_tokens`, one step at a time
+
+-- The eleven probabilities at `at` in the specification's table: libwebp's `VP8ProbaArray`.
+abbrev pub row : (probs : List ℕ) (at : ℕ) → List ℕ
+row probs at =
+    [ get_or probs (at + 0) 0, get_or probs (at + 1) 0, get_or probs (at + 2) 0, get_or probs (at + 3) 0,
+      get_or probs (at + 4) 0, get_or probs (at + 5) 0, get_or probs (at + 6) 0, get_or probs (at + 7) 0,
+      get_or probs (at + 8) 0, get_or probs (at + 9) 0, get_or probs (at + 10) 0 ]
+
+pub token_value_row : (probs : List ℕ) (at : ℕ)
+    → token_value spec_prims probs at ≡ token_value spec_prims (row probs at) 0
+unfolding token_value
+token_value_row probs at = refl
+
+-- `ONE_TOKEN`.
+pub tv_one : (p : List ℕ) (d : BoolDecoder) → (bool_get d (get_or p 2 0)).0 ≡ false
+    → token_value spec_prims p 0 d ≡ ((pos 1, true), (bool_get d (get_or p 2 0)).1)
+tv_one p d zero_ =
+    ap (λ f. f d) (token_value_is p)
+    ∙ bind_get (get_or p 2 0) (λ b. if not b then pure (pos 1, true) else tv_large p) d
+    ∙ ap (λ b. (if not b then pure (pos 1, true) else tv_large p) (bool_get d (get_or p 2 0)).1) zero_
+
+-- `DECODE_SIGN_WRITE_COEFF_AND_CHECK_EXIT(val)`: the sign, the coefficient, and the next token.
+abbrev pub bt_sign : (probs : List ℕ) (tp : ℕ) (dqf : ℤ × ℤ) (base f c : ℕ) (tokens : List ℤ) (val : ℤ)
+    (is_one : Bool) → BoolM (ℕ × List ℤ)
+bt_sign probs tp dqf base f c tokens val is_one = do
+    sign ← get_bit spec_prims
+    let v : ℤ = (if sign then neg_ℤ val else val) *ℤ (if eqb c 0 then dqf.0 else dqf.1)
+    let prob : ℕ = tp + ENTROPY_NODES * (if is_one then 1 else 2)
+    if ltb c 15 then
+      (let tokens : List ℤ = set tokens (base + get_or zigzag c 0) (to_short v) in
+        block_tokens spec_prims probs tp dqf base f (c + 1) (prob + get_or bands_x (c + 1) 0) false tokens)
+      else pure (c, set tokens (base + get_or zigzag 15 0) (to_short v))
+
+-- A token that is not zero: its value, then `bt_sign`.
+abbrev pub bt_value : (probs : List ℕ) (tp : ℕ) (dqf : ℤ × ℤ) (base f c at : ℕ) (tokens : List ℤ)
+    → BoolM (ℕ × List ℤ)
+bt_value probs tp dqf base f c at tokens = do
+    r ← token_value spec_prims probs at
+    bt_sign probs tp dqf base f c tokens r.0 r.1
+
+-- `DO_WHILE`: the bool at `prob[EOB_CONTEXT_NODE]`.
+pub bt_top : (probs : List ℕ) (tp : ℕ) (dqf : ℤ × ℤ) (base f c at : ℕ) (tokens : List ℤ) (d : BoolDecoder)
+    → block_tokens spec_prims probs tp dqf base (suc f) c at false tokens d
+      ≡ cond (eqb (bool_to_nat (bool_get d (get_or probs (at + 0) 0)).0) 0)
+          (pure (c, tokens))
+          (block_tokens spec_prims probs tp dqf base (suc f) c at true tokens)
+          (bool_get d (get_or probs (at + 0) 0)).1
+unfolding block_tokens spec_prims
+bt_top probs tp dqf base f c at tokens d =
+    ap (λ g. g (bool_get d (get_or probs (at + 0) 0)).1)
+      (pick (bool_get d (get_or probs (at + 0) 0)).0 (pure (c, tokens))
+        (block_tokens spec_prims probs tp dqf base (suc f) c at true tokens))
+
+-- `CHECK_0_`: the bool at `prob[ZERO_CONTEXT_NODE]`.
+pub bt_zero : (probs : List ℕ) (tp : ℕ) (dqf : ℤ × ℤ) (base f c at : ℕ) (tokens : List ℤ) (d : BoolDecoder)
+    → block_tokens spec_prims probs tp dqf base (suc f) c at true tokens d
+      ≡ cond (eqb (bool_to_nat (bool_get d (get_or probs (at + 1) 0)).0) 0)
+          (if ltb c 15 then
+            block_tokens spec_prims probs tp dqf base f (c + 1) (tp + get_or bands_x (c + 1) 0) true tokens
+            else pure (c, tokens))
+          (bt_value probs tp dqf base f c at tokens)
+          (bool_get d (get_or probs (at + 1) 0)).1
+unfolding block_tokens spec_prims
+bt_zero probs tp dqf base f c at tokens d =
+    ap (λ g. g (bool_get d (get_or probs (at + 1) 0)).1)
+      (pick (bool_get d (get_or probs (at + 1) 0)).0
+        (if ltb c 15 then
+          block_tokens spec_prims probs tp dqf base f (c + 1) (tp + get_or bands_x (c + 1) 0) true tokens
+          else pure (c, tokens))
+        (bt_value probs tp dqf base f c at tokens))
+
+-- The value of the token is `token_value` with the row at `at`.
+pub bt_value_is : (probs : List ℕ) (tp : ℕ) (dqf : ℤ × ℤ) (base f c at : ℕ) (tokens : List ℤ) (d : BoolDecoder)
+    → bt_value probs tp dqf base f c at tokens d
+      ≡ bt_sign probs tp dqf base f c tokens (token_value spec_prims (row probs at) 0 d).0.0
+          (token_value spec_prims (row probs at) 0 d).0.1 (token_value spec_prims (row probs at) 0 d).1
+bt_value_is probs tp dqf base f c at tokens d =
+    ap (λ t. (t >>= λ r. bt_sign probs tp dqf base f c tokens r.0 r.1) d) (token_value_row probs at)
+
+-- After the sign: `sv` is the signed value, `v = sv * dqf[!!c]` is stored as a `short`.
+abbrev pub coeff : (dqf : ℤ × ℤ) (c : ℕ) (sv : ℤ) → ℤ
+coeff dqf c sv = to_short (sv *ℤ (if eqb c 0 then dqf.0 else dqf.1))
+
+abbrev pub bt_after : (probs : List ℕ) (tp : ℕ) (dqf : ℤ × ℤ) (base f c : ℕ) (tokens : List ℤ) (sv : ℤ)
+    (is_one : Bool) → BoolM (ℕ × List ℤ)
+bt_after probs tp dqf base f c tokens sv is_one =
+    if ltb c 15 then
+      block_tokens spec_prims probs tp dqf base f (c + 1)
+        (tp + ENTROPY_NODES * (if is_one then 1 else 2) + get_or bands_x (c + 1) 0) false
+        (set tokens (base + get_or zigzag c 0) (coeff dqf c sv))
+      else pure (c, set tokens (base + get_or zigzag 15 0) (coeff dqf c sv))
+
+pub bt_sign_is : (probs : List ℕ) (tp : ℕ) (dqf : ℤ × ℤ) (base f c : ℕ) (tokens : List ℤ) (val : ℤ)
+    (is_one : Bool) (d : BoolDecoder)
+    → bt_sign probs tp dqf base f c tokens val is_one d
+      ≡ bt_after probs tp dqf base f c tokens (cond (bool_get d 128).0 (neg_ℤ val) val) is_one (bool_get d 128).1
+unfolding spec_prims
+bt_sign_is probs tp dqf base f c tokens val is_one d = refl
+
+pub bt_after_more : (probs : List ℕ) (tp : ℕ) (dqf : ℤ × ℤ) (base f c : ℕ) (tokens : List ℤ) (sv : ℤ)
+    (is_one : Bool) → c < 15
+    → bt_after probs tp dqf base f c tokens sv is_one
+      ≡ block_tokens spec_prims probs tp dqf base f (c + 1)
+          (tp + ENTROPY_NODES * (if is_one then 1 else 2) + get_or bands_x (c + 1) 0) false
+          (set tokens (base + get_or zigzag c 0) (coeff dqf c sv))
+bt_after_more probs tp dqf base f c tokens sv is_one few =
+    let test : ltb c 15 ≡ true = grind in
+    ap (λ t.
+        if t then
+          block_tokens spec_prims probs tp dqf base f (c + 1)
+            (tp + ENTROPY_NODES * (if is_one then 1 else 2) + get_or bands_x (c + 1) 0) false
+            (set tokens (base + get_or zigzag c 0) (coeff dqf c sv))
+          else pure (c, set tokens (base + get_or zigzag 15 0) (coeff dqf c sv))) test
+
+pub bt_after_last : (probs : List ℕ) (tp : ℕ) (dqf : ℤ × ℤ) (base f c : ℕ) (tokens : List ℤ) (sv : ℤ)
+    (is_one : Bool) → c ≡ 15
+    → bt_after probs tp dqf base f c tokens sv is_one
+      ≡ pure (15, set tokens (base + get_or zigzag c 0) (coeff dqf c sv))
+bt_after_last probs tp dqf base f c tokens sv is_one last =
+    subst (λ k. bt_after probs tp dqf base f k tokens sv is_one
+              ≡ pure (15, set tokens (base + get_or zigzag k 0) (coeff dqf k sv)))
+      (sym last) refl
+
+pub nat_false : (b : Bool) → bool_to_nat b ≡ 0 → b ≡ false
+nat_false true h = absurd (omega (h))
+nat_false false h = refl
+
+pub nat_true : (b : Bool) → bool_to_nat b ≢ 0 → b ≡ true
+nat_true true h = refl
+nat_true false h = absurd (h refl)
+
+-- The zero token: the next position, or the end at the last one.
+pub zero_more : (probs : List ℕ) (tp : ℕ) (dqf : ℤ × ℤ) (base f c : ℕ) (tokens : List ℤ) → c < 15
+    → (if ltb c 15 then
+        block_tokens spec_prims probs tp dqf base f (c + 1) (tp + get_or bands_x (c + 1) 0) true tokens
+        else pure (c, tokens))
+      ≡ block_tokens spec_prims probs tp dqf base f (c + 1) (tp + get_or bands_x (c + 1) 0) true tokens
+zero_more probs tp dqf base f c tokens few =
+    let test : ltb c 15 ≡ true = grind in
+    ap (λ t. if t then
+            block_tokens spec_prims probs tp dqf base f (c + 1) (tp + get_or bands_x (c + 1) 0) true tokens
+            else pure (c, tokens)) test
+
+pub zero_last : (probs : List ℕ) (tp : ℕ) (dqf : ℤ × ℤ) (base f c : ℕ) (tokens : List ℤ) → c ≡ 15
+    → (if ltb c 15 then
+        block_tokens spec_prims probs tp dqf base f (c + 1) (tp + get_or bands_x (c + 1) 0) true tokens
+        else pure (c, tokens))
+      ≡ pure (15, tokens)
+zero_last probs tp dqf base f c tokens last =
+    subst (λ k. (if ltb k 15 then
+                  block_tokens spec_prims probs tp dqf base f (k + 1) (tp + get_or bands_x (k + 1) 0) true tokens
+                  else pure (k, tokens))
+                ≡ pure (15, tokens))
+      (sym last) refl
+
+-- The specification's `short` is the port's `as i16`.
+pub to_short_is : (v : ℤ) → to_short v ≡ wrap i16 v
+unfolding to_short
+to_short_is v = grind integers

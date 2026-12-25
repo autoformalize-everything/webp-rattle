@@ -1,0 +1,681 @@
+-- A whole 'VP8L' payload: `VP8LDecodeHeader`, `AllocateInternalBuffers32b` and `VP8LDecodeImage` against the
+-- specification's `decode` (P14; notes/P14.md, E).
+
+from Rattle.dec_vp8l.specs.Main use ImageAdvanced, ImageFrom, Near, TallWindow, WindowAt, near_last, window_fits, window_free, window_made
+from Rattle.dec_vp8l.specs.Pixels use PixelsAt, pixels_begin, pixels_end
+from Rattle.dec_vp8l.specs.Shift use Free, gap, gap_wide
+from Rattle.dec_common.types use VP8Io, WebPCspMode, WebPDecBuffer
+from Rattle.dec_vp8l.specs.Header use InfoRead, header_read
+from Rattle.dec_vp8l.specs.Inverse use Carry, RowsGiven, RowsOut, green_length, list_width, preds, quiet_rows
+from Rattle.dec_vp8l.specs.Main use HeaderHeld, ImageDecoded, ImageDone, ImageGiven, ImageLinked, Task
+from Rattle.dec_vp8l.specs.Monad use bind_some, pure_some, run_some
+from Rattle.dec_vp8l.specs.Elems use or_of_elem
+from Rattle.dec_vp8l.specs.Linked use Job, JobGiven, Linked, OutRows
+from Rattle.dec_vp8l.specs.Listed use ListHeld
+from Rattle.dec_vp8l.specs.Output use RestKept, Uncropped
+from Rattle.dec_vp8l.specs.Reader use InPlace, ready_place, room_less
+from Rattle.dec_vp8l.specs.Stream use StreamDone, StreamGiven
+from Rattle.dec_vp8l.specs.Window use max_distance_rows, window_rows
+from Rattle.dec_vp8l.types use vp8l_dec-ProcessRowsFunc as RowsFunc
+from Rattle.dec_vp8l.types use vp8l_dec-VP8LDecodeState as DecodeState
+from Rattle.dec_vp8l.types use vp8l_dec-VP8LDecoder as Decoder
+from Rattle.dsp_lossless.specs.Bands use Holds
+from Rattle.dsp_lossless.specs.Convert use rgba_of
+from Rattle.dsp_lossless.specs.Scan use inverse_color_indexing_length, inverse_color_length, inverse_predictor_length
+from Rattle.dsp_lossless.specs.Transforms use spec_transform
+from Rattle.dsp_lossless.types use lossless-VP8LImageTransformType as Kind
+from Rattle.dsp_lossless.types use lossless-VP8LTransform as PortTransform
+from Rattle.webp_spec.specs.Core use of_fn, range_from
+from Rattle.webp_spec.specs.Decode use argb_to_rgba
+from Rattle.utils_vp8l.specs.BitReader use Started, position, ready_loaded, ready_room
+from Rattle.utils_vp8l.specs.ColorCache use Caches
+from Rattle.utils_vp8l.types use bit_reader_utils-VP8LBitReader as BitReader
+from Rattle.webp_lemmas.specs.PrefixKeys use read_bits_val_lt
+from Rattle.webp_spec.specs.Lossless use
+    Image, M, Transform, Transform-inverse, apply_inverse_transforms, cache_size, decode, decode_image_stream, delta_decode_palette, decode_pixels, decode_with, pure, read_header,
+    run, spec_prims, ◌>>=◌
+from RattleOwnership.References use MutValue
+from std.List use map
+from native.List use ext_get_or, get_elem?, get_or, length-replicate, replicate
+from native.Nat use div-add-mod', lt_of_mul-lt-mul_right, mod-lt, mul-le-mul_left, mul-le-mul_right, mul_comm
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    ◌∷◌, Bool, List, Option, Some, [], inl, inr, length, max, refl, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- The specification in parts
+
+abbrev image_of : ℕ × ℕ × Bool → List ℕ → Image
+image_of hdr px = record { width = hdr.0; height = hdr.1; alpha_hint = hdr.2; pixels = px }
+
+abbrev pixels_then : List ℕ → ℕ × ℕ × Bool → M Image
+pixels_then d hdr = do
+  px ← decode_image_stream spec_prims d hdr.0 hdr.1
+  pure (image_of hdr px)
+
+abbrev all_parts : List ℕ → M Image
+all_parts d = do
+  hdr ← read_header spec_prims d
+  pixels_then d hdr
+
+pub decode_parts : (d : List ℕ) (img : Image) → decode d ≡ Some img
+    → (a : Bool) × (q : ℕ) × (R : List ℕ × ℕ) × (read_header spec_prims d 0 ≡ Some ((img.width, img.height, a), q))
+      × (decode_image_stream spec_prims d img.width img.height q ≡ Some R) × (R.0 ≡ img.pixels)
+unfolding decode decode_with
+decode_parts d img given =
+    let r = run_some (all_parts d) 0 img given in
+    let hdr = bind_some (read_header spec_prims d 0) (λ x. pixels_then d x) (img, r.0) r.1 in
+    let px = bind_some (decode_image_stream spec_prims d hdr.0.0 hdr.0.1 hdr.1) (λ px. pure (image_of hdr.0 px)) (img, r.0) hdr.3 in
+    let last = pure_some (image_of hdr.0 px.0) px.1 (img, r.0) px.3 in
+    let w_is : img.width ≡ hdr.0.0 = ap (λ x. x.width) last.0 in
+    let h_is : img.height ≡ hdr.0.1 = ap (λ x. x.height) last.0 in
+    ( hdr.0.2, hdr.1, (px.0, px.1)
+    , hdr.2 ∙ ap (λ x. Some ((x, hdr.0.1, hdr.0.2), hdr.1)) (sym w_is)
+      ∙ ap (λ x. Some ((img.width, x, hdr.0.2), hdr.1)) (sym h_is)
+    , ap (λ x. decode_image_stream spec_prims d x img.height hdr.1) w_is
+      ∙ ap (λ x. decode_image_stream spec_prims d hdr.0.0 x hdr.1) h_is ∙ px.2
+    , sym (ap (λ x. x.pixels) last.0) )
+
+-- ---- `VP8LDecodeHeader`
+
+-- NAMED HYPOTHESIS: the decoder as `VP8LNew` makes it.
+abbrev pub Fresh : Decoder → Type 0
+Fresh dec =
+    (dec.last_row ≡ 0) × (dec.last_pixel ≡ 0) × (dec.window_start_row ≡ 0) × (dec.hdr.huffman_subsample_bits ≡ 0)
+    × (length dec.transforms ≡ 4) × (dec.next_transform ≡ 0) × (dec.transforms_seen ≡ 0) × (dec.last_out_row ≡ 0)
+
+-- The decoder `new` holds all that is left of the payload `d` of a `w × h` image: the entropy-coded image
+-- (the task `S`, of the width after the transforms `ts`, whose pixels `S.R.0` are still to be read), and the
+-- transforms, which on `S.R.0` give the pixels of the specification.
+abbrev pub Coded : List ℕ → Decoder → (w h : ℕ) → List ℕ → Task → List Transform → Type 0
+Coded d new w h pixels S ts =
+    (S.d ≡ d) × (S.h ≡ h) × (S.w < 2 ^ 31) × (1 ≤ w) × (new.width ≡ S.w) × (new.height ≡ h) × InPlace new.br
+    × (new.br.buf.now ≡ S.d) × (new.last_pixel ≡ 0) × (new.window_start_row ≡ 0) × (new.last_row ≡ 0)
+    × HeaderHeld S new.hdr × ((S.cb ≡ 0) ⊎ Caches new.hdr.color_cache S.cb (replicate (cache_size S.cb) 0))
+    × (decode_pixels spec_prims S.d S.w S.h S.cb S.groups S.mi 0 (replicate (S.w * S.h) 0)
+         (replicate (cache_size S.cb) 0) (position new.br) ≡ Some S.R)
+    × (new.next_transform ≡ length ts) × ListHeld new.transforms h 0 ts w S.w
+    × (pixels ≡ apply_inverse_transforms h ts S.R.0) × (preds ts ≤ 1) × (new.last_out_row ≡ 0)
+
+-- Wherever the specification decodes the payload `d`, `VP8LDecodeHeader` succeeds with the image's sizes.
+abbrev pub HeaderDone : List ℕ → Decoder → Decoder → (iw ih : ℕ) → Bool → Type 0
+HeaderDone d old new iw ih result =
+    (img : Image) → decode d ≡ Some img → Fresh old
+    → (result ≡ true) × (iw ≡ img.width) × (ih ≡ img.height) × (new.state ≡ DecodeState.ReadHdr)
+      × (S : Task) × (ts : List Transform) × Coded d new img.width img.height img.pixels S ts
+
+-- Before the call of `DecodeImageStream`.
+abbrev pub HeaderMid : List ℕ → Decoder → (w h : ℕ) → Bool → Image → Type 0
+HeaderMid d B w h res img =
+    (res ≡ true) × (w ≡ img.width) × (h ≡ img.height) × (R : List ℕ × ℕ) × (R.0 ≡ img.pixels) × StreamGiven B w h R
+    × (1 ≤ img.width) × (B.br.buf.now ≡ d) × (B.last_row ≡ 0) × (B.last_out_row ≡ 0)
+
+pub header_mid : (d : List ℕ) (B : Decoder) (b1 : BitReader) (w h : ℕ) (a res : Bool) (img : Image) → Started d b1
+    → InfoRead b1 B.br w h a res → Fresh B → decode d ≡ Some img → HeaderMid d B w h res img
+header_mid d B b1 w h a res img started read fresh given =
+    let P = decode_parts d img given in
+    let R = P.2 in
+    let here : read_header spec_prims b1.buf.now (position b1) ≡ Some ((img.width, img.height, P.0), P.1) =
+        ap (λ b. read_header spec_prims b (position b1)) started.2 ∙ ap (λ p. read_header spec_prims d p) started.1 ∙ P.3 in
+    let got = read (ready_loaded b1 started.0) (room_less b1 56 8 (ready_room b1 started.0) omega) img.width img.height P.0
+        P.1 here in
+    let sizes = header_read d 0 ((img.width, img.height, P.0), P.1) P.3 in
+    let small : img.width < 2 ^ 31 = omega (sizes.2, read_bits_val_lt d 14 (0 + 8)) in
+    let buf : B.br.buf.now ≡ d = got.6 ∙ started.2 in
+    ( got.0, got.1, got.2, R, P.5
+    , ( ready_place B.br got.4, fresh.1, fresh.2, fresh.3, omega (got.1, small), fresh.4, fresh.5, fresh.6
+      , ap (λ x. decode_image_stream spec_prims x w h (position B.br)) buf
+        ∙ ap (λ x. decode_image_stream spec_prims d x h (position B.br)) got.1
+        ∙ ap (λ x. decode_image_stream spec_prims d img.width x (position B.br)) got.2
+        ∙ ap (λ p. decode_image_stream spec_prims d img.width img.height p) got.5 ∙ P.4 )
+    , omega (sizes.2), buf, fresh.0, fresh.7 )
+
+pub header_coded : (d : List ℕ) (B new : Decoder) (w h : ℕ) (res : Bool) (img : Image) (mid : HeaderMid d B w h res img)
+    (done : Bool) → StreamDone B new w h mid.3 done
+    → (S : Task) × (ts : List Transform) × Coded d new img.width img.height img.pixels S ts
+header_coded d B new w h res img mid done D =
+    let S = D.1 in
+    let ts = D.2 in
+    ( S, ts, (D.3 ∙ mid.7, D.4 ∙ mid.2, D.5, mid.6, D.6, D.7 ∙ mid.2, D.8, D.9, D.10, D.11
+    , ap (λ x. x.last_row) D.21 ∙ mid.8, D.12, D.13, D.14, D.16
+    , subst (λ x. ListHeld new.transforms x 0 ts img.width S.w) mid.2
+        (subst (λ x. ListHeld new.transforms h 0 ts x S.w) mid.1 D.17)
+    , sym mid.4 ∙ D.18 ∙ ap (λ x. apply_inverse_transforms x ts S.R.0) mid.2, D.20
+    , ap (λ x. x.last_out_row) D.21 ∙ mid.9) )
+
+-- ---- `AllocateInternalBuffers32b`
+
+abbrev pub BuffersMade : Decoder → Decoder → (final_width : ℕ) → Bool → Type 0
+BuffersMade old new final_width result =
+    (result ≡ true) × (new.num_window_rows ≡ window_rows old.width old.height (max_distance_rows old.width))
+    × (new.argb_cache ≡ old.width * new.num_window_rows + final_width)
+    × (length new.pixels ≡ old.width * new.num_window_rows + final_width + final_width * 16)
+    × (new ≡ record old { pixels = new.pixels; argb_cache = new.argb_cache; num_window_rows = new.num_window_rows;
+                          window_start_row = 0 })
+
+-- NAMED HYPOTHESIS: the whole image fits the window, so that the window never shifts. `w` is the width after
+-- the transforms. These are the images with
+-- `h ≤ 2 * (max_distance_rows w + 16 + ((4095 + w - 1) / w + 1) + 2)` (`window_rows_all` in
+-- specs/Window.antt): all images with `w * h ≤ 2096912`, and for instance all with `w = 1000`, `h ≤ 2146`.
+abbrev pub WholeFits : (w h : ℕ) → Type 0
+WholeFits w h = window_rows w h (max_distance_rows w) ≡ h
+
+-- ---- `VP8LDecodeImage`
+
+-- The call of `DecodeImageData` finds what it needs (`ImageGiven`), with any row function.
+abbrev pub PixelsReady : Task → Decoder → List ℕ → (last_row : ℕ) → Type 0
+PixelsReady S dec buf last_row =
+    (pf : RowsFunc)
+    → ImageGiven S (replicate (S.w * S.h) 0) (replicate (cache_size S.cb) 0) dec pf buf dec.width dec.height last_row
+
+-- After `VP8LDecodeHeader` (`D0`) and `AllocateInternalBuffers32b` (`D1`), `VP8LDecodeImage` sets the state, and
+-- takes the pixels out of the decoder for the call.
+pub pixels_ready : (d : List ℕ) (D0 D1 : Decoder) (w h : ℕ) (px : List ℕ) (S : Task) (ts : List Transform) (res : Bool)
+    (st : DecodeState) → Coded d D0 w h px S ts → BuffersMade D0 D1 w res → WholeFits S.w h
+    → PixelsReady S (record D1 { state = st; pixels = [] }) D1.pixels h
+pixels_ready d D0 D1 w h px S ts res st C A fits pf =
+    let frame = A.4 in
+    let rows : D1.num_window_rows ≡ h =
+        A.1 ∙ ap (λ x. window_rows x D0.height (max_distance_rows x)) C.4
+        ∙ ap (λ x. window_rows S.w x (max_distance_rows S.w)) C.5 ∙ fits in
+    let area : D0.width * D1.num_window_rows ≡ S.w * S.h =
+        ap (λ x. x * D1.num_window_rows) C.4 ∙ ap (λ x. S.w * x) (rows ∙ sym C.1) in
+    let ts_is : D1.transforms ≡ D0.transforms = ap (λ x. x.transforms) frame in
+    let hdr_is : D1.hdr ≡ D0.hdr = ap (λ x. x.hdr) frame in
+    let br_is : D1.br ≡ D0.br = ap (λ x. x.br) frame in
+    let width_is : D1.width ≡ S.w = ap (λ x. x.width) frame ∙ C.4 in
+    let height_is : D1.height ≡ h = ap (λ x. x.height) frame ∙ C.5 in
+    let D2 : Decoder = record D1 { state = st; pixels = [] } in
+    ( width_is, height_is ∙ sym C.1, sym C.1, C.2, width_is, ap (λ x. x.last_pixel) frame ∙ C.8
+    , ap (λ x. x.window_start_row) frame, inr (omega (height_is, rows))
+    , quiet_rows pf D2 h w S.w (S.w * S.h) ts (subst (λ x. ListHeld x h 0 ts w S.w) (sym ts_is) C.15)
+        (ap (λ x. x.next_transform) frame ∙ C.14) (omega (A.2, area))
+    , subst (λ x. HeaderHeld S x) (sym hdr_is) C.11
+    , elim C.12 [
+        inl none ↦ inl none
+      | inr on ↦ inr (subst (λ x. Caches x.color_cache S.cb (replicate (cache_size S.cb) 0)) (sym hdr_is) on)
+      ]
+    , ap (λ x. x.buf.now) br_is ∙ C.7, subst (λ x. InPlace x) (sym br_is) C.6, length-replicate (S.w * S.h) 0
+    , omega (A.3, area)
+    , ap (λ x. decode_pixels spec_prims S.d S.w S.h S.cb S.groups S.mi 0 (replicate (S.w * S.h) 0)
+                 (replicate (cache_size S.cb) 0) (position x)) br_is ∙ C.13 )
+
+-- `VP8LDecodeImage` succeeds, its pixel buffer begins with the entropy-coded image of the specification, and the
+-- reader is where the specification's is.
+abbrev pub PixelsLeft : Task → Decoder → Bool → Type 0
+PixelsLeft S new result =
+    (result ≡ true) × ((k : ℕ) → k < S.w * S.h → get_elem? new.pixels k ≡ Some (get_or S.R.0 k 0))
+    × (length S.R.0 ≡ S.w * S.h) × (position new.br ≡ S.R.1)
+
+-- Without transforms these are the specification's pixels.
+pub plain_pixels : (d : List ℕ) (D0 new : Decoder) (w h : ℕ) (px : List ℕ) (S : Task) (res : Bool) → Coded d D0 w h px S []
+    → PixelsLeft S new res → (k : ℕ) → k < w * h → get_elem? new.pixels k ≡ Some (get_or px k 0)
+unfolding ListHeld apply_inverse_transforms
+plain_pixels d D0 new w h px S res C left k lt =
+    let w_is : S.w ≡ w = C.15 in
+    let area : S.w * S.h ≡ w * h = ap (λ x. x * S.h) w_is ∙ ap (λ x. w * x) C.1 in
+    left.1 k (omega (area, lt)) ∙ ap (λ l. Some (get_or l k 0)) (sym C.16)
+
+-- `VP8LDecodeImage` after `VP8LDecodeHeader`, for every payload and image that the decoder's state holds.
+-- NOT a clause of the code here: `webp_io_init_from_options` (crate dec_common) has no contract, and without one
+-- nothing is known of `io.width` and `io.crop_bottom` after it. With
+-- `(result ≡ true) × (io.new.width ≡ io.old.width) × (io.new.crop_bottom ≡ io.old.height)` there, it is proved
+-- (notes/P14.md, E).
+abbrev pub ImageMade : Decoder → Decoder → (io_width io_height : ℕ) → Bool → Type 0
+ImageMade old new io_width io_height result =
+    (d : List ℕ) (w h : ℕ) (px : List ℕ) (S : Task) (ts : List Transform) → Coded d old w h px S ts
+    → old.state ≢ DecodeState.ReadData → io_width ≡ w → io_height ≡ h → WholeFits S.w h → PixelsLeft S new result
+
+-- `VP8LDecodeImage` called with the state ReadData: the buffers are there, and `io` is taken as it is.
+-- NAMED HYPOTHESIS `PixelsReady`: what `pixels_ready` gives after the header and the allocation.
+abbrev pub ImageResumed : Decoder → Decoder → (crop_bottom : ℕ) → Bool → Type 0
+ImageResumed old new crop_bottom result =
+    (S : Task) → old.state ≡ DecodeState.ReadData → PixelsReady S (record old { pixels = [] }) old.pixels crop_bottom
+    → PixelsLeft S new result
+
+-- The call of `DecodeImageData` in `VP8LDecodeImage`, on the decoder `X` whose pixels were taken out: `taken` is
+-- what stands in their place, `buf` and `buf'` are the pixels before and after, `out` those put back.
+pub pixels_left : (S : Task) (X D1 D2 : Decoder) (pf : RowsFunc) (taken buf buf' : List ℕ) (crop_bottom : ℕ) (result : Bool)
+    → PixelsReady S (record X { pixels = [] }) X.pixels crop_bottom → taken ≡ [] → X.pixels ≡ buf
+    → ImageDecoded (record X { pixels = taken }) pf buf X.width X.height crop_bottom D1 buf' result
+    → D2.pixels ≡ buf' → D2.br ≡ D1.br → PixelsLeft S D2 result
+pixels_left S X D1 D2 pf taken buf buf' crop_bottom result ready none buf_is ran out_is br_is =
+    let px0 = replicate (S.w * S.h) 0 in
+    let cache0 = replicate (cache_size S.cb) 0 in
+    let given = subst (λ p. ImageGiven S px0 cache0 (record X { pixels = p }) pf buf X.width X.height crop_bottom) (sym none)
+        (subst (λ b. ImageGiven S px0 cache0 (record X { pixels = [] }) pf b X.width X.height crop_bottom) buf_is (ready pf)) in
+    let D = ran S px0 cache0 given in
+    ( D.0, (λ k lt. ap (λ b. get_elem? b k) out_is ∙ D.1 k lt), D.2, ap (λ b. position b) br_is ∙ D.5 )
+
+-- A row count that rounds up, for a narrower image.
+ceil_less : (c w w' : ℕ) → 1 ≤ w' → w' ≤ w → (c + w - 1) / w ≤ (c + w' - 1) / w'
+ceil_less c w w' some less =
+    let q' = (c + w' - 1) / w' in
+    let parts : q' * w' + (c + w' - 1) % w' ≡ c + w' - 1 = div-add-mod' (c + w' - 1) w' in
+    let rest : (c + w' - 1) % w' < w' = mod-lt (c + w' - 1) some in
+    let wide : q' * w' ≤ q' * w = mul-le-mul_left q' less in
+    let split : (q' + 1) * w ≡ q' * w + w = grind in
+    let parts2 : (c + w - 1) / w * w + (c + w - 1) % w ≡ c + w - 1 = div-add-mod' (c + w - 1) w in
+    let below : (c + w - 1) / w < q' + 1 =
+        lt_of_mul-lt-mul_right w {m = (c + w - 1) / w} {n = q' + 1} (omega (parts, rest, wide, split, parts2, some, less)) in
+    omega (below)
+
+-- The header's sizes are at most 2 ^ 14, where a narrower image has a longer window.
+pub fits_narrow : (w w' h : ℕ) → 1 ≤ w' → w' ≤ w → w ≤ 2 ^ 14 → WholeFits w h → WholeFits w' h
+fits_narrow w w' h some less small fits =
+    let far = ceil_less 1048456 w w' some less in
+    let long = ceil_less 4095 w w' some less in
+    let m : max 1048456 (7 * w + 8) ≡ 1048456 = omega (small) in
+    let m' : max 1048456 (7 * w' + 8) ≡ 1048456 = omega (small, less) in
+    let d : max_distance_rows w ≡ (1048456 + w - 1) / w = ap (λ x. (x + w - 1) / w) m in
+    let d' : max_distance_rows w' ≡ (1048456 + w' - 1) / w' = ap (λ x. (x + w' - 1) / w') m' in
+    omega (fits, far, long, d, d')
+
+-- The header has 14 bits for the width.
+pub width_small : (d : List ℕ) (img : Image) → decode d ≡ Some img → img.width ≤ 2 ^ 14
+width_small d img given =
+    let parts = decode_parts d img given in
+    let sizes = header_read d 0 ((img.width, img.height, parts.0), parts.1) parts.3 in
+    omega (sizes.2, read_bits_val_lt d 14 (0 + 8))
+
+-- Both calls: a payload `d` that the specification decodes to `img`, a decoder as `VP8LNew` makes it, and an image
+-- that fits the window. Both succeed; the pixel buffer holds the entropy-coded image `S.R.0`, on which the
+-- transforms `ts` give the specification's pixels; and without transforms it holds these themselves.
+pub whole_image : (d : List ℕ) (img : Image) (D0 D1 D2 : Decoder) (iw ih : ℕ) (r1 r2 : Bool) → decode d ≡ Some img → Fresh D0
+    → WholeFits img.width img.height → HeaderDone d D0 D1 iw ih r1 → ImageMade D1 D2 iw ih r2
+    → (r1 ≡ true) × (r2 ≡ true) × (S : Task) × (ts : List Transform) × PixelsLeft S D2 r2
+      × (img.pixels ≡ apply_inverse_transforms img.height ts S.R.0)
+      × (ts ≡ [] → (k : ℕ) → k < img.width * img.height → get_elem? D2.pixels k ≡ Some (get_or img.pixels k 0))
+whole_image d img D0 D1 D2 iw ih r1 r2 given fresh fits header image =
+    let small = width_small d img given in
+    let H = header img given fresh in
+    let S = H.4 in
+    let ts = H.5 in
+    let C = H.6 in
+    let widths = list_width D1.transforms img.height 0 ts img.width S.w C.15 in
+    let left = image d img.width img.height img.pixels S ts C (λ e. cc (sym H.3 ∙ e)) H.1 H.2
+        (fits_narrow img.width S.w img.height (widths.1 C.3) widths.0 small fits) in
+    ( H.0, left.0, S, ts, left, C.16
+    , λ none. plain_pixels d D1 D2 img.width img.height img.pixels S r2
+        (subst (λ l. Coded d D1 img.width img.height img.pixels S l) none C) left )
+
+-- ---- The rows of the specification, band by band
+
+-- The decoder `D` as `VP8LDecodeHeader` and `AllocateInternalBuffers32b` left it, but for `last_row`, `br` and others
+-- that the rows do not depend on.
+abbrev pub SameRows : Decoder → Decoder → Type 0
+SameRows D0 D =
+    (D.transforms ≡ D0.transforms) × (D.next_transform ≡ D0.next_transform) × (D.width ≡ D0.width)
+    × (D.window_start_row ≡ 0)
+
+-- `ProcessRows` finds what it needs (`RowsGiven`) when the first `row` rows of the decoded image are in the buffer
+-- and the previous call left the predictor's row above in front of the cache. The first call (`last_row ≡ 0`) needs
+-- no such row; a later one has it from `RowsOut` of the call before and `carry_stays`.
+pub rows_ready : (d : List ℕ) (D0 D : Decoder) (w h : ℕ) (px : List ℕ) (S : Task) (ts : List Transform) (row : ℕ)
+    (old : List ℕ) → Coded d D0 w h px S ts → SameRows D0 D → length S.R.0 ≡ S.w * S.h → S.w * S.h + w ≤ D.argb_cache
+    → D.last_row < row → row ≤ h → ((k : ℕ) → k < row * S.w → get_or old k 0 ≡ get_or S.R.0 k 0)
+    → (1 ≤ D.last_row → Carry h ts S.R.0 old D.argb_cache D.last_row) → RowsGiven D h ts w row old S.R.0
+rows_ready d D0 D w h px S ts row old C same len room more inside there carry =
+    let width_is : D.width ≡ S.w = same.2 ∙ C.4 in
+    let area : S.w * S.h ≡ h * D.width = mul_comm S.w S.h ∙ ap (λ x. x * S.w) C.1 ∙ ap (λ x. h * x) (sym width_is) in
+    let rows : D.last_row * D.width + (row - D.last_row) * D.width ≡ row * D.width = grind (more) in
+    let top : row * D.width ≤ h * D.width = mul-le-mul_right D.width inside in
+    let wide : row * D.width ≡ row * S.w = ap (λ x. row * x) width_is in
+    let in0 : (D.last_row - D.window_start_row) * D.width ≡ D.last_row * D.width =
+        ap (λ s. (D.last_row - s) * D.width) same.3 ∙ ap (λ x. x * D.width) omega in
+    ( same.1 ∙ C.14, omega (same.3)
+    , ( subst (λ x. ListHeld x h 0 ts w D.width) (sym same.0) (subst (λ x. ListHeld D0.transforms h 0 ts w x) (sym width_is) C.15)
+      , C.17, C.3, more, inside, omega (len, area), inr (omega (rows, top, area, room, in0))
+      , (λ k lt. ap (λ i. get_or old (i + k) 0) in0
+                 ∙ there (D.last_row * D.width + k) (omega (lt, rows, wide))), carry ) )
+
+-- What `ProcessRows` hands on is the specification's decoded image: `n` pixels from row `last_row` on.
+pub rows_are_pixels : (d : List ℕ) (D0 : Decoder) (w h : ℕ) (px : List ℕ) (S : Task) (ts : List Transform) (y0 y1 out : ℕ)
+    (new : List ℕ) → Coded d D0 w h px S ts → RowsOut h ts w y0 y1 out new S.R.0 → Holds new out px (y0 * w) ((y1 - y0) * w)
+rows_are_pixels d D0 w h px S ts y0 y1 out new C made k lt =
+    made.0 k lt ∙ ap (λ l. get_or l (y0 * w + k) 0) (sym C.16)
+
+-- ---- The output
+
+-- `VP8LDecodeImage` writes the specification's pixels to the output. NAMED HYPOTHESES, besides those of `ImageMade`
+-- (the decoder is as `VP8LDecodeHeader` left it: `Coded`; the image fits the window: `WholeFits`): the
+-- output is RGBA, and its rows do not overlap. Cropping and
+-- scaling are not there: `webp_io_init_from_options` sets the whole image. Then row `y` of the image is at
+-- `y * stride`, as r, g, b, a bytes (`OutRows`), and nothing but `rgba` changed in the output buffer.
+abbrev pub ImageShown : Decoder → (io_width io_height : ℕ) → WebPDecBuffer → WebPDecBuffer → Type 0
+ImageShown old io_width io_height out out' =
+    (d : List ℕ) (w h : ℕ) (px : List ℕ) (S : Task) (ts : List Transform) → Coded d old w h px S ts
+    → old.state ≢ DecodeState.ReadData → io_width ≡ w → io_height ≡ h → WholeFits S.w h
+    → out.colorspace ≡ WebPCspMode.Rgba → w * 4 ≤ out.stride
+    → OutRows px w h out.stride out'.rgba × (out' ≡ record out { rgba = out'.rgba })
+      × (length out'.rgba ≡ length out.rgba)
+
+-- The call of `DecodeImageData` in `VP8LDecodeImage`, on the decoder `X`: `pf'` is the row function after it, and the
+-- reference to the output that it still holds is given back (`out'.new ≡ out'.old`).
+pub image_shown : (d : List ℕ) (D0 D1 X D2 : Decoder) (w h : ℕ) (px : List ℕ) (S : Task) (ts : List Transform) (res : Bool)
+    (st : DecodeState) (io : MutValue VP8Io) (out : MutValue WebPDecBuffer) (pf' : RowsFunc) (taken buf buf' : List ℕ)
+    (crop_bottom : ℕ) (result : Bool)
+    → Coded d D0 w h px S ts → BuffersMade D0 D1 w res → WholeFits S.w h
+    → X ≡ record D1 { state = st } → Uncropped io.old h → io.old.width ≡ w → io.old.crop_right ≡ w
+    → out.old.colorspace ≡ WebPCspMode.Rgba → w * 4 ≤ out.old.stride
+    → PixelsReady S (record X { pixels = [] }) X.pixels crop_bottom → taken ≡ [] → X.pixels ≡ buf
+    → ImageLinked (record X { pixels = taken }) (RowsFunc.ProcessRows io out) buf X.width X.height crop_bottom D2 pf' buf' result
+    → result ≡ true
+    → ((io' : MutValue VP8Io) (out' : MutValue WebPDecBuffer) → pf' ≡ RowsFunc.ProcessRows io' out' → out'.new ≡ out'.old)
+    → OutRows px w h out.old.stride out.new.rgba × (out.new ≡ record (out.old) { rgba = out.new.rgba })
+      × (length out.new.rgba ≡ length out.old.rgba)
+image_shown d D0 D1 X D2 w h px S ts res st io out pf' taken buf buf' crop_bottom result C A fits X_is crop wide right
+    rgba stride ready empty buf_is linked ok back =
+    let px0 = replicate (S.w * S.h) 0 in
+    let cache0 = replicate (cache_size S.cb) 0 in
+    let pf = RowsFunc.ProcessRows io out in
+    let given = subst (λ p. ImageGiven S px0 cache0 (record X { pixels = p }) pf buf X.width X.height crop_bottom) (sym empty)
+        (subst (λ b. ImageGiven S px0 cache0 (record X { pixels = [] }) pf b X.width X.height crop_bottom) buf_is (ready pf)) in
+    let J : Job = record { w0 = w; ts = ts; io = io; out = out } in
+    let frame = A.4 in
+    let rows : D1.num_window_rows ≡ h =
+        A.1 ∙ ap (λ x. window_rows x D0.height (max_distance_rows x)) C.4
+        ∙ ap (λ x. window_rows S.w x (max_distance_rows S.w)) C.5 ∙ fits in
+    let area : D0.width * D1.num_window_rows ≡ S.w * S.h =
+        ap (λ x. x * D1.num_window_rows) C.4 ∙ ap (λ x. S.w * x) (rows ∙ sym C.1) in
+    let job1 : JobGiven S.w S.h (S.w * S.h) J (record D1 { state = st; pixels = taken }) pf =
+        ( refl, ap (λ x. x.next_transform) frame ∙ C.14
+        , subst (λ x. ListHeld x S.h 0 ts w S.w) (sym (ap (λ x. x.transforms) frame))
+            (subst (λ x. ListHeld D0.transforms x 0 ts w S.w) (sym C.1) C.15)
+        , C.17, C.3, omega (A.2, area), ap (λ x. x.last_row) frame ∙ C.10, ap (λ x. x.last_out_row) frame ∙ C.18
+        , subst (λ x. Uncropped io.old x) (sym C.1) crop, wide, right, rgba, stride ) in
+    let job : JobGiven S.w S.h (S.w * S.h) J (record X { pixels = taken }) pf =
+        subst (λ x. JobGiven S.w S.h (S.w * S.h) J (record x { pixels = taken }) pf) (sym X_is) job1 in
+    let L = (linked S px0 cache0 given ok J job).0 in
+    let all = (linked S px0 cache0 given ok J job).1 in
+    let out_is : out.new ≡ L.1.old = sym L.4 ∙ back L.0 L.1 L.2 in
+    let img_is : apply_inverse_transforms S.h ts S.R.0 ≡ px = ap (λ x. apply_inverse_transforms x ts S.R.0) C.1 ∙ sym C.16 in
+    ( (λ y x y_lt x_lt.
+        ap (λ o. get_elem? o.rgba (y * out.old.stride + x)) out_is
+        ∙ L.14 y x (omega (y_lt, all, C.1)) x_lt
+        ∙ ap (λ i. Some (rgba_of (get_or i (y * w + x / 4) 0) (x % 4))) img_is)
+    , out_is ∙ L.8 ∙ ap (λ o. record (out.old) { rgba = o.rgba }) (sym out_is)
+    , ap (λ o. length o.rgba) out_is ∙ L.9 )
+
+kind_length : (kind : Kind) (sub : List ℕ) (bits w h : ℕ) (img : List ℕ) → kind ≢ Kind.ColorIndexingTransform
+    → length img ≡ h * w → length (Transform-inverse h (spec_transform kind w bits sub) img) ≡ h * w
+unfolding Transform-inverse
+kind_length Kind.PredictorTransform sub bits w h img plain len = inverse_predictor_length w h bits sub img (omega (len)) ∙ len
+kind_length Kind.CrossColorTransform sub bits w h img plain len = inverse_color_length w h bits sub img (omega (len)) ∙ len
+kind_length Kind.SubtractGreenTransform sub bits w h img plain len = green_length img ∙ len
+kind_length Kind.ColorIndexingTransform sub bits w h img plain len = absurd (plain refl)
+
+ext_elem : (a b : List ℕ) → length a ≡ length b → ((k : ℕ) → k < length a → get_elem? a k ≡ get_elem? b k) → a ≡ b
+ext_elem a b len same = ext_get_or 0 a b len (λ k lt. or_of_elem a b k (same k lt))
+
+-- The inverse transforms give an image of exactly `w × h` pixels.
+pub held_length : (port : List PortTransform) (h i : ℕ) (ts : List Transform) (w w' : ℕ) (img : List ℕ)
+    → ListHeld port h i ts w w' → length img ≡ h * w' → length (apply_inverse_transforms h ts img) ≡ h * w
+unfolding ListHeld Transform-inverse apply_inverse_transforms
+held_length port h i [] w w' img held len = len ∙ ap (λ x. h * x) held
+held_length port h i (t ∷ r) w w' img held len =
+    let T = held.0 in
+    let in_ = apply_inverse_transforms h r img in
+    let stands = held.3 in
+    let len1 : length in_ ≡ h * held.2 = held_length port h (i + 1) r held.2 w' img held.4 len in
+    elim stands.2 [
+      inl plain ↦
+        let len2 : length in_ ≡ h * w = len1 ∙ ap (λ x. h * x) plain.2 in
+        subst (λ z. length (Transform-inverse h z in_) ≡ h * w) (sym plain.1) (kind_length T.type_ T.data T.bits w h in_ plain.0 len2)
+    | inr index ↦
+        subst (λ z. length (Transform-inverse h z in_) ≡ h * w) (sym index.3)
+          (inverse_color_indexing_length w h T.bits (delta_decode_palette index.1) in_ ∙ mul_comm w h)
+    ]
+
+-- ---- A whole lossless image
+
+from_length : (f : ℕ → ℕ) (lo n : ℕ) → length (map f (range_from lo n)) ≡ n
+from_length f lo zero = refl
+from_length f lo (suc n) = ap (λ x. suc x) (from_length f (suc lo) n)
+
+from_at : (f : ℕ → ℕ) (lo n k : ℕ) → k < n → get_elem? (map f (range_from lo n)) k ≡ Some (f (lo + k))
+from_at f lo zero k lt = absurd (omega (lt))
+from_at f lo (suc n) zero lt =
+    let same : lo ≡ lo + 0 = omega in
+    ap (λ i. Some (f i)) same
+from_at f lo (suc n) (suc k) lt =
+    let next : suc lo + k ≡ lo + suc k = omega in
+    from_at f (suc lo) n k (omega (lt)) ∙ ap (λ i. Some (f i)) next
+
+of_fn_at : (n : ℕ) (f : ℕ → ℕ) (k : ℕ) → k < n → get_elem? (of_fn n f) k ≡ Some (f k)
+of_fn_at n f k lt =
+    let same : 0 + k ≡ k = omega in
+    from_at f 0 n k lt ∙ ap (λ i. Some (f i)) same
+
+-- The rows without a gap between them are the specification's bytes.
+pub rows_rgba : (px rgba : List ℕ) (w h stride : ℕ) → 1 ≤ w → stride ≡ w * 4 → length px ≡ h * w
+    → length rgba ≡ h * stride → OutRows px w h stride rgba → rgba ≡ argb_to_rgba px
+unfolding argb_to_rgba
+rows_rgba px rgba w h stride some tight len size rows =
+    let total : h * stride ≡ length px * 4 = ap (λ x. h * x) tight ∙ grind (len) in
+    ext_elem rgba (argb_to_rgba px)
+      (size ∙ total ∙ sym (from_length _ 0 (length px * 4)))
+      (λ k lt.
+        let y = k / stride in
+        let x = k % stride in
+        let wide : 0 < stride = omega (some, tight) in
+        let parts : y * stride + x ≡ k = div-add-mod' k stride in
+        let x_lt : x < stride = mod-lt k wide in
+        let y_lt : y < h = lt_of_mul-lt-mul_right stride {m = y} {n = h} (omega (parts, lt, size)) in
+        let four : y * stride ≡ y * w * 4 = ap (λ s. y * s) tight ∙ grind in
+        let q : y * w + x / 4 ≡ k / 4 = omega (parts, four) in
+        let m : x % 4 ≡ k % 4 = omega (parts, four) in
+        ap (λ i. get_elem? rgba i) (sym parts) ∙ rows y x y_lt (omega (x_lt, tight))
+        ∙ ap (λ i. Some (rgba_of (get_or px i 0) (x % 4))) q ∙ ap (λ i. Some (rgba_of (get_or px (k / 4) 0) i)) m
+        ∙ sym (of_fn_at (length px * 4) (λ j. rgba_of (get_or px (j / 4) 0) (j % 4)) k (omega (lt, size, total))))
+
+-- THE THEOREM for a lossless image: a payload `d` that the specification decodes to `img`; a decoder as `VP8LNew` makes
+-- it; an image that fits the window; and an output buffer for RGBA with `stride` = 4 * width and exactly `height` rows.
+-- `VP8LDecodeHeader` and then `VP8LDecodeImage` succeed, and the bytes of the output are the specification's.
+pub whole_rgba : (d : List ℕ) (img : Image) (D0 D1 D2 : Decoder) (iw ih : ℕ) (r1 r2 : Bool) (out out' : WebPDecBuffer)
+    → decode d ≡ Some img → Fresh D0 → WholeFits img.width img.height → HeaderDone d D0 D1 iw ih r1
+    → ImageMade D1 D2 iw ih r2 → ImageShown D1 iw ih out out'
+    → out.colorspace ≡ WebPCspMode.Rgba → out.stride ≡ img.width * 4 → length out.rgba ≡ img.height * out.stride
+    → (r1 ≡ true) × (r2 ≡ true) × (out'.rgba ≡ argb_to_rgba img.pixels)
+      × (out' ≡ record out { rgba = argb_to_rgba img.pixels })
+whole_rgba d img D0 D1 D2 iw ih r1 r2 out out' given fresh fits header image shown rgba tight size =
+    let small = width_small d img given in
+    let H = header img given fresh in
+    let S = H.4 in
+    let ts = H.5 in
+    let C = H.6 in
+    let widths = list_width D1.transforms img.height 0 ts img.width S.w C.15 in
+    let fits' = fits_narrow img.width S.w img.height (widths.1 C.3) widths.0 small fits in
+    let fresh' : D1.state ≢ DecodeState.ReadData = λ e. cc (sym H.3 ∙ e) in
+    let left = image d img.width img.height img.pixels S ts C fresh' H.1 H.2 fits' in
+    let got = shown d img.width img.height img.pixels S ts C fresh' H.1 H.2 fits' rgba (omega (tight)) in
+    let len0 : length S.R.0 ≡ img.height * S.w = left.2 ∙ ap (λ x. S.w * x) C.1 ∙ mul_comm S.w img.height in
+    let len : length img.pixels ≡ img.height * img.width =
+        ap (λ l. length l) C.16 ∙ held_length D1.transforms img.height 0 ts img.width S.w S.R.0 C.15 len0 in
+    let bytes : out'.rgba ≡ argb_to_rgba img.pixels =
+        rows_rgba img.pixels out'.rgba img.width img.height out.stride C.3 tight len (got.2 ∙ size) got.0 in
+    (H.0, left.0, bytes, got.1 ∙ ap (λ b. record out { rgba = b }) bytes)
+
+-- ---- An image of any size
+
+-- The call of `DecodeImageData` in `VP8LDecodeImage`: the pixels of the window, up to the last row.
+abbrev pub all_of : Task → (rows : ℕ) → List ℕ → Task
+all_of S rows buf = record S { last = S.h; buf0 = buf; cap = rows * S.w }
+
+image_from : (d : List ℕ) (D0 D1 : Decoder) (w h : ℕ) (px : List ℕ) (S : Task) (ts : List Transform) (res : Bool)
+    (st : DecodeState) (taken : List ℕ) (pf : RowsFunc) → Coded d D0 w h px S ts → BuffersMade D0 D1 w res → w ≤ 2 ^ 14
+    → h < 2 ^ 31 → pf ≢ RowsFunc.None
+    → ImageFrom (all_of S D1.num_window_rows D1.pixels) (replicate (S.w * S.h) 0) (replicate (cache_size S.cb) 0)
+        (record D1 { state = st; pixels = taken }) pf D1.pixels D1.width D1.height h
+image_from d D0 D1 w h px S ts res st taken pf C A narrow low has =
+    let frame = A.4 in
+    let widths = list_width D0.transforms h 0 ts w S.w C.15 in
+    let some : 1 ≤ S.w = widths.1 C.3 in
+    let rows = D1.num_window_rows in
+    let rows_is : rows ≡ window_rows S.w S.h (max_distance_rows S.w) =
+        A.1 ∙ ap (λ x. window_rows x D0.height (max_distance_rows x)) C.4
+        ∙ ap (λ x. window_rows S.w x (max_distance_rows S.w)) (C.5 ∙ sym C.1) in
+    let area : D0.width * rows ≡ rows * S.w = ap (λ x. x * rows) C.4 ∙ mul_comm S.w rows in
+    let start0 : D1.window_start_row ≡ 0 = ap (λ x. x.window_start_row) frame in
+    let S1 = all_of S rows D1.pixels in
+    let px0 = replicate (S.w * S.h) 0 in
+    let cache0 = replicate (cache_size S.cb) 0 in
+    let start = D1.window_start_row * S.w in
+    let start_is : start ≡ 0 = ap (λ x. x * S.w) start0 ∙ omega in
+    let p = D1.last_pixel in
+    let p_is : p ≡ 0 = ap (λ x. x.last_pixel) frame ∙ C.8 in
+    let src_is : p - start ≡ 0 = omega (p_is) in
+    let window : WindowAt S.w S.h S1.cap rows D1.window_start_row 0 =
+        subst (λ s. WindowAt S.w S.h (rows * S.w) rows s 0) (sym start0)
+          (window_made S.w S.h rows rows_is (omega (widths.0, narrow)) (omega (C.1, low))) in
+    let near0 : Near (record S1 { s = start; last = 0 }) (p - start) (p % S.w) =
+        elim window [
+          inl fit ↦ inl (start_is, fit.1)
+        | inr t ↦
+            let long : (2 * gap S.w) * S.w ≤ rows * S.w = mul-le-mul_right S.w (omega (t.0.1)) in
+            let twice : (2 * gap S.w) * S.w ≡ 2 * (gap S.w * S.w) = grind in
+            inr (omega (src_is, start_is), omega (src_is, long, twice, gap_wide S.w some, some))
+        ] in
+    let width_is : D1.width ≡ S.w = ap (λ x. x.width) frame ∙ C.4 in
+    let height_is : D1.height ≡ S.h = ap (λ x. x.height) frame ∙ C.5 ∙ sym C.1 in
+    let hdr_is : D1.hdr ≡ D0.hdr = ap (λ x. x.hdr) frame in
+    let first : D1.last_row ≡ 0 = ap (λ x. x.last_row) frame ∙ C.10 in
+    let begun0 = pixels_begin S.d S.w S.h S.cb S.groups S.mi S.R px0 cache0 D0.br D0.hdr.color_cache D1.pixels C.13
+        (length-replicate (S.w * S.h) 0) C.12 C.7 C.6 in
+    ( width_is, height_is, sym C.1, C.2, width_is, omega
+    , subst (λ r. Free pf S.w S.h S1.cap S.h D1.window_start_row r (p / S.w)) (sym first)
+        (window_free S1 pf rows D1.window_start_row 0 S.h p (p - start) (p % S.w) some has window near0
+           (omega (start_is, p_is)) omega omega)
+    , subst (λ n. (((pf ≡ RowsFunc.None) ⊎ (n ≤ rows)) × (S1.cap ≡ S.w * S.h)) ⊎ TallWindow S.w S.h S1.cap rows)
+        (sym height_is) (window_fits S.w S.h S1.cap rows D1.window_start_row 0 pf window)
+    , quiet_rows pf (record D1 { state = st; pixels = taken }) h w S.w S1.cap ts
+        (subst (λ x. ListHeld x h 0 ts w S.w) (sym (ap (λ x. x.transforms) frame)) C.15)
+        (ap (λ x. x.next_transform) frame ∙ C.14) (omega (A.2, area))
+    , subst (λ x. HeaderHeld S x) (sym hdr_is) C.11, refl
+    , subst (λ i. PixelsAt S.d S.w S.h S.cb S.groups S.mi S.R start p px0 cache0 D1.br D1.hdr.color_cache D1.pixels i i)
+        (sym src_is)
+        (subst (λ i. PixelsAt S.d S.w S.h S.cb S.groups S.mi S.R i p px0 cache0 D1.br D1.hdr.color_cache D1.pixels 0 0)
+          (sym start_is)
+          (subst (λ i. PixelsAt S.d S.w S.h S.cb S.groups S.mi S.R 0 i px0 cache0 D1.br D1.hdr.color_cache D1.pixels 0 0)
+            (sym p_is)
+            (subst (λ b. PixelsAt S.d S.w S.h S.cb S.groups S.mi S.R 0 0 px0 cache0 b D1.hdr.color_cache D1.pixels 0 0)
+              (sym (ap (λ x. x.br) frame))
+              (subst (λ x. PixelsAt S.d S.w S.h S.cb S.groups S.mi S.R 0 0 px0 cache0 D0.br x.color_cache D1.pixels 0 0)
+                (sym hdr_is) begun0))))
+    , near_last (record S1 { s = start; last = 0 }) (p - start) (p % S.w) S.h near0 omega
+    , omega (A.3, area) )
+
+-- `VP8LDecodeImage` after `VP8LDecodeHeader`, for an image of ANY size that a 'VP8L' header can say: it succeeds, and the
+-- reader is where the specification's is. If the output is RGBA and its rows do not overlap, then it has the
+-- specification's pixels, and nothing but `rgba` changed in the output buffer; and there (`RestKept`) a byte `k` that is
+-- in no row `j` (`k < j * stride`, or `j * stride + w * 4 ≤ k`, for every `j < h`) is as it was.
+abbrev pub ImageWhole : Decoder → Decoder → (io_width io_height : ℕ) → WebPDecBuffer → WebPDecBuffer → Bool → Type 0
+ImageWhole old new io_width io_height out out' result =
+    (d : List ℕ) (w h : ℕ) (px : List ℕ) (S : Task) (ts : List Transform) → Coded d old w h px S ts
+    → old.state ≢ DecodeState.ReadData → io_width ≡ w → io_height ≡ h → w ≤ 2 ^ 14 → h < 2 ^ 31
+    → (result ≡ true) × (position new.br ≡ S.R.1) × (length S.R.0 ≡ S.w * S.h)
+      × (out.colorspace ≡ WebPCspMode.Rgba → w * 4 ≤ out.stride
+         → OutRows px w h out.stride out'.rgba × (out' ≡ record out { rgba = out'.rgba })
+           × (length out'.rgba ≡ length out.rgba) × RestKept out.rgba out'.rgba out.stride w h)
+
+-- The call of `DecodeImageData` in `VP8LDecodeImage`, as in `image_shown`.
+pub image_whole : (d : List ℕ) (D0 D1 X D2 D3 : Decoder) (w h : ℕ) (px : List ℕ) (S : Task) (ts : List Transform) (res : Bool)
+    (st : DecodeState) (io : MutValue VP8Io) (out : MutValue WebPDecBuffer) (pf' : RowsFunc) (taken buf buf' : List ℕ)
+    (crop_bottom : ℕ) (result : Bool)
+    → Coded d D0 w h px S ts → BuffersMade D0 D1 w res → w ≤ 2 ^ 14 → h < 2 ^ 31
+    → X ≡ record D1 { state = st } → Uncropped io.old h → io.old.width ≡ w → io.old.crop_right ≡ w → crop_bottom ≡ h
+    → X.pixels ≡ buf
+    → ImageAdvanced (record X { pixels = taken }) (RowsFunc.ProcessRows io out) buf X.width X.height crop_bottom D2 pf' buf' result
+    → D3.br ≡ D2.br
+    → (result ≡ true) × (position D3.br ≡ S.R.1) × (length S.R.0 ≡ S.w * S.h)
+      × (((io' : MutValue VP8Io) (out' : MutValue WebPDecBuffer) → pf' ≡ RowsFunc.ProcessRows io' out' → out'.new ≡ out'.old)
+         → out.old.colorspace ≡ WebPCspMode.Rgba → w * 4 ≤ out.old.stride
+         → OutRows px w h out.old.stride out.new.rgba × (out.new ≡ record (out.old) { rgba = out.new.rgba })
+           × (length out.new.rgba ≡ length out.old.rgba) × RestKept out.old.rgba out.new.rgba out.old.stride w h)
+image_whole d D0 D1 X D2 D3 w h px S ts res st io out pf' taken buf buf' crop_bottom result C A narrow low X_is crop wide right
+    bottom buf_is ran br_is =
+    let pf = RowsFunc.ProcessRows io out in
+    let px0 = replicate (S.w * S.h) 0 in
+    let cache0 = replicate (cache_size S.cb) 0 in
+    let rows = D1.num_window_rows in
+    let S1 = all_of S rows D1.pixels in
+    let dec0 : Decoder = record D1 { state = st; pixels = taken } in
+    let from = image_from d D0 D1 w h px S ts res st taken pf C A narrow low (λ nul. cc (nul)) in
+    let ran1 : ImageAdvanced dec0 pf D1.pixels D1.width D1.height h D2 pf' buf' result =
+        subst (λ c. ImageAdvanced dec0 pf D1.pixels D1.width D1.height c D2 pf' buf' result) bottom
+          (subst (λ x. ImageAdvanced (record x { pixels = taken }) pf x.pixels x.width x.height crop_bottom D2 pf' buf' result) X_is
+            (subst (λ b. ImageAdvanced (record X { pixels = taken }) pf b X.width X.height crop_bottom D2 pf' buf' result)
+               (sym buf_is) ran)) in
+    let R = ran1 S1 px0 cache0 from in
+    let on = R.1.2 in
+    let past : S.w * S.h ≤ D2.last_pixel = R.2 in
+    let ends = pixels_end S.d S.w S.h S.cb S.groups S.mi D2.last_pixel R.1.0 R.1.1 (position D2.br) S.R on.8 past in
+    let frame = A.4 in
+    let area : D0.width * rows ≡ rows * S.w = ap (λ x. x * rows) C.4 ∙ mul_comm S.w rows in
+    ( R.0, ap (λ b. position b) br_is ∙ sym ends.1, ap length ends.0 ∙ on.2
+    , (λ back rgba stride.
+        let J : Job = record { w0 = w; ts = ts; io = io; out = out } in
+        let job : JobGiven S.w S.h S1.cap J dec0 pf =
+            ( refl, ap (λ x. x.next_transform) frame ∙ C.14
+            , subst (λ x. ListHeld x S.h 0 ts w S.w) (sym (ap (λ x. x.transforms) frame))
+                (subst (λ x. ListHeld D0.transforms x 0 ts w S.w) (sym C.1) C.15)
+            , C.17, C.3, omega (A.2, area), ap (λ x. x.last_row) frame ∙ C.10, ap (λ x. x.last_out_row) frame ∙ C.18
+            , subst (λ x. Uncropped io.old x) (sym C.1) crop, wide, right, rgba, stride ) in
+        let L = (R.3.0.0 J job).0 in
+        let all : D2.last_row ≡ S.h = R.4 J job in
+        let out_is : out.new ≡ L.1.old = sym L.4 ∙ back L.0 L.1 L.2 in
+        let img_is : apply_inverse_transforms S.h ts S.R.0 ≡ px = ap (λ x. apply_inverse_transforms x ts S.R.0) C.1 ∙ sym C.16 in
+        ( (λ y x y_lt x_lt.
+            ap (λ o. get_elem? o.rgba (y * out.old.stride + x)) out_is
+            ∙ L.14 y x (omega (y_lt, all, C.1)) x_lt
+            ∙ ap (λ i. Some (rgba_of (get_or i (y * w + x / 4) 0) (x % 4))) img_is)
+        , out_is ∙ L.8 ∙ ap (λ o. record (out.old) { rgba = o.rgba }) (sym out_is)
+        , ap (λ o. length o.rgba) out_is ∙ L.9
+        , (λ k off. ap (λ o. get_elem? o.rgba k) out_is ∙ L.15 k (λ j lt. off j (omega (lt, all, C.1)))) )) )
+
+-- The header has 14 bits for the height.
+pub height_small : (d : List ℕ) (img : Image) → decode d ≡ Some img → img.height ≤ 2 ^ 14
+height_small d img given =
+    let parts = decode_parts d img given in
+    let sizes = header_read d 0 ((img.width, img.height, parts.0), parts.1) parts.3 in
+    omega (sizes.3, read_bits_val_lt d 14 (0 + 22))
+
+-- THE THEOREM for EVERY lossless image: `whole_rgba` without the hypothesis that the image fits the window.
+pub whole_rgba_all : (d : List ℕ) (img : Image) (D0 D1 D2 : Decoder) (iw ih : ℕ) (r1 r2 : Bool) (out out' : WebPDecBuffer)
+    → decode d ≡ Some img → Fresh D0 → HeaderDone d D0 D1 iw ih r1 → ImageWhole D1 D2 iw ih out out' r2
+    → out.colorspace ≡ WebPCspMode.Rgba → out.stride ≡ img.width * 4 → length out.rgba ≡ img.height * out.stride
+    → (r1 ≡ true) × (r2 ≡ true) × (out'.rgba ≡ argb_to_rgba img.pixels)
+      × (out' ≡ record out { rgba = argb_to_rgba img.pixels })
+whole_rgba_all d img D0 D1 D2 iw ih r1 r2 out out' given fresh header image rgba tight size =
+    let H = header img given fresh in
+    let S = H.4 in
+    let ts = H.5 in
+    let C = H.6 in
+    let left = image d img.width img.height img.pixels S ts C (λ e. cc (sym H.3 ∙ e)) H.1 H.2 (width_small d img given)
+        (omega (height_small d img given)) in
+    let got = left.3 rgba (omega (tight)) in
+    let len0 : length S.R.0 ≡ img.height * S.w = left.2 ∙ ap (λ x. S.w * x) C.1 ∙ mul_comm S.w img.height in
+    let len : length img.pixels ≡ img.height * img.width =
+        ap (λ l. length l) C.16 ∙ held_length D1.transforms img.height 0 ts img.width S.w S.R.0 C.15 len0 in
+    let bytes : out'.rgba ≡ argb_to_rgba img.pixels =
+        rows_rgba img.pixels out'.rgba img.width img.height out.stride C.3 tight len (got.2 ∙ size) got.0 in
+    (H.0, left.0, bytes, got.1 ∙ ap (λ b. record out { rgba = b }) bytes)
+
+-- THE THEOREM for a frame in a larger picture: EVERY lossless image, into an RGBA output of ANY stride whose rows do not
+-- overlap (`img.width * 4 ≤ out.stride`). Both calls succeed; row `y` of the image is at `y * out.stride`, as r, g, b, a
+-- bytes; nothing but `rgba` changes in the output buffer, its length stays, and every byte that is in no row is kept.
+-- Nothing is asked of the length: the rows are then in the buffer.
+pub whole_rows_all : (d : List ℕ) (img : Image) (D0 D1 D2 : Decoder) (iw ih : ℕ) (r1 r2 : Bool) (out out' : WebPDecBuffer)
+    → decode d ≡ Some img → Fresh D0 → HeaderDone d D0 D1 iw ih r1 → ImageWhole D1 D2 iw ih out out' r2
+    → out.colorspace ≡ WebPCspMode.Rgba → img.width * 4 ≤ out.stride
+    → (r1 ≡ true) × (r2 ≡ true)
+      × OutRows img.pixels img.width img.height out.stride out'.rgba
+      × (out' ≡ record out { rgba = out'.rgba }) × (length out'.rgba ≡ length out.rgba)
+      × ((k : ℕ) → ((j : ℕ) → j < img.height → (k < j * out.stride) ⊎ (j * out.stride + img.width * 4 ≤ k))
+         → get_elem? out'.rgba k ≡ get_elem? out.rgba k)
+whole_rows_all d img D0 D1 D2 iw ih r1 r2 out out' given fresh header image rgba wide =
+    let H = header img given fresh in
+    let left = image d img.width img.height img.pixels H.4 H.5 H.6 (λ e. cc (sym H.3 ∙ e)) H.1 H.2 (width_small d img given)
+        (omega (height_small d img given)) in
+    let got = left.3 rgba wide in
+    (H.0, left.0, got.0, got.1, got.2, got.3)

@@ -1,0 +1,296 @@
+-- The lossless stream of an alpha plane between the calls of `VP8LDecodeAlphaImageStream`: what the ALPH decoder and the
+-- lossless decoder in it hold, for both ways (pixels of 32 bits, and one byte per packed pixel)
+-- (P18; notes/P18.md, C).
+
+from Rattle.dec_vp8l.specs.Main use TallWindow
+from RattleGenerated.Prelude use ◌%◌
+from Rattle.dec_vp8l.specs.Shift use Free, free_start
+from Rattle.dec_vp8l.specs.Main use Near
+from Rattle.dec_vp8l.specs.Main use WindowAt
+from Rattle.dec_vp8l.specs.Main use near_last
+from Rattle.dec_vp8l.specs.Main use window_fits
+from Rattle.dec_vp8l.specs.Main use window_free
+from Rattle.dec_vp8l.specs.Main use window_next
+from Rattle.dec_common.types use VP8Io, VP8StatusCode
+from Rattle.dec_vp8l.specs.AlphaRows use AlphaFixed, AlphaJob, OutputOnly, greens, raw_of
+from Rattle.dec_vp8l.specs.Bytes use BytesAdvanced, BytesAt, BytesFrom, RowsFrom, lend
+from Rattle.dec_vp8l.specs.Inverse use Carry, quiet_rows
+from Rattle.dec_vp8l.specs.Linked use AlphaGiven, AlphaTask
+from Rattle.dec_vp8l.specs.Listed use ListHeld
+from Rattle.dec_vp8l.specs.Main use HeaderHeld, ImageAdvanced, ImageFrom, Task, call_of, span
+from Rattle.dec_vp8l.specs.Optimizable use NoBits
+from Rattle.dec_vp8l.specs.PalettedRows use PalettedFixed
+from Rattle.dec_vp8l.specs.Pixels use PixelsAt
+from Rattle.dec_vp8l.specs.Plane use AlphHeld
+from Rattle.dec_vp8l.types use alpha_dec-ALPHDecoder as Alph
+from Rattle.dec_vp8l.types use vp8l_dec-ProcessRowsFunc as RowsFunc
+from Rattle.dec_vp8l.types use vp8l_dec-VP8LDecoder as Decoder
+from Rattle.dsp_lossless.specs.Unfilter use method
+from Rattle.dsp_lossless.types use lossless-VP8LTransform as PortTransform
+from Rattle.webp_spec.specs.Lossless use Transform, ch_g
+from RattleOwnership.References use MutValue
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], false, inl, inr, length, refl, true, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌,
+    ◌≤◌, ◌⊎◌
+from native.List use get_elem?, get_or
+from native.Nat use le-div_iff_mul-le, mul_comm
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The plane's job: `S` is the entropy-coded image, `ts` the transforms, `w` the plane's width.
+abbrev pub job_of : Task → (w : ℕ) → List Transform → AlphaJob
+job_of S w ts = record { w0 = w; h = S.h; ts = ts; px = S.R.0 }
+
+-- The lossless decoder `v` of either way, with the rows below `row` handed on.
+abbrev pub StreamFixed : Task → Decoder → (row : ℕ) → Type 0
+StreamFixed S v row =
+    (v.width ≡ S.w) × (v.height ≡ S.h) × (1 ≤ S.w) × (S.w < 2 ^ 31)
+    × HeaderHeld S v.hdr × (v.last_row ≡ row) × (row ≤ v.last_pixel / S.w)
+
+-- The way over 32-bit pixels (`DecodeImageData` with `ExtractAlphaRows`). The window has `cap` pixels: the plane, or fewer.
+abbrev pub WordsHeld : Task → (w : ℕ) → List Transform → Decoder → (row : ℕ) → Type 0
+WordsHeld S w ts v row =
+    ((px : List ℕ) × (cache : List ℕ)
+     × PixelsAt S.d S.w S.h S.cb S.groups S.mi S.R (v.window_start_row * S.w) v.last_pixel px cache v.br v.hdr.color_cache
+         v.pixels (v.last_pixel - v.window_start_row * S.w) (v.last_pixel - v.window_start_row * S.w))
+    × AlphaFixed (job_of S w ts) v × (1 ≤ row → row < S.h → Carry S.h ts S.R.0 v.pixels v.argb_cache row)
+    × (cap : ℕ) × WindowAt S.w S.h cap v.num_window_rows v.window_start_row row
+    × Near (record S { last = row; cap = cap; s = v.window_start_row * S.w }) (v.last_pixel - v.window_start_row * S.w)
+        (v.last_pixel % S.w)
+    × (cap ≤ length v.pixels) × (cap + w ≤ v.argb_cache)
+
+-- The way over bytes (`DecodeAlphaData`). The window has `cap` pixels, as above.
+abbrev pub BytesHeld : Task → (w : ℕ) → List Transform → Decoder → Alph → (row : ℕ) → Type 0
+BytesHeld S w ts v D row =
+    (cap : ℕ)
+    × ((px : List ℕ) × (cache : List ℕ)
+       × BytesAt (record S { last = row; cap = cap; s = v.window_start_row * S.w }) (v.last_pixel - v.window_start_row * S.w)
+           px cache v.br v.pixels8)
+    × (S.cb ≡ 0) × NoBits v.hdr (length v.hdr.htree_groups)
+    × ((v.hdr.huffman_subsample_bits ≡ 0) ⊎ (v.hdr.huffman_mask + 2 ≤ 2 ^ 64)) × (v.last_out_row ≡ row)
+    × (T : PortTransform) × (pal : List ℕ) × PalettedFixed (job_of S w ts) T pal v D
+    × WindowAt S.w S.h cap v.num_window_rows v.window_start_row row
+    × Near (record S { last = row; cap = cap; s = v.window_start_row * S.w }) (v.last_pixel - v.window_start_row * S.w)
+        (v.last_pixel % S.w)
+    × (v.window_start_row * S.w ≤ v.last_pixel)
+
+-- Between two calls: the rows below `row` of the `w × h` plane with the filtered bytes `raw` are decoded, and `need` is
+-- the first row that the window has to keep.
+abbrev pub StreamAt : Alph → (need w h : ℕ) → (raw : List ℕ) → (row : ℕ) → Type 0
+StreamAt D need w h raw row =
+    (v : Decoder) × (D.vp8l_dec ≡ Some v) × (S : Task) × (ts : List Transform)
+    × (raw ≡ raw_of (job_of S w ts)) × (S.h ≡ h) × StreamFixed S v row
+    × (D.width ≡ w) × (D.io.width ≡ w) × AlphHeld D raw row need true × (method D.filter ≡ 0 → D.prev_line ≡ None) × (row ≤ h)
+    × (((D.use_8b_decode ≡ false) × WordsHeld S w ts v row) ⊎ ((D.use_8b_decode ≡ true) × BytesHeld S w ts v D row))
+
+abbrev pub RoomFor : Alph → (need last : ℕ) → Type 0
+RoomFor D need last = (last ≤ need + D.num_output_rows) ⊎ (last ≤ D.num_output_rows)
+
+-- `VP8LDecodeAlphaImageStream` up to row `last`.
+abbrev pub StreamAdvanced : Alph → Alph → (last : ℕ) → Bool → Type 0
+StreamAdvanced D D' last result =
+    (w h : ℕ) (raw : List ℕ) (row : ℕ) → StreamAt D D.min_needed_row w h raw row → row < last → last ≤ h
+    → RoomFor D D.min_needed_row last
+    → (result ≡ true) × StreamAt D' D.min_needed_row w h raw last
+      × (D' ≡ record D { output = D'.output; prev_line = D'.prev_line; output_start_row = D'.output_start_row;
+                         vp8l_dec = D'.vp8l_dec })
+      × (length D'.output ≡ length D.output)
+
+row_held : (w last p : ℕ) → 1 ≤ w → w * last ≤ p → last ≤ p / w
+row_held w last p some le = (le-div_iff_mul-le {x = last} {y = p} some).1 (omega (le, mul_comm last w))
+
+-- The way over 32-bit pixels. `v` is the decoder that was in `D`, `dec0` the one that `DecodeImageData` gets (its pixels
+-- were taken out: `taken`), `al` the ALPH decoder lent to the row function.
+pub words_call : (D D' : Alph) (w h : ℕ) (raw : List ℕ) (row last : ℕ) (v dec1 : Decoder) (taken buf1 : List ℕ)
+    (al : MutValue Alph) (pf1 : RowsFunc) (result : Bool)
+    → StreamAt D D.min_needed_row w h raw row → D.vp8l_dec ≡ Some v → D.use_8b_decode ≡ false → row < last → last ≤ h
+    → RoomFor D D.min_needed_row last → al.old ≡ record D { vp8l_dec = None }
+    → ImageAdvanced (record v { pixels = taken }) (RowsFunc.ExtractAlphaRows al) v.pixels v.width v.height last dec1 pf1 buf1
+        result
+    → ((A : MutValue Alph) → pf1 ≡ RowsFunc.ExtractAlphaRows A → A.new ≡ A.old)
+    → D' ≡ record (al.new) { vp8l_dec = Some (record dec1 { pixels = buf1 }) }
+    → (result ≡ true) × StreamAt D' D.min_needed_row w h raw last
+      × (D' ≡ record D { output = D'.output; prev_line = D'.prev_line; output_start_row = D'.output_start_row;
+                         vp8l_dec = D'.vp8l_dec })
+      × (length D'.output ≡ length D.output)
+words_call D D' w h raw row last v dec1 taken buf1 al pf1 result at v_is words more inside room al_is ran back D'_is =
+    let same : at.0 ≡ v = cc (sym at.1 ∙ v_is) in
+    let S = at.2 in
+    let ts = at.3 in
+    let need = D.min_needed_row in
+    let X = subst (λ x. StreamFixed S x row) same at.6 in
+    let W : WordsHeld S w ts v row =
+        elim at.12 [ inl a ↦ subst (λ x. WordsHeld S w ts x row) same a.1 | inr b ↦ absurd (cc (sym words ∙ b.0)) ] in
+    let F = W.1 in
+    let px0 = W.0.0 in
+    let cache0 = W.0.1 in
+    let dec0 : Decoder = record v { pixels = taken } in
+    let pf0 = RowsFunc.ExtractAlphaRows al in
+    let cap = W.3 in
+    let at0 = W.4 in
+    let st = v.window_start_row * S.w in
+    let S1 : Task = record S { last = last; buf0 = v.pixels; cap = cap } in
+    let has : pf0 ≢ RowsFunc.None = λ nul. cc (nul) in
+    let J : AlphaTask = record { w0 = w; ts = ts; alph = al } in
+    let low : last ≤ S.h = omega (inside, at.5) in
+    let list : ListHeld v.transforms S.h 0 ts w S.w = subst (λ x. ListHeld v.transforms S.h 0 ts w x) X.0 F.0 in
+    let area : S.h * v.width ≡ S.w * S.h = ap (λ x. S.h * x) X.0 ∙ mul_comm S.h S.w in
+    let from : ImageFrom S1 px0 cache0 dec0 pf0 v.pixels v.width v.height last =
+        ( X.0, X.1, refl, X.3, X.0, low
+        , subst (λ r. Free pf0 S.w S.h cap last v.window_start_row r (v.last_pixel / S.w)) (sym X.5)
+            (window_free (record S { cap = cap }) pf0 v.num_window_rows v.window_start_row row last v.last_pixel
+               (v.last_pixel - st) (v.last_pixel % S.w) X.2 has at0 W.5 W.0.2.0 X.6 (omega (more)))
+        , subst (λ n. (((pf0 ≡ RowsFunc.None) ⊎ (n ≤ v.num_window_rows)) × (cap ≡ S.w * S.h))
+                      ⊎ TallWindow S.w S.h cap v.num_window_rows) (sym X.1)
+            (window_fits S.w S.h cap v.num_window_rows v.window_start_row row pf0 at0)
+        , quiet_rows pf0 dec0 S.h w S.w cap ts list F.1 (omega (W.7)), X.4, refl, W.0.2
+        , near_last (record S { last = row; cap = cap; s = st }) (v.last_pixel - st) (v.last_pixel % S.w) last W.5
+            (omega (more))
+        , W.6 ) in
+    let L = ran S1 px0 cache0 from in
+    -- the ALPH decoder as the row function gets it
+    let lent : (al.old.width ≡ w) × (al.old.io.width ≡ w) × AlphHeld al.old raw row need true
+          × (method al.old.filter ≡ 0 → al.old.prev_line ≡ None) × (al.old.min_needed_row ≡ need)
+          × (al.old.num_output_rows ≡ D.num_output_rows) =
+        subst (λ a. (a.width ≡ w) × (a.io.width ≡ w) × AlphHeld a raw row need true × (method a.filter ≡ 0 → a.prev_line ≡ None)
+                    × (a.min_needed_row ≡ need) × (a.num_output_rows ≡ D.num_output_rows)) (sym al_is)
+          (at.7, at.8, at.9, at.10, refl, refl) in
+    let held : AlphHeld al.old (raw_of (job_of S w ts)) v.last_row al.old.min_needed_row true =
+        subst (λ r. AlphHeld al.old r v.last_row al.old.min_needed_row true) at.4
+          (subst (λ r. AlphHeld al.old raw r al.old.min_needed_row true) (sym X.5)
+            (subst (λ n. AlphHeld al.old raw row n true) (sym lent.4) lent.2)) in
+    let G : AlphaGiven S.w S.h (span S1) J dec0 pf0 =
+        ( refl, X.0, F
+        , ( lent.0, lent.1, held, lent.3, omega (X.5, at.11, at.5)
+          , (λ some below. subst (λ r. Carry S.h ts S.R.0 v.pixels v.argb_cache r) (sym X.5)
+                             (W.2 (omega (some, X.5)) (omega (below, X.5)))) )
+        , elim room [ inl a ↦ inl (omega (a, lent.4, lent.5)) | inr a ↦ inr (omega (a, lent.5)) ]
+        , omega (X.5, X.6), omega (X.5, more), W.7 ) in
+    let A = L.3.0.1 J G in
+    let last_is : dec1.last_row ≡ last = L.5 J G in
+    let I = A.5 in
+    let N = A.0.old in
+    let given_back : al.new ≡ N = sym A.2 ∙ back A.0 A.1 in
+    let v' : Decoder = record dec1 { pixels = buf1 } in
+    let flow = L.3 in
+    let width1 : dec1.width ≡ v.width = flow.4 ∙ sym X.0 in
+    let fixed : AlphaFixed (job_of S w ts) v' =
+        ( subst (λ x. ListHeld dec1.transforms S.h 0 ts w x) (sym flow.4)
+            (subst (λ x. ListHeld x S.h 0 ts w S.w) (sym flow.1) list)
+        , flow.2 ∙ F.1, F.2, F.3
+        , free_start pf1 S.w S.h cap last dec1.window_start_row dec1.last_row last flow.5
+        , omega (F.5, ap (λ x. S.h * x) width1), omega (F.6, flow.3), F.7, F.8 ) in
+    let whole : D' ≡ record N { vp8l_dec = Some v' } = D'_is ∙ ap (λ a. record a { vp8l_dec = Some v' }) given_back in
+    let only : N ≡ record D { output = N.output; prev_line = N.prev_line; output_start_row = N.output_start_row;
+                              vp8l_dec = None } =
+        A.3 ∙ ap (λ a. record a { output = N.output; prev_line = N.prev_line; output_start_row = N.output_start_row }) al_is in
+    let state : StreamAt (record N { vp8l_dec = Some v' }) need w h raw last =
+        ( v', refl, S, ts, at.4, at.5
+        , ( flow.4, L.7 ∙ X.1, X.2, X.3, subst (λ x. HeaderHeld S x) (sym L.6) X.4, last_is
+          , row_held S.w last dec1.last_pixel X.2 L.2 )
+        , I.0, I.1
+        , subst (λ r. AlphHeld N r last need true) (sym at.4)
+            (subst (λ r. AlphHeld N (raw_of (job_of S w ts)) r need true) last_is
+              (subst (λ n. AlphHeld N (raw_of (job_of S w ts)) dec1.last_row n true) lent.4 I.2))
+        , I.3, inside
+        , inl ( ap (λ a. a.use_8b_decode) only ∙ words
+              , ( L.1, fixed
+                , (λ some below.
+                    subst (λ o. Carry S.h ts S.R.0 buf1 o last) (sym flow.3)
+                      (subst (λ r. Carry S.h ts S.R.0 buf1 v.argb_cache r) last_is
+                        (I.5 (omega (some, last_is)) (omega (below, last_is)))))
+                , cap
+                , subst (λ n. WindowAt S.w S.h cap n dec1.window_start_row last) (sym L.8)
+                    (window_next pf1 S.w S.h cap v.num_window_rows v.window_start_row row dec1.window_start_row last
+                       dec1.last_row last X.2 at0 flow.5 last_is)
+                , L.10, L.11, omega (W.7, flow.3) )) ) in
+    ( L.0
+    , subst (λ d. StreamAt d need w h raw last) (sym whole) state
+    , whole ∙ ap (λ a. record a { vp8l_dec = Some v' }) only
+      ∙ ap (λ a. record D { output = a.output; prev_line = a.prev_line; output_start_row = a.output_start_row;
+                            vp8l_dec = a.vp8l_dec }) (sym whole)
+    , ap (λ a. length a.output) whole ∙ A.4 ∙ ap (λ a. length a.output) al_is )
+
+-- The way over bytes.
+pub bytes_stream : (D D' N : Alph) (w h : ℕ) (raw : List ℕ) (row last : ℕ) (v dec1 : Decoder) (taken buf1 : List ℕ)
+    (result : Bool)
+    → StreamAt D D.min_needed_row w h raw row → D.vp8l_dec ≡ Some v → D.use_8b_decode ≡ true → row < last → last ≤ h
+    → RoomFor D D.min_needed_row last
+    → BytesAdvanced (record v { pixels8 = taken }) (record D { vp8l_dec = None }) v.pixels8 v.width v.height last dec1 N buf1
+        result
+    → D' ≡ record N { vp8l_dec = Some (record dec1 { pixels8 = buf1 }) }
+    → (result ≡ true) × StreamAt D' D.min_needed_row w h raw last
+      × (D' ≡ record D { output = D'.output; prev_line = D'.prev_line; output_start_row = D'.output_start_row;
+                         vp8l_dec = D'.vp8l_dec })
+      × (length D'.output ≡ length D.output)
+bytes_stream D D' N w h raw row last v dec1 taken buf1 result at v_is bytes more inside room ran whole =
+    let same : at.0 ≡ v = cc (sym at.1 ∙ v_is) in
+    let S = at.2 in
+    let ts = at.3 in
+    let need = D.min_needed_row in
+    let X = subst (λ x. StreamFixed S x row) same at.6 in
+    let W : BytesHeld S w ts v D row =
+        elim at.12 [ inl a ↦ absurd (cc (sym bytes ∙ a.0)) | inr b ↦ subst (λ x. BytesHeld S w ts x D row) same b.1 ] in
+    let cap = W.0 in
+    let px0 = W.1.0 in
+    let cache0 = W.1.1 in
+    let dec0 : Decoder = record v { pixels8 = taken } in
+    let D0 : Alph = record D { vp8l_dec = None } in
+    let S1 : Task = record S { last = last; buf0 = v.pixels8; cap = cap } in
+    let st = v.window_start_row * S.w in
+    let pf = lend D0 in
+    let J = job_of S w ts in
+    let T = W.6 in
+    let pal = W.7 in
+    let F = W.8 in
+    let low : last ≤ S.h = omega (inside, at.5) in
+    let from : BytesFrom S1 px0 cache0 dec0 D0 v.pixels8 v.width v.height last =
+        ( X.0, X.1, refl, X.3, X.0, low
+        , subst (λ r. Free pf S.w S.h cap last v.window_start_row r (v.last_pixel / S.w)) (sym X.5)
+            (window_free (record S { cap = cap }) pf v.num_window_rows v.window_start_row row last v.last_pixel
+               (v.last_pixel - st) (v.last_pixel % S.w) X.2 (λ nul. cc (nul)) W.9 W.10 (omega (W.11)) X.6 (omega (more)))
+        , elim W.9 [ inl fit ↦ inl (fit.2, fit.1) | inr t ↦ inr t.0 ]
+        , X.4, W.2, W.3, W.4, W.1.2
+        , near_last (record S { last = row; cap = cap; s = st }) (v.last_pixel - st) (v.last_pixel % S.w) last W.10
+            (omega (more))
+        , W.11 ) in
+    let L = ran S1 px0 cache0 from in
+    let rows : RowsFrom S1 J T pal dec0 D0 =
+        ( refl, refl, F
+        , ( at.7, at.8
+          , subst (λ r. AlphHeld D r v.last_row need true) at.4 (subst (λ r. AlphHeld D raw r need true) (sym X.5) at.9)
+          , at.10, omega (X.5, at.11, at.5) )
+        , W.5 ∙ sym X.5, room, omega (X.5, X.6), omega (X.5, more) ) in
+    let R = L.6 J T pal rows in
+    let P = R.0 in
+    let last_is : dec1.last_row ≡ last = L.4 in
+    let frame = L.5 in
+    let v' : Decoder = record dec1 { pixels8 = buf1 } in
+    let hdr_is : dec1.hdr ≡ v.hdr = ap (λ d. d.hdr) frame in
+    let width1 : dec1.width ≡ v.width = ap (λ d. d.width) frame in
+    let only = L.3 in
+    let fixed : PalettedFixed J T pal v' (record N { vp8l_dec = Some v' }) =
+        ( ap (λ d. get_elem? d.transforms 0) frame ∙ F.0, F.1, F.2, F.3, F.4, width1 ∙ F.5
+        , free_start pf S.w S.h cap last dec1.window_start_row dec1.last_row last L.7, ap (λ a. a.io.crop_top) only ∙ F.7, F.8, F.9, F.10 ) in
+    let state : StreamAt (record N { vp8l_dec = Some v' }) need w h raw last =
+        ( v', refl, S, ts, at.4, at.5
+        , ( width1 ∙ X.0, ap (λ d. d.height) frame ∙ X.1, X.2, X.3
+          , subst (λ x. HeaderHeld S x) (sym hdr_is) X.4, last_is
+          , row_held S.w last dec1.last_pixel X.2 L.2 )
+        , P.0, P.1
+        , subst (λ r. AlphHeld N r last need true) (sym at.4)
+            (subst (λ r. AlphHeld N (raw_of J) r need true) last_is P.2)
+        , P.3, inside
+        , inr ( ap (λ a. a.use_8b_decode) only ∙ bytes
+              , ( cap, L.1, W.2, subst (λ x. NoBits x (length x.htree_groups)) (sym hdr_is) W.3
+                , subst (λ x. (x.huffman_subsample_bits ≡ 0) ⊎ (x.huffman_mask + 2 ≤ 2 ^ 64)) (sym hdr_is) W.4
+                , R.2 ∙ last_is, T, pal, fixed
+                , subst (λ n. WindowAt S.w S.h cap n dec1.window_start_row last) (sym (ap (λ d. d.num_window_rows) frame))
+                    (window_next pf S.w S.h cap v.num_window_rows v.window_start_row row dec1.window_start_row last
+                       dec1.last_row last X.2 W.9 L.7 last_is)
+                , L.8, L.9 )) ) in
+    ( L.0
+    , subst (λ d. StreamAt d need w h raw last) (sym whole) state
+    , whole ∙ ap (λ a. record a { vp8l_dec = Some v' }) only
+      ∙ ap (λ a. record D { output = a.output; prev_line = a.prev_line; output_start_row = a.output_start_row;
+                            vp8l_dec = a.vp8l_dec }) (sym whole)
+    , ap (λ a. length a.output) whole ∙ R.1 )

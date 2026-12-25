@@ -1,0 +1,69 @@
+-- The alpha data of a lossy image: what the specification reads from them (`PlaneFrom`), what is asked of them (`AlphaPlain`),
+-- and that the port's alpha decoder then takes them (`alpha_chunk`: `AlphaChunk` of dec_vp8l/specs/Handed.antt).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, bit_and, bit_or, inl, inr, length, refl, true, ℕ, ⊤, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.dec_vp8.specs.Headers use accepted
+from Rattle.dec_vp8.specs.Info use frame_facts
+from Rattle.dec_vp8l.specs use AlphaChunk
+from Rattle.webp_spec.specs.Alpha use decode_with, unfilter
+from Rattle.webp_spec.specs.Bits use byte
+from Rattle.webp_spec.specs.Core use extract
+from Rattle.webp_spec.specs.Lossless use decode_stream
+from Rattle.webp_spec_vp8.specs.BoolDecoder use byte_at, spec_prims
+from Rattle.webp_spec_vp8.specs.Dixie use Headers, decode_headers
+from Rattle.webp_spec_vp8.specs.Frame use Frame
+from Rattle.webp_spec_vp8.specs.Header use FrameHdr, parse_frame_header
+from native.Bits use bit_and-le_right
+from std.Option use none-ne-some
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The alpha plane that the specification reads from the alpha data (the payload of the 'ALPH' chunk), for the frame `f`.
+abbrev pub PlaneFrom : Option (List ℕ) → Frame → Option (List ℕ) → Type 0
+PlaneFrom None f plane = plane ≡ None
+PlaneFrom (Some pay) f plane =
+    (p : List ℕ) × (plane ≡ Some p) × (decode_with unfilter decode_stream pay f.width f.height ≡ Some p)
+
+-- NAMED HYPOTHESIS on the alpha data, about their first byte alone (../FINDINGS.md, 10): the two reserved bits are 0, and the two
+-- bits of the preprocessing say 0 or 1. libwebp refuses the image otherwise; the specification ignores these bits. Empty
+-- without alpha data.
+abbrev pub AlphaPlain : Option (List ℕ) → Type 0
+AlphaPlain None = ⊤
+AlphaPlain (Some pay) = (byte pay 0 / 64 ≡ 0) × (byte pay 0 / 16 % 4 ≤ 1)
+
+-- The specification knows the compression methods 0 and 1 only.
+no_method : (s : Option (List ℕ)) (pay : List ℕ) (w h : ℕ) (p : List ℕ) → decode_stream (extract pay 1 (length pay)) w h ≡ s
+    → decode_with unfilter decode_stream pay w h ≡ Some p → 2 ≤ byte pay 0 % 4 → ⊥
+unfolding decode_with
+no_method s pay w h p is given other = absurd (grind (given, other))
+
+-- **Alpha data that the specification decodes, with plain header bits, are such that the port's contracts speak of them**, for
+-- either method.
+pub alpha_chunk : (pay : List ℕ) (w h : ℕ) (p : List ℕ) → decode_with unfilter decode_stream pay w h ≡ Some p → AlphaPlain (Some pay)
+    → 1 ≤ w → 1 ≤ h → w ≤ 16384 → h ≤ 16384 → AlphaChunk pay w h p
+alpha_chunk pay w h p given plain w1 h1 w2 h2 =
+    let ways : (byte pay 0 % 4 ≡ 0) ⊎ (byte pay 0 % 4 ≡ 1) ⊎ (2 ≤ byte pay 0 % 4) = omega in
+    elim ways [
+      inl raw ↦ inl (decode_stream, given, raw, plain.0, plain.1, w1, h1, omega (w2), omega (h2))
+    | inr more ↦ (elim more [
+        inl coded ↦ inr (given, coded, plain.0, plain.1, w1, h1, w2, omega (h2))
+      | inr other ↦ absurd (no_method (decode_stream (extract pay 1 (length pay)) w h) pay w h p refl given other) ])
+    ]
+
+-- The sizes that a frame header can have.
+pub lossy_sizes : (pay : List ℕ) (hdr : FrameHdr) → parse_frame_header pay (length pay) ≡ Some hdr → hdr.is_keyframe ≡ true
+    → (1 ≤ hdr.w) × (hdr.w ≤ 16384) × (1 ≤ hdr.h) × (hdr.h ≤ 16384)
+lossy_sizes pay hdr e key =
+    let f = frame_facts pay (length pay) hdr e key in
+    let b : ℕ → ℕ = λ i. byte_at pay i in
+    let raw : ℕ = bit_or (bit_or (bit_or (b 6) (b 7 * 2 ^ 8)) (b 8 * 2 ^ 16)) (b 9 * 2 ^ 24) in
+    let l1 : bit_and raw 16383 ≤ 16383 = bit_and-le_right raw 16383 in
+    let l2 : bit_and (raw / 2 ^ 16) 16383 ≤ 16383 = bit_and-le_right (raw / 2 ^ 16) 16383 in
+    (omega (f.9), omega only (f.7, l1), omega (f.10), omega only (f.8, l2))
+
+pub header_sizes : (pay : List ℕ) (H : Headers) → decode_headers spec_prims pay ≡ Some H
+    → (1 ≤ H.hdr.w) × (H.hdr.w ≤ 16384) × (1 ≤ H.hdr.h) × (H.hdr.h ≤ 16384)
+header_sizes pay H e =
+    let acc = accepted pay H e in
+    subst (λ x. (1 ≤ x.hdr.w) × (x.hdr.w ≤ 16384) × (1 ≤ x.hdr.h) × (x.hdr.h ≤ 16384)) acc.7 (lossy_sizes pay acc.0 acc.2 acc.4)

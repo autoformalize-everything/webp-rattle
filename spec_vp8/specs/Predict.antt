@@ -1,0 +1,399 @@
+-- Intra prediction and reconstruction (RFC 6386 §12, §14.5; reference source §20.14
+-- `predict.c`).
+-- Translated from webp-lean/WebP/Spec/VP8/Predict.lean.
+--
+-- Transcription of the intra-prediction part of `predict.c`: the predictors `predict_*_nxn` and
+-- `predict_*_4x4`, `copy_down`, `b_pred`, `fixup_dc_coeffs`, `predict_intra_luma`,
+-- `predict_intra_chroma`, `fixup_left`, `fixup_above` and `vp8_dixie_predict_process_row`
+-- (key frames: every macroblock is intra coded).
+--
+-- The reference decoder predicts directly into the frame buffer, which has a border of
+-- `BORDER_PIXELS = 16` pixels around the (macroblock-aligned) luma plane and 8 around the chroma
+-- planes (`vpx_img_alloc` + `vpx_img_set_rect(img, 16, 16, w, h)`). The out-of-frame pixels used
+-- by the predictors (127 above the frame, 129 left of it, and the DC-mode edge cases) are
+-- written into that border by `fixup_left` / `fixup_above` just before a macroblock is
+-- predicted, and the four pixels above and to the right of the last macroblock of a row are made
+-- by replicating the last pixel (end of `vp8_dixie_predict_process_row`). Every pixel the
+-- predictors read has been written before, so the initial content of the buffer is irrelevant
+-- (we start from zeros).
+--
+-- A plane is a byte list with a stride; positions are indices ("pointers") into it.
+--
+-- Rendering: a `for` loop is `for_range` over the plane (or the planes) that its body assigns;
+-- a `match` on the mode is a ladder of `eqb` tests.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    List, [], bit_and, eqb, length, not, pos, ℕ, ℤ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌∷◌
+from RattleIntegers.Integer use negsuc, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌
+from Rattle.webp_spec_vp8.specs.Basics use asr, for_range, to_nat, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.IdctAdd use clamp255, idct_add, idct_add_computes, px, set_px, walsh
+from Rattle.webp_spec_vp8.specs.ModeMV use
+    B_DC_PRED, B_PRED, B_TM_PRED, DC_PRED, H_PRED, MbInfo, TM_PRED, V_PRED, mb_info_zero
+from native.List use get_or, replicate, set
+
+-- Lean `BORDER_PIXELS`.
+abbrev pub BORDER_PIXELS : ℕ
+BORDER_PIXELS = 16
+
+-- Lean `Geom`: geometry of the frame buffer (`ctx->ref_frames[CURRENT_FRAME]->img`).
+pub record Geom : Type 0 where
+  -- `stride[PLANE_Y]`
+  pub stride : ℕ
+  -- `stride[PLANE_U] = stride[PLANE_V]`
+  pub uv_stride : ℕ
+  -- index of the first visible luma pixel (`planes[PLANE_Y]`)
+  pub y_origin : ℕ
+  -- index of the first visible chroma pixel (`planes[PLANE_U]`, `planes[PLANE_V]`)
+  pub uv_origin : ℕ
+
+-- Lean `Img`: the three planes of the frame buffer.
+pub record Img : Type 0 where
+  pub y : List ℕ
+  pub u : List ℕ
+  pub v : List ℕ
+
+-- Lean `zeros`: a zero-filled byte buffer.
+-- Not literal: Lean pushes `0` `n` times; `replicate n 0` is the same list, made in `n` steps
+-- where `b ++ [ 0 ]` in a loop takes `n * n / 2`.
+unfoldable pub zeros : (n : ℕ) → List ℕ
+zeros n = replicate n 0
+
+-- Lean `Geom.ofMbs`: the frame buffer `vp8_dixie_predict_init` allocates for an
+-- `mb_cols × mb_rows` frame: `vpx_img_alloc(img, IMG_FMT_I420, w, h, 16)` with
+-- `w = mb_cols * 16 + 2 * BORDER_PIXELS`, `h = mb_rows * 16 + 2 * BORDER_PIXELS` (planar I420:
+-- luma stride `w`, which is already a multiple of 16, chroma stride `w / 2`, chroma height
+-- `h / 2`), then `vpx_img_set_rect(img, 16, 16, …)` (the chroma origin is at `(8, 8)`).
+unfoldable pub geom_of_mbs : (mb_cols : ℕ) → Geom
+geom_of_mbs mb_cols =
+    let stride : ℕ = mb_cols * 16 + 2 * BORDER_PIXELS in
+    let uv_stride : ℕ = stride / 2 in
+    record {
+      stride = stride;
+      uv_stride = uv_stride;
+      y_origin = BORDER_PIXELS + BORDER_PIXELS * stride;
+      uv_origin = BORDER_PIXELS / 2 + BORDER_PIXELS / 2 * uv_stride;
+    }
+
+-- Lean `Img.alloc`: the (zero-filled) planes of the frame buffer.
+unfoldable pub img_alloc : (mb_cols mb_rows : ℕ) → Img
+img_alloc mb_cols mb_rows =
+    let g : Geom = geom_of_mbs mb_cols in
+    let h : ℕ = mb_rows * 16 + 2 * BORDER_PIXELS in
+    record {
+      y = zeros (h * g.stride);
+      u = zeros (h / 2 * g.uv_stride);
+      v = zeros (h / 2 * g.uv_stride);
+    }
+
+-- ---- Predictors (§12.2, §12.3). `p` points at the top-left pixel of the block.
+
+-- Lean `predictHNxn`: `predict_h_nxn`.
+unfoldable pub predict_h_nxn : (b : List ℕ) (p stride n : ℕ) → List ℕ
+predict_h_nxn b p stride n =
+    for_range 0 n b λ i b.
+      let l : ℤ = px b (p - 1 + i * stride) in
+      for_range 0 n b λ j b. set_px b (p + i * stride + j) l
+
+-- Lean `predictVNxn`: `predict_v_nxn`.
+unfoldable pub predict_v_nxn : (b : List ℕ) (p stride n : ℕ) → List ℕ
+predict_v_nxn b p stride n =
+    for_range 0 n b λ i b.
+      for_range 0 n b λ j b. set_px b (p + i * stride + j) (px b (p - stride + j))
+
+-- Lean `predictTmNxn`: `predict_tm_nxn`.
+unfoldable pub predict_tm_nxn : (b : List ℕ) (p stride n : ℕ) → List ℕ
+predict_tm_nxn b p stride n =
+    let above : ℕ = p - stride in
+    let pp : ℤ = px b (above - 1) in
+    for_range 0 n b λ j b.
+      let row : ℕ = p + j * stride in
+      let l : ℤ = px b (row - 1) in
+      for_range 0 n b λ i b. set_px b (row + i) (clamp255 (l +ℤ px b (above + i) -ℤ pp))
+
+-- Lean `predictDcNxn`: `predict_dc_nxn`.
+unfoldable pub predict_dc_nxn : (b : List ℕ) (p stride n : ℕ) → List ℕ
+predict_dc_nxn b p stride n =
+    let sum : ℤ =
+      for_range 0 n (pos 0) λ i sum. sum +ℤ px b (p - 1 + i * stride) +ℤ px b (p - stride + i) in
+    let dc : ℤ =
+      if eqb n 16 then asr (sum +ℤ pos 16) 5
+      else if eqb n 8 then asr (sum +ℤ pos 8) 4
+      else if eqb n 4 then asr (sum +ℤ pos 4) 3
+      else sum in
+    for_range 0 n b λ i b. for_range 0 n b λ j b. set_px b (p + i * stride + j) dc
+
+-- Lean `edges4x4`: the pixels around a 4×4 sub-block at `p`: `above[-1..7]` at indices `0..8`
+-- and `left[0], left[stride], left[2*stride], left[3*stride]` at indices `9..12`.
+unfoldable pub edges4x4 : (b : List ℕ) (p stride : ℕ) → List ℤ
+edges4x4 b p stride =
+    let a : ℕ = p - stride - 1 in
+    let l : ℕ = p - 1 in
+    [ px b a, px b (a + 1), px b (a + 2), px b (a + 3), px b (a + 4), px b (a + 5), px b (a + 6),
+      px b (a + 7), px b (a + 8), px b l, px b (l + stride), px b (l + 2 * stride),
+      px b (l + 3 * stride) ]
+
+-- Lean `put4x4`: write the 4×4 block `vals` (row-major) at `p`.
+unfoldable pub put4x4 : (b : List ℕ) (p stride : ℕ) (vals : List ℤ) → List ℕ
+put4x4 b p stride vals =
+    for_range 0 4 b λ r b.
+      for_range 0 4 b λ c b. set_px b (p + r * stride + c) (get_or vals (4 * r + c) (pos 0))
+
+-- Lean `predict4x4Vals`: the values of the 4×4 sub-block predictors
+-- `predict_{ve,he,ld,rd,vr,vl,hd,hu}_4x4` (row-major), from the surrounding pixels
+-- `e = edges4x4 …`. The pixels above (`above[-1..7]`) and to the left (`left[0..3*stride]`) are
+-- outside the block, so the reference code's interleaving of reads and writes does not matter.
+-- `A (negsuc 0)` is Lean's `A (-1)`, `above[-1]`.
+unfoldable pub predict4x4_vals : (e : List ℤ) (mode : ℕ) → List ℤ
+predict4x4_vals e mode =
+    let A : ℤ → ℤ = λ k. get_or e (to_nat (k +ℤ pos 1)) (pos 0) in  -- above[k], k ∈ [-1, 7]
+    let L : ℕ → ℤ = λ k. get_or e (9 + k) (pos 0) in  -- left[k * stride], k ∈ [0, 3]
+    let avg3 : ℤ → ℤ → ℤ → ℤ = λ x y z. asr (x +ℤ pos 2 *ℤ y +ℤ z +ℤ pos 2) 2 in
+    let avg2 : ℤ → ℤ → ℤ = λ x y. asr (x +ℤ y +ℤ pos 1) 1 in
+    if eqb mode 2 then
+      -- B_VE_PRED: predict[j] = (above[j-1] + 2 * above[j] + above[j+1] + 2) >> 2, all rows
+      (let v0 : ℤ = avg3 (A (negsuc 0)) (A (pos 0)) (A (pos 1)) in
+        let v1 : ℤ = avg3 (A (pos 0)) (A (pos 1)) (A (pos 2)) in
+        let v2 : ℤ = avg3 (A (pos 1)) (A (pos 2)) (A (pos 3)) in
+        let v3 : ℤ = avg3 (A (pos 2)) (A (pos 3)) (A (pos 4)) in
+        [ v0, v1, v2, v3, v0, v1, v2, v3, v0, v1, v2, v3, v0, v1, v2, v3 ])
+    else if eqb mode 3 then
+      -- B_HE_PRED (left[-stride] = above[-1])
+      (let r0 : ℤ = avg3 (A (negsuc 0)) (L 0) (L 1) in
+        let r1 : ℤ = avg3 (L 0) (L 1) (L 2) in
+        let r2 : ℤ = avg3 (L 1) (L 2) (L 3) in
+        -- (left[-stride] + 2 * left[0] + left[0] + 2) >> 2
+        let r3 : ℤ = avg3 (L 2) (L 3) (L 3) in
+        [ r0, r0, r0, r0, r1, r1, r1, r1, r2, r2, r2, r2, r3, r3, r3, r3 ])
+    else if eqb mode 4 then
+      -- B_LD_PRED
+      (let pred0 : ℤ = avg3 (A (pos 0)) (A (pos 1)) (A (pos 2)) in
+        let pred1 : ℤ = avg3 (A (pos 1)) (A (pos 2)) (A (pos 3)) in
+        let pred2 : ℤ = avg3 (A (pos 2)) (A (pos 3)) (A (pos 4)) in
+        let pred3 : ℤ = avg3 (A (pos 3)) (A (pos 4)) (A (pos 5)) in
+        let pred4 : ℤ = avg3 (A (pos 4)) (A (pos 5)) (A (pos 6)) in
+        let pred5 : ℤ = avg3 (A (pos 5)) (A (pos 6)) (A (pos 7)) in
+        let pred6 : ℤ = avg3 (A (pos 6)) (A (pos 7)) (A (pos 7)) in
+        [ pred0, pred1, pred2, pred3,
+          pred1, pred2, pred3, pred4,
+          pred2, pred3, pred4, pred5,
+          pred3, pred4, pred5, pred6 ])
+    else if eqb mode 5 then
+      -- B_RD_PRED
+      (let pred0 : ℤ = avg3 (L 0) (A (negsuc 0)) (A (pos 0)) in
+        let pred1 : ℤ = avg3 (A (negsuc 0)) (A (pos 0)) (A (pos 1)) in
+        let pred2 : ℤ = avg3 (A (pos 0)) (A (pos 1)) (A (pos 2)) in
+        let pred3 : ℤ = avg3 (A (pos 1)) (A (pos 2)) (A (pos 3)) in
+        let pred4 : ℤ = avg3 (L 1) (L 0) (A (negsuc 0)) in
+        let pred5 : ℤ = avg3 (L 2) (L 1) (L 0) in
+        let pred6 : ℤ = avg3 (L 3) (L 2) (L 1) in
+        [ pred0, pred1, pred2, pred3,
+          pred4, pred0, pred1, pred2,
+          pred5, pred4, pred0, pred1,
+          pred6, pred5, pred4, pred0 ])
+    else if eqb mode 6 then
+      -- B_VR_PRED
+      (let pred0 : ℤ = avg2 (A (negsuc 0)) (A (pos 0)) in
+        let pred1 : ℤ = avg2 (A (pos 0)) (A (pos 1)) in
+        let pred2 : ℤ = avg2 (A (pos 1)) (A (pos 2)) in
+        let pred3 : ℤ = avg2 (A (pos 2)) (A (pos 3)) in
+        let pred4 : ℤ = avg3 (L 0) (A (negsuc 0)) (A (pos 0)) in
+        let pred5 : ℤ = avg3 (A (negsuc 0)) (A (pos 0)) (A (pos 1)) in
+        let pred6 : ℤ = avg3 (A (pos 0)) (A (pos 1)) (A (pos 2)) in
+        let pred7 : ℤ = avg3 (A (pos 1)) (A (pos 2)) (A (pos 3)) in
+        let pred8 : ℤ = avg3 (L 1) (L 0) (A (negsuc 0)) in
+        let pred9 : ℤ = avg3 (L 2) (L 1) (L 0) in
+        [ pred0, pred1, pred2, pred3,
+          pred4, pred5, pred6, pred7,
+          pred8, pred0, pred1, pred2,
+          pred9, pred4, pred5, pred6 ])
+    else if eqb mode 7 then
+      -- B_VL_PRED
+      (let pred0 : ℤ = avg2 (A (pos 0)) (A (pos 1)) in
+        let pred1 : ℤ = avg2 (A (pos 1)) (A (pos 2)) in
+        let pred2 : ℤ = avg2 (A (pos 2)) (A (pos 3)) in
+        let pred3 : ℤ = avg2 (A (pos 3)) (A (pos 4)) in
+        let pred4 : ℤ = avg3 (A (pos 0)) (A (pos 1)) (A (pos 2)) in
+        let pred5 : ℤ = avg3 (A (pos 1)) (A (pos 2)) (A (pos 3)) in
+        let pred6 : ℤ = avg3 (A (pos 2)) (A (pos 3)) (A (pos 4)) in
+        let pred7 : ℤ = avg3 (A (pos 3)) (A (pos 4)) (A (pos 5)) in
+        let pred8 : ℤ = avg3 (A (pos 4)) (A (pos 5)) (A (pos 6)) in
+        let pred9 : ℤ = avg3 (A (pos 5)) (A (pos 6)) (A (pos 7)) in
+        [ pred0, pred1, pred2, pred3,
+          pred4, pred5, pred6, pred7,
+          pred1, pred2, pred3, pred8,
+          pred5, pred6, pred7, pred9 ])
+    else if eqb mode 8 then
+      -- B_HD_PRED
+      (let pred0 : ℤ = avg2 (L 0) (A (negsuc 0)) in
+        let pred1 : ℤ = avg3 (L 0) (A (negsuc 0)) (A (pos 0)) in
+        let pred2 : ℤ = avg3 (A (negsuc 0)) (A (pos 0)) (A (pos 1)) in
+        let pred3 : ℤ = avg3 (A (pos 0)) (A (pos 1)) (A (pos 2)) in
+        let pred4 : ℤ = avg2 (L 1) (L 0) in
+        let pred5 : ℤ = avg3 (L 1) (L 0) (A (negsuc 0)) in
+        let pred6 : ℤ = avg2 (L 2) (L 1) in
+        let pred7 : ℤ = avg3 (L 2) (L 1) (L 0) in
+        let pred8 : ℤ = avg2 (L 3) (L 2) in
+        let pred9 : ℤ = avg3 (L 3) (L 2) (L 1) in
+        [ pred0, pred1, pred2, pred3,
+          pred4, pred5, pred0, pred1,
+          pred6, pred7, pred4, pred5,
+          pred8, pred9, pred6, pred7 ])
+    else
+      -- 9: B_HU_PRED
+      (let pred0 : ℤ = avg2 (L 0) (L 1) in
+        let pred1 : ℤ = avg3 (L 0) (L 1) (L 2) in
+        let pred2 : ℤ = avg2 (L 1) (L 2) in
+        let pred3 : ℤ = avg3 (L 1) (L 2) (L 3) in
+        let pred4 : ℤ = avg2 (L 2) (L 3) in
+        let pred5 : ℤ = avg3 (L 2) (L 3) (L 3) in
+        let pred6 : ℤ = L 3 in
+        [ pred0, pred1, pred2, pred3,
+          pred2, pred3, pred4, pred5,
+          pred4, pred5, pred6, pred6,
+          pred6, pred6, pred6, pred6 ])
+
+-- Lean `predict4x4`: the 4×4 sub-block predictors other than `B_DC_PRED` / `B_TM_PRED` (modes
+-- 2–9).
+unfoldable pub predict4x4 : (b : List ℕ) (p stride mode : ℕ) → List ℕ
+predict4x4 b p stride mode =
+    let vals : List ℤ = predict4x4_vals (edges4x4 b p stride) mode in
+    put4x4 b p stride vals
+
+-- Lean `copyDown`: `copy_down(recon, stride)`: copy the four pixels above-right of sub-block 3
+-- to the above-right of sub-blocks 7, 11 and 15 (i.e. into rows 3, 7 and 11, columns 16–19).
+unfoldable pub copy_down : (b : List ℕ) (p stride : ℕ) → List ℕ
+copy_down b p stride =
+    let src : ℕ = p + 16 - stride in
+    for_range 1 4 b λ k b.
+      for_range 0 4 b λ i b. set_px b (src + 4 * k * stride + i) (px b (src + i))
+
+-- Lean `bPred`: `b_pred(predict, stride, mbi, coeffs)`: predict and reconstruct the 16
+-- sub-blocks in raster order.
+unfoldable pub b_pred : (b : List ℕ) (p stride : ℕ) (modes : List ℕ) (coeffs : List ℤ) → List ℕ
+b_pred b p stride modes coeffs =
+    let b : List ℕ = copy_down b p stride in
+    for_range 0 16 b λ i b.
+      let bp : ℕ = p + (i / 4) * 4 * stride + (bit_and i 3) * 4 in
+      let mode : ℕ = get_or modes i 0 in
+      let b : List ℕ =
+        if eqb mode B_DC_PRED then predict_dc_nxn b bp stride 4
+        else if eqb mode B_TM_PRED then predict_tm_nxn b bp stride 4
+        else predict4x4 b bp stride mode in
+      idct_add b bp stride coeffs (16 * i)
+
+-- Lean `fixupDcCoeffs`: `fixup_dc_coeffs(mbi, coeffs)`: the inverse WHT of the Y2 block (block
+-- 24) gives the DC coefficients of the 16 luma blocks.
+unfoldable pub fixup_dc_coeffs : (coeffs : List ℤ) → List ℤ
+fixup_dc_coeffs coeffs =
+    let y2 : List ℤ = walsh coeffs (24 * 16) in
+    for_range 0 16 coeffs λ i coeffs. set coeffs (i * 16) (get_or y2 i (pos 0))
+
+-- Lean `predictIntraLuma`: `predict_intra_luma(predict, stride, mbi, coeffs)`.
+unfoldable pub predict_intra_luma :
+    (b : List ℕ) (p stride : ℕ) (mbi : MbInfo) (coeffs : List ℤ) → List ℕ
+predict_intra_luma b p stride mbi coeffs =
+    if eqb mbi.y_mode B_PRED then b_pred b p stride mbi.modes coeffs else
+    let b : List ℕ =
+      if eqb mbi.y_mode DC_PRED then predict_dc_nxn b p stride 16
+      else if eqb mbi.y_mode V_PRED then predict_v_nxn b p stride 16
+      else if eqb mbi.y_mode H_PRED then predict_h_nxn b p stride 16
+      else if eqb mbi.y_mode TM_PRED then predict_tm_nxn b p stride 16
+      else b in
+    let coeffs : List ℤ = fixup_dc_coeffs coeffs in
+    for_range 0 16 b λ i b.
+      idct_add b (p + (i / 4) * 4 * stride + (i % 4) * 4) stride coeffs (16 * i)
+
+-- Lean `predictIntraChromaPlane`: one chroma plane of `predict_intra_chroma`: blocks
+-- `first … first + 3` of `coeffs`.
+unfoldable pub predict_intra_chroma_plane :
+    (b : List ℕ) (p stride : ℕ) (uv_mode : ℕ) (coeffs : List ℤ) (first : ℕ) → List ℕ
+predict_intra_chroma_plane b p stride uv_mode coeffs first =
+    let b : List ℕ =
+      if eqb uv_mode DC_PRED then predict_dc_nxn b p stride 8
+      else if eqb uv_mode V_PRED then predict_v_nxn b p stride 8
+      else if eqb uv_mode H_PRED then predict_h_nxn b p stride 8
+      else if eqb uv_mode TM_PRED then predict_tm_nxn b p stride 8
+      else b in
+    for_range 0 4 b λ i b.
+      idct_add b (p + (i / 2) * 4 * stride + (i % 2) * 4) stride coeffs (16 * (first + i))
+
+-- Lean `fixupLeft`: `fixup_left(predict, width, stride, row, mode)`: the column left of the
+-- frame is 129, except for `DC_PRED` below the first row, where it is a copy of the row above
+-- (so that the DC predictor averages the above row only).
+unfoldable pub fixup_left : (b : List ℕ) (p width stride row mode : ℕ) → List ℕ
+fixup_left b p width stride row mode =
+    if eqb mode DC_PRED && not (eqb row 0) then
+      (for_range 0 width b λ i b. set_px b (p - 1 + i * stride) (px b (p - stride + i)))
+    else
+      -- also the pixel above-left ("in case the above MB was DC_PRED")
+      (let b : List ℕ = set_px b (p - 1 - stride) (pos 129) in
+        for_range 0 width b λ i b. set_px b (p - 1 + i * stride) (pos 129))
+
+-- Lean `fixupAbove`: `fixup_above(predict, width, stride, col, mode)`: the row above the frame
+-- is 127, except for `DC_PRED` right of the first column, where it is a copy of the left column;
+-- the four pixels above-right are 127.
+unfoldable pub fixup_above : (b : List ℕ) (p width stride col mode : ℕ) → List ℕ
+fixup_above b p width stride col mode =
+    let above : ℕ = p - stride in
+    let b : List ℕ =
+      if eqb mode DC_PRED && not (eqb col 0) then
+        (for_range 0 width b λ i b. set_px b (above + i) (px b (p - 1 + i * stride)))
+      else
+        -- memset(above - 1, 127, width + 1)
+        (for_range 0 (width + 1) b λ i b. set_px b (above - 1 + i) (pos 127)) in
+    -- memset(above + width, 127, 4): for above-right subblock modes
+    for_range 0 4 b λ i b. set_px b (above + width + i) (pos 127)
+
+-- Lean `predictProcessRow`: `vp8_dixie_predict_process_row(ctx, row, 0, mb_cols)` for a key
+-- frame: predict and reconstruct one macroblock row into the frame buffer. `coeffs[col]` are the
+-- coefficients of the macroblocks of the row (`tokens[row & (partitions - 1)].coeffs`).
+-- The loop's state, the three planes, is an `Img`; `mbi[col]` is `get_or mbi col mb_info_zero`,
+-- in bounds by the loop's bound.
+unfoldable pub predict_process_row :
+    (g : Geom) (y u v : List ℕ) (row : ℕ) (mbi : List MbInfo) (coeffs : List (List ℤ)) → Img
+predict_process_row g y u v row mbi coeffs =
+    let stride : ℕ = g.stride in
+    let uv_stride : ℕ = g.uv_stride in
+    let py0 : ℕ = g.y_origin + stride * row * 16 in
+    let puv0 : ℕ = g.uv_origin + uv_stride * row * 8 in
+    -- Fix up the out-of-frame pixels (start_col == 0)
+    let m0 : MbInfo = get_or mbi 0 mb_info_zero in
+    let y : List ℕ = fixup_left y py0 16 stride row m0.y_mode in
+    let u : List ℕ = fixup_left u puv0 8 uv_stride row m0.uv_mode in
+    let v : List ℕ = fixup_left v puv0 8 uv_stride row m0.uv_mode in
+    let y : List ℕ = if eqb row 0 then set_px y (py0 - stride - 1) (pos 127) else y in
+    let img : Img =
+      for_range {S = Img} 0 (length mbi) (record { y = y; u = u; v = v }) λ col img.
+        let y : List ℕ = img.y in
+        let u : List ℕ = img.u in
+        let v : List ℕ = img.v in
+        let m : MbInfo = get_or mbi col mb_info_zero in
+        let py : ℕ = py0 + 16 * col in
+        let puv : ℕ = puv0 + 8 * col in
+        let y : List ℕ = if eqb row 0 then fixup_above y py 16 stride col m.y_mode else y in
+        let u : List ℕ = if eqb row 0 then fixup_above u puv 8 uv_stride col m.uv_mode else u in
+        let v : List ℕ = if eqb row 0 then fixup_above v puv 8 uv_stride col m.uv_mode else v in
+        -- y_mode <= B_PRED: always the case on key frames
+        let c : List ℤ = get_or coeffs col [] in
+        record {
+          y = predict_intra_luma y py stride m c;
+          u = predict_intra_chroma_plane u puv uv_stride m.uv_mode c 16;
+          v = predict_intra_chroma_plane v puv uv_stride m.uv_mode c 20;
+        } in
+    let y : List ℕ = img.y in
+    -- "Extend the last row by four pixels for intra-prediction. This will be propagated later
+    -- by copy_down." (img.y now points just right of the last macroblock).
+    -- `*(uint32_t *)extend = 0x01010101 * pixel`: **[interp]** the `int` product overflows
+    -- (formally undefined) when `pixel ≥ 128`; it is read as the intended four copies of the
+    -- pixel.
+    let pe : ℕ = py0 + 16 * length mbi + 15 * stride in
+    let val : ℤ = px y (pe - 1) in
+    let y : List ℕ = for_range 0 4 y λ i y. set_px y (pe + i) val in
+    record { y = y; u = img.u; v = img.v }
+
+pub unfolding predict_computes =
+    (idct_add_computes, zeros, geom_of_mbs, img_alloc, predict_h_nxn, predict_v_nxn, predict_tm_nxn,
+      predict_dc_nxn, edges4x4, put4x4, predict4x4_vals, predict4x4, copy_down, b_pred,
+      fixup_dc_coeffs, predict_intra_luma, predict_intra_chroma_plane, fixup_left, fixup_above,
+      predict_process_row)

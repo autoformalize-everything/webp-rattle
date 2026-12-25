@@ -1,0 +1,112 @@
+-- Why the hypotheses are there: inputs outside them on which the code (as its exact model, which
+-- the `exact` clauses prove the code computes) and the specification differ. Both sides are
+-- computed.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.dsp_dec.specs.Idct use transform_one
+from Rattle.dsp_dec.specs.Wht use at, transform_wht
+from Rattle.dsp_dec.specs.Predict use left_sum, put_block, top_sum
+from Rattle.webp_spec_vp8.specs.Basics use asr, for_count
+from Rattle.webp_spec_vp8.specs.Predict use edges4x4, predict4x4, predict4x4_vals, predict_dc_nxn, put4x4
+from Rattle.dsp_dec.specs.Luma4 use code_edges, ld4_cells, vl4_cells, writes_xy
+from Rattle.webp_spec_vp8.specs.IdctAdd use clamp255, idct_add, idct_columns, walsh
+from Rattle.webp_spec_vp8.specs.Tokens use to_short
+
+-- Outside `WalshFits`: `in[0] = in[12] = 32767`. The first pass gives 65534, which libwebp keeps
+-- (an `int`) and the reference decoder cuts to -2 (a `short`).
+abbrev pub walsh_witness : List ℤ
+walsh_witness =
+    [ pos 32767, pos 0, pos 0, pos 0, pos 0, pos 0, pos 0, pos 0, pos 0, pos 0, pos 0, pos 0, pos 32767 ]
+
+pub walsh_witness_code : at (transform_wht walsh_witness (replicate 256 (pos 0))) 0 ≡ pos 8192
+unfolding replicate
+walsh_witness_code = refl
+
+pub walsh_witness_spec : at (walsh walsh_witness 0) 0 ≡ pos 0
+unfolding walsh for_count replicate to_short
+walsh_witness_spec = refl
+
+-- Outside `ColumnsFit`: `in[0] = in[8] = 32767`, on a prediction of zeros. The first pass gives
+-- 65534 again; libwebp's pixel is clip(65538 >> 3) = 255, the reference decoder's (-2 + 4) >> 3 = 0.
+abbrev pub idct_witness : List ℤ
+idct_witness = [ pos 32767, pos 0, pos 0, pos 0, pos 0, pos 0, pos 0, pos 0, pos 32767 ]
+
+pub idct_witness_code : get_or (transform_one idct_witness (replicate 128 0) 0) 0 0 ≡ 255
+unfolding replicate clamp255
+idct_witness_code = refl
+
+pub idct_witness_spec : get_or (idct_add (replicate 128 0) 0 32 idct_witness 0) 0 0 ≡ 0
+unfolding idct_add idct_columns for_count replicate to_short clamp255
+idct_witness_spec = refl
+
+-- ---- The DC predictors at the borders
+
+-- A buffer in which the pixel left of the first row is 255 and everything else is 0: the row
+-- above the block at 33 is not its left column.
+abbrev pub border_witness : List ℕ
+border_witness = set (replicate 600 0) 32 255
+
+-- The specification's DC predictor writes 8 = (255 + 16) >> 5 ..
+pub border_witness_spec : get_or (predict_dc_nxn border_witness 33 32 16) 33 0 ≡ 8
+unfolding predict_dc_nxn for_count replicate
+border_witness_spec = refl
+
+-- .. `DC16NoTop_C` writes 16 = (8 + 255) >> 4 ..
+pub border_witness_no_top :
+    get_or (put_block border_witness 33 16 (asr (pos 8 +ℤ left_sum border_witness 33 16) 4)) 33 0 ≡ 16
+unfolding replicate
+border_witness_no_top = refl
+
+-- .. and `DC16NoLeft_C` writes 0 = (8 + 0) >> 4.
+pub border_witness_no_left :
+    get_or (put_block border_witness 33 16 (asr (pos 8 +ℤ top_sum border_witness 33 16) 4)) 33 0 ≡ 0
+unfolding replicate
+border_witness_no_left = refl
+
+-- A buffer of zeros: its borders are not 127 and 129. The specification writes 0, `DC16NoTopLeft_C`
+-- writes 128.
+pub corner_witness_spec : get_or (predict_dc_nxn (replicate 600 0) 33 32 16) 33 0 ≡ 0
+unfolding predict_dc_nxn for_count replicate
+corner_witness_spec = refl
+
+pub corner_witness_code : get_or (put_block (replicate 600 0) 33 16 (pos 128)) 33 0 ≡ 128
+unfolding replicate
+corner_witness_code = refl
+
+-- Outside `33 ≤ off` (`LD4_C`, `VL4_C`): a block at 32 in a buffer whose byte 8 is 255 and the rest 0.
+-- libwebp's row above is bytes 0..7, all 0. The specification takes `a = p - stride - 1` in ℕ, which
+-- is 0 and not -1, so that its `above[k]` is byte `k + 1`: its `above[7]` is byte 8.
+-- (No block is at 32 in libwebp's work buffer: the first is at `BPS + 8`.)
+abbrev pub edge_witness : List ℕ
+edge_witness = set (replicate 200 0) 8 255
+
+-- `LD4_C` writes 0 = (0 + 3 * 0 + 2) >> 2 at the last pixel of the block ..
+pub edge_witness_ld_code : get_or (writes_xy edge_witness 32 (ld4_cells (code_edges edge_witness 32))) 131 0 ≡ 0
+unfolding writes_xy replicate
+edge_witness_ld_code = refl
+
+-- .. and the specification 191 = (0 + 3 * 255 + 2) >> 2.
+pub edge_witness_ld_spec : get_or (predict4x4 edge_witness 32 32 4) 131 0 ≡ 191
+unfolding predict4x4 put4x4 predict4x4_vals edges4x4 for_count replicate
+edge_witness_ld_spec = refl
+
+-- `VL4_C` writes 0 there, the specification 64 = (0 + 2 * 0 + 255 + 2) >> 2.
+pub edge_witness_vl_code : get_or (writes_xy edge_witness 32 (vl4_cells (code_edges edge_witness 32))) 131 0 ≡ 0
+unfolding writes_xy replicate
+edge_witness_vl_code = refl
+
+pub edge_witness_vl_spec : get_or (predict4x4 edge_witness 32 32 7) 131 0 ≡ 64
+unfolding predict4x4 put4x4 predict4x4_vals edges4x4 for_count replicate
+edge_witness_vl_spec = refl

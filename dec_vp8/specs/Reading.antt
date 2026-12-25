@@ -1,0 +1,185 @@
+-- Reads of the port against actions of the specification's `BoolM`, composed: `Reads m old new v`
+-- (Quant.antt) through `>>=`, `pure`, `if` and counted loops, and the ranges of `get_uint` and
+-- `get_int`, which the port's casts to `i8` and `u8` need.
+
+from Rattle.webp_spec_vp8.specs.Basics use bool_to_nat, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.BoolDecoder use
+    BoolDecoder, BoolM, bool_get, for_count_m, get_bit, get_int, get_uint, maybe_get_int, pure, spec_prims, ◌>>=◌
+from Rattle.utils_vp8.specs use GetsOne, GetsSignedValue, GetsValue, Rel, bit_small, uint_at, uint_step
+from Rattle.dec_vp8.specs.TokenLaws use bool_cases
+from Rattle.dec_vp8.specs.Quant use Reads, reads_maybe, reads_value, still_open
+from Rattle.dec_vp8.specs.Proba use count_snoc
+from Rattle.dec_vp8.specs.Dry use Dry, Stays, dry_one, not_both, open_or_shut, stays_bit, stays_if, stays_pure, stays_uint
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, written_next
+from native.Bits use bit_or-lt-two-pow, mul-two-pow-lt-two-pow, two-pow-pos
+from native.List use take_of_length-le
+from RattleIntegers.Integer use neg_ℤ, negsuc
+from RattleIntegers.Proofs.Integer use integers
+from Rattle.utils_vp8.types use bit_reader_utils-VP8BitReader as VP8BitReader
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Composition
+
+pub reads_pure : {A : Type 0} (x : A) (a : VP8BitReader) → Reads (pure x) a a x
+reads_pure x a = (refl, (λ shut. shut), (λ d rel open_. (refl, rel)), (λ d rel open_ shut. absurd (not_both a.eof open_ shut)))
+
+pub reads_bind : {A B : Type 0} (m : BoolM A) (f : A → BoolM B) (a b c : VP8BitReader) (v : A) (w : B)
+    → ((x : A) → Stays (f x)) → Reads m a b v → Reads (f v) b c w → Reads (m >>= f) a c w
+reads_bind m f a b c v w stays r s =
+    ( s.0 ∙ r.0
+    , (λ shut. s.1 (r.1 shut))
+    , (λ d rel open_.
+        let h = r.2 d rel (still_open b c s.1 open_) in
+        let k = s.2 (m d).1 h.1 open_ in
+        subst (λ x. (w ≡ (f x (m d).1).0) × Rel c (f x (m d).1).1) h.0 k)
+    , (λ d rel open_ shut.
+        elim (open_or_shut b.eof) [
+          inl gone ↦ stays (m d).0 (m d).1 (r.3 d rel open_ gone)
+        | inr still ↦
+            (let h = r.2 d rel still in
+             subst (λ x. Dry (f x (m d).1).1) h.0 (s.3 (m d).1 h.1 still shut))
+        ]) )
+
+-- The last of several actions gives the value.
+pub reads_map : {A B : Type 0} (m : BoolM A) (f : A → B) (a b : VP8BitReader) (v : A)
+    → Reads m a b v → Reads (m >>= λ x. pure (f x)) a b (f v)
+reads_map m f a b v r = reads_bind m (λ x. pure (f x)) a b b v (f v) (λ x. stays_pure (f x)) r (reads_pure (f v) b)
+
+-- `VP8Get(br) != 0`.
+pub reads_bit : (a b : VP8BitReader) (flag : ℕ) → GetsOne a b flag
+    → Reads (get_bit spec_prims) a b (not (eqb flag 0))
+unfolding spec_prims
+reads_bit a b flag g =
+    ( g.0, g.1
+    , (λ d rel open_.
+        let h = g.3 d rel (inl open_) in
+        (bit_of (bool_get d 128).0 flag h.0, h.1))
+    , (λ d rel open_ shut. stays_bit d (dry_one a b flag g d rel open_ shut)) )
+  where
+    bit_of : (x : Bool) (n : ℕ) → n ≡ bool_to_nat x → not (eqb n 0) ≡ x
+    bit_of true n is = ap (λ t. not (eqb t 0)) is
+    bit_of false n is = ap (λ t. not (eqb t 0)) is
+
+pub flag_on : (flag : ℕ) → flag ≢ 0 → not (eqb flag 0) ≡ true
+flag_on flag ne = grind (ne)
+
+pub flag_off : (flag : ℕ) → flag ≡ 0 → not (eqb flag 0) ≡ false
+flag_off flag is = grind (is)
+
+-- One turn more of a counted loop.
+pub reads_turn : {S : Type 0} (s : ℕ) (x : S) (f : ℕ → S → BoolM S) (a b c : VP8BitReader) (v w : S)
+    → ((y : S) → Stays (f s y)) → Reads (for_count_m s 0 x f) a b v → Reads (f s v) b c w → Reads (for_count_m (suc s) 0 x f) a c w
+reads_turn s x f a b c v w stays r t =
+    let all = reads_bind (for_count_m s 0 x f) (f s) a b c v w stays r t in
+    let same : 0 + s ≡ s = omega in
+    let eq : (d : BoolDecoder) → for_count_m (suc s) 0 x f d ≡ f s (for_count_m s 0 x f d).0 (for_count_m s 0 x f d).1 =
+        λ d. count_snoc s 0 x f d ∙ ap (λ t. f t (for_count_m s 0 x f d).0 (for_count_m s 0 x f d).1) same in
+    ( all.0, all.1
+    , (λ d rel open_. subst (λ r. (w ≡ r.0) × Rel c r.1) (sym (eq d)) (all.2 d rel open_))
+    , (λ d rel open_ shut. subst (λ r. Dry r.1) (sym (eq d)) (all.3 d rel open_ shut)) )
+
+pub reads_none : {S : Type 0} (x : S) (f : ℕ → S → BoolM S) (a : VP8BitReader) → Reads (for_count_m 0 0 x f) a a x
+unfolding for_count_m
+reads_none x f a = reads_pure x a
+
+-- The same read, its value written another way where the specification's is known.
+pub reads_as : {A : Type 0} (m : BoolM A) (a b : VP8BitReader) (v w : A)
+    → Reads m a b v → ((d : BoolDecoder) → v ≡ (m d).0 → w ≡ v) → Reads m a b w
+reads_as m a b v w r same =
+    (r.0, r.1, (λ d rel open_. let h = r.2 d rel open_ in (same d h.0 ∙ h.0, h.1)), r.3)
+
+-- ---- The ranges
+
+uint_lt : (n k : ℕ) (d : BoolDecoder) → k ≤ n → (uint_at n k d).0 < 2 ^ n
+unfolding for_count_m spec_prims
+uint_lt n zero d le = two-pow-pos n
+uint_lt n (suc k) d le =
+    let b : ℕ = bool_to_nat (bool_get (uint_at n k d).1 128).0 in
+    let same : 0 + k ≡ k = omega in
+    let eq : uint_at n (suc k) d ≡ uint_step n k (uint_at n k d).0 (uint_at n k d).1 =
+        count_snoc k 0 0 (uint_step n) d
+        ∙ ap (λ t. uint_step n t (uint_at n k d).0 (uint_at n k d).1) same in
+    let small : b ≤ 1 = bit_small (bool_get (uint_at n k d).1 128).0 in
+    let here : bit_or (uint_at n k d).0 (b * 2 ^ (n - 1 - k)) < 2 ^ n =
+        bit_or-lt-two-pow n (uint_at n k d).0 (b * 2 ^ (n - 1 - k)) (uint_lt n k d (omega (le)))
+          (mul-two-pow-lt-two-pow 1 (n - 1 - k) n b (omega (small)) (omega (le))) in
+    subst (λ t. t < 2 ^ n) (sym (ap (λ r. r.0) eq)) here
+
+pub get_uint_lt : (n : ℕ) (d : BoolDecoder) → (get_uint spec_prims n d).0 < 2 ^ n
+unfolding get_uint
+get_uint_lt n d =
+    let all : n - 0 ≡ n = omega in
+    let eq : get_uint spec_prims n d ≡ uint_at n n d = ap (λ t. for_count_m t 0 0 (uint_step n) d) all in
+    subst (λ t. t < 2 ^ n) (sym (ap (λ r. r.0) eq)) (uint_lt n n d omega)
+
+signed_small : (s : Bool) (z : ℕ) → z ≤ 127
+    → (negsuc 127 ≤ℤ (if s then neg_ℤ (pos z) else pos z)) × ((if s then neg_ℤ (pos z) else pos z) ≤ℤ pos 127)
+signed_small true z le = (grind (integers, le), grind (integers, le))
+signed_small false z le = (grind (integers, le), grind (integers, le))
+
+pub get_int_small : (n : ℕ) (d : BoolDecoder) → 2 ^ n ≤ 128
+    → (negsuc 127 ≤ℤ (get_int spec_prims n d).0) × ((get_int spec_prims n d).0 ≤ℤ pos 127)
+unfolding get_int spec_prims
+get_int_small n d le =
+    signed_small (bool_get (get_uint spec_prims n d).1 128).0 (get_uint spec_prims n d).0
+      (omega (get_uint_lt n d, le))
+
+pub maybe_small : (n : ℕ) (d : BoolDecoder) → 2 ^ n ≤ 128
+    → (negsuc 127 ≤ℤ (maybe_get_int spec_prims n d).0) × ((maybe_get_int spec_prims n d).0 ≤ℤ pos 127)
+unfolding maybe_get_int spec_prims
+maybe_small n d le =
+    elim (bool_cases (bool_get d 128).0) [
+      inl on ↦
+        subst (λ b. (negsuc 127 ≤ℤ ((if b then get_int spec_prims n else pure (pos 0)) (bool_get d 128).1).0)
+                    × (((if b then get_int spec_prims n else pure (pos 0)) (bool_get d 128).1).0 ≤ℤ pos 127))
+          (sym on) (get_int_small n (bool_get d 128).1 le)
+    | inr off ↦
+        subst (λ b. (negsuc 127 ≤ℤ ((if b then get_int spec_prims n else pure (pos 0)) (bool_get d 128).1).0)
+                    × (((if b then get_int spec_prims n else pure (pos 0)) (bool_get d 128).1).0 ≤ℤ pos 127))
+          (sym off) (grind integers, grind integers)
+    ]
+
+-- `VP8Get(br) ? VP8GetSignedValue(br, n) : 0`, stored in an `i8`: `w` is the stored value, which
+-- is the read one where that fits.
+pub reads_maybe_i8 : (b0 b1 b2 : VP8BitReader) (flag n : ℕ) (v w : ℤ) → n ≤ 8 → 2 ^ n ≤ 128 → GetsOne b0 b1 flag
+    → ((flag ≢ 0) × GetsSignedValue b1 n b2 v) ⊎ ((flag ≡ 0) × (b2 ≡ b1) × (v ≡ pos 0))
+    → (negsuc 127 ≤ℤ v → v ≤ℤ pos 127 → w ≡ v)
+    → Reads (maybe_get_int spec_prims n) b0 b2 w
+reads_maybe_i8 b0 b1 b2 flag n v w small fits one ways cast =
+    reads_as (maybe_get_int spec_prims n) b0 b2 v w (reads_maybe b0 b1 b2 flag n v small one ways)
+      (λ d is.
+        let r = maybe_small n d fits in
+        cast (subst (λ t. negsuc 127 ≤ℤ t) (sym is) r.0) (subst (λ t. t ≤ℤ pos 127) (sym is) r.1))
+
+-- `VP8Get(br) ? VP8GetValue(br, 8) : 255`.
+abbrev pub get_prob : BoolM ℕ
+get_prob = get_bit spec_prims >>= λ b. if b then get_uint spec_prims 8 else pure 255
+
+pub reads_prob : (b0 b1 b2 : VP8BitReader) (flag w : ℕ) → GetsOne b0 b1 flag
+    → ((v : ℕ) × (flag ≢ 0) × GetsValue b1 8 b2 v × (w ≡ v % 2 ^ 8)) ⊎ ((flag ≡ 0) × (b2 ≡ b1) × (w ≡ 255))
+    → Reads get_prob b0 b2 w
+reads_prob b0 b1 b2 flag w one ways =
+    let F : Bool → BoolM ℕ = λ b. if b then get_uint spec_prims 8 else pure 255 in
+    reads_bind (get_bit spec_prims) F b0 b1 b2 (not (eqb flag 0)) w
+      (λ b. stays_if b (get_uint spec_prims 8) (pure 255) (stays_uint 8) (stays_pure {A = ℕ} 255)) (reads_bit b0 b1 flag one)
+      (elim ways [
+        inl h ↦
+          let same : w ≡ h.0 = h.3 ∙ omega (h.2.2) in
+          subst (λ b. Reads (F b) b1 b2 w) (sym (flag_on flag h.1))
+            (subst (λ x. Reads (get_uint spec_prims 8) b1 b2 x) (sym same) (reads_value b1 b2 8 h.0 omega h.2))
+      | inr h ↦
+          subst (λ b. Reads (F b) b1 b2 w) (sym (flag_off flag h.0))
+            (subst (λ r. Reads (pure 255) b1 r w) (sym h.1)
+              (subst (λ x. Reads (pure 255) b1 b1 x) (sym h.2) (reads_pure 255 b1)))
+      ])
+
+pub stays_prob : Stays get_prob
+stays_prob d q =
+    stays_if (get_bit spec_prims d).0 (get_uint spec_prims 8) (pure 255) (stays_uint 8) (stays_pure {A = ℕ} 255) (get_bit spec_prims d).1 (stays_bit d q)

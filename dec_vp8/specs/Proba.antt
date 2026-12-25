@@ -1,0 +1,695 @@
+-- `VP8ParseProba` against the specification's `decode_entropy_header`
+-- (spec_vp8/specs/Header.antt).
+
+from Rattle.webp_spec_vp8.specs.Basics use bool_to_nat, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.BoolDecoder use
+    BoolDecoder, BoolM, bool_get, for_count_m, get, get_bit, get_uint, pure, spec_prims, ◌>>=◌
+from Rattle.webp_spec_vp8.specs.Header use EntropyHdr, decode_entropy_header
+from Rattle.webp_spec_vp8.specs.Tables use bands_x, k_coeff_entropy_update_probs, k_default_coeff_probs
+from Rattle.utils_vp8.types use bit_reader_utils-VP8BitReader as VP8BitReader
+from Rattle.dec_vp8.types use vp8i_dec-VP8BandProbas as VP8BandProbas
+from Rattle.dec_vp8.types use tables-K_BANDS as K_BANDS
+from Rattle.utils_vp8.specs use GetsBit, GetsOne, GetsValue, Rel
+from Rattle.dec_vp8.specs.Tokens use SameProbs
+from Rattle.dec_vp8.specs.Residuals use AllProbs
+from Rattle.dec_vp8.specs.TokenLaws use bool_cases, row
+from Rattle.dec_vp8.specs.Quant use below, below_at, still_open
+from Rattle.dec_vp8.specs.Dry use Dry, Goes, Stays, dry_bit, dry_get, dry_one, dry_value, goes_then, not_both, stays_if, stays_uint
+from Rattle.webp_lemmas.specs.BitLaws use byte_at as byte_is
+from Rattle.webp_spec_vp8.specs.Tokens use ENTROPY_NODES
+from Rattle.utils_vp8.specs use gets_bit_open
+from native.List use get_or-set-ne, get_or-set_same, length-set
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_back, at_front
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_other, at_set_same, same_or_not
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The place of `[t][b][c][p]` in the specification's flat table.
+abbrev pub flat : (t b c p : ℕ) → ℕ
+flat t b c p = ((t * 8 + b) * 3 + c) * 11 + p
+
+-- One turn of the loop of `decode_entropy_header`, and its state after `n` turns.
+abbrev pub prob_step : ℕ → List ℕ → BoolM (List ℕ)
+prob_step n coeff_probs =
+    get spec_prims (get_or k_coeff_entropy_update_probs n 0) >>= λ b.
+      if b then (get_uint spec_prims 8 >>= λ x. pure (set coeff_probs n x)) else pure coeff_probs
+
+abbrev pub probs_at : ℕ → BoolM (List ℕ)
+probs_at n = for_count_m n 0 k_default_coeff_probs prob_step
+
+-- `proba.bands[t][b].probas[c][p]` is the specification's entry, for the entries before `n`.
+abbrev pub Filled : (probs : List ℕ) (bands : List (List VP8BandProbas)) (n : ℕ) → Type 0
+Filled probs bands n =
+    (t b c p : ℕ) (bt : List VP8BandProbas) (band : VP8BandProbas) (rw : List ℕ) (v : ℕ)
+    → get_elem? bands t ≡ Some bt → get_elem? bt b ≡ Some band → get_elem? band.probas c ≡ Some rw
+    → get_elem? rw p ≡ Some v → b < 8 → c < 3 → p < 11 → flat t b c p < n → v ≡ get_or probs (flat t b c p) 0
+
+-- `proba.bands_ptr[t'][n]` is `kBands[n]`, for the types before `t` and the first `b` entries of `t`.
+abbrev pub PtrInv : (bands_ptr : List (List ℕ)) (t b : ℕ) → Type 0
+PtrInv bands_ptr t b =
+    (t' n v : ℕ) (bp : List ℕ) → get_elem? bands_ptr t' ≡ Some bp → get_elem? bp n ≡ Some v
+    → (t' < t) ⊎ ((t' ≡ t) × (n < b)) → v ≡ get_or K_BANDS n 0
+
+-- The invariant of the five loops: `n` probabilities read, the types before `t` and `b` entries
+-- of `t` set in `bands_ptr`.
+abbrev pub PInv : (br0 cur : VP8BitReader) (bands : List (List VP8BandProbas)) (bands_ptr : List (List ℕ))
+    (n t b : ℕ) → Type 0
+PInv br0 cur bands bands_ptr n t b =
+    (cur.buf.now ≡ br0.buf.now) × (br0.eof ≡ true → cur.eof ≡ true) × PtrInv bands_ptr t b
+    × ((d : BoolDecoder) → Rel br0 d → cur.eof ≡ false
+        → Rel cur (probs_at n d).1 × Filled (probs_at n d).0 bands n)
+    × ((d : BoolDecoder) → Goes br0 cur d (probs_at n d).1)
+
+abbrev pub TInv : (br0 cur : VP8BitReader) (bands : List (List VP8BandProbas)) (bands_ptr : List (List ℕ))
+    (t : ℕ) → Type 0
+TInv br0 cur bands bands_ptr t = (t ≤ 4) × PInv br0 cur bands bands_ptr (flat t 0 0 0) t 0
+
+abbrev pub BInv : (br0 cur : VP8BitReader) (bands : List (List VP8BandProbas)) (bands_ptr : List (List ℕ))
+    (t b : ℕ) → Type 0
+BInv br0 cur bands bands_ptr t b = (b ≤ 8) × PInv br0 cur bands bands_ptr (flat t b 0 0) t 0
+
+abbrev pub CInv : (br0 cur : VP8BitReader) (bands : List (List VP8BandProbas)) (bands_ptr : List (List ℕ))
+    (t b c : ℕ) → Type 0
+CInv br0 cur bands bands_ptr t b c = (c ≤ 3) × PInv br0 cur bands bands_ptr (flat t b c 0) t 0
+
+abbrev pub PpInv : (br0 cur : VP8BitReader) (bands : List (List VP8BandProbas)) (bands_ptr : List (List ℕ))
+    (t b c p : ℕ) → Type 0
+PpInv br0 cur bands bands_ptr t b c p = (p ≤ 11) × PInv br0 cur bands bands_ptr (flat t b c p) t 0
+
+abbrev pub RInv : (br0 cur : VP8BitReader) (bands : List (List VP8BandProbas)) (bands_ptr : List (List ℕ))
+    (t b : ℕ) → Type 0
+RInv br0 cur bands bands_ptr t b = (b ≤ 17) × PInv br0 cur bands bands_ptr (flat (t + 1) 0 0 0) t b
+
+-- ---- Nested tables, flattened
+
+unfoldable pub cat : {A : Type 0} → List (List A) → List A
+cat [] = []
+cat (l ∷ ls) = l ++ cat ls
+
+-- Every list of `ls` has length `k`.
+unfoldable pub lens : {A : Type 0} → ℕ → List (List A) → Bool
+lens k [] = true
+lens k (l ∷ ls) = eqb (length l) k && lens k ls
+
+pub cat_at : {A : Type 0} (k : ℕ) (ls : List (List A)) (i j : ℕ) (l : List A) (v : A) → lens k ls ≡ true
+    → get_elem? ls i ≡ Some l → get_elem? l j ≡ Some v → get_elem? (cat ls) (i * k + j) ≡ Some v
+unfolding cat lens
+cat_at k [] i j l v h a b = absurd (grind (a))
+cat_at k (x ∷ xs) zero j l v h a b =
+    let same : x ≡ l = grind (a) in
+    let b' : get_elem? x j ≡ Some v = subst (λ y. get_elem? y j ≡ Some v) (sym same) b in
+    let inside : j < length x = at_bound x j b' in
+    let at0 : 0 * k + j ≡ j = omega in
+    ap (λ n. get_elem? (x ++ cat xs) n) at0 ∙ at_front x (cat xs) j inside ∙ b'
+cat_at k (x ∷ xs) (suc i) j l v h a b =
+    let len : length x ≡ k = grind (h) in
+    let rest : lens k xs ≡ true = grind (h) in
+    let sum : suc i * k + j ≡ length x + (i * k + j) = grind (len) in
+    at_back x (cat xs) (suc i * k + j) (i * k + j) sum ∙ cat_at k xs i j l v rest a b
+
+-- An entry of a table `[4][8][3][11]`, in its flattening `F`.
+pub table_at : (T : List (List (List (List ℕ)))) (F : List ℕ) (t b c p : ℕ) (x1 : List (List (List ℕ)))
+    (x2 : List (List ℕ)) (x3 : List ℕ) (v : ℕ)
+    → cat (cat (cat T)) ≡ F → lens 8 T ≡ true → lens 3 (cat T) ≡ true → lens 11 (cat (cat T)) ≡ true
+    → get_elem? T t ≡ Some x1 → get_elem? x1 b ≡ Some x2 → get_elem? x2 c ≡ Some x3 → get_elem? x3 p ≡ Some v
+    → v ≡ get_or F (flat t b c p) 0
+table_at T F t b c p x1 x2 x3 v flat_is l8 l3 l11 e1 e2 e3 e4 =
+    let s1 = cat_at 8 T t b x1 x2 l8 e1 e2 in
+    let s2 = cat_at 3 (cat T) (t * 8 + b) c x2 x3 l3 s1 e3 in
+    let s3 = cat_at 11 (cat (cat T)) ((t * 8 + b) * 3 + c) p x3 v l11 s2 e4 in
+    let s4 : get_elem? F (flat t b c p) ≡ Some v = subst (λ l. get_elem? l (flat t b c p) ≡ Some v) flat_is s3 in
+    sym (byte_is F (flat t b c p) v s4)
+
+-- `kBands[n]` is the band of the specification's `bands_x[n]`.
+bands_tab : (n : ℕ) → n < 16 → get_or bands_x n 0 ≡ 33 * get_or K_BANDS n 0
+unfolding bands_x below
+bands_tab n lt =
+    let t = below_at (λ n. eqb (get_or bands_x n 0) (33 * get_or K_BANDS n 0)) 16 n refl lt in
+    grind (t)
+
+-- A list of eleven is the row whose entries it has.
+row_is : (p : List ℕ) (L : List ℕ) (at : ℕ) → length p ≡ 11
+    → ((k v : ℕ) → k < 11 → get_elem? p k ≡ Some v → v ≡ get_or L (at + k) 0) → p ≡ row L at
+row_is ([]) L at len h = absurd (omega (len))
+row_is (a0 ∷ []) L at len h = absurd (omega (len))
+row_is (a0 ∷ a1 ∷ []) L at len h = absurd (omega (len))
+row_is (a0 ∷ a1 ∷ a2 ∷ []) L at len h = absurd (omega (len))
+row_is (a0 ∷ a1 ∷ a2 ∷ a3 ∷ []) L at len h = absurd (omega (len))
+row_is (a0 ∷ a1 ∷ a2 ∷ a3 ∷ a4 ∷ []) L at len h = absurd (omega (len))
+row_is (a0 ∷ a1 ∷ a2 ∷ a3 ∷ a4 ∷ a5 ∷ []) L at len h = absurd (omega (len))
+row_is (a0 ∷ a1 ∷ a2 ∷ a3 ∷ a4 ∷ a5 ∷ a6 ∷ []) L at len h = absurd (omega (len))
+row_is (a0 ∷ a1 ∷ a2 ∷ a3 ∷ a4 ∷ a5 ∷ a6 ∷ a7 ∷ []) L at len h = absurd (omega (len))
+row_is (a0 ∷ a1 ∷ a2 ∷ a3 ∷ a4 ∷ a5 ∷ a6 ∷ a7 ∷ a8 ∷ []) L at len h = absurd (omega (len))
+row_is (a0 ∷ a1 ∷ a2 ∷ a3 ∷ a4 ∷ a5 ∷ a6 ∷ a7 ∷ a8 ∷ a9 ∷ []) L at len h = absurd (omega (len))
+row_is (a0 ∷ a1 ∷ a2 ∷ a3 ∷ a4 ∷ a5 ∷ a6 ∷ a7 ∷ a8 ∷ a9 ∷ a10 ∷ []) L at len h =
+    let e0 : a0 ≡ get_or L (at + 0) 0 = h 0 a0 omega refl in
+    let e1 : a1 ≡ get_or L (at + 1) 0 = h 1 a1 omega refl in
+    let e2 : a2 ≡ get_or L (at + 2) 0 = h 2 a2 omega refl in
+    let e3 : a3 ≡ get_or L (at + 3) 0 = h 3 a3 omega refl in
+    let e4 : a4 ≡ get_or L (at + 4) 0 = h 4 a4 omega refl in
+    let e5 : a5 ≡ get_or L (at + 5) 0 = h 5 a5 omega refl in
+    let e6 : a6 ≡ get_or L (at + 6) 0 = h 6 a6 omega refl in
+    let e7 : a7 ≡ get_or L (at + 7) 0 = h 7 a7 omega refl in
+    let e8 : a8 ≡ get_or L (at + 8) 0 = h 8 a8 omega refl in
+    let e9 : a9 ≡ get_or L (at + 9) 0 = h 9 a9 omega refl in
+    let e10 : a10 ≡ get_or L (at + 10) 0 = h 10 a10 omega refl in
+    grind (e0, e1, e2, e3, e4, e5, e6, e7, e8, e9, e10)
+row_is (a0 ∷ a1 ∷ a2 ∷ a3 ∷ a4 ∷ a5 ∷ a6 ∷ a7 ∷ a8 ∷ a9 ∷ a10 ∷ a11 ∷ r) L at len h = absurd (omega (len))
+
+-- ---- The specification's loop
+
+-- A loop of the specification's monad, one turn more at its end (as in utils_vp8).
+pub count_snoc : {S : Type 0} (k i : ℕ) (s : S) (f : ℕ → S → BoolM S) (d : BoolDecoder)
+    → for_count_m (suc k) i s f d ≡ f (i + k) (for_count_m k i s f d).0 (for_count_m k i s f d).1
+unfolding for_count_m
+count_snoc zero i s f d =
+    let same : i ≡ i + 0 = omega in
+    ap (λ t. f t s d) same
+count_snoc (suc k) i s f d =
+    let r = f i s d in
+    let same : suc i + k ≡ i + suc k = omega in
+    count_snoc k (suc i) r.0 f r.1
+    ∙ ap (λ t. f t (for_count_m k (suc i) r.0 f r.1).0 (for_count_m k (suc i) r.0 f r.1).1) same
+
+abbrev upd : ℕ → ℕ
+upd n = get_or k_coeff_entropy_update_probs n 0
+
+probs_next : (n : ℕ) (d : BoolDecoder) → probs_at (suc n) d ≡ prob_step n (probs_at n d).0 (probs_at n d).1
+probs_next n d =
+    let same : 0 + n ≡ n = omega in
+    count_snoc n 0 k_default_coeff_probs prob_step d
+    ∙ ap (λ t. prob_step t (probs_at n d).0 (probs_at n d).1) same
+
+-- The turn `n`, where the update bool is set, and where it is not.
+probs_set : (n : ℕ) (d : BoolDecoder) → (bool_get (probs_at n d).1 (upd n)).0 ≡ true
+    → probs_at (suc n) d
+      ≡ ( set (probs_at n d).0 n (get_uint spec_prims 8 (bool_get (probs_at n d).1 (upd n)).1).0
+        , (get_uint spec_prims 8 (bool_get (probs_at n d).1 (upd n)).1).1 )
+unfolding spec_prims
+probs_set n d bit =
+    probs_next n d
+    ∙ ap (λ b. (if b then (get_uint spec_prims 8 >>= λ x. pure (set (probs_at n d).0 n x)) else pure (probs_at n d).0)
+                 (bool_get (probs_at n d).1 (upd n)).1) bit
+
+probs_keep : (n : ℕ) (d : BoolDecoder) → (bool_get (probs_at n d).1 (upd n)).0 ≡ false
+    → probs_at (suc n) d ≡ ((probs_at n d).0, (bool_get (probs_at n d).1 (upd n)).1)
+unfolding spec_prims
+probs_keep n d bit =
+    probs_next n d
+    ∙ ap (λ b. (if b then (get_uint spec_prims 8 >>= λ x. pure (set (probs_at n d).0 n x)) else pure (probs_at n d).0)
+                 (bool_get (probs_at n d).1 (upd n)).1) bit
+
+default_len : length k_default_coeff_probs ≡ 1056
+unfolding k_default_coeff_probs
+default_len = refl
+
+probs_zero : (d : BoolDecoder) → probs_at 0 d ≡ (k_default_coeff_probs, d)
+unfolding for_count_m
+probs_zero d = refl
+
+probs_len : (n : ℕ) (d : BoolDecoder) → length (probs_at n d).0 ≡ 1056
+probs_len zero d = ap (λ r. length r.0) (probs_zero d) ∙ default_len
+probs_len (suc n) d =
+    elim (bool_cases (bool_get (probs_at n d).1 (upd n)).0) [
+      inl t ↦ ap (λ r. length r.0) (probs_set n d t) ∙ length-set (probs_at n d).0 n _ ∙ probs_len n d
+    | inr f ↦ ap (λ r. length r.0) (probs_keep n d f) ∙ probs_len n d
+    ]
+
+-- The entries from `n` on are still the defaults.
+probs_rest : (n j : ℕ) (d : BoolDecoder) → n ≤ j
+    → get_or (probs_at n d).0 j 0 ≡ get_or k_default_coeff_probs j 0
+probs_rest zero j d le = ap (λ r. get_or r.0 j 0) (probs_zero d)
+probs_rest (suc n) j d le =
+    elim (bool_cases (bool_get (probs_at n d).1 (upd n)).0) [
+      inl t ↦ ap (λ r. get_or r.0 j 0) (probs_set n d t)
+          ∙ get_or-set-ne (probs_at n d).0 n j _ 0 (λ e. absurd (omega (e, le))) ∙ probs_rest n j d (omega (le))
+    | inr f ↦ ap (λ r. get_or r.0 j 0) (probs_keep n d f) ∙ probs_rest n j d (omega (le))
+    ]
+
+-- A turn changes its own entry only.
+probs_low : (n j : ℕ) (d : BoolDecoder) → j ≢ n
+    → get_or (probs_at (suc n) d).0 j 0 ≡ get_or (probs_at n d).0 j 0
+probs_low n j d ne =
+    elim (bool_cases (bool_get (probs_at n d).1 (upd n)).0) [
+      inl t ↦ ap (λ r. get_or r.0 j 0) (probs_set n d t)
+          ∙ get_or-set-ne (probs_at n d).0 n j _ 0 (λ e. ne (sym e))
+    | inr f ↦ ap (λ r. get_or r.0 j 0) (probs_keep n d f)
+    ]
+
+-- ---- One probability
+
+-- After the read of the turn `n`: the specification's loop is one turn further, and `v` is its
+-- new entry `n`.
+abbrev PRead : (br0 new : VP8BitReader) (bands : List (List VP8BandProbas)) (n v : ℕ) → Type 0
+PRead br0 new bands n v =
+    (new.buf.now ≡ br0.buf.now) × (br0.eof ≡ true → new.eof ≡ true)
+    × ((d : BoolDecoder) → Rel br0 d → new.eof ≡ false
+        → Rel new (probs_at (suc n) d).1 × Filled (probs_at n d).0 bands n
+          × (v ≡ get_or (probs_at (suc n) d).0 n 0))
+    × ((d : BoolDecoder) → Goes br0 new d (probs_at (suc n) d).1)
+
+stays_step : (n : ℕ) (l : List ℕ) → Stays (prob_step n l)
+unfolding spec_prims
+stays_step n l d q =
+    stays_if (bool_get d (upd n)).0 (get_uint spec_prims 8 >>= λ x. pure (set l n x)) (pure l) (λ e x. stays_uint 8 e x) (λ e x. x)
+      (bool_get d (upd n)).1 (dry_get (upd n) d q)
+
+-- The turn, where the reader goes from `cur` to `mid` by its bool and on to `new` by its value.
+turn_goes : (br0 cur mid new : VP8BitReader) (n bit v : ℕ) → upd n ≤ 255 → GetsBit cur (upd n) mid bit
+    → ((bit ≢ 0) × GetsValue mid 8 new v) ⊎ ((bit ≡ 0) × (new ≡ mid) × (v ≡ get_or k_default_coeff_probs n 0))
+    → (d : BoolDecoder) → Goes br0 cur d (probs_at n d).1 → Goes br0 new d (probs_at (suc n) d).1
+turn_goes br0 cur mid new n bit v small gb ways d before =
+    goes_then br0 cur new d (probs_at n d).1 (probs_at (suc n) d).1 to_next before here
+  where
+    to_next : Dry (probs_at n d).1 → Dry (probs_at (suc n) d).1
+    to_next q = subst (λ r. Dry r.1) (sym (probs_next n d)) (stays_step n (probs_at n d).0 (probs_at n d).1 q)
+    e : BoolDecoder
+    e = (bool_get (probs_at n d).1 (upd n)).1
+    first : Goes cur mid (probs_at n d).1 e
+    first =
+        ( gb.1
+        , λ rel.
+            ( (λ open1. (gets_bit_open cur mid (upd n) bit gb (probs_at n d).1 rel small open1).1)
+            , (λ open0 shut. dry_get (upd n) (probs_at n d).1 (dry_bit cur mid (upd n) bit gb small (probs_at n d).1 rel open0 shut)) ) )
+    here : Goes cur new (probs_at n d).1 (probs_at (suc n) d).1
+    here =
+        ( (λ shut. elim ways [ inl w ↦ w.1.1 (gb.1 shut) | inr w ↦ ap (λ b. b.eof) w.1 ∙ gb.1 shut ])
+        , λ rel.
+            (elim ways [
+              inl w ↦
+                ( (λ open2.
+                    let open1 = still_open mid new w.1.1 open2 in
+                    let hb = gets_bit_open cur mid (upd n) bit gb (probs_at n d).1 rel small open1 in
+                    let bt : (bool_get (probs_at n d).1 (upd n)).0 ≡ true = grind (hb.0, w.0) in
+                    subst (λ r. Rel new r.1) (sym (probs_set n d bt)) (w.1.3 e hb.1 (inl open2)).1)
+                , (λ open0 shut2.
+                    elim (bool_cases mid.eof) [
+                      inl shut1 ↦ to_next (dry_bit cur mid (upd n) bit gb small (probs_at n d).1 rel open0 shut1)
+                    | inr open1 ↦
+                        (let hb = gets_bit_open cur mid (upd n) bit gb (probs_at n d).1 rel small open1 in
+                         let bt : (bool_get (probs_at n d).1 (upd n)).0 ≡ true = grind (hb.0, w.0) in
+                         subst (λ r. Dry r.1) (sym (probs_set n d bt)) (stays_uint 8 e (dry_value mid new 8 v w.1 omega e hb.1 open1 shut2)))
+                    ]) )
+            | inr w ↦
+                subst (λ x. (x.eof ≡ false → Rel x (probs_at (suc n) d).1) × (cur.eof ≡ false → x.eof ≡ true → Dry (probs_at (suc n) d).1))
+                  (sym w.1)
+                  ( (λ open1.
+                      let hb = gets_bit_open cur mid (upd n) bit gb (probs_at n d).1 rel small open1 in
+                      let bf : (bool_get (probs_at n d).1 (upd n)).0 ≡ false = grind (hb.0, w.0) in
+                      subst (λ r. Rel mid r.1) (sym (probs_keep n d bf)) hb.1)
+                  , (λ open0 shut1. to_next (dry_bit cur mid (upd n) bit gb small (probs_at n d).1 rel open0 shut1)) )
+            ]) )
+
+p_read : (br0 cur mid new : VP8BitReader) (bands : List (List VP8BandProbas)) (bands_ptr : List (List ℕ))
+    (n t bit v : ℕ) → PInv br0 cur bands bands_ptr n t 0 → n < 1056 → upd n ≤ 255
+    → GetsBit cur (upd n) mid bit
+    → ((bit ≢ 0) × GetsValue mid 8 new v) ⊎ ((bit ≡ 0) × (new ≡ mid) × (v ≡ get_or k_default_coeff_probs n 0))
+    → PRead br0 new bands n v
+p_read br0 cur mid new bands bands_ptr n t bit v inv lt small gb ways =
+    elim ways [
+      inl w ↦
+        ( w.1.0 ∙ gb.0 ∙ inv.0
+        , (λ shut. w.1.1 (gb.1 (inv.1 shut)))
+        , (λ d rel open2.
+            let open1 = still_open mid new w.1.1 open2 in
+            let open0 = still_open cur mid gb.1 open1 in
+            let h0 = inv.3 d rel open0 in
+            let hb = gets_bit_open cur mid (upd n) bit gb (probs_at n d).1 h0.0 small open1 in
+            let bt : (bool_get (probs_at n d).1 (upd n)).0 ≡ true = grind (hb.0, w.0) in
+            let hv = w.1.3 (bool_get (probs_at n d).1 (upd n)).1 hb.1 (inl open2) in
+            let eqn = probs_set n d bt in
+            ( subst (λ r. Rel new r.1) (sym eqn) hv.1
+            , h0.1
+            , hv.0
+              ∙ sym (get_or-set_same (probs_at n d).0 n _ 0 (omega (lt, probs_len n d)))
+              ∙ sym (ap (λ r. get_or r.0 n 0) eqn) ))
+        , (λ d. turn_goes br0 cur mid new n bit v small gb (inl w) d (inv.4 d)) )
+    | inr w ↦
+        subst (λ x. PRead br0 x bands n v) (sym w.1)
+          ( gb.0 ∙ inv.0
+          , (λ shut. gb.1 (inv.1 shut))
+          , (λ d rel open1.
+              let open0 = still_open cur mid gb.1 open1 in
+              let h0 = inv.3 d rel open0 in
+              let hb = gets_bit_open cur mid (upd n) bit gb (probs_at n d).1 h0.0 small open1 in
+              let bf : (bool_get (probs_at n d).1 (upd n)).0 ≡ false = grind (hb.0, w.0) in
+              let eqn = probs_keep n d bf in
+              ( subst (λ r. Rel mid r.1) (sym eqn) hb.1
+              , h0.1
+              , w.2 ∙ sym (probs_rest n n d omega) ∙ sym (ap (λ r. get_or r.0 n 0) eqn) ))
+          , (λ d. turn_goes br0 cur mid mid n bit v small gb (inr (w.0, refl, w.2)) d (inv.4 d)) )
+    ]
+
+-- The entry written: `Filled` one further.
+filled_set : (L L' : List ℕ) (bands : List (List VP8BandProbas)) (bt : List VP8BandProbas)
+    (band band' : VP8BandProbas) (rw : List ℕ) (t b c p w old : ℕ) → Filled L bands (flat t b c p)
+    → ((j : ℕ) → j ≢ flat t b c p → get_or L' j 0 ≡ get_or L j 0) → w ≡ get_or L' (flat t b c p) 0
+    → get_elem? bands t ≡ Some bt → get_elem? bt b ≡ Some band → get_elem? band.probas c ≡ Some rw
+    → get_elem? rw p ≡ Some old → band'.probas ≡ set band.probas c (set rw p w)
+    → b < 8 → c < 3 → p < 11
+    → Filled L' (set bands t (set bt b band')) (suc (flat t b c p))
+filled_set L L' bands bt band band' rw t b c p w old fill agree new e1 e2 e3 e4 eb lb lc lp =
+    λ t' b' c' p' bt' bnd' rw' v' a1 a2 a3 a4 lb' lc' lp' lt.
+      elim (same_or_not t' t) [
+        inr ne ↦
+          (let a1' : get_elem? bands t' ≡ Some bt' = sym (at_set_other bands t t' (set bt b band') ne) ∙ a1 in
+           fill t' b' c' p' bt' bnd' rw' v' a1' a2 a3 a4 lb' lc' lp' (omega (lt, ne, lb, lc, lp, lb', lc', lp'))
+           ∙ sym (agree (flat t' b' c' p') (λ e. absurd (omega (e, ne, lb, lc, lp, lb', lc', lp')))))
+      | inl et ↦
+          (let a1t : get_elem? (set bands t (set bt b band')) t ≡ Some bt' =
+               subst (λ k. get_elem? (set bands t (set bt b band')) k ≡ Some bt') et a1 in
+           let got1 : get_elem? (set bands t (set bt b band')) t ≡ Some (set bt b band') =
+               at_set_same bands t (set bt b band') (at_bound bands t e1) in
+           let bt_is : set bt b band' ≡ bt' = grind (a1t, got1) in
+           let a2' : get_elem? (set bt b band') b' ≡ Some bnd' =
+               subst (λ l. get_elem? l b' ≡ Some bnd') (sym bt_is) a2 in
+           elim (same_or_not b' b) [
+             inr ne ↦
+               (let a2'' : get_elem? bt b' ≡ Some bnd' = sym (at_set_other bt b b' band' ne) ∙ a2' in
+                fill t b' c' p' bt bnd' rw' v' e1 a2'' a3 a4 lb' lc' lp' (omega (lt, et, ne, lb, lc, lp, lb', lc', lp'))
+                ∙ sym (agree (flat t b' c' p') (λ e. absurd (omega (e, ne, lb, lc, lp, lb', lc', lp'))))
+                ∙ ap (λ k. get_or L' (flat k b' c' p') 0) (sym et))
+           | inl eb' ↦
+               (let a2b : get_elem? (set bt b band') b ≡ Some bnd' =
+                    subst (λ k. get_elem? (set bt b band') k ≡ Some bnd') eb' a2' in
+                let got2 : get_elem? (set bt b band') b ≡ Some band' = at_set_same bt b band' (at_bound bt b e2) in
+                let bnd_is : band' ≡ bnd' = grind (a2b, got2) in
+                let a3' : get_elem? (set band.probas c (set rw p w)) c' ≡ Some rw' =
+                    subst (λ l. get_elem? l c' ≡ Some rw') eb
+                      (subst (λ x. get_elem? x.probas c' ≡ Some rw') (sym bnd_is) a3) in
+                elim (same_or_not c' c) [
+                  inr ne ↦
+                    (let a3'' : get_elem? band.probas c' ≡ Some rw' =
+                         sym (at_set_other band.probas c c' (set rw p w) ne) ∙ a3' in
+                     fill t b c' p' bt band rw' v' e1 e2 a3'' a4 lb lc' lp'
+                       (omega (lt, et, eb', ne, lb, lc, lp, lb', lc', lp'))
+                     ∙ sym (agree (flat t b c' p') (λ e. absurd (omega (e, ne, lb, lc, lp, lb', lc', lp'))))
+                     ∙ ap (λ k. get_or L' (flat k b c' p') 0) (sym et)
+                     ∙ ap (λ k. get_or L' (flat t' k c' p') 0) (sym eb'))
+                | inl ec ↦
+                    (let a3c : get_elem? (set band.probas c (set rw p w)) c ≡ Some rw' =
+                         subst (λ k. get_elem? (set band.probas c (set rw p w)) k ≡ Some rw') ec a3' in
+                     let got3 : get_elem? (set band.probas c (set rw p w)) c ≡ Some (set rw p w) =
+                         at_set_same band.probas c (set rw p w) (at_bound band.probas c e3) in
+                     let rw_is : set rw p w ≡ rw' = grind (a3c, got3) in
+                     let a4' : get_elem? (set rw p w) p' ≡ Some v' =
+                         subst (λ l. get_elem? l p' ≡ Some v') (sym rw_is) a4 in
+                     elim (same_or_not p' p) [
+                       inr ne ↦
+                         (let a4'' : get_elem? rw p' ≡ Some v' = sym (at_set_other rw p p' w ne) ∙ a4' in
+                          fill t b c p' bt band rw v' e1 e2 e3 a4'' lb lc lp'
+                            (omega (lt, et, eb', ec, ne, lb, lc, lp, lb', lc', lp'))
+                          ∙ sym (agree (flat t b c p') (λ e. absurd (omega (e, ne, lb, lc, lp, lb', lc', lp'))))
+                          ∙ ap (λ k. get_or L' (flat k b c p') 0) (sym et)
+                          ∙ ap (λ k. get_or L' (flat t' k c p') 0) (sym eb')
+                          ∙ ap (λ k. get_or L' (flat t' b' k p') 0) (sym ec))
+                     | inl ep ↦
+                         (let a4p : get_elem? (set rw p w) p ≡ Some v' =
+                              subst (λ k. get_elem? (set rw p w) k ≡ Some v') ep a4' in
+                          let got4 : get_elem? (set rw p w) p ≡ Some w = at_set_same rw p w (at_bound rw p e4) in
+                          let v_is : w ≡ v' = grind (a4p, got4) in
+                          sym v_is ∙ new
+                          ∙ ap (λ k. get_or L' (flat k b c p) 0) (sym et)
+                          ∙ ap (λ k. get_or L' (flat t' k c p) 0) (sym eb')
+                          ∙ ap (λ k. get_or L' (flat t' b' k p) 0) (sym ec)
+                          ∙ ap (λ k. get_or L' (flat t' b' c' k) 0) (sym ep))
+                     ])
+                ])
+           ])
+      ]
+
+-- One turn of the innermost loop.
+pub p_step : (br0 cur mid new : VP8BitReader) (bands : List (List VP8BandProbas)) (bands_ptr : List (List ℕ))
+    (bt : List VP8BandProbas) (band band' : VP8BandProbas) (rw : List ℕ) (t b c p p' q bit v w old : ℕ)
+    → PpInv br0 cur bands bands_ptr t b c p → t < 4 → b < 8 → c < 3 → p < 11
+    → q ≡ get_or k_coeff_entropy_update_probs (flat t b c p) 0 → q ≤ 255 → GetsBit cur q mid bit
+    → ((bit ≢ 0) × GetsValue mid 8 new v)
+      ⊎ ((bit ≡ 0) × (new ≡ mid) × (v ≡ get_or k_default_coeff_probs (flat t b c p) 0))
+    → w ≡ v
+    → get_elem? bands t ≡ Some bt → get_elem? bt b ≡ Some band → get_elem? band.probas c ≡ Some rw
+    → get_elem? rw p ≡ Some old → band'.probas ≡ set band.probas c (set rw p w) → p' ≡ p + 1
+    → PpInv br0 new (set bands t (set bt b band')) bands_ptr t b c p'
+p_step br0 cur mid new bands bands_ptr bt band band' rw t b c p p' q bit v w old inv lt lb lc lp qe small gb ways
+    wv e1 e2 e3 e4 eb next =
+    let n : ℕ = flat t b c p in
+    let gb' : GetsBit cur (upd n) mid bit = subst (λ x. GetsBit cur x mid bit) qe gb in
+    let rd = p_read br0 cur mid new bands bands_ptr n t bit v inv.1 (omega (lt, lb, lc, lp))
+        (subst (λ x. x ≤ 255) qe small) gb' ways in
+    let done : PInv br0 new (set bands t (set bt b band')) bands_ptr (suc (flat t b c p)) t 0 =
+        ( rd.0
+        , rd.1
+        , inv.1.2
+        , (λ d rel open_.
+            let h = rd.2 d rel open_ in
+            ( h.0
+            , filled_set (probs_at n d).0 (probs_at (suc n) d).0 bands bt band band' rw t b c p w old h.1
+                (λ j ne. probs_low n j d ne) (wv ∙ h.2) e1 e2 e3 e4 eb lb lc lp ))
+        , rd.3 ) in
+    let same : suc (flat t b c p) ≡ flat t b c p' = omega (next) in
+    ( omega (lp, next)
+    , subst (λ k. PInv br0 new (set bands t (set bt b band')) bands_ptr k t 0) same done )
+
+-- ---- `bands_ptr`
+
+pub ptr_step : (br0 cur : VP8BitReader) (bands : List (List VP8BandProbas)) (bands_ptr : List (List ℕ))
+    (bp : List ℕ) (t b b' v old : ℕ) → RInv br0 cur bands bands_ptr t b → b < 17
+    → get_elem? bands_ptr t ≡ Some bp → get_elem? bp b ≡ Some old → get_elem? K_BANDS b ≡ Some v → b' ≡ b + 1
+    → RInv br0 cur bands (set bands_ptr t (set bp b v)) t b'
+ptr_step br0 cur bands bands_ptr bp t b b' v old inv lt e1 e2 tab next =
+    ( omega (lt, next)
+    , ( inv.1.0
+    , inv.1.1
+    , (λ t' n v' bp' a1 a2 ways.
+        elim (same_or_not t' t) [
+          inr ne ↦
+            (let a1' : get_elem? bands_ptr t' ≡ Some bp' = sym (at_set_other bands_ptr t t' (set bp b v) ne) ∙ a1 in
+             elim ways [
+               inl below_t ↦ inv.1.2 t' n v' bp' a1' a2 (inl below_t)
+             | inr w ↦ absurd (ne w.0)
+             ])
+        | inl et ↦
+            (let a1t : get_elem? (set bands_ptr t (set bp b v)) t ≡ Some bp' =
+                 subst (λ k. get_elem? (set bands_ptr t (set bp b v)) k ≡ Some bp') et a1 in
+             let got1 : get_elem? (set bands_ptr t (set bp b v)) t ≡ Some (set bp b v) =
+                 at_set_same bands_ptr t (set bp b v) (at_bound bands_ptr t e1) in
+             let bp_is : set bp b v ≡ bp' = grind (a1t, got1) in
+             let a2' : get_elem? (set bp b v) n ≡ Some v' = subst (λ l. get_elem? l n ≡ Some v') (sym bp_is) a2 in
+             let n_lt : n < b + 1 =
+                 elim ways [ inl below_t ↦ absurd (omega (below_t, et)) | inr w ↦ omega (w.1, next) ] in
+             elim (same_or_not n b) [
+               inr nb ↦
+                 inv.1.2 t n v' bp e1 (sym (at_set_other bp b n v nb) ∙ a2') (inr (refl, omega (n_lt, nb)))
+             | inl eb ↦
+                 (let a2b : get_elem? (set bp b v) b ≡ Some v' = subst (λ k. get_elem? (set bp b v) k ≡ Some v') eb a2' in
+                  let got2 : get_elem? (set bp b v) b ≡ Some v = at_set_same bp b v (at_bound bp b e2) in
+                  let v_is : v ≡ v' = grind (a2b, got2) in
+                  sym v_is ∙ sym (byte_is K_BANDS b v tab) ∙ ap (λ k. get_or K_BANDS k 0) (sym eb))
+             ])
+        ])
+    , inv.1.3, inv.1.4 ) )
+
+-- The type `t` is done.
+pub t_next : (br0 cur : VP8BitReader) (bands : List (List VP8BandProbas)) (bands_ptr : List (List ℕ))
+    (t t' b : ℕ) → RInv br0 cur bands bands_ptr t b → 17 ≤ b → t < 4 → t' ≡ t + 1
+    → ((k : ℕ) (bp : List ℕ) → get_elem? bands_ptr k ≡ Some bp → length bp ≡ 17)
+    → TInv br0 cur bands bands_ptr t'
+t_next br0 cur bands bands_ptr t t' b inv done lt next reg =
+    subst (λ k. TInv br0 cur bands bands_ptr k) (sym next)
+      ( omega (lt)
+      , ( inv.1.0
+      , inv.1.1
+      , (λ k n v bp a1 a2 ways.
+          let inside : n < 17 = omega (at_bound bp n a2, reg k bp a1) in
+          elim ways [
+            inl below_t ↦
+              (let two : (k < t) ⊎ (k ≡ t) = omega (below_t) in
+               elim two [
+                 inl lower ↦ inv.1.2 k n v bp a1 a2 (inl lower)
+               | inr same ↦ inv.1.2 k n v bp a1 a2 (inr (same, omega (inside, inv.0, done)))
+               ])
+          | inr w ↦ absurd (omega (w.1))
+          ])
+      , inv.1.3, inv.1.4 ) )
+
+-- Before the loops.
+pub p_start : (br : VP8BitReader) (bands : List (List VP8BandProbas)) (bands_ptr : List (List ℕ))
+    → TInv br br bands bands_ptr 0
+p_start br bands bands_ptr =
+    ( omega
+    , ( refl
+    , (λ shut. shut)
+    , (λ k n v bp a1 a2 ways. elim ways [ inl lower ↦ absurd (omega (lower)) | inr w ↦ absurd (omega (w.1)) ])
+    , (λ d rel open_.
+        ( subst (λ r. Rel br r.1) (sym (probs_zero d)) rel
+        , (λ t b c p bt band rw v a1 a2 a3 a4 lb lc lp lt. absurd (omega (lt))) ))
+    , (λ d.
+        subst (λ r. Goes br br d r.1) (sym (probs_zero d))
+          ((λ shut. shut), (λ rel. ((λ open_. rel), (λ open_ shut. absurd (not_both br.eof open_ shut)))))) ) )
+
+-- ---- The whole
+
+-- The shape of `proba.bands`: `[4][8]` of `probas[3][11]` (the port's ranges).
+abbrev pub Regular : (bands : List (List VP8BandProbas)) → Type 0
+Regular bands =
+    ((t : ℕ) (bt : List VP8BandProbas) → get_elem? bands t ≡ Some bt → length bt ≡ 8)
+    × ((t : ℕ) (bt : List VP8BandProbas) → get_elem? bands t ≡ Some bt
+        → (b : ℕ) (band : VP8BandProbas) → get_elem? bt b ≡ Some band → length band.probas ≡ 3)
+    × ((t : ℕ) (bt : List VP8BandProbas) → get_elem? bands t ≡ Some bt
+        → (b : ℕ) (band : VP8BandProbas) → get_elem? bt b ≡ Some band
+        → (c : ℕ) (rw : List ℕ) → get_elem? band.probas c ≡ Some rw → length rw ≡ 11)
+
+-- P8's `AllProbs`, from the two invariants at their ends.
+all_probs : (L : List ℕ) (bands : List (List VP8BandProbas)) (bands_ptr : List (List ℕ))
+    → Filled L bands 1056 → PtrInv bands_ptr 4 0 → Regular bands → AllProbs L bands bands_ptr
+unfolding ENTROPY_NODES
+all_probs L bands bands_ptr fill ptr reg =
+    λ t bt bp lt a_t a_p.
+      ( (λ n b ln a_n. bands_tab n ln ∙ ap (λ x. 33 * x) (sym (ptr t n b bp a_p a_n (inl lt))))
+      , (λ b ctx band p a_b a_c.
+          let lb : b < 8 = omega (at_bound bt b a_b, reg.0 t bt a_t) in
+          let lc : ctx < 3 = omega (at_bound band.probas ctx a_c, reg.1 t bt a_t b band a_b) in
+          row_is p L (t * (8 * 3 * ENTROPY_NODES) + 33 * b + 11 * ctx) (reg.2 t bt a_t b band a_b ctx p a_c)
+            (λ k v lk a_k.
+              let same : flat t b ctx k ≡ t * (8 * 3 * ENTROPY_NODES) + 33 * b + 11 * ctx + k = omega in
+              fill t b ctx k bt band p v a_t a_b a_c a_k lb lc lk (omega (lt, lb, lc, lk))
+              ∙ ap (λ j. get_or L j 0) same)) )
+
+-- The end of `decode_entropy_header`, after its loop: the skip flag and probability.
+abbrev skip_tail : (L : List ℕ) (en : Bool) → BoolM EntropyHdr
+skip_tail L en =
+    (if en then get_uint spec_prims 8 else pure 0) >>= λ sp.
+      pure (record { coeff_probs = L; coeff_skip_enabled = en; coeff_skip_prob = sp })
+
+entropy_is : (d : BoolDecoder)
+    → decode_entropy_header spec_prims d
+      ≡ skip_tail (probs_at 1056 d).0 (bool_get (probs_at 1056 d).1 128).0 (bool_get (probs_at 1056 d).1 128).1
+unfolding decode_entropy_header spec_prims
+entropy_is d = refl
+
+abbrev Post : (new : VP8BitReader) (bands : List (List VP8BandProbas)) (bands_ptr : List (List ℕ))
+    (use_skip : Bool) (skip_p : ℕ) (r : EntropyHdr × BoolDecoder) → Type 0
+Post new bands bands_ptr use_skip skip_p r =
+    Rel new r.1 × AllProbs r.0.coeff_probs bands bands_ptr × (use_skip ≡ r.0.coeff_skip_enabled)
+    × (use_skip ≡ true → skip_p ≡ r.0.coeff_skip_prob)
+
+-- `VP8ParseProba`: where the reader is not at `eof` afterwards, it has read the specification's
+-- `decode_entropy_header`; `proba.bands` with `proba.bands_ptr` are the specification's
+-- coefficient probabilities (P8's `AllProbs`), `use_skip_proba` is `coeff_skip_enabled`, and
+-- where it is set `skip_p` is `coeff_skip_prob`.
+abbrev pub ParsesProba : (br0 br' : VP8BitReader) (bands : List (List VP8BandProbas)) (bands_ptr : List (List ℕ))
+    (use_skip : Bool) (skip_p : ℕ) → Type 0
+ParsesProba br0 br' bands bands_ptr use_skip skip_p =
+    (br'.buf.now ≡ br0.buf.now) × (br0.eof ≡ true → br'.eof ≡ true)
+    × ((d : BoolDecoder) → Rel br0 d → br'.eof ≡ false
+        → Rel br' (decode_entropy_header spec_prims d).1
+          × AllProbs (decode_entropy_header spec_prims d).0.coeff_probs bands bands_ptr
+          × (use_skip ≡ (decode_entropy_header spec_prims d).0.coeff_skip_enabled)
+          × (use_skip ≡ true → skip_p ≡ (decode_entropy_header spec_prims d).0.coeff_skip_prob))
+    × ((d : BoolDecoder) → Goes br0 br' d (decode_entropy_header spec_prims d).1)
+
+-- The same for the decoder alone: up to the flag, and after it.
+core_goes : (br0 cur mid : VP8BitReader) (bands : List (List VP8BandProbas)) (bands_ptr : List (List ℕ)) (t flag : ℕ)
+    → TInv br0 cur bands bands_ptr t → 4 ≤ t → GetsOne cur mid flag → (d : BoolDecoder)
+    → Goes br0 mid d (bool_get (probs_at 1056 d).1 128).1
+core_goes br0 cur mid bands bands_ptr t flag inv done g d =
+    let t4 : t ≡ 4 = omega (inv.0, done) in
+    let pinv : PInv br0 cur bands bands_ptr (flat 4 0 0 0) 4 0 =
+        subst (λ k. PInv br0 cur bands bands_ptr (flat k 0 0 0) k 0) t4 inv.1 in
+    let e = (probs_at 1056 d).1 in
+    goes_then br0 cur mid d e (bool_get e 128).1 (dry_get 128 e) (pinv.4 d)
+      ( g.1
+      , λ rel. ((λ open_. (g.3 e rel (inl open_)).1), (λ open_ shut. dry_get 128 e (dry_one cur mid flag g e rel open_ shut))) )
+
+stays_tail : (L : List ℕ) (en : Bool) → Stays (skip_tail L en)
+stays_tail L en d q = stays_if en (get_uint spec_prims 8) (pure 0) (stays_uint 8) (λ e x. x) d q
+
+-- After the loops and the flag.
+core : (br0 cur mid : VP8BitReader) (bands : List (List VP8BandProbas)) (bands_ptr : List (List ℕ)) (t flag : ℕ)
+    → TInv br0 cur bands bands_ptr t → 4 ≤ t → Regular bands → GetsOne cur mid flag
+    → (d : BoolDecoder) → Rel br0 d → mid.eof ≡ false
+    → Rel mid (bool_get (probs_at 1056 d).1 128).1 × AllProbs (probs_at 1056 d).0 bands bands_ptr
+      × (flag ≡ bool_to_nat (bool_get (probs_at 1056 d).1 128).0)
+core br0 cur mid bands bands_ptr t flag inv done reg g d rel open_mid =
+    let t4 : t ≡ 4 = omega (inv.0, done) in
+    let pinv : PInv br0 cur bands bands_ptr (flat 4 0 0 0) 4 0 =
+        subst (λ k. PInv br0 cur bands bands_ptr (flat k 0 0 0) k 0) t4 inv.1 in
+    let open_cur = still_open cur mid g.1 open_mid in
+    let h0 = pinv.3 d rel open_cur in
+    let h1 = g.3 (probs_at 1056 d).1 h0.0 (inl open_mid) in
+    (h1.1, all_probs (probs_at 1056 d).0 bands bands_ptr h0.1 pinv.2 reg, h1.0)
+
+pub done_skip : (br0 cur mid new : VP8BitReader) (bands : List (List VP8BandProbas)) (bands_ptr : List (List ℕ))
+    (t flag v skip_p : ℕ) (use_skip : Bool)
+    → TInv br0 cur bands bands_ptr t → 4 ≤ t → Regular bands → GetsOne cur mid flag
+    → use_skip ≡ not (eqb flag 0) → flag ≢ 0 → GetsValue mid 8 new v → skip_p ≡ v % 2 ^ 8
+    → ParsesProba br0 new bands bands_ptr use_skip skip_p
+done_skip br0 cur mid new bands bands_ptr t flag v skip_p use_skip inv done reg g us ne gv sk =
+    ( gv.0 ∙ g.0 ∙ inv.1.0
+    , (λ shut. gv.1 (g.1 (inv.1.1 shut)))
+    , (λ d rel open_new.
+        let open_mid = still_open mid new gv.1 open_new in
+        let k = core br0 cur mid bands bands_ptr t flag inv done reg g d rel open_mid in
+        let en : (bool_get (probs_at 1056 d).1 128).0 ≡ true = grind (k.2, ne) in
+        let hv = gv.3 (bool_get (probs_at 1056 d).1 128).1 k.0 (inl open_new) in
+        let nz : not (eqb flag 0) ≡ true = grind (ne) in
+        let small : v % 2 ^ 8 ≡ v = omega (gv.2) in
+        let post : Post new bands bands_ptr use_skip skip_p
+            (skip_tail (probs_at 1056 d).0 true (bool_get (probs_at 1056 d).1 128).1) =
+            (hv.1, k.1, us ∙ nz, (λ on. sk ∙ small ∙ hv.0)) in
+        subst (λ r. Post new bands bands_ptr use_skip skip_p r) (sym (entropy_is d))
+          (subst (λ e. Post new bands bands_ptr use_skip skip_p
+                         (skip_tail (probs_at 1056 d).0 e (bool_get (probs_at 1056 d).1 128).1)) (sym en) post))
+    , (λ d.
+        let e = (bool_get (probs_at 1056 d).1 128).1 in
+        let L = (probs_at 1056 d).0 in
+        let up_to = core_goes br0 cur mid bands bands_ptr t flag inv done g d in
+        subst (λ r. Goes br0 new d r.1) (sym (entropy_is d))
+          ( (λ shut. gv.1 (up_to.0 shut))
+          , λ rel.
+              ( (λ open2.
+                  let k = core br0 cur mid bands bands_ptr t flag inv done reg g d rel (still_open mid new gv.1 open2) in
+                  let en : (bool_get (probs_at 1056 d).1 128).0 ≡ true = grind (k.2, ne) in
+                  subst (λ b. Rel new (skip_tail L b e).1) (sym en) (gv.3 e k.0 (inl open2)).1)
+              , (λ open0 shut2.
+                  elim (bool_cases mid.eof) [
+                    inl shut1 ↦ stays_tail L (bool_get (probs_at 1056 d).1 128).0 e ((up_to.1 rel).1 open0 shut1)
+                  | inr open1 ↦ stays_tail L (bool_get (probs_at 1056 d).1 128).0 e (dry_value mid new 8 v gv omega e ((up_to.1 rel).0 open1) open1 shut2)
+                  ]) ) )) )
+
+pub done_plain : (br0 cur mid new : VP8BitReader) (bands : List (List VP8BandProbas)) (bands_ptr : List (List ℕ))
+    (t flag skip_p : ℕ) (use_skip : Bool)
+    → TInv br0 cur bands bands_ptr t → 4 ≤ t → Regular bands → GetsOne cur mid flag
+    → use_skip ≡ not (eqb flag 0) → flag ≡ 0 → new ≡ mid
+    → ParsesProba br0 new bands bands_ptr use_skip skip_p
+done_plain br0 cur mid new bands bands_ptr t flag skip_p use_skip inv done reg g us z same =
+    subst (λ x. ParsesProba br0 x bands bands_ptr use_skip skip_p) (sym same)
+      ( g.0 ∙ inv.1.0
+      , (λ shut. g.1 (inv.1.1 shut))
+      , (λ d rel open_mid.
+          let k = core br0 cur mid bands bands_ptr t flag inv done reg g d rel open_mid in
+          let en : (bool_get (probs_at 1056 d).1 128).0 ≡ false = grind (k.2, z) in
+          let off : not (eqb flag 0) ≡ false = grind (z) in
+          let post : Post mid bands bands_ptr use_skip skip_p
+              (skip_tail (probs_at 1056 d).0 false (bool_get (probs_at 1056 d).1 128).1) =
+              (k.0, k.1, us ∙ off, (λ on. absurd (grind (on, us ∙ off)))) in
+          subst (λ r. Post mid bands bands_ptr use_skip skip_p r) (sym (entropy_is d))
+            (subst (λ e. Post mid bands bands_ptr use_skip skip_p
+                           (skip_tail (probs_at 1056 d).0 e (bool_get (probs_at 1056 d).1 128).1)) (sym en) post))
+      , (λ d.
+          let e = (bool_get (probs_at 1056 d).1 128).1 in
+          let L = (probs_at 1056 d).0 in
+          let up_to = core_goes br0 cur mid bands bands_ptr t flag inv done g d in
+          subst (λ r. Goes br0 mid d r.1) (sym (entropy_is d))
+            ( up_to.0
+            , λ rel.
+                ( (λ open_.
+                    let k = core br0 cur mid bands bands_ptr t flag inv done reg g d rel open_ in
+                    let en : (bool_get (probs_at 1056 d).1 128).0 ≡ false = grind (k.2, z) in
+                    subst (λ b. Rel mid (skip_tail L b e).1) (sym en) k.0)
+                , (λ open0 shut. stays_tail L (bool_get (probs_at 1056 d).1 128).0 e ((up_to.1 rel).1 open0 shut)) ) )) )

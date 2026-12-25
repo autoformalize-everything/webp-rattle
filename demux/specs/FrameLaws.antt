@@ -1,0 +1,82 @@
+-- Laws for `specs/Frames.antt`: the flag bits of an 'ANMF' header as the port tests them and
+-- as the specification reads them.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.demux.specs.Frames use Carries, Kept, Stored, blend_of, dispose_of
+from Rattle.demux.types use
+    demux-Frame as Frame, demux-WebPMuxAnimBlend as AnimBlend, demux-WebPMuxAnimDispose as AnimDispose
+from Rattle.webp_spec.specs.Bits use byte, u24
+from Rattle.webp_spec.specs.Container use Chunk, FrameInfo, anmf_info
+from native.Bits use bit_and-zero, bit_and_step
+from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff
+
+-- `bits & 1` is the low bit.
+pub and_one : (n : ℕ) → bit_and n 1 ≡ n % 2
+and_one n =
+    let s : bit_and n 1 ≡ bit_and (n / 2) 0 * 2 + min (n % 2) 1 = bit_and_step n 1 in
+    omega (s, bit_and-zero (n / 2))
+
+-- `bits & 2` is the next bit, in place.
+pub and_two : (n : ℕ) → bit_and n 2 ≡ n / 2 % 2 * 2
+and_two n =
+    let s : bit_and n 2 ≡ bit_and (n / 2) 1 * 2 + min (n % 2) 0 = bit_and_step n 2 in
+    omega (s, and_one (n / 2))
+
+-- "Disposal method (D): 1 bit", the low bit: `(bits & 1) ? DISPOSE_BACKGROUND : DISPOSE_NONE`.
+pub dispose_set : (bits : ℕ) (v : AnimDispose) → bit_and bits 1 ≢ 0 → v ≡ AnimDispose.DisposeBackground
+    → v ≡ dispose_of (eqb (bits % 2) 1)
+dispose_set bits v set is =
+    let cases : (bits % 2 ≡ 0) ⊎ (bits % 2 ≡ 1) = omega in
+    elim cases [
+      inl none ↦ absurd (set (and_one bits ∙ none))
+    | inr one ↦ is ∙ sym (ap (λ b. dispose_of b) ((eqb-eq-true_iff (bits % 2) 1).1 one))
+    ]
+
+pub dispose_unset : (bits : ℕ) (v : AnimDispose) → bit_and bits 1 ≡ 0 → v ≡ AnimDispose.DisposeNone
+    → v ≡ dispose_of (eqb (bits % 2) 1)
+dispose_unset bits v unset is =
+    is
+    ∙ sym
+        (ap (λ b. dispose_of b)
+          ((eqb-eq-false_iff (bits % 2) 1).1 (λ one. absurd (omega (one, and_one bits, unset)))))
+
+-- "Blending method (B): 1 bit", the next bit; 0 is "use alpha-blending":
+-- `(bits & 2) ? NO_BLEND : BLEND`.
+pub blend_set : (bits : ℕ) (v : AnimBlend) → bit_and bits 2 ≢ 0 → v ≡ AnimBlend.NoBlend
+    → v ≡ blend_of (eqb (bits / 2 % 2) 0)
+blend_set bits v set is =
+    is
+    ∙ sym
+        (ap (λ b. blend_of b)
+          ((eqb-eq-false_iff (bits / 2 % 2) 0).1 (λ none. absurd (set (omega (none, and_two bits))))))
+
+pub blend_unset : (bits : ℕ) (v : AnimBlend) → bit_and bits 2 ≡ 0 → v ≡ AnimBlend.Blend
+    → v ≡ blend_of (eqb (bits / 2 % 2) 0)
+blend_unset bits v unset is =
+    let none : bits / 2 % 2 ≡ 0 = omega (and_two bits, unset) in
+    is ∙ sym (ap (λ b. blend_of b) ((eqb-eq-true_iff (bits / 2 % 2) 0).1 none))
+
+-- A value read by a reader that has moved on from `p` in the same data.
+pub read_at : (f : List ℕ → ℕ → ℕ) (d d' : List ℕ) (q q' r : ℕ) → r ≡ f d' q' → d' ≡ d → q' ≡ q → r ≡ f d q
+read_at f d d' q q' r value same place = value ∙ (λ j. f (same j) (place j))
+
+-- The frame that is stored carries the specification's `anmf_info`.
+pub header_carried : (d : List ℕ) (p : ℕ) (fr : Frame) (x y dur bits : ℕ) (dm : AnimDispose)
+    (bm : AnimBlend)
+    → fr.x_offset ≡ 2 * x → fr.y_offset ≡ 2 * y → fr.duration ≡ dur → fr.dispose_method ≡ dm
+    → fr.blend_method ≡ bm → x ≡ u24 d p → y ≡ u24 d (p + 3) → dur ≡ u24 d (p + 12) → bits ≡ byte d (p + 15)
+    → dm ≡ dispose_of (eqb (bits % 2) 1) → bm ≡ blend_of (eqb (bits / 2 % 2) 0)
+    → (c : Chunk) (alph : Option Chunk) (image : Chunk) → c.off ≡ p → Carries fr (anmf_info d c alph image)
+header_carried d p fr x y dur bits dm bm fx fy fd fdm fbm ex ey ed eb edm ebm c alph image off =
+    ( fx ∙ ap (λ t. 2 * t) ex ∙ ap (λ o. 2 * u24 d o) (sym off)
+    , fy ∙ ap (λ t. 2 * t) ey ∙ ap (λ o. 2 * u24 d (o + 3)) (sym off)
+    , fd ∙ ed ∙ ap (λ o. u24 d (o + 12)) (sym off)
+    , fbm ∙ ebm ∙ ap (λ t. blend_of (eqb (t / 2 % 2) 0)) eb ∙ ap (λ o. blend_of (eqb (byte d (o + 15) / 2 % 2) 0)) (sym off)
+    , fdm ∙ edm ∙ ap (λ t. dispose_of (eqb (t % 2) 1)) eb ∙ ap (λ o. dispose_of (eqb (byte d (o + 15) % 2) 1)) (sym off) )

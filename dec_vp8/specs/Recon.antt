@@ -1,0 +1,349 @@
+-- The specification's prediction and residual steps, run on two buffers side by side
+-- (`Window.antt`): each keeps the two windows the same. The block's first pixel is the window's
+-- cell (suc q, suc d), so that the row above it is row `q` and the column to its left is column `d`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.webp_spec_vp8.specs.Basics use asr, for_count, for_range, to_nat, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.BoolDecoder use byte_at
+from Rattle.webp_spec_vp8.specs.IdctAdd use clamp255, idct_add, idct_columns, px, set_px
+from Rattle.webp_spec_vp8.specs.Predict use
+    b_pred, copy_down, edges4x4, predict4x4, predict4x4_vals, predict_dc_nxn, predict_h_nxn, predict_tm_nxn, predict_v_nxn, put4x4
+from Rattle.dec_vp8.specs.Window use Room, Sim, Two, cell, for_two0, sim_fill, sim_px, sim_set, sim_weaken
+from Rattle.webp_spec_vp8.specs.ModeMV use B_DC_PRED, B_TM_PRED
+from native.Bits use bit_and-two-pow-sub-one
+
+-- What a block's predictor reads: the left column, the row above, the corner.
+abbrev pub Left : (K : ℕ → ℕ → Type 0) (q d n : ℕ) → Type 0
+Left K q d n = (i : ℕ) → i < n → K (suc q + i) d
+
+abbrev pub Above : (K : ℕ → ℕ → Type 0) (q d n : ℕ) → Type 0
+Above K q d n = (j : ℕ) → j < n → K q (suc d + j)
+
+-- The region grows by the block.
+abbrev pub Grows : (g : Two) (K K' : ℕ → ℕ → Type 0) (q d n : ℕ) → Type 0
+Grows g K K' q d n =
+    (r c : ℕ) → r < g.H → c < g.W → K' r c
+    → K r c ⊎ ((suc q ≤ r) × (r < suc q + n) × (suc d ≤ c) × (c < suc d + n))
+
+abbrev pub Writes : (A : ℕ → ℕ → Type 0) (q d n : ℕ) → Type 0
+Writes A q d n = (i j : ℕ) → i < n → j < n → A (suc q + i) (suc d + j)
+
+mod _ (g : Two) (A K K' : ℕ → ℕ → Type 0) (a1 a2 b1 b2 : List ℕ) (p1 p2 q d n : ℕ)
+      (room : Room g a1 a2) (hr : suc q + n ≤ g.H) (hc : suc d + n ≤ g.W)
+      (at1 : p1 ≡ cell g.o1 g.s1 (suc q) (suc d)) (at2 : p2 ≡ cell g.o2 g.s2 (suc q) (suc d))
+      (inA : Writes A q d n) (grows : Grows g K K' q d n) where
+
+  -- A block filled: `sim_fill` as the specification writes it (`for_range 0 n`).
+  pub sim_block : (V1 V2 : ℕ → ℕ → List ℕ → List ℕ → ℤ)
+      → ((i j : ℕ) (x1 x2 y1 y2 : List ℕ) → i < n → j < n → Sim g A K a1 a2 x1 x2 → Sim g A K a1 a2 y1 y2
+          → V1 i j x1 y1 ≡ V2 i j x2 y2)
+      → Sim g A K a1 a2 b1 b2
+      → Sim g A K' a1 a2
+          (for_range 0 n b1 (λ i b. for_range 0 n b (λ j t. set_px t (p1 + i * g.s1 + j) (V1 i j b t))))
+          (for_range 0 n b2 (λ i b. for_range 0 n b (λ j t. set_px t (p2 + i * g.s2 + j) (V2 i j b t))))
+  sim_block V1 V2 vals s =
+      sim_fill g A K K' a1 a2 b1 b2 p1 p2 (suc q) (suc d) (n - 0) (n - 0) V1 V2 room (omega hr) (omega hc) at1 at2
+        (λ i j li lj. inA i j (omega li) (omega lj))
+        (λ i j x1 x2 y1 y2 li lj sx sy. vals i j x1 x2 y1 y2 (omega li) (omega lj) sx sy)
+        (λ r c lr lc k. elim (grows r c lr lc k) [
+            inl old ↦ inl old
+          | inr w ↦ inr (w.0, omega (w.1), w.2, omega (w.3))
+          ]) s
+
+  -- The pixels a predictor reads.
+  left_px : Left K q d n → (i : ℕ) (x1 x2 : List ℕ) → i < n → Sim g A K a1 a2 x1 x2
+      → px x1 (p1 - 1 + i * g.s1) ≡ px x2 (p2 - 1 + i * g.s2)
+  left_px left i x1 x2 li s =
+      sim_px g A K a1 a2 x1 x2 (p1 - 1 + i * g.s1) (p2 - 1 + i * g.s2) (suc q + i) d (omega (li, hr)) (omega hc) (left i li)
+        (omega at1) (omega at2) s
+
+  above_px : Above K q d n → (j : ℕ) (x1 x2 : List ℕ) → j < n → Sim g A K a1 a2 x1 x2
+      → px x1 (p1 - g.s1 + j) ≡ px x2 (p2 - g.s2 + j)
+  above_px above j x1 x2 lj s =
+      sim_px g A K a1 a2 x1 x2 (p1 - g.s1 + j) (p2 - g.s2 + j) q (suc d + j) (omega hr) (omega (lj, hc)) (above j lj)
+        (omega at1) (omega at2) s
+
+  pub sim_h : Left K q d n → Sim g A K a1 a2 b1 b2
+      → Sim g A K' a1 a2 (predict_h_nxn b1 p1 g.s1 n) (predict_h_nxn b2 p2 g.s2 n)
+  unfolding predict_h_nxn
+  sim_h left s =
+      sim_block (λ i j x y. px x (p1 - 1 + i * g.s1)) (λ i j x y. px x (p2 - 1 + i * g.s2))
+        (λ i j x1 x2 y1 y2 li lj sx sy. left_px left i x1 x2 li sx) s
+
+  pub sim_v : Above K q d n → Sim g A K a1 a2 b1 b2
+      → Sim g A K' a1 a2 (predict_v_nxn b1 p1 g.s1 n) (predict_v_nxn b2 p2 g.s2 n)
+  unfolding predict_v_nxn
+  sim_v above s =
+      sim_block (λ i j x y. px y (p1 - g.s1 + j)) (λ i j x y. px y (p2 - g.s2 + j))
+        (λ i j x1 x2 y1 y2 li lj sx sy. above_px above j y1 y2 lj sy) s
+
+  pub sim_tm : Left K q d n → Above K q d n → K q d → Sim g A K a1 a2 b1 b2
+      → Sim g A K' a1 a2 (predict_tm_nxn b1 p1 g.s1 n) (predict_tm_nxn b2 p2 g.s2 n)
+  unfolding predict_tm_nxn
+  sim_tm left above corner s =
+      let pp : px b1 (p1 - g.s1 - 1) ≡ px b2 (p2 - g.s2 - 1) =
+          sim_px g A K a1 a2 b1 b2 (p1 - g.s1 - 1) (p2 - g.s2 - 1) q d (omega hr) (omega hc) corner (omega at1) (omega at2) s in
+      sim_block (λ i j x y. clamp255 (px x (p1 + i * g.s1 - 1) +ℤ px y (p1 - g.s1 + j) -ℤ px b1 (p1 - g.s1 - 1)))
+        (λ i j x y. clamp255 (px x (p2 + i * g.s2 - 1) +ℤ px y (p2 - g.s2 + j) -ℤ px b2 (p2 - g.s2 - 1)))
+        (λ i j x1 x2 y1 y2 li lj sx sy.
+          let l : px x1 (p1 + i * g.s1 - 1) ≡ px x2 (p2 + i * g.s2 - 1) =
+              sim_px g A K a1 a2 x1 x2 (p1 + i * g.s1 - 1) (p2 + i * g.s2 - 1) (suc q + i) d (omega (li, hr)) (omega hc)
+                (left i li) (omega at1) (omega at2) sx in
+          λ k. clamp255 (l k +ℤ above_px above j y1 y2 lj sy k -ℤ pp k)) s
+
+  pub sim_dc : Left K q d n → Above K q d n → Sim g A K a1 a2 b1 b2
+      → Sim g A K' a1 a2 (predict_dc_nxn b1 p1 g.s1 n) (predict_dc_nxn b2 p2 g.s2 n)
+  unfolding predict_dc_nxn
+  sim_dc left above s =
+      let sum : for_range 0 n (pos 0) (λ i sum. sum +ℤ px b1 (p1 - 1 + i * g.s1) +ℤ px b1 (p1 - g.s1 + i))
+              ≡ for_range 0 n (pos 0) (λ i sum. sum +ℤ px b2 (p2 - 1 + i * g.s2) +ℤ px b2 (p2 - g.s2 + i)) =
+          for_two0 {S = ℤ} {T = ℤ} (λ i x y. x ≡ y) (n - 0) (pos 0) (pos 0) _ _
+            (λ i x y li e k. e k +ℤ left_px left i b1 b2 (omega li) s k +ℤ above_px above i b1 b2 (omega li) s k) refl in
+      let dc : ℤ → ℤ =
+          λ sum. if eqb n 16 then asr (sum +ℤ pos 16) 5
+            else if eqb n 8 then asr (sum +ℤ pos 8) 4
+            else if eqb n 4 then asr (sum +ℤ pos 4) 3
+            else sum in
+      sim_block
+        (λ i j x y. dc (for_range 0 n (pos 0) (λ i sum. sum +ℤ px b1 (p1 - 1 + i * g.s1) +ℤ px b1 (p1 - g.s1 + i))))
+        (λ i j x y. dc (for_range 0 n (pos 0) (λ i sum. sum +ℤ px b2 (p2 - 1 + i * g.s2) +ℤ px b2 (p2 - g.s2 + i))))
+        (λ i j x1 x2 y1 y2 li lj sx sy. ap dc sum) s
+
+-- ---- The 4x4 blocks
+
+mod _ (g : Two) (A K K' : ℕ → ℕ → Type 0) (a1 a2 b1 b2 : List ℕ) (p1 p2 q d : ℕ)
+      (room : Room g a1 a2) (hr : suc q + 4 ≤ g.H) (hc : suc d + 4 ≤ g.W)
+      (at1 : p1 ≡ cell g.o1 g.s1 (suc q) (suc d)) (at2 : p2 ≡ cell g.o2 g.s2 (suc q) (suc d))
+      (inA : Writes A q d 4) where
+
+  -- The eight modes that read the edges: also the four pixels above and to the right.
+  pub sim_4x4 : (mode : ℕ) → Grows g K K' q d 4 → suc d + 8 ≤ g.W
+      → ((j : ℕ) → j < 9 → K q (d + j)) → Left K q d 4 → Sim g A K a1 a2 b1 b2
+      → Sim g A K' a1 a2 (predict4x4 b1 p1 g.s1 mode) (predict4x4 b2 p2 g.s2 mode)
+  unfolding predict4x4 put4x4 edges4x4
+  sim_4x4 mode grows wide above left s =
+      let up : (j k1 k2 : ℕ) → j < 9 → k1 ≡ p1 - g.s1 - 1 + j → k2 ≡ p2 - g.s2 - 1 + j → px b1 k1 ≡ px b2 k2 =
+          λ j k1 k2 lj e1 e2. sim_px g A K a1 a2 b1 b2 k1 k2 q (d + j) (omega hr) (omega (lj, wide))
+                    (above j lj) (omega (e1, at1)) (omega (e2, at2)) s in
+      let side : (i k1 k2 : ℕ) → i < 4 → k1 ≡ p1 - 1 + i * g.s1 → k2 ≡ p2 - 1 + i * g.s2 → px b1 k1 ≡ px b2 k2 =
+          λ i k1 k2 li e1 e2. sim_px g A K a1 a2 b1 b2 k1 k2 (suc q + i) d (omega (li, hr)) (omega hc)
+                    (left i li) (omega (e1, at1)) (omega (e2, at2)) s in
+      let edges : edges4x4 b1 p1 g.s1 ≡ edges4x4 b2 p2 g.s2 =
+          λ k. [ up 0 (p1 - g.s1 - 1) (p2 - g.s2 - 1) omega omega omega k,
+                 up 1 (p1 - g.s1 - 1 + 1) (p2 - g.s2 - 1 + 1) omega omega omega k,
+                 up 2 (p1 - g.s1 - 1 + 2) (p2 - g.s2 - 1 + 2) omega omega omega k,
+                 up 3 (p1 - g.s1 - 1 + 3) (p2 - g.s2 - 1 + 3) omega omega omega k,
+                 up 4 (p1 - g.s1 - 1 + 4) (p2 - g.s2 - 1 + 4) omega omega omega k,
+                 up 5 (p1 - g.s1 - 1 + 5) (p2 - g.s2 - 1 + 5) omega omega omega k,
+                 up 6 (p1 - g.s1 - 1 + 6) (p2 - g.s2 - 1 + 6) omega omega omega k,
+                 up 7 (p1 - g.s1 - 1 + 7) (p2 - g.s2 - 1 + 7) omega omega omega k,
+                 up 8 (p1 - g.s1 - 1 + 8) (p2 - g.s2 - 1 + 8) omega omega omega k,
+                 side 0 (p1 - 1) (p2 - 1) omega omega omega k,
+                 side 1 (p1 - 1 + g.s1) (p2 - 1 + g.s2) omega omega omega k,
+                 side 2 (p1 - 1 + 2 * g.s1) (p2 - 1 + 2 * g.s2) omega omega omega k,
+                 side 3 (p1 - 1 + 3 * g.s1) (p2 - 1 + 3 * g.s2) omega omega omega k ] in
+      sim_fill g A K K' a1 a2 b1 b2 p1 p2 (suc q) (suc d) 4 4
+        (λ i j x y. get_or (predict4x4_vals (edges4x4 b1 p1 g.s1) mode) (4 * i + j) (pos 0))
+        (λ i j x y. get_or (predict4x4_vals (edges4x4 b2 p2 g.s2) mode) (4 * i + j) (pos 0))
+        room hr hc at1 at2 inA
+        (λ i j x1 x2 y1 y2 li lj sx sy. ap (λ e. get_or (predict4x4_vals e mode) (4 * i + j) (pos 0)) edges)
+        grows s
+
+  -- The residual of one block: the sixteen pixels are known before and after.
+  pub sim_idct : (coeffs : List ℤ) (off : ℕ) → ((i j : ℕ) → i < 4 → j < 4 → K (suc q + i) (suc d + j))
+      → Sim g A K a1 a2 b1 b2 → Sim g A K a1 a2 (idct_add b1 p1 g.s1 coeffs off) (idct_add b2 p2 g.s2 coeffs off)
+  unfolding idct_add
+  sim_idct coeffs off known s =
+      for_two0 {S = List ℕ} {T = List ℕ} (λ i x y. Sim g A K a1 a2 x y) 4 b1 b2 _ _
+        (λ i x y li sx.
+          let one : (j : ℕ) (v : ℤ) (x y : List ℕ) → j < 4 → Sim g A K a1 a2 x y
+                  → Sim g A K a1 a2 (set_px x (p1 + i * g.s1 + j) (clamp255 (px x (p1 + i * g.s1 + j) +ℤ v)))
+                      (set_px y (p2 + i * g.s2 + j) (clamp255 (px y (p2 + i * g.s2 + j) +ℤ v))) =
+              λ j v x y lj sx.
+                sim_set g A K K a1 a2 x y (p1 + i * g.s1 + j) (p2 + i * g.s2 + j) (suc q + i) (suc d + j) _ _ room
+                  (omega (li, hr)) (omega (lj, hc)) (inA i j li lj) (omega at1) (omega at2)
+                  (ap (λ z. clamp255 (z +ℤ v))
+                    (sim_px g A K a1 a2 x y (p1 + i * g.s1 + j) (p2 + i * g.s2 + j) (suc q + i) (suc d + j)
+                      (omega (li, hr)) (omega (lj, hc)) (known i j li lj) (omega at1) (omega at2) sx))
+                  (λ r c lr lc k. inl k) sx in
+          one 2 _ _ _ omega (one 1 _ _ _ omega (one 3 _ _ _ omega (one 0 _ x y omega sx)))) s
+
+-- ---- `copy_down`: the four pixels above and to the right of a macroblock, copied to rows 3, 7 and
+-- 11. The macroblock's first pixel is the window's cell (1, 1).
+
+abbrev pub Copied : (r c : ℕ) → Type 0
+Copied r c = ((r ≡ 4) ⊎ (r ≡ 8) ⊎ (r ≡ 12)) × (17 ≤ c) × (c < 21)
+
+pub sim_copy_down : (g : Two) (A K K' : ℕ → ℕ → Type 0) (a1 a2 b1 b2 : List ℕ) (p1 p2 : ℕ)
+    → Room g a1 a2 → 17 ≤ g.H → 21 ≤ g.W → p1 ≡ cell g.o1 g.s1 1 1 → p2 ≡ cell g.o2 g.s2 1 1
+    → ((r c : ℕ) → Copied r c → A r c) → ((c : ℕ) → 17 ≤ c → c < 21 → K 0 c)
+    → ((r c : ℕ) → r < g.H → c < g.W → K' r c → K r c ⊎ Copied r c)
+    → Sim g A K a1 a2 b1 b2 → Sim g A K' a1 a2 (copy_down b1 p1 g.s1) (copy_down b2 p2 g.s2)
+unfolding copy_down for_count
+sim_copy_down g A K K' a1 a2 b1 b2 p1 p2 room hr hc at1 at2 inA above grows s =
+    let Upto : ℕ → ℕ → ℕ → Type 0 = λ k r c. K r c ⊎ (Copied r c × (r < 4 * k)) in
+    let row : (k : ℕ) (x y : List ℕ) → (k ≡ 1) ⊎ (k ≡ 2) ⊎ (k ≡ 3) → Sim g A (Upto k) a1 a2 x y
+            → Sim g A (Upto (suc k)) a1 a2
+                (for_count 4 0 x (λ i b. set_px b (p1 + 16 - g.s1 + 4 * k * g.s1 + i) (px b (p1 + 16 - g.s1 + i))))
+                (for_count 4 0 y (λ i b. set_px b (p2 + 16 - g.s2 + 4 * k * g.s2 + i) (px b (p2 + 16 - g.s2 + i)))) =
+        λ k x y which sx.
+          let Part : ℕ → ℕ → ℕ → Type 0 = λ j r c. Upto k r c ⊎ ((r ≡ 4 * k) × (17 ≤ c) × (c < 17 + j)) in
+          sim_weaken g A (Part 4) (Upto (suc k)) a1 a2 _ _
+            (λ r c lr lc q. elim q [
+                inl old ↦ inl (inl old)
+              | inr w ↦
+                  let ways : (r < 4 * k) ⊎ (r ≡ 4 * k) = omega (w.1, w.0, which) in
+                  elim ways [ inl lt ↦ inl (inr (w.0, lt)) | inr e ↦ inr (e, w.0.1, w.0.2) ]
+              ])
+            (for_two0 {S = List ℕ} {T = List ℕ} (λ j u v. Sim g A (Part j) a1 a2 u v) 4 x y _ _
+              (λ j u v lj su.
+                sim_set g A (Part j) (Part (suc j)) a1 a2 u v (p1 + 16 - g.s1 + 4 * k * g.s1 + j)
+                  (p2 + 16 - g.s2 + 4 * k * g.s2 + j) (4 * k) (17 + j) _ _ room (omega (which, hr)) (omega (lj, hc))
+                  (inA (4 * k) (17 + j) (omega which, omega, omega lj)) (omega at1) (omega at2)
+                  (sim_px g A (Part j) a1 a2 u v (p1 + 16 - g.s1 + j) (p2 + 16 - g.s2 + j) 0 (17 + j) (omega hr)
+                    (omega (lj, hc)) (inl (inl (above (17 + j) omega (omega lj)))) (omega at1) (omega at2) su)
+                  (λ r c lr lc q. elim q [
+                      inl old ↦ inl (inl old)
+                    | inr w ↦
+                        let ways : (c < 17 + j) ⊎ (c ≡ 17 + j) = omega (w.2) in
+                        elim ways [ inl lt ↦ inl (inr (w.0, w.1, lt)) | inr e ↦ inr (w.0, e) ]
+                    ]) su)
+              (sim_weaken g A (Upto k) (Part 0) a1 a2 x y
+                (λ r c lr lc q. elim q [ inl old ↦ old | inr w ↦ absurd (omega (w.1, w.2)) ]) sx)) in
+    sim_weaken g A (Upto 4) K' a1 a2 _ _
+      (λ r c lr lc q. elim (grows r c lr lc q) [ inl old ↦ inl old | inr w ↦ inr (w, omega (w.0)) ])
+      (row 3 _ _ omega (row 2 _ _ omega (row 1 b1 b2 omega
+        (sim_weaken g A K (Upto 1) a1 a2 b1 b2
+          (λ r c lr lc q. elim q [ inl old ↦ old | inr w ↦ absurd (omega (w.0.0, w.1)) ]) s))))
+
+-- ---- A whole macroblock
+
+-- The region after `i` of the sixteen 4x4 blocks of a `B_PRED` macroblock: the borders, the copies
+-- of the four pixels above and to the right, and the blocks done.
+abbrev pub Done4 : (i r c : ℕ) → Type 0
+Done4 i r c =
+    (r ≡ 0) ⊎ (c ≡ 0) ⊎ Copied r c
+    ⊎ ((1 ≤ r) × (1 ≤ c) × (c < 17) × ((r - 1) / 4 * 4 + (c - 1) / 4 < i))
+
+abbrev pub Plus : (K : ℕ → ℕ → Type 0) (q d n r c : ℕ) → Type 0
+Plus K q d n r c = K r c ⊎ ((suc q ≤ r) × (r < suc q + n) × (suc d ≤ c) × (c < suc d + n))
+
+-- The writes of a macroblock: its pixels, and what `copy_down` writes to their right.
+abbrev pub Inside : (r c : ℕ) → Type 0
+Inside r c = (1 ≤ r) × (1 ≤ c)
+
+pub and3 : (i : ℕ) → bit_and i 3 ≡ i % 4
+and3 i = bit_and-two-pow-sub-one 2 i
+
+-- A choice made the same way on both sides.
+pub if_two : (R : List ℕ → List ℕ → Type 0) (b : Bool) (x x' y y' : List ℕ) → R x y → R x' y'
+    → R (if b then x else x') (if b then y else y')
+if_two R true x x' y y' t f = t
+if_two R false x x' y y' t f = f
+
+pub sim_b_pred : (g : Two) (K K' : ℕ → ℕ → Type 0) (a1 a2 b1 b2 : List ℕ) (p1 p2 : ℕ) (modes : List ℕ) (coeffs : List ℤ)
+    → Room g a1 a2 → 17 ≤ g.H → 21 ≤ g.W → p1 ≡ cell g.o1 g.s1 1 1 → p2 ≡ cell g.o2 g.s2 1 1
+    → ((r c : ℕ) → r < 17 → c < 21 → (r ≡ 0) ⊎ (c ≡ 0) → K r c)
+    → ((r c : ℕ) → r < g.H → c < g.W → K' r c → (r < 17) × (c < 17))
+    → Sim g Inside K a1 a2 b1 b2
+    → Sim g Inside K' a1 a2 (b_pred b1 p1 g.s1 modes coeffs) (b_pred b2 p2 g.s2 modes coeffs)
+unfolding b_pred
+sim_b_pred g K K' a1 a2 b1 b2 p1 p2 modes coeffs room hr hc at1 at2 border inside s =
+    let Reg : ℕ → ℕ → ℕ → Type 0 = λ i r c. Done4 i r c × (r < 17) × (c < 21) in
+    let down : Sim g Inside (Reg 0) a1 a2 (copy_down b1 p1 g.s1) (copy_down b2 p2 g.s2) =
+        sim_copy_down g Inside K (Reg 0) a1 a2 b1 b2 p1 p2 room hr hc at1 at2 (λ r c q. (omega (q.0), omega (q.1)))
+          (λ c lo hi. border 0 c omega hi (inl refl))
+          (λ r c lr lc q. elim q.0 [
+              inl e ↦ inl (border r c q.1 q.2 (inl e))
+            | inr w ↦ elim w [
+                inl e ↦ inl (border r c q.1 q.2 (inr e))
+              | inr w ↦ elim w [ inl cp ↦ inr cp | inr b ↦ absurd (omega (b.3)) ]
+              ]
+            ]) s in
+    sim_weaken g Inside (Reg 16) K' a1 a2 _ _
+      (λ r c lr lc k.
+        let i = inside r c lr lc k in
+        let ways : (r ≡ 0) ⊎ (c ≡ 0) ⊎ ((1 ≤ r) × (1 ≤ c)) = omega in
+        ( elim ways [
+            inl e ↦ inl e
+          | inr w ↦ elim w [ inl e ↦ inr (inl e) | inr b ↦ inr (inr (inr (b.0, b.1, i.1, omega (i.0, i.1, b.0, b.1)))) ]
+          ], i.0, omega (i.1) ))
+      (for_two0 {S = List ℕ} {T = List ℕ} (λ i x y. Sim g Inside (Reg i) a1 a2 x y) 16 _ _ _ _
+        (λ i x y li sx.
+          let q : ℕ = 4 * (i / 4) in
+          let d : ℕ = 4 * (i % 4) in
+          let P1 : ℕ = p1 + (i / 4) * 4 * g.s1 + (bit_and i 3) * 4 in
+          let P2 : ℕ = p2 + (i / 4) * 4 * g.s2 + (bit_and i 3) * 4 in
+          let qs : q ≤ 12 = omega li in
+          let ds : d ≤ 12 = omega in
+          let i_is : i ≡ i / 4 * 4 + i % 4 = omega in
+          let e1 : P1 ≡ cell g.o1 g.s1 (suc q) (suc d) = omega (at1, and3 i) in
+          let e2 : P2 ≡ cell g.o2 g.s2 (suc q) (suc d) = omega (at2, and3 i) in
+          let Mid : ℕ → ℕ → Type 0 = Plus (Reg i) q d 4 in
+          let above : (j : ℕ) → j < 9 → Reg i q (d + j) =
+              λ j lj.
+                let ways : (i / 4 ≡ 0) ⊎ ((1 ≤ i / 4) × (d + j ≡ 0)) ⊎ ((1 ≤ i / 4) × (1 ≤ d + j) × (d + j < 17))
+                         ⊎ ((1 ≤ i / 4) × (17 ≤ d + j)) = omega in
+                ( elim ways [
+                    inl z ↦ inl (omega z)
+                  | inr w ↦ elim w [
+                      inl z ↦ inr (inl (z.1))
+                    | inr w ↦ elim w [
+                        inl z ↦ inr (inr (inr (omega (z.0), z.1, z.2, omega (z.0, z.1, z.2, li))))
+                      | inr z ↦ inr (inr (inl ((let w : (q ≡ 4) ⊎ (q ≡ 8) ⊎ (q ≡ 12) = omega (z.0, li) in w), z.1, omega (lj, ds))))
+                      ]
+                    ]
+                  ], omega qs, omega (lj, ds) ) in
+          let left : Left (Reg i) q d 4 =
+              λ j lj.
+                let ways : (d ≡ 0) ⊎ (1 ≤ i % 4) = omega in
+                ( elim ways [
+                    inl z ↦ inr (inl z)
+                  | inr z ↦ inr (inr (inr (omega, omega (z), omega ds, omega (z, lj, li))))
+                  ], omega (qs, lj), omega ds ) in
+          let above4 : Above (Reg i) q d 4 =
+              λ j lj. subst (λ z. Reg i q z) (let e : d + suc j ≡ suc d + j = omega in e) (above (suc j) (omega lj)) in
+          let corner : Reg i q d = subst (λ z. Reg i q z) (let e : d + 0 ≡ d = omega in e) (above 0 omega) in
+          let inA : Writes Inside q d 4 = λ i j li lj. (omega, omega) in
+          let pick : (m : ℕ) → Sim g Inside Mid a1 a2
+                  (if eqb m B_DC_PRED then predict_dc_nxn x P1 g.s1 4
+                   else if eqb m B_TM_PRED then predict_tm_nxn x P1 g.s1 4
+                   else predict4x4 x P1 g.s1 m)
+                  (if eqb m B_DC_PRED then predict_dc_nxn y P2 g.s2 4
+                   else if eqb m B_TM_PRED then predict_tm_nxn y P2 g.s2 4
+                   else predict4x4 y P2 g.s2 m) =
+              λ m.
+                if_two (λ u v. Sim g Inside Mid a1 a2 u v) (eqb m B_DC_PRED) _ _ _ _
+                  (sim_dc g Inside (Reg i) Mid a1 a2 x y P1 P2 q d 4 room (omega (qs, hr)) (omega (ds, hc)) e1 e2 inA
+                    (λ r c lr lc k. k) left above4 sx)
+                  (if_two (λ u v. Sim g Inside Mid a1 a2 u v) (eqb m B_TM_PRED) _ _ _ _
+                    (sim_tm g Inside (Reg i) Mid a1 a2 x y P1 P2 q d 4 room (omega (qs, hr)) (omega (ds, hc)) e1 e2 inA
+                      (λ r c lr lc k. k) left above4 corner sx)
+                    (sim_4x4 g Inside (Reg i) Mid a1 a2 x y P1 P2 q d room (omega (qs, hr)) (omega (ds, hc)) e1 e2 inA
+                      m (λ r c lr lc k. k) (omega (ds, hc)) above left sx)) in
+          sim_weaken g Inside Mid (Reg (suc i)) a1 a2 _ _
+            (λ r c lr lc k. elim k.0 [
+                inl e ↦ inl (inl e, k.1, k.2)
+              | inr w ↦ elim w [
+                  inl e ↦ inl (inr (inl e), k.1, k.2)
+                | inr w ↦ elim w [
+                    inl cp ↦ inl (inr (inr (inl cp)), k.1, k.2)
+                  | inr b ↦
+                      let ways : ((r - 1) / 4 * 4 + (c - 1) / 4 < i) ⊎ ((r - 1) / 4 * 4 + (c - 1) / 4 ≡ i) = omega (b.3) in
+                      elim ways [
+                        inl lt ↦ inl (inr (inr (inr (b.0, b.1, b.2, lt))), k.1, k.2)
+                      | inr e ↦ inr (omega (e, b.0, b.1, b.2), omega (e, b.0, b.1, b.2), omega (e, b.0, b.1, b.2), omega (e, b.0, b.1, b.2))
+                      ]
+                  ]
+                ]
+              ])
+            (sim_idct g Inside Mid Mid a1 a2 _ _ P1 P2 q d room (omega (qs, hr)) (omega (ds, hc)) e1 e2 inA coeffs (16 * i)
+              (λ j k lj lk. inr (omega, omega lj, omega, omega lk)) (pick (get_or modes i 0))))
+        down)

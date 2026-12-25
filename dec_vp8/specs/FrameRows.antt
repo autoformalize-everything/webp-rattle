@@ -1,0 +1,183 @@
+-- `ParseFrame`: the rows of a frame, one after the other. A row is parsed, which leaves alone every
+-- field that the pipeline after the parser reads besides its own input, and then handed to
+-- `VP8ProcessRow`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.dec_vp8.specs.WorkBuffer use ProcessesRow, TypedRow
+from Rattle.dec_common.types use VP8Io
+from Rattle.dec_vp8.specs.LoopRow use PutsRel
+from Rattle.dec_vp8.specs.Modes use ParsesModeRow
+from Rattle.dec_vp8.specs.MbInfo use
+    DecodesMb, FindsStrength, MatrixUnlessSkip, MbFound, MbOthers, ParsesKeep, SizedCoeffs, StillOpen, StoresFilter, scanline_begun
+from Rattle.dec_vp8.types use vp8i_dec-VP8Decoder as VP8Decoder
+
+-- `a` is `p` but for the fields that `VP8ParseIntraModeRow`, `VP8DecodeMB` and `VP8InitScanline` write.
+abbrev pub ParsesOnly : (p a : VP8Decoder) → Type 0
+ParsesOnly p a =
+    a ≡ record p {
+      br = a.br; intra_t = a.intra_t; intra_l = a.intra_l; mb_data = a.mb_data; parts = a.parts; mb_info = a.mb_info;
+      f_info = a.f_info; mb_x = a.mb_x;
+    }
+
+-- `VP8DecodeMB(dec, token_br)` gives true: `p` before, `b` after. Its clauses, by name.
+pub record DecodedMb (token_br : ℕ) (p b : VP8Decoder) : Type 0 where
+  pub filter : StoresFilter p.filter_type p.fstrengths p.f_info p.mb_x b.mb_data b.f_info
+  pub residuals : DecodesMb p.use_skip_proba p.parts p.proba.bands p.proba.bands_ptr p.mb_data p.mb_x p.dqm p.mb_info token_br
+      b.parts b.mb_data b.mb_info
+  pub keep : ParsesKeep p.mb_data p.mb_x b.mb_data
+  pub only : b ≡ record p { parts = b.parts; mb_data = b.mb_data; mb_info = b.mb_info; f_info = b.f_info; }
+  pub others : MbOthers p.parts p.mb_info (p.mb_x + 1) token_br b.parts b.mb_info
+  pub found : MbFound p.parts p.mb_data p.mb_x p.mb_info (p.mb_x + 1) token_br
+  pub matrix : MatrixUnlessSkip p.use_skip_proba p.mb_data p.mb_x p.dqm
+  pub strength : p.filter_type ≢ 0 → FindsStrength p.mb_data p.mb_x p.fstrengths × (p.mb_x < length p.f_info)
+  pub sized : SizedCoeffs b.mb_data p.mb_x
+  pub open_ : StillOpen b.parts token_br true
+
+abbrev pub next_col : VP8Decoder → VP8Decoder
+next_col b = record b { mb_x = b.mb_x + 1 }
+
+-- `k` macroblocks, from `b` to `d`.
+abbrev pub RanMbs : (k token_br : ℕ) (b d : VP8Decoder) → Type 0
+RanMbs zero token_br b d = d ≡ b
+RanMbs (suc k) token_br b d = (p : VP8Decoder) × (m : VP8Decoder) × RanMbs k token_br b p × DecodedMb token_br p m × (d ≡ next_col m)
+
+-- The partition of row `mb_y`.
+abbrev pub part_of : VP8Decoder → ℕ
+part_of d = bit_and d.mb_y d.num_parts_minus_one
+
+-- The loop over the macroblocks of a row, from `b`.
+abbrev pub MbLoop : (b d : VP8Decoder) → Type 0
+MbLoop b d = ParsesOnly b d × (b.mb_x ≡ 0 → RanMbs d.mb_x (part_of b) b d × (d.mb_x ≤ b.mb_w))
+
+-- What the parser does in one turn, from `p`: `a` before `VP8ProcessRow`, `b` after the modes, `c` after the macroblocks.
+pub record RowRead (p : VP8Decoder) : Type 0 where
+  pub a : VP8Decoder
+  pub parses : ParsesOnly p a
+  pub b : VP8Decoder
+  pub c : VP8Decoder
+  pub modes : ParsesModeRow p.br p.intra_t p.intra_l p.mb_data p.mb_w p.segment_hdr.update_map p.proba.segments p.use_skip_proba
+      p.skip_p b.br b.intra_t b.mb_data true
+  pub modes_only : b ≡ record p { br = b.br; intra_t = b.intra_t; intra_l = b.intra_l; mb_data = b.mb_data }
+  pub mbs : p.mb_x ≡ 0 → RanMbs p.mb_w (part_of p) b c
+  pub scan : a ≡ scanline_begun c
+
+-- The same in two steps: up to the modes, and after them.
+pub record RowModes (p : VP8Decoder) : Type 0 where
+  pub b : VP8Decoder
+  pub modes : ParsesModeRow p.br p.intra_t p.intra_l p.mb_data p.mb_w p.segment_hdr.update_map p.proba.segments p.use_skip_proba
+      p.skip_p b.br b.intra_t b.mb_data true
+  pub modes_only : b ≡ record p { br = b.br; intra_t = b.intra_t; intra_l = b.intra_l; mb_data = b.mb_data }
+
+pub record RowRest (p b : VP8Decoder) : Type 0 where
+  pub a : VP8Decoder
+  pub parses : ParsesOnly p a
+  pub c : VP8Decoder
+  pub mbs : p.mb_x ≡ 0 → RanMbs p.mb_w (part_of p) b c
+  pub scan : a ≡ scanline_begun c
+
+abbrev pub first_half : (p : VP8Decoder) → RowRead p → RowModes p
+first_half p t = record { b = t.b; modes = t.modes; modes_only = t.modes_only }
+
+abbrev pub second_half : (p : VP8Decoder) (t : RowRead p) → RowRest p t.b
+second_half p t = record { a = t.a; parses = t.parses; c = t.c; mbs = t.mbs; scan = t.scan }
+
+-- One turn of `ParseFrame`: `p` at its begin, `a` before `VP8ProcessRow`, `e` after it, `q` at its end.
+pub record RowTurn {S : Type 0} (Puts : PutsRel S) (p q : VP8Decoder) (ip iq : VP8Io) (hp hq : S) : Type 0 where
+  pub a : VP8Decoder
+  pub e : VP8Decoder
+  pub parses : ParsesOnly p a
+  -- the parser: `b` after the modes, `c` after the macroblocks
+  pub b : VP8Decoder
+  pub c : VP8Decoder
+  pub modes : ParsesModeRow p.br p.intra_t p.intra_l p.mb_data p.mb_w p.segment_hdr.update_map p.proba.segments p.use_skip_proba
+      p.skip_p b.br b.intra_t b.mb_data true
+  pub modes_only : b ≡ record p { br = b.br; intra_t = b.intra_t; intra_l = b.intra_l; mb_data = b.mb_data }
+  pub mbs : p.mb_x ≡ 0 → RanMbs p.mb_w (part_of p) b c
+  pub scan : a ≡ scanline_begun c
+  pub process : ProcessesRow Puts a e ip iq hp hq true
+  pub typed : TypedRow a
+  pub next : q ≡ record e { mb_y = e.mb_y + 1 }
+
+abbrev pub turn_read : {S : Type 0} (Puts : PutsRel S) (p q : VP8Decoder) (ip iq : VP8Io) (hp hq : S) → RowTurn Puts p q ip iq hp hq → RowRead p
+turn_read Puts p q ip iq hp hq t =
+    record { a = t.a; parses = t.parses; b = t.b; c = t.c; modes = t.modes; modes_only = t.modes_only; mbs = t.mbs; scan = t.scan }
+
+-- `k` turns, from `d0` to `d`, with the same for `io` and the hooks.
+abbrev pub RanRows : {S : Type 0} (Puts : PutsRel S) (k : ℕ) (d0 d : VP8Decoder) (io0 io : VP8Io) (h0 h : S) → Type 0
+RanRows Puts zero d0 d io0 io h0 h = (d ≡ record d0 { mb_y = 0 }) × (io ≡ io0) × (h ≡ h0)
+RanRows {S} Puts (suc k) d0 d io0 io h0 h =
+    (p : VP8Decoder) × (ip : VP8Io) × (hp : S) × RanRows Puts k d0 p io0 ip h0 hp × RowTurn Puts p d ip io hp h
+
+-- `ParseFrame` gives true when every row up to `br_mb_y` has gone through.
+abbrev pub ParsesFrame : {S : Type 0} (Puts : PutsRel S) (d0 d : VP8Decoder) (io0 io : VP8Io) (h0 h : S) (result : Bool) → Type 0
+ParsesFrame Puts d0 d io0 io h0 h result = result ≡ true → RanRows Puts d0.br_mb_y d0 d io0 io h0 h
+
+-- The loop's invariant.
+abbrev pub FrameLoop : {S : Type 0} (Puts : PutsRel S) (d0 d : VP8Decoder) (io0 io : VP8Io) (h0 h : S) → Type 0
+FrameLoop Puts d0 d io0 io h0 h =
+    RanRows Puts d.mb_y d0 d io0 io h0 h × (d.mb_y ≤ d0.br_mb_y) × (d.br_mb_y ≡ d0.br_mb_y)
+
+-- ---- `ParseFrame` gives false
+
+-- `VP8DecodeMB` gives false: the macroblock is decoded all the same, and the reader is at `eof` after it.
+pub record TriedMb (token_br : ℕ) (p b : VP8Decoder) : Type 0 where
+  pub residuals : DecodesMb p.use_skip_proba p.parts p.proba.bands p.proba.bands_ptr p.mb_data p.mb_x p.dqm p.mb_info token_br
+      b.parts b.mb_data b.mb_info
+  pub only : b ≡ record p { parts = b.parts; mb_data = b.mb_data; mb_info = b.mb_info; f_info = b.f_info; }
+  pub others : MbOthers p.parts p.mb_info (p.mb_x + 1) token_br b.parts b.mb_info
+  pub found : MbFound p.parts p.mb_data p.mb_x p.mb_info (p.mb_x + 1) token_br
+  pub matrix : MatrixUnlessSkip p.use_skip_proba p.mb_data p.mb_x p.dqm
+  pub ended : StillOpen b.parts token_br false
+
+-- `VP8ParseIntraModeRow` from `p` leaves the reader as `r` says.
+abbrev pub ModesRead : (p b : VP8Decoder) (r : Bool) → Type 0
+ModesRead p b r =
+    ParsesModeRow p.br p.intra_t p.intra_l p.mb_data p.mb_w p.segment_hdr.update_map p.proba.segments p.use_skip_proba
+      p.skip_p b.br b.intra_t b.mb_data r
+    × (b ≡ record p { br = b.br; intra_t = b.intra_t; intra_l = b.intra_l; mb_data = b.mb_data })
+
+-- The three ways in which the turn that begins with `p` gives up: the reader of the modes is at its
+-- end after them; a token partition's is after the macroblock in column `c.mb_x`; or `VP8ProcessRow`
+-- gives false. The hooks are called in the last one only.
+abbrev pub ModesEnd : (p : VP8Decoder) → Type 0
+ModesEnd p = (b : VP8Decoder) × ModesRead p b false
+
+abbrev pub TokensEnd : (p : VP8Decoder) → Type 0
+TokensEnd p =
+    (b : VP8Decoder) × (c : VP8Decoder) × (m : VP8Decoder) × ModesRead p b true
+    × (p.mb_x ≡ 0 → RanMbs c.mb_x (part_of p) b c) × (c.mb_x < p.mb_w) × TriedMb (part_of p) c m
+
+-- The fields of `RowTurn`, for a turn whose `VP8ProcessRow` gives false.
+pub record RowRefused {S : Type 0} (Puts : PutsRel S) (p : VP8Decoder) (ip : VP8Io) (hp h : S) : Type 0 where
+  pub a : VP8Decoder
+  pub e : VP8Decoder
+  pub iq : VP8Io
+  pub parses : ParsesOnly p a
+  pub b : VP8Decoder
+  pub c : VP8Decoder
+  pub modes : ModesRead p b true
+  pub mbs : p.mb_x ≡ 0 → RanMbs p.mb_w (part_of p) b c
+  pub scan : a ≡ scanline_begun c
+  pub process : ProcessesRow Puts a e ip iq hp h false
+  pub typed : TypedRow a
+
+abbrev pub refused_read : {S : Type 0} (Puts : PutsRel S) (p : VP8Decoder) (ip : VP8Io) (hp h : S) → RowRefused Puts p ip hp h → RowRead p
+refused_read Puts p ip hp h t =
+    record { a = t.a; parses = t.parses; b = t.b; c = t.c; modes = t.modes.0; modes_only = t.modes.1; mbs = t.mbs; scan = t.scan }
+
+abbrev pub RowStops : {S : Type 0} (Puts : PutsRel S) (p : VP8Decoder) (ip : VP8Io) (hp h : S) → Type 0
+RowStops Puts p ip hp h =
+    (ModesEnd p × (h ≡ hp)) ⊎ (TokensEnd p × (h ≡ hp))
+    ⊎ RowRefused Puts p ip hp h
+
+-- The rows before row `k` have gone through, and row `k` gives up.
+abbrev pub FrameStops : {S : Type 0} (Puts : PutsRel S) (d0 : VP8Decoder) (io0 : VP8Io) (h0 h : S) → Type 0
+FrameStops {S} Puts d0 io0 h0 h =
+    (k : ℕ) × (p : VP8Decoder) × (ip : VP8Io) × (hp : S) × (k < d0.br_mb_y) × RanRows Puts k d0 p io0 ip h0 hp × RowStops Puts p ip hp h

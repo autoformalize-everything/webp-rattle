@@ -1,0 +1,149 @@
+-- The specification's token readers never take back what is used up of their partition: `Keeps` for
+-- `token_value`, `block_tokens`, `decode_mb_tokens` and `tokens_process_row`, and for their parts.
+
+from Rattle.webp_spec_vp8.specs.Basics use bool_to_nat, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.BoolDecoder use BoolDecoder, BoolM, bool_get, for_each_m, for_range_m, get, get_bit, pure, spec_prims, ◌>>=◌
+from Rattle.webp_spec_vp8.specs.Tables use bands_x, extrabits_length, extrabits_min_val, extrabits_probs, zigzag
+from Rattle.webp_spec_vp8.specs.Tokens use ENTROPY_NODES, block_tokens, extra_bits, to_short, token_value
+from Rattle.dec_vp8.specs.Room use Keeps, Spent, keeps_bind, keeps_for, keeps_get, keeps_if, keeps_pure, spent_get
+from Rattle.dec_vp8.specs.TokenLaws use
+    bits_m, bt_after, bt_sign, bt_sign_is, bt_top, bt_value, bt_zero, coeff, cat2_rest, cat_rest, row, token_value_is, token_value_row, tv_cat, tv_cat12,
+    tv_cat34, tv_cat3456, tv_cat56, tv_high, tv_large, tv_low, tv_three
+from RattleIntegers.Integer use neg_ℤ, positive_part
+from Prim.Native.Nat use suc, zero
+from native.List use get_or, set
+from std.Path use ap, subst, sym, ◌∙◌
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+pub keeps_cond : {A : Type 0} (b : Bool) (x y : BoolM A) → Keeps x → Keeps y → Keeps (cond b x y)
+keeps_cond true x y a b = a
+keeps_cond false x y a b = b
+
+pub keeps_node : {A : Type 0} (q : ℕ) (x y : BoolM A) → Keeps x → Keeps y → Keeps (get spec_prims q >>= λ b. if not b then x else y)
+keeps_node q x y a b =
+    keeps_bind (get spec_prims q) (λ b. if not b then x else y) (keeps_get q) (λ t. keeps_if (not t) x y a b)
+
+-- ---- The value of a token
+
+pub keeps_extra : (t : ℕ) → Keeps (extra_bits spec_prims t)
+unfolding extra_bits
+keeps_extra t =
+    keeps_for _
+      (λ k val. keeps_bind (get spec_prims (get_or extrabits_probs (12 * t + (positive_part (get_or extrabits_length t (pos 0)) - k)) 0))
+          (λ bit. pure (val +ℤ pos (bool_to_nat bit * 2 ^ (positive_part (get_or extrabits_length t (pos 0)) - k)))) (keeps_get _) (λ b e s. s))
+      _ _ _
+
+pub keeps_cat : (t : ℕ) → Keeps (tv_cat t)
+keeps_cat t = keeps_bind {B = ℤ × Bool} (extra_bits spec_prims t) (λ v. pure (v, false)) (keeps_extra t) (λ v e s. s)
+
+pub keeps_low : (p : List ℕ) → Keeps (tv_low p)
+keeps_low p = keeps_node _ _ _ (λ e s. s) (keeps_node _ _ _ (λ e s. s) (λ e s. s))
+
+pub keeps_three : (p : List ℕ) → Keeps (tv_three p)
+keeps_three p = keeps_node _ _ _ (λ e s. s) (λ e s. s)
+
+pub keeps_12 : (p : List ℕ) → Keeps (tv_cat12 p)
+keeps_12 p = keeps_node _ _ _ (keeps_cat 5) (keeps_cat 6)
+
+pub keeps_34 : (p : List ℕ) → Keeps (tv_cat34 p)
+keeps_34 p = keeps_node _ _ _ (keeps_cat 7) (keeps_cat 8)
+
+pub keeps_56 : (p : List ℕ) → Keeps (tv_cat56 p)
+keeps_56 p = keeps_node _ _ _ (keeps_cat 9) (keeps_cat 10)
+
+pub keeps_3456 : (p : List ℕ) → Keeps (tv_cat3456 p)
+keeps_3456 p = keeps_node _ _ _ (keeps_34 p) (keeps_56 p)
+
+pub keeps_high : (p : List ℕ) → Keeps (tv_high p)
+keeps_high p = keeps_node _ _ _ (keeps_12 p) (keeps_3456 p)
+
+pub keeps_large : (p : List ℕ) → Keeps (tv_large p)
+keeps_large p = keeps_node _ _ _ (keeps_low p) (keeps_high p)
+
+pub keeps_value : (probs : List ℕ) (at : ℕ) → Keeps (token_value spec_prims probs at)
+keeps_value probs at =
+    subst Keeps (sym (token_value_row probs at ∙ token_value_is (row probs at)))
+      (keeps_node _ _ _ (λ e s. s) (keeps_large (row probs at)))
+
+pub keeps_bits : (qs : List ℕ) (v : ℕ) → Keeps (bits_m qs v)
+unfolding bits_m
+keeps_bits [] v = keeps_pure v
+keeps_bits (q ∷ qs) v =
+    keeps_if (eqb q 0) (pure v) (get spec_prims q >>= λ b. bits_m qs (2 * v + bool_to_nat b)) (keeps_pure v)
+      (keeps_bind (get spec_prims q) (λ b. bits_m qs (2 * v + bool_to_nat b)) (keeps_get q) (λ b. keeps_bits qs (2 * v + bool_to_nat b)))
+
+pub keeps_rest : (cat : ℕ) (qs : List ℕ) (v : ℕ) → Keeps (cat_rest cat qs v)
+keeps_rest cat qs v d s = keeps_bits qs v d s
+
+pub keeps_cat2 : (n : ℕ) → Keeps (cat2_rest n)
+unfolding spec_prims
+keeps_cat2 n d s = keeps_get 145 d s
+
+-- ---- A block
+
+-- All blocks with the fuel `f`.
+abbrev Blocks : (probs : List ℕ) (tp : ℕ) (dqf : ℤ × ℤ) (base f : ℕ) → Type 0
+Blocks probs tp dqf base f =
+    (c at : ℕ) (check : Bool) (tokens : List ℤ) → Keeps (block_tokens spec_prims probs tp dqf base f c at check tokens)
+
+after_of : (probs : List ℕ) (tp : ℕ) (dqf : ℤ × ℤ) (base f c : ℕ) (tokens : List ℤ) (sv : ℤ) (is_one : Bool)
+    → Blocks probs tp dqf base f → Keeps (bt_after probs tp dqf base f c tokens sv is_one)
+after_of probs tp dqf base f c tokens sv is_one ih =
+    keeps_if (ltb c 15)
+      (block_tokens spec_prims probs tp dqf base f (c + 1)
+        (tp + ENTROPY_NODES * (if is_one then 1 else 2) + get_or bands_x (c + 1) 0) false
+        (set tokens (base + get_or zigzag c 0) (coeff dqf c sv)))
+      (pure (c, set tokens (base + get_or zigzag 15 0) (coeff dqf c sv)))
+      (ih (c + 1) (tp + ENTROPY_NODES * (if is_one then 1 else 2) + get_or bands_x (c + 1) 0) false
+        (set tokens (base + get_or zigzag c 0) (coeff dqf c sv)))
+      (λ e s. s)
+
+sign_of : (probs : List ℕ) (tp : ℕ) (dqf : ℤ × ℤ) (base f c : ℕ) (tokens : List ℤ) (val : ℤ) (is_one : Bool)
+    → Blocks probs tp dqf base f → Keeps (bt_sign probs tp dqf base f c tokens val is_one)
+sign_of probs tp dqf base f c tokens val is_one ih d s =
+    subst (λ (r : (ℕ × List ℤ) × BoolDecoder). Spent r.1) (sym (bt_sign_is probs tp dqf base f c tokens val is_one d))
+      (after_of probs tp dqf base f c tokens (cond (bool_get d 128).0 (neg_ℤ val) val) is_one ih (bool_get d 128).1 (spent_get 128 d s))
+
+value_of : (probs : List ℕ) (tp : ℕ) (dqf : ℤ × ℤ) (base f c at : ℕ) (tokens : List ℤ)
+    → Blocks probs tp dqf base f → Keeps (bt_value probs tp dqf base f c at tokens)
+value_of probs tp dqf base f c at tokens ih d s =
+    let r = token_value spec_prims probs at d in
+    sign_of probs tp dqf base f c tokens r.0.0 r.0.1 ih r.1 (keeps_value probs at d s)
+
+check_of : (probs : List ℕ) (tp : ℕ) (dqf : ℤ × ℤ) (base f : ℕ) → Blocks probs tp dqf base f → (c at : ℕ) (tokens : List ℤ)
+    → Keeps (block_tokens spec_prims probs tp dqf base (suc f) c at true tokens)
+check_of probs tp dqf base f ih c at tokens d s =
+    let more : BoolM (ℕ × List ℤ) = block_tokens spec_prims probs tp dqf base f (c + 1) (tp + get_or bands_x (c + 1) 0) true tokens in
+    let stop : BoolM (ℕ × List ℤ) = pure (c, tokens) in
+    let r = bool_get d (get_or probs (at + 1) 0) in
+    subst (λ (r : (ℕ × List ℤ) × BoolDecoder). Spent r.1) (sym (bt_zero probs tp dqf base f c at tokens d))
+      (keeps_cond (eqb (bool_to_nat r.0) 0) (if ltb c 15 then more else stop) (bt_value probs tp dqf base f c at tokens)
+        (keeps_if (ltb c 15) more stop (ih (c + 1) (tp + get_or bands_x (c + 1) 0) true tokens) (λ e s. s))
+        (value_of probs tp dqf base f c at tokens ih) r.1 (spent_get (get_or probs (at + 1) 0) d s))
+
+pub keeps_block : (probs : List ℕ) (tp : ℕ) (dqf : ℤ × ℤ) (base f : ℕ) → Blocks probs tp dqf base f
+unfolding block_tokens
+keeps_block probs tp dqf base zero c at check tokens = λ d s. s
+keeps_block probs tp dqf base (suc f) c at true tokens = check_of probs tp dqf base f (keeps_block probs tp dqf base f) c at tokens
+keeps_block probs tp dqf base (suc f) c at false tokens =
+    λ d s.
+      (let r = bool_get d (get_or probs (at + 0) 0) in
+       subst (λ (r : (ℕ × List ℤ) × BoolDecoder). Spent r.1) (sym (bt_top probs tp dqf base f c at tokens d))
+         (keeps_cond (eqb (bool_to_nat r.0) 0) (pure (c, tokens)) (block_tokens spec_prims probs tp dqf base (suc f) c at true tokens)
+           (λ e s. s) (check_of probs tp dqf base f (keeps_block probs tp dqf base f) c at tokens) r.1
+           (spent_get (get_or probs (at + 0) 0) d s)))
+
+pub keeps_after : (probs : List ℕ) (tp : ℕ) (dqf : ℤ × ℤ) (base f c : ℕ) (tokens : List ℤ) (sv : ℤ) (is_one : Bool)
+    → Keeps (bt_after probs tp dqf base f c tokens sv is_one)
+keeps_after probs tp dqf base f c tokens sv is_one = after_of probs tp dqf base f c tokens sv is_one (keeps_block probs tp dqf base f)
+
+pub keeps_sign : (probs : List ℕ) (tp : ℕ) (dqf : ℤ × ℤ) (base f c : ℕ) (tokens : List ℤ) (val : ℤ) (is_one : Bool)
+    → Keeps (bt_sign probs tp dqf base f c tokens val is_one)
+keeps_sign probs tp dqf base f c tokens val is_one = sign_of probs tp dqf base f c tokens val is_one (keeps_block probs tp dqf base f)
+
+pub keeps_bt_value : (probs : List ℕ) (tp : ℕ) (dqf : ℤ × ℤ) (base f c at : ℕ) (tokens : List ℤ)
+    → Keeps (bt_value probs tp dqf base f c at tokens)
+keeps_bt_value probs tp dqf base f c at tokens = value_of probs tp dqf base f c at tokens (keeps_block probs tp dqf base f)

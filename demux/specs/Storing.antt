@@ -1,0 +1,308 @@
+-- `StoreFrame` (`src/demux.rt`) SUCCEEDS on the chunks of a frame of the specification: the
+-- counterpart of specs/Store.antt, whose claims are all of a call that returned PARSE_OK.
+--
+-- The condition `Packed` is the one that libwebp adds to the specification (../FINDINGS.md, 18):
+-- in the frame data the image chunks come first, with no unknown chunk before or between them.
+
+from Rattle.dec_webp.specs.Bitstream use Head
+from Rattle.dec_webp.specs.Chunks use chunk_at, next_at, seq_cases, seq_le
+from Rattle.demux.specs.ChunkLists use kept, none_kept, seq_first
+from Rattle.demux.specs.Store use ImagesIn, StoreAt, StoresImages, Unplaced
+from Rattle.demux.types use
+    demux-ChunkData as ChunkData, demux-Frame as Frame, demux-MemBuffer as MemBuffer, demux-ParseStatus as ParseStatus
+from Rattle.webp_spec.specs.Bits use ALPH, u32
+from Rattle.webp_spec.specs.Container use Chunk, ChunkSeq, is_bitstream, is_frame_data
+from Rattle.webp_spec.specs.Core use filter, to_list
+from Rattle.webp_spec.specs.Decode use payload
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, length, refl, true, ℕ, ◌%◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌,
+    ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, set
+from std.Option use some-injective
+from std.List use cons-ne-nil, head-eq_of_cons-eq
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The frame data at `q` starts with its image chunks: a bitstream chunk, or an 'ALPH' chunk and
+-- right after it a bitstream chunk.
+abbrev pub Packed : List ℕ → ℕ → Type 0
+Packed d q =
+    (is_bitstream (u32 d q) ≡ true) ⊎ ((u32 d q ≡ ALPH) × (is_bitstream (u32 d (next_at d q)) ≡ true))
+
+-- Where these chunks end.
+abbrev pub after_images : List ℕ → ℕ → ℕ
+after_images d q = cond (is_bitstream (u32 d q)) (next_at d q) (next_at d (next_at d q))
+
+-- What `IsValidExtendedFormat` wants of the image chunks of a stored frame.
+abbrev pub Placed : Frame → Type 0
+Placed fr =
+    (im : ChunkData) × (al : ChunkData) × (fr.img_components ≡ im ∷ al ∷ []) × (fr.complete ≡ true) × (0 < im.size)
+    × ((al.size ≡ 0) ⊎ (al.offset ≤ im.offset))
+
+-- The situation: `cs` are the chunks from `start` to the end of the RIFF payload, the first of
+-- them with image data are `alph` and `bits`, and the header of `bits` can be read. A RIFF payload
+-- ends at 2^32 - 2 at the latest.
+abbrev pub Situation : List ℕ → (start stop riff_end : ℕ) → Bool → List Chunk → Option Chunk → Chunk → Type 0
+Situation d start stop riff_end alpha_before cs alph bits =
+    (stop ≡ riff_end) × (stop ≤ length d) × (alpha_before ≡ false) × ChunkSeq d start stop cs × ImagesIn cs alph bits
+    × (stop ≤ 4294967294) × Packed d start
+    × ((w : ℕ) × (h : ℕ) × (a : Bool) × Head bits.tag (payload d bits) w h a)
+
+-- **`StoreFrame` returns PARSE_OK**, with the cursor right after the image chunks.
+abbrev pub StoreGoes : List ℕ → (start stop riff_end min_size : ℕ) → Bool → (before fr : Frame) → ℕ → ParseStatus → Type 0
+StoreGoes d start stop riff_end min_size alpha_before before fr p r =
+    (cs : List Chunk) (alph : Option Chunk) (bits : Chunk) → Situation d start stop riff_end alpha_before cs alph bits
+    → Unplaced before → min_size ≤ stop - start
+    → (r ≡ ParseStatus.ParseOk) × (p ≡ after_images d start) × Placed fr
+
+-- ---- The loop
+
+abbrev pub Stage : List ℕ → (start p alpha image : ℕ) → Frame → Type 0
+Stage d start p alpha image fr =
+    ((alpha ≡ 0) × (image ≡ 0) × (p ≡ start) × Unplaced fr)
+    ⊎ (((alpha ≡ 1) × (image ≡ 0) × (u32 d start ≡ ALPH) × (p ≡ next_at d start)
+        × ((im : ChunkData) × (al : ChunkData) × (fr.img_components ≡ im ∷ al ∷ []) × (al.offset ≡ start)))
+      ⊎ ((image ≡ 1) × (p ≡ after_images d start) × Placed fr))
+
+abbrev pub GoesInv : List ℕ → (start stop riff_end : ℕ) → Bool → (before : Frame) → (p alpha image : ℕ) → Frame → Type 0
+GoesInv d start stop riff_end alpha_before before p alpha image fr =
+    (cs : List Chunk) (alph : Option Chunk) (bits : Chunk) → Situation d start stop riff_end alpha_before cs alph bits
+    → Unplaced before → Stage d start p alpha image fr
+
+-- After a turn: the status is PARSE_OK, and the loop is left by `goto Done` only with an image.
+abbrev pub GoesTurn : (m0 : MemBuffer) → Bool → (before : Frame) → (m : MemBuffer) (alpha image : ℕ) → Frame → ParseStatus
+    → Bool → Type 0
+GoesTurn m0 alpha_before before m alpha image fr status done =
+    (cs : List Chunk) (alph : Option Chunk) (bits : Chunk)
+    → Situation m0.buf.now m0.start m0.end m0.riff_end alpha_before cs alph bits → Unplaced before
+    → (status ≡ ParseStatus.ParseOk) × (done ≡ true → image ≡ 1)
+      × Stage m0.buf.now m0.start m.start alpha image fr
+
+pub goes_start : {d : List ℕ} {start stop riff_end : ℕ} {ab : Bool} {before : Frame}
+    → GoesInv d start stop riff_end ab before start 0 0 before
+goes_start cs alph bits si un = inl (refl, refl, refl, un)
+
+pub alph_bits : (t : ℕ) → t ≡ ALPH → is_bitstream t ≡ true → ⊥
+alph_bits t a b = absurd grind
+
+pub data_tag : (t : ℕ) → (t ≡ ALPH) ⊎ (is_bitstream t ≡ true) → (eqb t ALPH || is_bitstream t) ≡ true
+data_tag t h = elim h [ inl a ↦ ap (λ z. eqb z ALPH || is_bitstream z) a | inr b ↦ or_true (eqb t ALPH) (is_bitstream t) b ]
+  where
+    or_true : (x y : Bool) → y ≡ true → (x || y) ≡ true
+    or_true true y e = refl
+    or_true false y e = e
+
+-- A chunk at `p` lies before the end.
+pub chunk_room : {d : List ℕ} {p stop : ℕ} {cs : List Chunk} → ChunkSeq d p stop cs → p < stop → next_at d p ≤ stop
+chunk_room sq room = seq_le (seq_first sq room).2
+
+-- After the image there is no more image data.
+pub no_more : {d : List ℕ} {p stop n : ℕ} {cs : List Chunk} {alph : Option Chunk} {bits : Chunk} {alpha image : ℕ}
+    {fr : Frame} → StoreAt d p stop n cs alph bits alpha image fr → image ≡ 1 → p < stop
+    → (u32 d p ≡ ALPH) ⊎ (is_bitstream (u32 d p) ≡ true) → ⊥
+no_more {d} {p} {alpha = alpha} {image = image} st i1 room tag =
+    let hd = seq_first st.1 room in
+    let c = chunk_at d p in
+    let gone : filter is_frame_data st.0 ≡ [] =
+        elim st.3 [
+          inl A ↦ absurd (omega (i1, A.1))
+        | inr BC ↦ elim BC [ inl B ↦ absurd (omega (i1, B.1)) | inr C ↦ C.1 ]
+        ] in
+    none_kept is_frame_data c hd.0 (data_tag (u32 d p) tag) (sym (ap (filter is_frame_data) hd.1) ∙ gone)
+
+-- The chunk at `p` is the frame's bitstream chunk.
+pub bits_here : {d : List ℕ} {p stop n : ℕ} {cs : List Chunk} {alph : Option Chunk} {bits : Chunk} {alpha image : ℕ}
+    {fr : Frame} → StoreAt d p stop n cs alph bits alpha image fr → ImagesIn cs alph bits → image ≡ 0 → p < stop
+    → is_bitstream (u32 d p) ≡ true → chunk_at d p ≡ bits
+bits_here {d} {p} {alph = alph} {bits = bits} {alpha = alpha} {image = image} st im i0 room tag =
+    let hd = seq_first st.1 room in
+    let c = chunk_at d p in
+    let front : c ∷ filter is_frame_data hd.0 ≡ filter is_frame_data st.0 =
+        sym (ap (filter is_frame_data) hd.1 ∙ kept is_frame_data c hd.0 (data_tag (u32 d p) (inr tag))) in
+    elim st.3 [
+      inl A ↦ first alph im.1 (front ∙ A.2)
+    | inr BC ↦ elim BC [ inl B ↦ head-eq_of_cons-eq (front ∙ B.2) | inr C ↦ absurd (omega (i0, C.0)) ]
+    ]
+  where
+    first : (o : Option Chunk) → ((a : Chunk) → o ≡ Some a → a.tag ≡ ALPH)
+        → chunk_at d p ∷ filter is_frame_data (seq_first st.1 room).0 ≡ to_list o ++ (bits ∷ []) → chunk_at d p ≡ bits
+    first None t e = head-eq_of_cons-eq e
+    first (Some a) t e =
+        absurd (alph_bits (u32 d p) (ap (λ x. x.tag) (head-eq_of_cons-eq e) ∙ t a refl) tag)
+
+-- The three kinds of turns. A turn at an 'ALPH' chunk is the first one,
+pub turn_alph : {d : List ℕ} {start p stop n : ℕ} {cs : List Chunk} {alph : Option Chunk} {bits : Chunk} {alpha image : ℕ}
+    {fr : Frame} → StoreAt d p stop n cs alph bits alpha image fr → Stage d start p alpha image fr → Packed d start
+    → p < stop → u32 d p ≡ ALPH → (alpha ≡ 0) × (image ≡ 0) × (p ≡ start) × Unplaced fr
+turn_alph {d} {start} {p} {cs = cs} {fr = fr} st sg pk room tag =
+    elim sg [
+      inl A ↦ A
+    | inr BC ↦ elim BC [
+          inl B ↦ elim pk [
+              inl b ↦ absurd (alph_bits (u32 d start) B.2 b)
+            | inr b ↦ absurd (alph_bits (u32 d p) tag (ap (λ q. is_bitstream (u32 d q)) B.3 ∙ b.1))
+            ]
+        | inr C ↦ absurd (no_more {cs = cs} {fr = fr} st C.0 room (inl tag))
+        ]
+    ]
+
+-- one at a bitstream chunk comes before any image, and the cursor gets to the end of the images,
+pub turn_bits : {d : List ℕ} {start p stop n : ℕ} {cs : List Chunk} {alph : Option Chunk} {bits : Chunk} {alpha image : ℕ}
+    {fr : Frame} → StoreAt d p stop n cs alph bits alpha image fr → Stage d start p alpha image fr
+    → p < stop → is_bitstream (u32 d p) ≡ true
+    → (image ≡ 0) × (next_at d p ≡ after_images d start)
+      × ((im : ChunkData) × (al : ChunkData) × (fr.img_components ≡ im ∷ al ∷ []) × ((al.size ≡ 0) ⊎ (al.offset ≤ p)))
+turn_bits {d} {start} {p} {cs = cs} {fr = fr} st sg room tag =
+    elim sg [
+      inl A ↦
+        ( A.1
+        , ap (next_at d) A.2
+            ∙ sym (ap (λ b. cond b (next_at d start) (next_at d (next_at d start))) (sym (ap (λ q. is_bitstream (u32 d q)) A.2) ∙ tag))
+        , (A.3.0, A.3.1, A.3.2, inl A.3.3) )
+    | inr BC ↦ elim BC [
+          inl B ↦
+            ( B.1
+            , ap (next_at d) B.3
+                ∙ sym (ap (λ b. cond b (next_at d start) (next_at d (next_at d start))) (not_bits (u32 d start) B.2))
+            , (B.4.0, B.4.1, B.4.2, inr (omega (B.4.3, B.3))) )
+        | inr C ↦ absurd (no_more {cs = cs} {fr = fr} st C.0 room (inr tag))
+        ]
+    ]
+  where
+    not_bits : (t : ℕ) → t ≡ ALPH → is_bitstream t ≡ false
+    not_bits t e = ap is_bitstream e
+
+-- and one at any other chunk comes after the image.
+pub turn_other : {d : List ℕ} {start p alpha image : ℕ} {fr : Frame} → Stage d start p alpha image fr → Packed d start
+    → u32 d p ≢ ALPH → (is_bitstream (u32 d p) ≡ true → ⊥) → image ≡ 1
+turn_other {d} {start} {p} sg pk na nb =
+    elim sg [
+      inl A ↦
+        absurd
+          (elim pk [
+            inl b ↦ nb (ap (λ q. is_bitstream (u32 d q)) A.2 ∙ b)
+          | inr b ↦ na (ap (u32 d) A.2 ∙ b.0)
+          ])
+    | inr BC ↦ elim BC [
+          inl B ↦
+            absurd
+              (elim pk [
+                inl b ↦ alph_bits (u32 d start) B.2 b
+              | inr b ↦ nb (ap (λ q. is_bitstream (u32 d q)) B.3 ∙ b.1)
+              ])
+        | inr C ↦ C.0
+        ]
+    ]
+
+-- Before the image there is a chunk to read.
+pub stage_room : {d : List ℕ} {p stop n : ℕ} {cs : List Chunk} {alph : Option Chunk} {bits : Chunk} {alpha image : ℕ}
+    {fr : Frame} → StoreAt d p stop n cs alph bits alpha image fr → (image ≡ 1) ⊎ (p + 8 ≤ stop)
+stage_room {d} {p} {stop} {alph = alph} {bits = bits} st =
+    elim st.3 [
+      inl A ↦ inr (by_list st.0 st.1 (some alph A.2))
+    | inr BC ↦ elim BC [ inl B ↦ inr (by_list st.0 st.1 (cons_some bits [] B.2)) | inr C ↦ inl C.0 ]
+    ]
+  where
+    cons_some : (x : Chunk) (xs : List Chunk) {l : List Chunk} → l ≡ x ∷ xs → l ≢ []
+    cons_some x xs e z = cons-ne-nil x xs (sym e ∙ z)
+    some : (o : Option Chunk) {l : List Chunk} → l ≡ to_list o ++ (bits ∷ []) → l ≢ []
+    some None e = cons_some bits [] e
+    some (Some a) e = cons_some a (bits ∷ []) e
+    by_list : (rest : List Chunk) → ChunkSeq d p stop rest → filter is_frame_data rest ≢ [] → p + 8 ≤ stop
+    by_list rest sq ne =
+        elim (seq_cases sq) [
+          inl z ↦ absurd (ne (ap (filter is_frame_data) z.0))
+        | inr z ↦ omega (seq_le z.2)
+        ]
+
+-- At a boundary there is the end, or a whole chunk header.
+pub seq_room : {d : List ℕ} {p stop : ℕ} {cs : List Chunk} → ChunkSeq d p stop cs → p ≢ stop → p + 8 ≤ stop
+seq_room sq ne = elim (seq_cases sq) [ inl z ↦ absurd (ne z.1) | inr z ↦ omega (seq_le z.2) ]
+
+-- ---- What one turn reads, and the list of the two image chunks
+
+abbrev pub Moves : (a b : MemBuffer) → ℕ → Type 0
+Moves a b n =
+    (b.start ≡ a.start + n) × (b.end ≡ a.end) × (b.riff_end ≡ a.riff_end) × (b.buf_size ≡ a.buf_size) × (b.buf ≡ a.buf)
+
+-- The tag and the size of the chunk at `m.start`, and the cursor after its header.
+pub two_reads : {m0 m m1 m2 : MemBuffer} {t s : ℕ} → m.buf ≡ m0.buf → m.end ≡ m0.end → m.riff_end ≡ m0.riff_end
+    → t ≡ u32 m.buf.now m.start → Moves m m1 4 → s ≡ u32 m1.buf.now m1.start → Moves m1 m2 4
+    → (t ≡ u32 m0.buf.now m.start) × (s ≡ u32 m0.buf.now (m.start + 4)) × (m2.buf ≡ m0.buf) × (m2.end ≡ m0.end)
+      × (m2.riff_end ≡ m0.riff_end) × (m2.start ≡ m.start + 8)
+two_reads {m0} {m} {m1} {m2} eb ee er ts mv1 ss mv2 =
+    ( ts ∙ ap (λ b. u32 b.now m.start) eb
+    , ss ∙ (λ j. u32 ((mv1.4 ∙ eb) j).now (mv1.0 j))
+    , mv2.4 ∙ mv1.4 ∙ eb, mv2.1 ∙ mv1.1 ∙ ee, mv2.2 ∙ mv1.2 ∙ er, omega (mv1.0, mv2.0) )
+
+-- A chunk that lies before the end passes the tests of its size.
+pub size_fits : {d : List ℕ} {p stop : ℕ} {cs : List Chunk} → ChunkSeq d p stop cs → p < stop → stop ≤ 4294967294
+    → (u32 d (p + 4) ≤ 4294967286) × (p + 8 + (u32 d (p + 4) + u32 d (p + 4) % 2) ≤ stop)
+size_fits sq room top = let r = chunk_room sq room in (omega (r, top), omega (r))
+
+-- The frame's data has a chunk.
+pub start_room : {d : List ℕ} {start stop riff_end : ℕ} {ab : Bool} {cs : List Chunk} {alph : Option Chunk} {bits : Chunk}
+    → Situation d start stop riff_end ab cs alph bits → start + 8 ≤ stop
+start_room {d} {start} {stop} {cs = cs} {alph = alph} {bits = bits} si =
+    elim (seq_cases si.3) [
+      inl z ↦ absurd (not_nil alph (sym si.4.0 ∙ ap (filter is_frame_data) z.0))
+    | inr z ↦ omega (seq_le z.2)
+    ]
+  where
+    not_nil : (o : Option Chunk) → to_list o ++ (bits ∷ []) ≡ [] → ⊥
+    not_nil None e = cons-ne-nil bits [] e
+    not_nil (Some a) e = cons-ne-nil a (bits ∷ []) e
+
+pub second_set : (l : List ChunkData) (im al v e : ChunkData) (n : ℕ) → l ≡ im ∷ al ∷ [] → get_elem? (set l 1 v) 1 ≡ Some e
+    → set (set l 1 v) 1 (record { offset = e.offset; size = n }) ≡ im ∷ record { offset = v.offset; size = n } ∷ []
+second_set l im al v e n el at =
+    let is : v ≡ e = some-injective v e (sym (ap (λ x. get_elem? (set x 1 v) 1) el) ∙ at) in
+    (λ j. set (set (el j) 1 v) 1 (record { offset = (sym is j).offset; size = n }))
+
+-- What `SetFrameInfo` makes of the two image chunks.
+abbrev pub SetsImage : (before after : Frame) (offset size : ℕ) → Type 0
+SetsImage before after offset size =
+    (im al : ChunkData) → before.img_components ≡ im ∷ al ∷ []
+    → after.img_components ≡ record { offset = offset; size = size } ∷ al ∷ []
+
+pub stage_alph : {d : List ℕ} {start p p2 alpha image alpha2 image2 : ℕ} {fr fr2 : Frame} {im al : ChunkData}
+    → (alpha ≡ 0) × (image ≡ 0) × (p ≡ start) × Unplaced fr → u32 d p ≡ ALPH → p2 ≡ next_at d p
+    → alpha2 ≡ alpha + 1 → image2 ≡ image → fr2.img_components ≡ im ∷ al ∷ [] → al.offset ≡ p
+    → Stage d start p2 alpha2 image2 fr2
+stage_alph {d} {im = im} {al = al} A tag go ea ei ec eo =
+    inr
+      (inl
+        ( omega (ea, A.0), ei ∙ A.1, sym (ap (u32 d) A.2) ∙ tag, go ∙ ap (next_at d) A.2, (im, al, ec, eo ∙ A.2) ))
+
+pub stage_bits : {d : List ℕ} {start p p2 image alpha2 image2 size : ℕ} {fr2 : Frame} {al : ChunkData}
+    → image ≡ 0 → next_at d p ≡ after_images d start → p2 ≡ next_at d p → image2 ≡ image + 1
+    → fr2.img_components ≡ record { offset = p; size = size } ∷ al ∷ [] → 0 < size → fr2.complete ≡ true
+    → (al.size ≡ 0) ⊎ (al.offset ≤ p) → Stage d start p2 alpha2 image2 fr2
+stage_bits {p = p} {size = size} {al = al} i0 goes go ei ec some co way =
+    inr (inr (omega (i0, ei), go ∙ goes, (record { offset = p; size = size }, al, ec, co, some, way)))
+
+-- `Stage` reads these only.
+pub stage_moved : {d : List ℕ} {start p p2 alpha alpha2 image image2 : ℕ} {fr fr2 : Frame} → Stage d start p alpha image fr
+    → p2 ≡ p → alpha2 ≡ alpha → image2 ≡ image → fr2 ≡ fr → Stage d start p2 alpha2 image2 fr2
+stage_moved {d} {start} {p} {p2} {alpha} {alpha2} {image} {image2} {fr} {fr2} h ep ea ei ef =
+    subst (λ q. Stage d start q alpha2 image2 fr2) (sym ep)
+      (subst (λ q. Stage d start p q image2 fr2) (sym ea)
+        (subst (λ q. Stage d start p alpha q fr2) (sym ei) (subst (λ q. Stage d start p alpha image q) (sym ef) h)))
+
+-- The claims of `StoreFrame`, at the places where the file has the chunk.
+pub goes_moved : {d e : List ℕ} {s s2 t t2 u u2 n p : ℕ} {ab : Bool} {before fr : Frame} {r : ParseStatus}
+    → StoreGoes e s2 t2 u2 n ab before fr p r → e ≡ d → s2 ≡ s → t2 ≡ t → u2 ≡ u
+    → StoreGoes d s t u n ab before fr p r
+goes_moved {d} {e} {s} {s2} {t} {t2} {u} {u2} {n} {p} {ab} {before} {fr} {r} h ed es et eu =
+    subst (λ x. StoreGoes x s t u n ab before fr p r) ed
+      (subst (λ x. StoreGoes e x t u n ab before fr p r) es
+        (subst (λ x. StoreGoes e s2 x u n ab before fr p r) et
+          (subst (λ x. StoreGoes e s2 t2 x n ab before fr p r) eu h)))
+
+pub images_moved : {d e : List ℕ} {s s2 t t2 u u2 n p : ℕ} {ab : Frame} {fr : Frame} {r : ParseStatus}
+    → StoresImages e s2 t2 u2 n ab fr p r → e ≡ d → s2 ≡ s → t2 ≡ t → u2 ≡ u
+    → StoresImages d s t u n ab fr p r
+images_moved {d} {e} {s} {s2} {t} {t2} {u} {u2} {n} {p} {ab} {fr} {r} h ed es et eu =
+    subst (λ x. StoresImages x s t u n ab fr p r) ed
+      (subst (λ x. StoresImages e x t u n ab fr p r) es
+        (subst (λ x. StoresImages e s2 x u n ab fr p r) et
+          (subst (λ x. StoresImages e s2 t2 x n ab fr p r) eu h)))

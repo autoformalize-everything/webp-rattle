@@ -1,0 +1,1 @@
+-- shared printers, pasted at the head of each script (no project change)

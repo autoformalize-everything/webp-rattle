@@ -1,0 +1,847 @@
+-- `ParseHeadersInternal` against the specification's `Demux` (spec/specs/Container.antt).
+--
+-- The claim (`Finds`): for a file with a layout in the specification's sense, and under the
+-- hypothesis `Vp8xTen` (below), the port finds the layout: `Found`.
+--
+-- The proof goes by three stages of what is known of such a file at a point of the function
+-- (`AfterVp8x`, `AtBits`, `AtBitstream`: each is stated in the body with `prove!`), and one
+-- lemma for each way out of the function. Each lemma is by cases on the layout, so the answers
+-- to the goals (proofs/Lib.antt) do not look at it.
+
+from Rattle.dec_common.types use VP8StatusCode
+from Rattle.dec_webp.specs.Bytes use le32_bytes
+from Rattle.dec_webp.specs.Chunks use
+    Walk, alpha_len, alpha_off, chunk_at, next_at, or_before, scan, scan_still, seq_head, seq_le, walk_room
+from Rattle.dec_webp.specs.Optional use NoBits, ParsesOptional, ParsesRawHeader, ParsesVp8Header, RunsOut
+from Rattle.dec_webp.specs.Riff use ParsesRiff, ParsesVp8x, RiffAt, SkipsRiff, SkipsVp8x, Vp8xAt
+from Rattle.dec_webp.types use
+    webp_dec-WebPBitstreamFeatures as Features, webp_dec-WebPHeaderStructure as Headers
+from Rattle.webp_spec.specs.Bits use ALPH, ICCP, RIFF, VP8, VP8L, VP8X, byte, u24, u32
+from Rattle.webp_spec.specs.Container use
+    CanvasOk, Chunk, ChunkSeq, Demux, FrameInfo, Frames, Layout, RiffFile, VP8XInfo, VP8XInfo-alpha,
+    VP8XInfo-animation, is_bitstream, is_recon, is_still_recon, vp8x_info
+from Rattle.webp_spec.specs.Core use ForAll, filter, to_list
+from RattleOwnership.References use MutValue
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.Bits use bit_and-two-pow, test_bit, test_bit_def
+from std.Bool use false≢true
+from std.List use append_assoc, cons-ne-nil
+from std.Option use none-ne-some, some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Status codes
+
+-- The two status codes that the container parsing tests for.
+abbrev pub status_ok : VP8StatusCode
+status_ok = VP8StatusCode.Ok
+
+abbrev pub status_not_enough_data : VP8StatusCode
+status_not_enough_data = VP8StatusCode.NotEnoughData
+
+-- The condition at the label `ReturnWidthHeight` of `ParseHeadersInternal`.
+abbrev pub Reports : VP8StatusCode → Bool → Bool → Type 0
+Reports status found null =
+    (status ≡ VP8StatusCode.Ok) ⊎ ((status ≡ VP8StatusCode.NotEnoughData) × (found ≡ true) × (null ≡ true))
+
+-- `return_width_height`, exactly: where it reports, the status is OK, the size is written and
+-- an alpha chunk counts as alpha; elsewhere nothing changes.
+abbrev pub Returned : VP8StatusCode → Bool → Bool → Bool → ℕ → ℕ → Features → Features → VP8StatusCode → Type 0
+Returned status found null alpha w h old new result =
+    (Reports status found null
+      → (result ≡ VP8StatusCode.Ok)
+        × (new ≡ record old { has_alpha = old.has_alpha || alpha; width = w; height = h }))
+    × ((Reports status found null → ⊥) → (result ≡ status) × (new ≡ old))
+
+-- ---- The hypothesis, and the claim
+
+-- libwebp refuses a 'VP8X' chunk whose payload is longer than ten bytes; the specification
+-- accepts it (RFC 9649 §2.7: "Future specifications may add more fields"; FINDINGS.md, 11).
+-- This hypothesis excludes exactly those files.
+abbrev pub Vp8xTen : List ℕ → Type 0
+Vp8xTen d = u32 d 12 ≡ VP8X → u32 d 16 ≡ 10
+
+-- `headers.is_none()`, `hdrs.alpha_data.is_some()`.
+abbrev pub is_null : Option (MutValue Headers) → Bool
+is_null h = elim h [ Some _ ↦ false | None ↦ true ]
+
+abbrev pub is_some : Option ℕ → Bool
+is_some o = elim o [ Some _ ↦ true | None ↦ false ]
+
+-- Whether the layout has an alpha chunk, and the alpha flag of its 'VP8X' chunk (if any).
+abbrev pub has_chunk : Option Chunk → Bool
+has_chunk None = false
+has_chunk (Some a) = true
+
+abbrev pub alpha_flag : Option VP8XInfo → Bool
+alpha_flag None = false
+alpha_flag (Some x) = VP8XInfo-alpha x
+
+-- The header structure describes the layout's chunks.
+abbrev pub HeadersOf : List ℕ → Option Chunk → Chunk → Headers → Type 0
+HeadersOf d alph bits h =
+    (h.offset ≡ bits.off) × (h.compressed_size ≡ bits.size) × (h.is_lossless ≡ eqb bits.tag VP8L)
+    × (h.alpha_data ≡ alpha_off alph) × (h.alpha_data_size ≡ alpha_len alph) × (h.riff_size ≡ u32 d 4)
+
+-- The bytes that libwebp wants at the start of a bitstream before it calls `VP8GetInfo` or
+-- `VP8LGetInfo`.
+abbrev pub header_size : Chunk → ℕ
+header_size bits = cond (eqb bits.tag VP8L) 5 10
+
+-- A still image, status OK: no animation, the format that the bitstream chunk's tag says, the
+-- canvas size of an extended file, alpha of a lossy image, and the header structure.
+abbrev pub StillOk : List ℕ → Option VP8XInfo → Option Chunk → Chunk → Option (MutValue Headers) → Features → Type 0
+StillOk d vp8x alph bits headers f =
+    (f.has_animation ≡ false) × (f.format ≡ cond (eqb bits.tag VP8L) 2 1)
+    × ((x : VP8XInfo) → vp8x ≡ Some x → (f.width ≡ x.canvas_width) × (f.height ≡ x.canvas_height))
+    × (eqb bits.tag VP8L ≡ false → f.has_alpha ≡ (alpha_flag vp8x || has_chunk alph))
+    × ((h : MutValue Headers) → headers ≡ Some h → HeadersOf d alph bits h.new)
+
+-- A still image: the container is never refused. The status is OK, or BITSTREAM_ERROR (from
+-- `VP8GetInfo`, `VP8LGetInfo` or the comparison of their size with the canvas), or
+-- NOT_ENOUGH_DATA where the file ends within the first bytes of the bitstream.
+abbrev pub StillFound : List ℕ → Option VP8XInfo → Option Chunk → Chunk → Option (MutValue Headers) → Features → VP8StatusCode → Type 0
+StillFound d vp8x alph bits headers f r =
+    ((r ≡ VP8StatusCode.Ok)
+      ⊎ ((r ≡ VP8StatusCode.BitstreamError)
+        ⊎ ((r ≡ VP8StatusCode.NotEnoughData) × (length d < bits.off + header_size bits))))
+    × (r ≡ VP8StatusCode.Ok → StillOk d vp8x alph bits headers f)
+
+-- An animation, when only the features are asked for (`headers` is NULL): libwebp reports the
+-- animation and stops, with the canvas size and the alpha flag of 'VP8X'.
+abbrev pub AnimFound : VP8XInfo → Option (MutValue Headers) → Features → VP8StatusCode → Type 0
+AnimFound x headers f r =
+    headers ≡ None
+    → (r ≡ VP8StatusCode.Ok) × (f.has_animation ≡ true) × (f.width ≡ x.canvas_width)
+      × (f.height ≡ x.canvas_height) × (f.has_alpha ≡ VP8XInfo-alpha x) × (f.format ≡ 0)
+
+abbrev pub Found : List ℕ → Layout → Option (MutValue Headers) → Features → VP8StatusCode → Type 0
+Found d (Layout.still vp8x alph bits) headers f r = StillFound d vp8x alph bits headers f r
+Found d (Layout.animated x bg loops frames) headers f r = AnimFound x headers f r
+
+-- **`ParseHeadersInternal` finds the specification's layout.**
+abbrev pub Finds : List ℕ → Option (MutValue Headers) → Features → VP8StatusCode → Type 0
+Finds d headers f r = (L : Layout) → Demux d L → Vp8xTen d → Found d L headers f r
+
+-- ---- Small facts
+
+pub bool_clash : (b : Bool) → b ≡ true → b ≡ false → ⊥
+bool_clash b t f = false≢true (sym f ∙ t)
+
+or_false : (b : Bool) → (b || false) ≡ b
+or_false true = refl
+or_false false = refl
+
+pub nonzero_test : (n : ℕ) → n ≢ 0 → not (eqb n 0) ≡ true
+nonzero_test n h = grind
+
+pub zero_test : (n : ℕ) → n ≡ 0 → not (eqb n 0) ≡ false
+zero_test n h = grind
+
+pub test_zero : (n : ℕ) → not (eqb n 0) ≡ false → n ≡ 0
+test_zero n h = grind
+
+pub positive : (s : ℕ) → 12 ≤ s → ltb 0 s ≡ true
+positive s h = grind
+
+or_before_none : (a : Option Chunk) → or_before a None ≡ a
+or_before_none None = refl
+or_before_none (Some a) = refl
+
+pub some_off : (a : Option Chunk) → is_some (alpha_off a) ≡ has_chunk a
+some_off None = refl
+some_off (Some a) = refl
+
+bitstream_not_vp8x : (t : ℕ) → is_bitstream t ≡ true → t ≢ VP8X
+bitstream_not_vp8x t h e = absurd grind
+
+pub ok_not_error : VP8StatusCode.BitstreamError ≢ VP8StatusCode.Ok
+ok_not_error e = absurd cc
+
+pub ok_not_short : VP8StatusCode.NotEnoughData ≢ VP8StatusCode.Ok
+ok_not_short e = absurd cc
+
+decide_both : (a b : Bool) → ((a ≡ true) × (b ≡ true)) ⊎ ((a ≡ false) ⊎ (b ≡ false))
+decide_both true true = inl (refl, refl)
+decide_both true false = inr (inr refl)
+decide_both false b = inr (inl refl)
+
+-- ---- The flags of 'VP8X': libwebp reads a 32-bit word, the specification the first byte
+
+pub flag_bit1 : (d : List ℕ) (q : ℕ) → bit_and (u32 d q) 2 ≡ cond (eqb (byte d q / 2 % 2) 1) 2 0
+flag_bit1 d q =
+    let n = u32 d q in
+    let low : n / 2 ^ 1 % 2 ≡ byte d q / 2 % 2 = omega (le32_bytes d q) in
+    bit_and-two-pow 1 n ∙ ap (λ t. cond t 2 0) (test_bit_def n 1 ∙ ap (λ v. eqb v 1) low)
+
+pub flag_bit4 : (d : List ℕ) (q : ℕ) → bit_and (u32 d q) 16 ≡ cond (eqb (byte d q / 16 % 2) 1) 16 0
+flag_bit4 d q =
+    let n = u32 d q in
+    let low : n / 2 ^ 4 % 2 ≡ byte d q / 16 % 2 = omega (le32_bytes d q) in
+    bit_and-two-pow 4 n ∙ ap (λ t. cond t 16 0) (test_bit_def n 4 ∙ ap (λ v. eqb v 1) low)
+
+cond_test : (t : Bool) (n : ℕ) → n ≡ cond t 16 0 → not (eqb n 0) ≡ t
+cond_test true n e = ap (λ v. not (eqb v 0)) e
+cond_test false n e = ap (λ v. not (eqb v 0)) e
+
+-- `(flags & ALPHA_FLAG) != 0` is the specification's alpha flag.
+pub alpha_bit : (d : List ℕ) (q : ℕ) → not (eqb (bit_and (u32 d q) 16) 0) ≡ eqb (byte d q / 16 % 2) 1
+alpha_bit d q = cond_test (eqb (byte d q / 16 % 2) 1) (bit_and (u32 d q) 16) (flag_bit4 d q)
+
+-- `flags & ANIMATION_FLAG` is the specification's animation flag.
+pub anim_clear : (d : List ℕ) (q : ℕ) → eqb (byte d q / 2 % 2) 1 ≡ false → bit_and (u32 d q) 2 ≡ 0
+anim_clear d q h = flag_bit1 d q ∙ ap (λ t. cond t 2 0) h
+
+pub anim_set : (d : List ℕ) (q : ℕ) → eqb (byte d q / 2 % 2) 1 ≡ true → bit_and (u32 d q) 2 ≢ 0
+anim_set d q h e =
+    let two : bit_and (u32 d q) 2 ≡ 2 = flag_bit1 d q ∙ ap (λ t. cond t 2 0) h in
+    absurd (omega (two, e))
+
+-- ---- What `Demux` says, in the code's coordinates
+
+-- A simple file: the first chunk is the bitstream chunk.
+abbrev pub SimpleAt : List ℕ → Option VP8XInfo → Option Chunk → Chunk → Type 0
+SimpleAt d vp8x alph bits =
+    (vp8x ≡ None) × (alph ≡ None) × (bits ≡ chunk_at d 12) × (is_bitstream (u32 d 12) ≡ true)
+    × (next_at d 12 ≤ 8 + u32 d 4)
+
+-- An extended still image: 'VP8X' at 12 with the animation flag clear, and from 30 on a
+-- chunk sequence in which the loop of `ParseOptionalChunks` finds `alph` and `bits`.
+abbrev pub ExtendedAt : List ℕ → Option VP8XInfo → Option Chunk → Chunk → Type 0
+ExtendedAt d vp8x alph bits =
+    Walk d (8 + u32 d 4) 30 alph bits None 0 22 × Vp8xAt d 12 × (bit_and (u32 d 20) 2 ≡ 0)
+    × (vp8x ≡ Some (vp8x_info d (chunk_at d 12)))
+
+-- The chunks of an animation after a ten-byte 'VP8X' chunk: there are some, and none of them is a
+-- bitstream chunk (those are inside the 'ANMF' chunks).
+abbrev pub AnimWalk : List ℕ → ℕ → Type 0
+AnimWalk d S = (cs : List Chunk) × ChunkSeq d 30 (8 + S) cs × NoBits cs × (cs ≢ [])
+
+abbrev pub Facts : List ℕ → Layout → Type 0
+Facts d (Layout.still vp8x alph bits) = RiffAt d 0 × (SimpleAt d vp8x alph bits ⊎ ExtendedAt d vp8x alph bits)
+Facts d (Layout.animated x bg loops frames) =
+    RiffAt d 0 × Vp8xAt d 12 × (bit_and (u32 d 20) 2 ≢ 0) × (x ≡ vp8x_info d (chunk_at d 12))
+    × AnimWalk d (u32 d 4)
+
+other_not_bits : (c : Chunk) → is_recon c ≡ false → is_bitstream c.tag ≡ false
+other_not_bits c h = grind
+
+append_no_bits : (xs ys : List Chunk) → NoBits xs → NoBits ys → NoBits (xs ++ ys)
+append_no_bits [] ys hx hy = hy
+append_no_bits (x ∷ xs) ys hx hy = (hx.0, append_no_bits xs ys hx.1 hy)
+
+tags_no_bits : (t : ℕ) → is_bitstream t ≡ false → (cs : List Chunk) → ForAll (λ c. c.tag ≡ t) cs → NoBits cs
+tags_no_bits t h [] f = tt
+tags_no_bits t h (c ∷ cs) f = (ap is_bitstream f.0 ∙ h, tags_no_bits t h cs f.1)
+
+frames_no_bits : {d : List ℕ} {cs : List Chunk} {fs : List FrameInfo} → Frames d cs fs → NoBits cs
+frames_no_bits Frames.nil = tt
+frames_no_bits (Frames.cons c f cs fs fc rest) = (ap is_bitstream fc.0, frames_no_bits rest)
+
+some_chunks : (iccps : List Chunk) (a : Chunk) (anmfs : List Chunk) → [] ≢ iccps ++ (a ∷ anmfs)
+some_chunks [] a anmfs e = cons-ne-nil a anmfs (sym e)
+some_chunks (i ∷ iccps) a anmfs e = cons-ne-nil i (iccps ++ (a ∷ anmfs)) (sym e)
+
+-- No bitstream chunk among the chunks that are needed for reconstruction: none at all.
+recon_step : (c : Chunk) (cs : List Chunk) → (NoBits (filter is_recon cs) → NoBits cs) → (t : Bool)
+    → is_recon c ≡ t → NoBits (cond t (c ∷ filter is_recon cs) (filter is_recon cs)) → NoBits (c ∷ cs)
+recon_step c cs rest true e n = (n.0, rest n.1)
+recon_step c cs rest false e n = (other_not_bits c e, rest n)
+
+recon_no_bits : (cs : List Chunk) → NoBits (filter is_recon cs) → NoBits cs
+recon_no_bits [] h = tt
+recon_no_bits (c ∷ cs) h = recon_step c cs (λ n. recon_no_bits cs n) (is_recon c) refl h
+
+-- The file header, from `RiffFile` and the fact that the first chunk ends within the payload.
+riff_at_of : {d : List ℕ} {cs : List Chunk} → RiffFile d cs → next_at d 12 ≤ 8 + u32 d 4 → RiffAt d 0
+riff_at_of hr room = (hr.riff, hr.webp, omega (room), hr.size_max, omega (hr.fits))
+
+-- 'VP8X' at 12, from the specification's facts about the first chunk.
+vp8x_at_of : {d : List ℕ} {cs : List Chunk} → RiffFile d cs → next_at d 12 ≤ 8 + u32 d 4
+    → u32 d 12 ≡ VP8X → u32 d 16 ≡ 10 → CanvasOk (vp8x_info d (chunk_at d 12)) → Vp8xAt d 12
+vp8x_at_of hr room is_x ten canvas = (is_x, ten, omega (room, hr.fits, ten), canvas)
+
+-- Lean `demux_iff`, the direction from the grammar, for libwebp's parser: what a derivation of
+-- `Demux` says about the bytes that `ParseHeadersInternal` reads.
+pub demux_facts : {d : List ℕ} {L : Layout} → Demux d L → Vp8xTen d → Facts d L
+demux_facts {d} (Demux.simple c rest hr hb hn) ten =
+    let hd = seq_head hr.chunks in
+    let room : next_at d 12 ≤ 8 + u32 d 4 = seq_le hd.1 in
+    ( riff_at_of hr room
+    , inl (refl, refl, hd.0, sym (ap (λ x. is_bitstream x.tag) hd.0) ∙ hb, room) )
+demux_facts {d} (Demux.still x rest iccps alph bits hr hx hs hc hanim hf hi hfd) ten =
+    let hd = seq_head hr.chunks in
+    let room : next_at d 12 ≤ 8 + u32 d 4 = seq_le hd.1 in
+    let is_x : u32 d 12 ≡ VP8X = sym (ap (λ c. c.tag) hd.0) ∙ hx in
+    let ten' : u32 d 16 ≡ 10 = ten is_x in
+    let next30 : next_at d 12 ≡ 30 = omega (ten') in
+    let seq30 : ChunkSeq d 30 (8 + u32 d 4) rest = subst (λ q. ChunkSeq d q (8 + u32 d 4) rest) next30 hd.1 in
+    let canvas : CanvasOk (vp8x_info d (chunk_at d 12)) = subst (λ c. CanvasOk (vp8x_info d c)) hd.0 hc in
+    let anim : VP8XInfo-animation (vp8x_info d (chunk_at d 12)) ≡ false =
+        subst (λ c. VP8XInfo-animation (vp8x_info d c) ≡ false) hd.0 hanim in
+    let filt : filter is_still_recon rest ≡ iccps ++ (to_list alph ++ [ bits ]) =
+        hf ∙ append_assoc iccps (to_list alph) [ bits ] in
+    let sc : scan rest None ≡ Some (alph, bits) =
+        scan_still rest iccps alph bits None filt hi hfd.1 hfd.2 ∙ ap (λ a. Some (a, bits)) (or_before_none alph) in
+    ( riff_at_of hr room
+    , inr ( (rest, None, seq30, sc, omega, omega, refl, refl)
+          , vp8x_at_of hr room is_x ten' canvas
+          , anim_clear d 20 anim
+          , ap (λ c. Some (vp8x_info d c)) hd.0 ) )
+demux_facts {d} (Demux.animated x rest iccps a anmfs frames hr hx hs hc hanim hf hi ha has hne hfr hin) ten =
+    let hd = seq_head hr.chunks in
+    let room : next_at d 12 ≤ 8 + u32 d 4 = seq_le hd.1 in
+    let is_x : u32 d 12 ≡ VP8X = sym (ap (λ c. c.tag) hd.0) ∙ hx in
+    let canvas : CanvasOk (vp8x_info d (chunk_at d 12)) = subst (λ c. CanvasOk (vp8x_info d c)) hd.0 hc in
+    let anim : VP8XInfo-animation (vp8x_info d (chunk_at d 12)) ≡ true =
+        subst (λ c. VP8XInfo-animation (vp8x_info d c) ≡ true) hd.0 hanim in
+    let next30 : next_at d 12 ≡ 30 = omega (ten is_x) in
+    let seq30 : ChunkSeq d 30 (8 + u32 d 4) rest = subst (λ q. ChunkSeq d q (8 + u32 d 4) rest) next30 hd.1 in
+    let quiet : NoBits rest =
+        recon_no_bits rest
+          (subst (λ l. NoBits l) (sym hf)
+            (append_no_bits iccps (a ∷ anmfs) (tags_no_bits ICCP refl iccps hi)
+              (ap is_bitstream ha, frames_no_bits hfr))) in
+    ( riff_at_of hr room
+    , vp8x_at_of hr room is_x (ten is_x) canvas
+    , anim_set d 20 anim
+    , ap (λ c. vp8x_info d c) hd.0
+    , ( rest, seq30, quiet
+      , (λ e. absurd (some_chunks iccps a anmfs (sym (ap (λ l. filter is_recon l) e) ∙ hf))) ) )
+
+-- ---- After the 'VP8X' block
+
+-- The canvas size that `ParseVP8X` gave is the specification's.
+abbrev pub CanvasOf : Option VP8XInfo → Bool → ℕ → ℕ → Type 0
+CanvasOf vp8x found cw ch =
+    (x : VP8XInfo) → vp8x ≡ Some x → (found ≡ true) × (cw ≡ x.canvas_width) × (ch ≡ x.canvas_height)
+
+abbrev pub StillA : List ℕ → Option VP8XInfo → Option Chunk → Chunk → ℕ → ℕ → Bool → ℕ → ℕ → ℕ → Type 0
+StillA d vp8x alph bits p S found cw ch flags =
+    (S ≡ u32 d 4) × (8 + S ≤ length d) × (S ≤ 2 ^ 32 - 10) × (12 ≤ S) × CanvasOf vp8x found cw ch
+    × (bit_and flags 2 ≡ 0) × (not (eqb (bit_and flags 16) 0) ≡ alpha_flag vp8x)
+    × ((SimpleAt d vp8x alph bits × (p ≡ 12) × (found ≡ false))
+      ⊎ (ExtendedAt d vp8x alph bits × (p ≡ 30) × (found ≡ true)))
+
+abbrev pub AnimA : List ℕ → VP8XInfo → ℕ → ℕ → Bool → ℕ → ℕ → ℕ → Type 0
+AnimA d x p S found cw ch flags =
+    (found ≡ true) × (cw ≡ x.canvas_width) × (ch ≡ x.canvas_height) × (bit_and flags 2 ≢ 0)
+    × (not (eqb (bit_and flags 16) 0) ≡ VP8XInfo-alpha x)
+    × (p ≡ 30) × (S ≡ u32 d 4) × (8 + S ≤ length d) × (S ≤ 2 ^ 32 - 10) × (12 ≤ S) × AnimWalk d S
+
+-- What `ParseRIFF` and `ParseVP8X` have found.
+abbrev pub AfterX : List ℕ → Layout → ℕ → ℕ → Bool → ℕ → ℕ → ℕ → Type 0
+AfterX d (Layout.still vp8x alph bits) p S found cw ch flags = StillA d vp8x alph bits p S found cw ch flags
+AfterX d (Layout.animated x bg loops frames) p S found cw ch flags = AnimA d x p S found cw ch flags
+
+-- After the 'VP8X' block: as `AfterX`; and an animation has returned, unless `headers` is given.
+abbrev pub StageA : List ℕ → Layout → ℕ → ℕ → Bool → ℕ → ℕ → ℕ → Option (MutValue Headers) → Type 0
+StageA d (Layout.still vp8x alph bits) p S found cw ch flags headers = StillA d vp8x alph bits p S found cw ch flags
+StageA d (Layout.animated x bg loops frames) p S found cw ch flags headers =
+    (headers ≢ None) × AnimA d x p S found cw ch flags
+
+-- The data of a frame, as the demuxer passes them, without a RIFF header: the bitstream chunk is at `q`;
+-- it comes first, or right after one 'ALPH' chunk (`alph`). Anything may follow it (the padding byte).
+abbrev pub FrameAt : List ℕ → ℕ → Option Chunk → Type 0
+FrameAt d q alph =
+    (q + 8 + u32 d (q + 4) ≤ length d) × (u32 d (q + 4) ≤ 4294967286)
+    × (((q ≡ 0) × (alph ≡ None))
+      ⊎ ((u32 d 0 ≡ ALPH) × (u32 d 4 ≤ 4294967286) × (q ≡ next_at d 0) × (alph ≡ Some (chunk_at d 0))))
+
+-- The same of a bitstream chunk with room for the specification's header of at least five bytes.
+abbrev pub RawAt : List ℕ → ℕ → Option Chunk → Type 0
+RawAt d q alph = FrameAt d q alph × (is_bitstream (u32 d q) ≡ true) × (5 ≤ u32 d (q + 4))
+
+abbrev pub RawA : List ℕ → ℕ → ℕ → Bool → ℕ → Type 0
+RawA d p S found flags =
+    (q : ℕ) (alph : Option Chunk) → RawAt d q alph → (p ≡ 0) × (S ≡ 0) × (found ≡ false) × (flags ≡ 0)
+
+abbrev pub AfterVp8x : List ℕ → ℕ → ℕ → Bool → ℕ → ℕ → ℕ → Option (MutValue Headers) → Type 0
+AfterVp8x d p S found cw ch flags headers =
+    ((L : Layout) → Facts d L → StageA d L p S found cw ch flags headers) × RawA d p S found flags
+
+riff_of : {d : List ℕ} (L : Layout) → Facts d L → RiffAt d 0
+riff_of (Layout.still vp8x alph bits) fx = fx.0
+riff_of (Layout.animated x bg loops frames) fx = fx.0
+
+-- The return for fewer than twelve bytes: not a file of the specification.
+pub too_short : {d : List ℕ} (L : Layout) → Facts d L → length d < 12 → ⊥
+too_short L fx h = let r = riff_of L fx in omega (r.2, r.4, h)
+
+-- `ParseRIFF` succeeds.
+pub riff_ok : {d : List ℕ} {p S : ℕ} {r : VP8StatusCode} (L : Layout) → Facts d L → ParsesRiff d 0 p S r
+    → (r ≡ VP8StatusCode.Ok) × (p ≡ 12) × (S ≡ u32 d 4)
+riff_ok L fx pr = pr (riff_of L fx)
+
+pub flags_zero : (flags : ℕ) → flags ≡ 0 → (bit_and flags 2 ≡ 0) × (not (eqb (bit_and flags 16) 0) ≡ false)
+flags_zero flags e = subst (λ v. (bit_and v 2 ≡ 0) × (not (eqb (bit_and v 16) 0) ≡ false)) (sym e) (refl, refl)
+
+-- `ParseVP8X` succeeds, there is a RIFF header, and what the two have found is the
+-- specification's.
+pub after_x : {d : List ℕ} {p1 S p2 cw ch flags : ℕ} {found : Bool} {r1 r2 : VP8StatusCode} (L : Layout)
+    → Facts d L → ParsesRiff d 0 p1 S r1 → ParsesVp8x d p1 p2 found cw ch flags r2
+    → SkipsVp8x d p1 p2 found 0 0 0 cw ch flags r2
+    → AfterX d L p2 S found cw ch flags × (ltb 0 S ≡ true) × (r2 ≡ VP8StatusCode.Ok)
+after_x {d} {p1} {S} {p2} {cw} {ch} {flags} {found} {r1} {r2} (Layout.still vp8x alph bits) fx pr px ps =
+    let riff = fx.0 in
+    let ro = pr riff in
+    let px' : ParsesVp8x d 12 p2 found cw ch flags r2 = subst (λ q. ParsesVp8x d q p2 found cw ch flags r2) ro.1 px in
+    let ps' : SkipsVp8x d 12 p2 found 0 0 0 cw ch flags r2 =
+        subst (λ q. SkipsVp8x d q p2 found 0 0 0 cw ch flags r2) ro.1 ps in
+    let s4 : S ≡ u32 d 4 = ro.2 in
+    let fits : 8 + S ≤ length d = omega (s4, riff.4) in
+    let smax : S ≤ 2 ^ 32 - 10 = omega (s4, riff.3) in
+    let smin : 12 ≤ S = omega (s4, riff.2) in
+    elim fx.1 [
+      inl sm ↦
+        let sk = ps' (omega (sm.4, riff.4)) (bitstream_not_vp8x (u32 d 12) sm.3) in
+        let fz = flags_zero flags sk.5 in
+        ( ( s4, fits, smax, smin
+          , (λ x e. absurd (none-ne-some x (sym sm.0 ∙ e)))
+          , fz.0
+          , fz.1 ∙ sym (ap alpha_flag sm.0)
+          , inl (sm, sk.1, sk.2) )
+        , positive S smin, sk.0 )
+    | inr ex ↦
+        let ok = px' ex.1 in
+        let x0 = vp8x_info d (chunk_at d 12) in
+        let fl : flags ≡ u32 d 20 = ok.5 in
+        ( ( s4, fits, smax, smin
+          , (λ x e.
+              let same : x0 ≡ x = some-injective x0 x (sym ex.3 ∙ e) in
+              (ok.2, ok.3 ∙ ap (λ y. y.canvas_width) same, ok.4 ∙ ap (λ y. y.canvas_height) same))
+          , ap (λ v. bit_and v 2) fl ∙ ex.2
+          , ap (λ v. not (eqb (bit_and v 16) 0)) fl ∙ alpha_bit d 20 ∙ sym (ap alpha_flag ex.3)
+          , inr (ex, ok.1, ok.2) )
+        , positive S smin, ok.0 )
+    ]
+after_x {d} {p1} {S} {p2} {cw} {ch} {flags} {found} {r1} {r2} (Layout.animated x bg loops frames) fx pr px ps =
+    let riff = fx.0 in
+    let ro = pr riff in
+    let px' : ParsesVp8x d 12 p2 found cw ch flags r2 = subst (λ q. ParsesVp8x d q p2 found cw ch flags r2) ro.1 px in
+    let ok = px' fx.1 in
+    let fl : flags ≡ u32 d 20 = ok.5 in
+    let smin : 12 ≤ S = omega (ro.2, riff.2) in
+    ( ( ok.2
+      , ok.3 ∙ sym (ap (λ y. y.canvas_width) fx.3)
+      , ok.4 ∙ sym (ap (λ y. y.canvas_height) fx.3)
+      , (λ z. fx.2 (sym (ap (λ v. bit_and v 2) fl) ∙ z))
+      , ap (λ v. not (eqb (bit_and v 16) 0)) fl ∙ alpha_bit d 20 ∙ sym (ap (λ y. VP8XInfo-alpha y) fx.3)
+      , ok.1, ro.2, omega (ro.2, riff.4), omega (ro.2, riff.3), smin
+      , subst (λ s. AnimWalk d s) (sym ro.2) fx.4 )
+    , positive S smin, ok.0 )
+
+-- The first stage.
+pub stage_a : {d : List ℕ} {p S cw ch flags : ℕ} {found null : Bool} {headers : Option (MutValue Headers)}
+    (L : Layout) → AfterX d L p S found cw ch flags → null ≡ is_null headers
+    → (found ≡ true → bit_and flags 2 ≢ 0 → null ≡ false) → StageA d L p S found cw ch flags headers
+stage_a {d} {p} {S} {cw} {ch} {flags} {found} {null} {headers} (Layout.still vp8x alph bits) ax nu stay = ax
+stage_a {d} {p} {S} {cw} {ch} {flags} {found} {null} {headers} (Layout.animated x bg loops frames) ax nu stay =
+    ((λ hn. bool_clash null (nu ∙ ap is_null hn) (stay ax.0 ax.3)), ax)
+
+-- The return for an animation when `headers` is NULL: exactly what `AnimFound` says. A still
+-- image does not take it.
+pub anim_return : {d : List ℕ} {p S cw ch flags : ℕ} {found null asome : Bool}
+    {headers : Option (MutValue Headers)} {fo f : Features} {r : VP8StatusCode} (L : Layout)
+    → AfterX d L p S found cw ch flags → bit_and flags 2 ≢ 0 → asome ≡ false
+    → Returned VP8StatusCode.Ok found null asome cw ch fo f r
+    → fo.has_animation ≡ not (eqb (bit_and flags 2) 0) → fo.has_alpha ≡ not (eqb (bit_and flags 16) 0)
+    → fo.format ≡ 0 → Found d L headers f r
+anim_return {d} {p} {S} {cw} {ch} {flags} {found} {null} {asome} {headers} {fo} {f} {r}
+    (Layout.still vp8x alph bits) ax an ae ret e1 e2 e3 = absurd (an ax.5)
+anim_return {d} {p} {S} {cw} {ch} {flags} {found} {null} {asome} {headers} {fo} {f} {r}
+    (Layout.animated x bg loops frames) ax an ae ret e1 e2 e3 = λ hn.
+    let rr = ret.0 (inl refl) in
+    ( rr.0
+    , ap (λ g. g.has_animation) rr.1 ∙ e1 ∙ nonzero_test (bit_and flags 2) an
+    , ap (λ g. g.width) rr.1 ∙ ax.1
+    , ap (λ g. g.height) rr.1 ∙ ax.2
+    , ap (λ g. g.has_alpha) rr.1 ∙ ap (λ b. fo.has_alpha || b) ae ∙ or_false fo.has_alpha ∙ e2 ∙ ax.4
+    , ap (λ g. g.format) rr.1 ∙ e3 )
+
+-- ---- Up to the bitstream chunk
+
+-- Past the first stage an animation is out of the claim (`headers` is given).
+pub anim_gone : {x : VP8XInfo} {headers : Option (MutValue Headers)} {f : Features} {r : VP8StatusCode}
+    → headers ≢ None → AnimFound x headers f r
+anim_gone hn = λ e. absurd (hn e)
+
+-- There is a chunk header at the cursor.
+pub still_room : {d : List ℕ} {vp8x : Option VP8XInfo} {alph : Option Chunk} {bits : Chunk} {p S cw ch flags : ℕ}
+    {found : Bool} → StillA d vp8x alph bits p S found cw ch flags → p + 8 ≤ length d
+still_room {d} {vp8x} {alph} {bits} {p} {S} {cw} {ch} {flags} {found} a =
+    elim a.7 [
+      inl s ↦ omega (s.0.4, a.0, a.1, s.1)
+    | inr e ↦
+        let room = walk_room d (8 + u32 d 4) 30 alph bits None 0 22 e.0.0 in
+        omega (room.0, a.0, a.1, e.1)
+    ]
+
+-- The return for fewer than four bytes at the cursor: not taken.
+pub room_exit : {d : List ℕ} {p S cw ch flags : ℕ} {found : Bool} {headers : Option (MutValue Headers)}
+    {f : Features} {r : VP8StatusCode} (L : Layout) → StageA d L p S found cw ch flags headers
+    → length d - p < 4 → Found d L headers f r
+room_exit (Layout.still vp8x alph bits) a h = absurd (omega (still_room a, h))
+room_exit (Layout.animated x bg loops frames) a h = anim_gone a.0
+
+-- `ParseOptionalChunks` is called for an extended file only, where the specification's chunk
+-- sequence starts at the cursor.
+pub still_walk : {d : List ℕ} {vp8x : Option VP8XInfo} {alph : Option Chunk} {bits : Chunk} {p S cw ch flags : ℕ}
+    {found : Bool} → StillA d vp8x alph bits p S found cw ch flags → (found ≡ true) ⊎ (ltb 0 S ≡ false)
+    → Walk d (8 + S) p alph bits None 0 22
+still_walk {d} {vp8x} {alph} {bits} {p} {S} {cw} {ch} {flags} {found} a took =
+    elim a.7 [
+      inl s ↦
+        absurd (elim took [ inl ft ↦ bool_clash found ft s.2 | inr fr ↦ bool_clash (ltb 0 S) (positive S a.3) fr ])
+    | inr e ↦
+        subst (λ q. Walk d (8 + S) q alph bits None 0 22) (sym e.1)
+          (subst (λ s. Walk d (8 + s) 30 alph bits None 0 22) (sym a.0) e.0.0)
+    ]
+
+-- The return for a failure of `ParseOptionalChunks`: not taken.
+pub optional_exit : {d : List ℕ} {p S cw ch flags asize p' : ℕ} {found : Bool} {alpha : Option ℕ}
+    {headers : Option (MutValue Headers)} {f : Features} {r rr : VP8StatusCode} (L : Layout)
+    → StageA d L p S found cw ch flags headers → (found ≡ true) ⊎ (ltb 0 S ≡ false)
+    → ParsesOptional d p S alpha asize p' r → r ≢ VP8StatusCode.Ok → Found d L headers f rr
+optional_exit (Layout.still vp8x alph bits) a took po bad =
+    absurd (bad (po alph bits a.1 a.2 (still_walk a took)).0)
+optional_exit (Layout.animated x bg loops frames) a took po bad = anim_gone a.0
+
+abbrev pub StillB : List ℕ → Option VP8XInfo → Option Chunk → Chunk → ℕ → ℕ → Bool → ℕ → ℕ → Option ℕ → ℕ → Features → Type 0
+StillB d vp8x alph bits p S found cw ch alpha asize f =
+    (S ≡ u32 d 4) × (8 + S ≤ length d) × (S ≤ 2 ^ 32 - 10) × CanvasOf vp8x found cw ch
+    × (f.has_animation ≡ false) × (f.has_alpha ≡ alpha_flag vp8x)
+    × (bits ≡ chunk_at d p) × (12 ≤ p) × (is_bitstream (u32 d p) ≡ true) × (next_at d p ≤ 8 + S)
+    × (alpha ≡ alpha_off alph) × (asize ≡ alpha_len alph) × (vp8x ≡ None → found ≡ false)
+
+-- The second stage: the cursor is at the header of the specification's bitstream chunk, which
+-- ends within the RIFF payload, and what is remembered is the specification's alpha chunk. An
+-- animation never gets here: `ParseOptionalChunks` runs out of chunks (`runs_out`).
+abbrev pub StageB : List ℕ → Layout → ℕ → ℕ → Bool → ℕ → ℕ → Option ℕ → ℕ → Features → Option (MutValue Headers) → Type 0
+StageB d (Layout.still vp8x alph bits) p S found cw ch alpha asize f headers =
+    StillB d vp8x alph bits p S found cw ch alpha asize f
+StageB d (Layout.animated x bg loops frames) p S found cw ch alpha asize f headers = ⊥
+
+abbrev pub RawB : List ℕ → ℕ → ℕ → Bool → Option ℕ → ℕ → Bool → Bool → Type 0
+RawB d p S found alpha asize anim al =
+    (q : ℕ) (alph : Option Chunk) → RawAt d q alph
+    → (p ≡ q) × (S ≡ 0) × (found ≡ false) × (alpha ≡ alpha_off alph) × (asize ≡ alpha_len alph) × (anim ≡ false)
+      × (al ≡ false)
+
+abbrev pub AtBits : List ℕ → ℕ → ℕ → Bool → ℕ → ℕ → Option ℕ → ℕ → Features → Option (MutValue Headers) → Type 0
+AtBits d p S found cw ch alpha asize f headers =
+    ((L : Layout) → Facts d L → StageB d L p S found cw ch alpha asize f headers) × RawB d p S found alpha asize f.has_animation f.has_alpha
+
+-- For an animation the call of `ParseOptionalChunks` does not succeed.
+pub anim_runs_out : {d : List ℕ} {x : VP8XInfo} {p S cw ch flags : ℕ} {found : Bool} {r : VP8StatusCode}
+    → AnimA d x p S found cw ch flags → RunsOut d p S r
+    → (length d < 16 + S → r ≡ VP8StatusCode.NotEnoughData) × (16 + S ≤ length d → r ≡ VP8StatusCode.BitstreamError)
+anim_runs_out {d} {x} {p} {S} {cw} {ch} {flags} {found} {r} a out =
+    let w = a.10 in
+    out w.0 a.7 a.8 (omega (a.9)) (subst (λ q. ChunkSeq d q (8 + S) w.0) (sym a.5) w.1) w.2 a.5
+
+anim_fails : {d : List ℕ} {x : VP8XInfo} {p S cw ch flags : ℕ} {found : Bool} {r : VP8StatusCode}
+    → AnimA d x p S found cw ch flags → RunsOut d p S r → r ≢ VP8StatusCode.Ok
+anim_fails {d} {x} {p} {S} {cw} {ch} {flags} {found} {r} a out e =
+    let o = anim_runs_out a out in
+    let cases : (length d < 16 + S) ⊎ (16 + S ≤ length d) = omega in
+    elim cases [ inl s ↦ ok_not_short (sym (o.0 s) ∙ e) | inr l ↦ ok_not_error (sym (o.1 l) ∙ e) ]
+
+-- A simple file has no 'VP8X' chunk.
+still_simple : {d : List ℕ} {vp8x : Option VP8XInfo} {alph : Option Chunk} {bits : Chunk} {p S cw ch flags : ℕ}
+    {found : Bool} → StillA d vp8x alph bits p S found cw ch flags → vp8x ≡ None → found ≡ false
+still_simple {d} {vp8x} {alph} {bits} {p} {S} {cw} {ch} {flags} {found} a e =
+    elim a.7 [ inl s ↦ s.2 | inr x ↦ absurd (none-ne-some _ (sym e ∙ x.0.3)) ]
+
+-- After `ParseOptionalChunks`.
+pub stage_b_taken : {d : List ℕ} {p S cw ch flags asize p' : ℕ} {found : Bool} {alpha : Option ℕ}
+    {headers : Option (MutValue Headers)} {r : VP8StatusCode} (L : Layout) (f : Features)
+    → StageA d L p S found cw ch flags headers
+    → f.has_animation ≡ not (eqb (bit_and flags 2) 0) → f.has_alpha ≡ not (eqb (bit_and flags 16) 0)
+    → (found ≡ true) ⊎ (ltb 0 S ≡ false) → ParsesOptional d p S alpha asize p' r → RunsOut d p S r
+    → r ≡ VP8StatusCode.Ok → StageB d L p' S found cw ch alpha asize f headers
+stage_b_taken {d} {p} {S} {cw} {ch} {flags} {asize} {p'} {found} {alpha} {headers} {r}
+    (Layout.still vp8x alph bits) f a e1 e2 took po out ok =
+    let o = po alph bits a.1 a.2 (still_walk a took) in
+    ( a.0, a.1, a.2, a.4, e1 ∙ zero_test (bit_and flags 2) a.5, e2 ∙ a.6, o.1, omega (o.4), o.6, o.5, o.2, o.3
+    , still_simple a )
+stage_b_taken {d} {p} {S} {cw} {ch} {flags} {asize} {p'} {found} {alpha} {headers} {r}
+    (Layout.animated x bg loops frames) f a e1 e2 took po out ok = absurd (anim_fails a.1 out ok)
+
+-- Where `ParseOptionalChunks` is not called: a simple file, with the bitstream chunk first.
+pub stage_b_skipped : {d : List ℕ} {p S cw ch flags asize p' : ℕ} {found : Bool} {alpha : Option ℕ}
+    {headers : Option (MutValue Headers)} (L : Layout) (f : Features)
+    → StageA d L p S found cw ch flags headers
+    → f.has_animation ≡ not (eqb (bit_and flags 2) 0) → f.has_alpha ≡ not (eqb (bit_and flags 16) 0)
+    → (ltb 0 S ≡ false) ⊎ (found ≡ false) → alpha ≡ None → asize ≡ 0 → p' ≡ p
+    → StageB d L p' S found cw ch alpha asize f headers
+stage_b_skipped {d} {p} {S} {cw} {ch} {flags} {asize} {p'} {found} {alpha} {headers}
+    (Layout.still vp8x alph bits) f a e1 e2 skip ea es ep =
+    elim a.7 [
+      inl s ↦
+        let pe : p' ≡ 12 = ep ∙ s.1 in
+        let nx : next_at d 12 ≤ 8 + S = omega (s.0.4, a.0) in
+        ( a.0, a.1, a.2, a.4, e1 ∙ zero_test (bit_and flags 2) a.5, e2 ∙ a.6
+        , s.0.2 ∙ sym (ap (λ q. chunk_at d q) pe)
+        , omega (pe)
+        , subst (λ q. is_bitstream (u32 d q) ≡ true) (sym pe) s.0.3
+        , subst (λ q. next_at d q ≤ 8 + S) (sym pe) nx
+        , ea ∙ sym (ap alpha_off s.0.1)
+        , es ∙ sym (ap alpha_len s.0.1)
+        , (λ e. s.2) )
+    | inr e ↦
+        absurd (elim skip [ inl fr ↦ bool_clash (ltb 0 S) (positive S a.3) fr | inr ff ↦ bool_clash found e.2 ff ])
+    ]
+stage_b_skipped {d} {p} {S} {cw} {ch} {flags} {asize} {p'} {found} {alpha} {headers}
+    (Layout.animated x bg loops frames) f a e1 e2 skip ea es ep =
+    absurd
+      (elim skip [ inl fr ↦ bool_clash (ltb 0 S) (positive S a.1.9) fr | inr ff ↦ bool_clash found a.1.0 ff ])
+
+-- The second stage, at equal values.
+pub stage_b_moved : {d : List ℕ} {p S cw ch asize p' asize' : ℕ} {found : Bool} {alpha alpha' : Option ℕ}
+    {headers : Option (MutValue Headers)} (L : Layout) (f : Features)
+    → StageB d L p S found cw ch alpha asize f headers → p' ≡ p → alpha' ≡ alpha → asize' ≡ asize
+    → StageB d L p' S found cw ch alpha' asize' f headers
+stage_b_moved {d} {p} {S} {cw} {ch} {asize} {p'} {asize'} {found} {alpha} {alpha'} {headers} L f b ep ea es =
+    subst (λ q. StageB d L q S found cw ch alpha' asize' f headers) (sym ep)
+      (subst (λ a. StageB d L p S found cw ch a asize' f headers) (sym ea)
+        (subst (λ n. StageB d L p S found cw ch alpha n f headers) (sym es) b))
+
+-- `ParseVP8Header` at the specification's bitstream chunk.
+pub still_header : {d : List ℕ} {vp8x : Option VP8XInfo} {alph : Option Chunk} {bits : Chunk}
+    {p S cw ch asize p' csize : ℕ} {found lossless : Bool} {alpha : Option ℕ} {r : VP8StatusCode} (f : Features)
+    → StillB d vp8x alph bits p S found cw ch alpha asize f → ParsesVp8Header d p S p' csize lossless r
+    → (r ≡ VP8StatusCode.Ok) × (p' ≡ p + 8) × (csize ≡ u32 d (p + 4)) × (lossless ≡ eqb (u32 d p) VP8L)
+still_header f b ph = ph b.7 b.8 (omega (b.9)) b.1
+
+-- The return for a failure of `ParseVP8Header`: not taken.
+pub header_exit : {d : List ℕ} {p S cw ch asize p' csize : ℕ} {found lossless : Bool} {alpha : Option ℕ}
+    {headers : Option (MutValue Headers)} {fb f : Features} {r rr : VP8StatusCode} (L : Layout)
+    → StageB d L p S found cw ch alpha asize fb headers → ParsesVp8Header d p S p' csize lossless r
+    → r ≢ VP8StatusCode.Ok → Found d L headers f rr
+header_exit {d} {p} {S} {cw} {ch} {asize} {p'} {csize} {found} {lossless} {alpha} {headers} {fb} {f} {r} {rr}
+    (Layout.still vp8x alph bits) b ph bad = absurd (bad (still_header fb b ph).0)
+header_exit {d} {p} {S} {cw} {ch} {asize} {p'} {csize} {found} {lossless} {alpha} {headers} {fb} {f} {r} {rr}
+    (Layout.animated x bg loops frames) b ph bad = absurd b
+
+-- The return for a payload size over MAX_CHUNK_PAYLOAD: not taken.
+pub size_exit : {d : List ℕ} {p S cw ch asize p' csize : ℕ} {found lossless : Bool} {alpha : Option ℕ}
+    {headers : Option (MutValue Headers)} {fb f : Features} {r rr : VP8StatusCode} (L : Layout)
+    → StageB d L p S found cw ch alpha asize fb headers → ParsesVp8Header d p S p' csize lossless r
+    → 4294967286 < csize → Found d L headers f rr
+size_exit {d} {p} {S} {cw} {ch} {asize} {p'} {csize} {found} {lossless} {alpha} {headers} {fb} {f} {r} {rr}
+    (Layout.still vp8x alph bits) b ph big =
+    let o = still_header fb b ph in
+    absurd (omega (o.2, b.9, b.2, b.7, big))
+size_exit {d} {p} {S} {cw} {ch} {asize} {p'} {csize} {found} {lossless} {alpha} {headers} {fb} {f} {r} {rr}
+    (Layout.animated x bg loops frames) b ph big = absurd b
+
+-- ---- At the bitstream
+
+abbrev pub StillC : List ℕ → Option VP8XInfo → Option Chunk → Chunk → ℕ → Bool → ℕ → ℕ → Headers → Features → Type 0
+StillC d vp8x alph bits p found cw ch h f =
+    CanvasOf vp8x found cw ch × (f.has_animation ≡ false) × (f.has_alpha ≡ alpha_flag vp8x)
+    × (f.format ≡ cond (eqb bits.tag VP8L) 2 1)
+    × (p ≡ bits.off) × (p + bits.size ≤ length d)
+    × (h.compressed_size ≡ bits.size) × (h.is_lossless ≡ eqb bits.tag VP8L)
+    × (h.alpha_data ≡ alpha_off alph) × (h.alpha_data_size ≡ alpha_len alph) × (h.riff_size ≡ u32 d 4)
+    × (vp8x ≡ None → found ≡ false)
+
+-- The third stage, before the calls of `VP8GetInfo` and `VP8LGetInfo` on `data[p..]`: `p` is
+-- the offset of the payload of the specification's bitstream chunk, the payload lies within
+-- the file, and the local header structure holds its size, whether it is 'VP8L', and the
+-- specification's alpha chunk.
+abbrev pub StageC : List ℕ → Layout → ℕ → Bool → ℕ → ℕ → Headers → Features → Option (MutValue Headers) → Type 0
+StageC d (Layout.still vp8x alph bits) p found cw ch h f headers = StillC d vp8x alph bits p found cw ch h f
+StageC d (Layout.animated x bg loops frames) p found cw ch h f headers = ⊥
+
+abbrev pub RawC : List ℕ → ℕ → Bool → ℕ → Bool → Option ℕ → ℕ → Bool → Bool → Type 0
+RawC d p found csize lossless alpha asize anim al =
+    (q : ℕ) (alph : Option Chunk) → RawAt d q alph
+    → (p ≡ q + 8) × (found ≡ false) × (csize ≡ u32 d (q + 4)) × (lossless ≡ eqb (u32 d q) VP8L)
+      × (alpha ≡ alpha_off alph) × (asize ≡ alpha_len alph) × (anim ≡ false) × (al ≡ false)
+
+abbrev pub AtBitstream : List ℕ → ℕ → Bool → ℕ → ℕ → Headers → Features → Option (MutValue Headers) → Type 0
+AtBitstream d p found cw ch h f headers =
+    ((L : Layout) → Facts d L → StageC d L p found cw ch h f headers) 
+    × RawC d p found h.compressed_size h.is_lossless h.alpha_data h.alpha_data_size f.has_animation f.has_alpha
+
+pub stage_c : {d : List ℕ} {p S cw ch asize p' csize : ℕ} {found lossless : Bool} {alpha : Option ℕ}
+    {headers : Option (MutValue Headers)} {fb : Features} {r : VP8StatusCode} (L : Layout) (h : Headers)
+    (f : Features) → StageB d L p S found cw ch alpha asize fb headers
+    → ParsesVp8Header d p S p' csize lossless r
+    → h.compressed_size ≡ csize → h.is_lossless ≡ lossless → h.alpha_data ≡ alpha → h.alpha_data_size ≡ asize
+    → h.riff_size ≡ S → f.has_animation ≡ fb.has_animation → f.has_alpha ≡ fb.has_alpha
+    → (fb.has_animation ≡ false → f.format ≡ cond lossless 2 1) → StageC d L p' found cw ch h f headers
+stage_c {d} {p} {S} {cw} {ch} {asize} {p'} {csize} {found} {lossless} {alpha} {headers} {fb} {r}
+    (Layout.still vp8x alph bits) h f b ph ec el ea es er fa fal ff =
+    let o = still_header fb b ph in
+    let tg : bits.tag ≡ u32 d p = ap (λ c. c.tag) b.6 in
+    let sz : bits.size ≡ u32 d (p + 4) = ap (λ c. c.size) b.6 in
+    let of : bits.off ≡ p + 8 = ap (λ c. c.off) b.6 in
+    let ll : lossless ≡ eqb bits.tag VP8L = o.3 ∙ sym (ap (λ t. eqb t VP8L) tg) in
+    ( b.3, fa ∙ b.4, fal ∙ b.5
+    , ff b.4 ∙ ap (λ t. cond t 2 1) ll
+    , o.1 ∙ sym of
+    , omega (o.1, sz, b.9, b.1)
+    , ec ∙ o.2 ∙ sym sz
+    , el ∙ ll
+    , ea ∙ b.10, es ∙ b.11, er ∙ b.0, b.12 )
+stage_c {d} {p} {S} {cw} {ch} {asize} {p'} {csize} {found} {lossless} {alpha} {headers} {fb} {r}
+    (Layout.animated x bg loops frames) h f b ph ec el ea es er fa fal ff = b
+
+-- ---- The ways out, past the third stage
+
+alpha_both : (a b a' b' : Bool) → a ≡ a' → b ≡ b' → (a || b) ≡ (a' || b')
+alpha_both a b a' b' ea eb = ap (λ t. t || b) ea ∙ ap (λ t. a' || t) eb
+
+-- `*headers = hdrs; headers->offset = pos`: the fields of the caller's structure.
+abbrev pub HeadersSet : Option (MutValue Headers) → ℕ → ℕ → Bool → Option ℕ → ℕ → ℕ → Type 0
+HeadersSet headers p csize lossless alpha asize S =
+    (hh : MutValue Headers) → headers ≡ Some hh
+    → (hh.new.offset ≡ p) × (hh.new.compressed_size ≡ csize) × (hh.new.is_lossless ≡ lossless)
+      × (hh.new.alpha_data ≡ alpha) × (hh.new.alpha_data_size ≡ asize) × (hh.new.riff_size ≡ S)
+
+pub headers_set : (headers : Option (MutValue Headers)) (h0 : MutValue Headers) (hn : Headers)
+    → headers ≡ Some h0 → h0.new ≡ hn
+    → HeadersSet headers hn.offset hn.compressed_size hn.is_lossless hn.alpha_data hn.alpha_data_size hn.riff_size
+headers_set headers h0 hn e0 en = λ hh e.
+    let same : h0 ≡ hh = some-injective h0 hh (sym e0 ∙ e) in
+    subst
+      (λ z.
+        (z.new.offset ≡ hn.offset) × (z.new.compressed_size ≡ hn.compressed_size)
+        × (z.new.is_lossless ≡ hn.is_lossless) × (z.new.alpha_data ≡ hn.alpha_data)
+        × (z.new.alpha_data_size ≡ hn.alpha_data_size) × (z.new.riff_size ≡ hn.riff_size))
+      same
+      ( ap (λ g. g.offset) en, ap (λ g. g.compressed_size) en, ap (λ g. g.is_lossless) en
+      , ap (λ g. g.alpha_data) en, ap (λ g. g.alpha_data_size) en, ap (λ g. g.riff_size) en )
+
+pub headers_unset : {p csize asize S : ℕ} {lossless : Bool} {alpha : Option ℕ}
+    (headers : Option (MutValue Headers)) → headers ≡ None → HeadersSet headers p csize lossless alpha asize S
+headers_unset headers en = λ hh e. absurd (none-ne-some hh (sym en ∙ e))
+
+-- What `ReturnWidthHeight` reports for a still image.
+still_report : {d : List ℕ} {vp8x : Option VP8XInfo} {alph : Option Chunk} {bits : Chunk} {p cw ch : ℕ}
+    {found : Bool} {headers : Option (MutValue Headers)} (h : Headers) (fc : Features)
+    → StillC d vp8x alph bits p found cw ch h fc → (f : Features) (asome : Bool) (iw ih : ℕ) (fe : Features)
+    → f ≡ record fe { has_alpha = fe.has_alpha || asome; width = iw; height = ih }
+    → asome ≡ is_some h.alpha_data → fe.has_animation ≡ fc.has_animation → fe.format ≡ fc.format
+    → (h.is_lossless ≡ false → fe.has_alpha ≡ fc.has_alpha) → (found ≡ true → (cw ≡ iw) × (ch ≡ ih))
+    → HeadersSet headers p h.compressed_size h.is_lossless h.alpha_data h.alpha_data_size h.riff_size
+    → StillOk d vp8x alph bits headers f
+still_report {d} {vp8x} {alph} {bits} {p} {cw} {ch} {found} {headers} h fc c f asome iw ih fe ef ea e1 e2 e3 sz hd =
+    ( ap (λ g. g.has_animation) ef ∙ e1 ∙ c.1
+    , ap (λ g. g.format) ef ∙ e2 ∙ c.3
+    , (λ x e.
+        let cv = c.0 x e in
+        let same = sz cv.0 in
+        (ap (λ g. g.width) ef ∙ sym same.0 ∙ cv.1, ap (λ g. g.height) ef ∙ sym same.1 ∙ cv.2))
+    , (λ nl.
+        ap (λ g. g.has_alpha) ef
+          ∙ alpha_both fe.has_alpha asome (alpha_flag vp8x) (has_chunk alph) (e3 (c.7 ∙ nl) ∙ c.2)
+              (ea ∙ ap is_some c.8 ∙ some_off alph))
+    , (λ hh e.
+        let s = hd hh e in
+        (s.0 ∙ c.4, s.1 ∙ c.6, s.2 ∙ c.7, s.3 ∙ c.8, s.4 ∙ c.9, s.5 ∙ c.10)) )
+
+-- The return for a file that ends within the first `n` bytes of the bitstream (`n` is 10 for
+-- 'VP8 ', 5 for 'VP8L'): NOT_ENOUGH_DATA; but OK, with the features of 'VP8X', for an extended
+-- file when `headers` is NULL.
+pub short_exit : {d : List ℕ} {p cw ch : ℕ} {found null asome : Bool} {h : Headers} {fc f : Features}
+    {headers : Option (MutValue Headers)} {r : VP8StatusCode} (L : Layout)
+    → StageC d L p found cw ch h fc headers → (n : ℕ) → n ≡ cond h.is_lossless 5 10
+    → length d - p < n → null ≡ is_null headers → asome ≡ is_some h.alpha_data
+    → Returned VP8StatusCode.NotEnoughData found null asome cw ch fc f r → Found d L headers f r
+short_exit {d} {p} {cw} {ch} {found} {null} {asome} {h} {fc} {f} {headers} {r}
+    (Layout.still vp8x alph bits) c n en lt nu ea ret =
+    elim (decide_both found null) [
+      inl t ↦
+        let rr = ret.0 (inr (refl, t.0, t.1)) in
+        ( inl rr.0
+        , (λ ok.
+            still_report h fc c f asome cw ch fc rr.1 ea refl refl (λ z. refl) (λ z. (refl, refl))
+              (λ hh e. absurd (bool_clash null t.1 (nu ∙ ap is_null e)))) )
+    | inr e ↦
+        let rr =
+            ret.1
+              (λ rep.
+                elim rep [
+                  inl ok ↦ ok_not_short ok
+                | inr t ↦ elim e [ inl ff ↦ bool_clash found t.1 ff | inr nf ↦ bool_clash null t.2 nf ]
+                ]) in
+        let en' : n ≡ cond (eqb bits.tag VP8L) 5 10 = en ∙ ap (λ t. cond t 5 10) c.7 in
+        ( inr (inr (rr.0, omega (en', c.4, c.5, lt)))
+        , (λ ok. absurd (ok_not_short (sym rr.0 ∙ ok))) )
+    ]
+short_exit {d} {p} {cw} {ch} {found} {null} {asome} {h} {fc} {f} {headers} {r}
+    (Layout.animated x bg loops frames) c n en lt nu ea ret = absurd c
+
+-- The three returns of BITSTREAM_ERROR: `VP8GetInfo` or `VP8LGetInfo` refuses the bitstream,
+-- or its size is not the canvas size.
+pub error_exit : {d : List ℕ} {p cw ch : ℕ} {found : Bool} {h : Headers} {fc f : Features}
+    {headers : Option (MutValue Headers)} (L : Layout) → StageC d L p found cw ch h fc headers
+    → Found d L headers f VP8StatusCode.BitstreamError
+error_exit (Layout.still vp8x alph bits) c = (inr (inl refl), (λ ok. absurd (ok_not_error ok)))
+error_exit (Layout.animated x bg loops frames) c = absurd c
+
+-- The last return.
+pub final_exit : {d : List ℕ} {p cw ch iw ih : ℕ} {found null asome : Bool} {h : Headers} {fc fe f : Features}
+    {headers : Option (MutValue Headers)} {st r : VP8StatusCode} (L : Layout)
+    → StageC d L p found cw ch h fc headers → st ≡ VP8StatusCode.Ok → asome ≡ is_some h.alpha_data
+    → Returned st found null asome iw ih fe f r → fe.has_animation ≡ fc.has_animation → fe.format ≡ fc.format
+    → (h.is_lossless ≡ false → fe.has_alpha ≡ fc.has_alpha) → (found ≡ true → (cw ≡ iw) × (ch ≡ ih))
+    → HeadersSet headers p h.compressed_size h.is_lossless h.alpha_data h.alpha_data_size h.riff_size
+    → Found d L headers f r
+final_exit {d} {p} {cw} {ch} {iw} {ih} {found} {null} {asome} {h} {fc} {fe} {f} {headers} {st} {r}
+    (Layout.still vp8x alph bits) c es ea ret e1 e2 e3 sz hd =
+    let rr = ret.0 (inl es) in
+    (inl rr.0, (λ ok. still_report h fc c f asome iw ih fe rr.1 ea e1 e2 e3 sz hd))
+final_exit {d} {p} {cw} {ch} {iw} {ih} {found} {null} {asome} {h} {fc} {fe} {f} {headers} {st} {r}
+    (Layout.animated x bg loops frames) c es ea ret e1 e2 e3 sz hd = absurd c
+
+-- ---- `WebPGetFeatures`: `Finds` with `headers` NULL, read against the specification's output
+--
+-- `decode_layout` (spec/specs/Decode.antt; Lean `Spec.decodeLayout`, and `WebP.info`, which
+-- `info_of_decodes` proves equal to it) gives a file that decodes: `animated`; for an animation
+-- and for an extended still image the canvas size of 'VP8X' as `width` and `height`, and its
+-- alpha flag as `has_alpha`; for a simple file the size in the bitstream header, and as
+-- `has_alpha` the `alpha_is_used` bit of a 'VP8L' header, `false` for 'VP8 '.
+
+-- An animation: OK, with `animated`, `width`, `height` and `has_alpha` of the specification.
+-- (`format` is 0, "undefined or mixed": libwebp does not look at the frames.)
+pub features_animated : {d : List ℕ} {f : Features} {r : VP8StatusCode} {x : VP8XInfo} {bg loops : ℕ}
+    {frames : List FrameInfo} → Finds d None f r → Demux d (Layout.animated x bg loops frames) → Vp8xTen d
+    → (r ≡ VP8StatusCode.Ok) × (f.has_animation ≡ true) × (f.width ≡ x.canvas_width)
+      × (f.height ≡ x.canvas_height) × (f.has_alpha ≡ VP8XInfo-alpha x) × (f.format ≡ 0)
+features_animated {d} {f} {r} {x} {bg} {loops} {frames} fn dm ten =
+    fn (Layout.animated x bg loops frames) dm ten refl
+
+-- libwebp reports alpha for a lossy image that has an 'ALPH' chunk, whatever the alpha flag
+-- of 'VP8X' says; the specification reports the flag. This hypothesis excludes the files on
+-- which the two differ: an 'ALPH' chunk under a clear alpha flag.
+abbrev pub AlphFlagged : Option VP8XInfo → Option Chunk → Type 0
+AlphFlagged vp8x alph = has_chunk alph ≡ true → alpha_flag vp8x ≡ true
+
+or_absorb : (a b : Bool) → (b ≡ true → a ≡ true) → (a || b) ≡ a
+or_absorb true true h = refl
+or_absorb true false h = refl
+or_absorb false true h = absurd (false≢true (h refl))
+or_absorb false false h = refl
+
+-- A still image, status OK: not animated; lossy or lossless as the tag of the bitstream chunk
+-- says; for an extended file the canvas size; and for a lossy image the specification's
+-- `has_alpha` (`alpha_flag vp8x`: the flag of 'VP8X', `false` for a simple file), under
+-- `AlphFlagged`.
+pub features_still : {d : List ℕ} {f : Features} {r : VP8StatusCode} {vp8x : Option VP8XInfo}
+    {alph : Option Chunk} {bits : Chunk} → Finds d None f r → Demux d (Layout.still vp8x alph bits) → Vp8xTen d
+    → r ≡ VP8StatusCode.Ok
+    → (f.has_animation ≡ false) × (f.format ≡ cond (eqb bits.tag VP8L) 2 1)
+      × ((x : VP8XInfo) → vp8x ≡ Some x → (f.width ≡ x.canvas_width) × (f.height ≡ x.canvas_height))
+      × (eqb bits.tag VP8L ≡ false → AlphFlagged vp8x alph → f.has_alpha ≡ alpha_flag vp8x)
+features_still {d} {f} {r} {vp8x} {alph} {bits} fn dm ten ok =
+    let s = (fn (Layout.still vp8x alph bits) dm ten).1 ok in
+    ( s.0, s.1, s.2
+    , (λ nl flagged. s.3 nl ∙ or_absorb (alpha_flag vp8x) (has_chunk alph) flagged) )

@@ -1,0 +1,71 @@
+-- What src/buffer_dec.rt gives: a buffer that holds `h` rows of `4 * w` bytes, newly allocated or
+-- checked.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.dec_common.types use VP8StatusCode, WebPDecBuffer
+from Rattle.dec_webp.specs.Emit use Holds
+from native.List use length-replicate, replicate
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The buffer passes `CheckDecBuffer`.
+abbrev pub Usable : (w h stride : ℕ) (rgba : List ℕ) → Type 0
+Usable w h stride rgba = (1 ≤ w) × Holds w h stride rgba
+
+-- The library allocates: the memory is not the caller's, and none has been allocated yet.
+abbrev pub Fresh : Bool → WebPDecBuffer → Type 0
+Fresh external b = (external ≡ false) × (length b.rgba ≡ 0)
+
+-- The largest picture that the library allocates: a row of less than 2^31 bytes, and all of them
+-- within `WEBP_MAX_ALLOCABLE_MEMORY` = 2^34 bytes.
+abbrev pub Allocable : (w h : ℕ) → Type 0
+Allocable w h = (1 ≤ w) × (1 ≤ h) × (4 * w < 2147483648) × (4 * w * h ≤ 17179869184)
+
+-- The buffer that the library allocates: rows without a gap, all zero.
+abbrev pub new_buffer : WebPDecBuffer → (w h : ℕ) → WebPDecBuffer
+new_buffer b w h = record b { width = w; height = h; rgba = replicate (4 * w * h) 0; stride = 4 * w }
+
+-- `AllocateBuffer` and `WebPAllocateDecBuffer` for a picture of `w` times `h`: `b0` before, `b1` after.
+-- Allocated here, the buffer is `new_buffer`, and that succeeds exactly for an `Allocable` picture.
+-- Otherwise the memory that is there stays as it is, and it is accepted exactly if it is `Usable`.
+abbrev pub Allocates : (w h : ℕ) (external : Bool) (b0 b1 : WebPDecBuffer) → VP8StatusCode → Type 0
+Allocates w h external b0 b1 r =
+    (Fresh external b0 → (r ≡ VP8StatusCode.Ok ↔ Allocable w h) × (r ≡ VP8StatusCode.Ok → b1 ≡ new_buffer b0 w h))
+    × ((external ≡ true) ⊎ (1 ≤ length b0.rgba)
+      → (r ≡ VP8StatusCode.Ok ↔ (1 ≤ h) × Usable w h b0.stride b0.rgba)
+        × (r ≡ VP8StatusCode.Ok → b1 ≡ record b0 { width = w; height = h }))
+
+pub new_usable : (w h : ℕ) → 1 ≤ w → 1 ≤ h → Usable w h (4 * w) (replicate (4 * w * h) 0)
+new_usable w h wide high =
+    let len : length (replicate (4 * w * h) 0) ≡ 4 * w * h = length-replicate {A = ℕ} (4 * w * h) 0 in
+    let e : 4 * w * (h - 1) + 4 * w ≡ 4 * w * h = grind (high) in
+    (wide, (omega, omega only (len, e)))
+
+-- With status OK the buffer holds the picture, whoever allocated it.
+pub allocated_holds : (w h : ℕ) (external : Bool) (b0 b1 : WebPDecBuffer) (r : VP8StatusCode)
+    → Allocates w h external b0 b1 r → r ≡ VP8StatusCode.Ok
+    → (b1.width ≡ w) × (b1.height ≡ h) × (1 ≤ h) × Usable w h b1.stride b1.rgba
+allocated_holds w h external b0 b1 r post ok =
+    let cases : ((external ≡ true) ⊎ (1 ≤ length b0.rgba)) ⊎ Fresh external b0 =
+        let len : (length b0.rgba ≡ 0) ⊎ (1 ≤ length b0.rgba) = omega in
+        elim external as (λ e. ((e ≡ true) ⊎ (1 ≤ length b0.rgba)) ⊎ Fresh e b0) [
+          true ↦ inl (inl refl)
+        | false ↦ elim len [ inl none ↦ inr (refl, none) | inr some ↦ inl (inr some) ]
+        ] in
+    elim cases [
+      inl given ↦
+        let h1 = post.1 given in
+        let is = h1.1 ok in
+        let fits = h1.0.0 ok in
+        ( ap (λ b. b.width) is, ap (λ b. b.height) is, fits.0
+        , subst (λ b. Usable w h b.stride b.rgba) (sym is) fits.1 )
+    | inr fresh ↦
+        let h1 = post.0 fresh in
+        let is = h1.1 ok in
+        let size : Allocable w h = h1.0.0 ok in
+        ( ap (λ b. b.width) is, ap (λ b. b.height) is, size.1
+        , subst (λ b. Usable w h b.stride b.rgba) (sym is) (new_usable w h size.0 size.1) )
+    ]

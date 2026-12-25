@@ -1,0 +1,475 @@
+-- The calls of `ProcessRows` linked: what is true between two of them, and at the end. The rows handed on so far are in
+-- the output buffer as the specification's pixels, and the predictor's row is in front of the cache
+-- (P18; notes/P18.md, A and B).
+
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other
+from Rattle.dec_common.types use VP8Io, WebPCspMode, WebPDecBuffer
+from Rattle.dec_vp8l.specs.AlphaRows use AlphaAt, AlphaExtracted, AlphaFixed, AlphaJob, OutputOnly, raw_of
+from Rattle.dec_vp8l.specs.Elems use or_of_elem
+from Rattle.dec_vp8l.specs.Plane use AlphHeld
+from Rattle.dec_vp8l.types use alpha_dec-ALPHDecoder as Alph
+from Rattle.dsp_lossless.specs.Unfilter use method
+from Rattle.dec_vp8l.specs.Inverse use BandGiven, Carry, RowsGiven, RowsOut, Stays, carry_stays, preds, rows_handed
+from Rattle.dec_vp8l.specs.Listed use ListHeld
+from Rattle.dec_vp8l.specs.Output use CalledRows, Emitted, Off, RestKept, RowsConverted, Uncropped
+from Rattle.dec_vp8l.specs.Shift use Free, Still, free_call, free_row, free_start
+from Rattle.dec_vp8l.specs.Window use Below, LastRow, Passed, Quiet
+from Rattle.dec_vp8l.types use vp8l_dec-ProcessRowsFunc as RowsFunc
+from Rattle.dec_vp8l.types use vp8l_dec-VP8LDecoder as Decoder
+from Rattle.dsp_lossless.specs.Bands use Holds
+from Rattle.dsp_lossless.specs.Convert use rgba_of
+from Rattle.webp_spec.specs.Lossless use Transform, apply_inverse_transforms
+from RattleOwnership.References use MutValue
+from native.List use get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, get_or-eq_default, set
+from native.Nat use mul-le-mul_right, mul_comm
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, false, inl, inr, length, refl, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The elements from `n` on are as they were.
+abbrev pub Above : ℕ → List ℕ → List ℕ → Type 0
+Above n old new = (k : ℕ) → n ≤ k → get_elem? new k ≡ get_elem? old k
+
+pub above_set : (n : ℕ) (buf : List ℕ) (i v : ℕ) → i < n → Above n buf (set buf i v)
+above_set n buf i v lt k le = at_set_other buf i k v (omega (lt, le))
+
+-- ---- The job of the row function
+
+-- `dec->output` and `io` as `VP8LDecodeImage` gives them, the final width, and the transforms.
+pub record Job : Type 0 where
+  pub w0 : ℕ
+  pub ts : List Transform
+  pub io : MutValue VP8Io
+  pub out : MutValue WebPDecBuffer
+
+-- NAMED HYPOTHESES on the call of `DecodeImageData`, for a decoded image of `w × h` pixels: the row function is
+-- `ProcessRows`; the decoder's transforms stand for `ts`, with at most one predictor; the cache is above the `cap` pixels of the window,
+-- with one row of the final width in between; no row was handed on yet; `io` has the final width and no cropping; the
+-- output is RGBA, and its rows do not overlap.
+abbrev pub JobGiven : (w h cap : ℕ) → Job → Decoder → RowsFunc → Type 0
+JobGiven w h cap J dec0 pf0 =
+    (pf0 ≡ RowsFunc.ProcessRows J.io J.out)
+    × (dec0.next_transform ≡ length J.ts) × ListHeld dec0.transforms h 0 J.ts J.w0 w × (preds J.ts ≤ 1) × (1 ≤ J.w0)
+    × (cap + J.w0 ≤ dec0.argb_cache) × (dec0.last_row ≡ 0) × (dec0.last_out_row ≡ 0)
+    × Uncropped J.io.old h × (J.io.old.width ≡ J.w0) × (J.io.old.crop_right ≡ J.w0)
+    × (J.out.old.colorspace ≡ WebPCspMode.Rgba) × (J.w0 * 4 ≤ J.out.old.stride)
+
+-- The first `n` rows of the image `img` (`w0` pixels wide) are in the output, as r, g, b, a bytes.
+abbrev pub OutRows : (img : List ℕ) → (w0 n stride : ℕ) → (rgba : List ℕ) → Type 0
+OutRows img w0 n stride rgba =
+    (y x : ℕ) → y < n → x < w0 * 4
+    → get_elem? rgba (y * stride + x) ≡ Some (rgba_of (get_or img (y * w0 + x / 4) 0) (x % 4))
+
+-- Between two calls, with `row` the current row: `last_row` rows were handed on (`px` is the decoded image, before the
+-- transforms), the output holds these, and the predictor finds the row above. The other bytes of the output are those
+-- that the caller gave.
+abbrev pub Linked : (w h : ℕ) → (px : List ℕ) → Job → (argb last_row last_out_row : ℕ) → RowsFunc → (buf : List ℕ)
+    → (row : ℕ) → Type 0
+Linked w h px J argb last_row last_out_row pf buf row =
+    (io : MutValue VP8Io) × (out : MutValue WebPDecBuffer) × (pf ≡ RowsFunc.ProcessRows io out)
+    × (io.new ≡ J.io.new) × (out.new ≡ J.out.new)
+    × Uncropped io.old h × (io.old.width ≡ J.w0) × (io.old.crop_right ≡ J.w0)
+    × (out.old ≡ record (J.out.old) { rgba = out.old.rgba }) × (length out.old.rgba ≡ length J.out.old.rgba)
+    × (last_out_row ≡ last_row) × (last_row ≤ row) × (last_row ≤ h)
+    × (1 ≤ last_row → last_row < h → Carry h J.ts px buf argb last_row)
+    × OutRows (apply_inverse_transforms h J.ts px) J.w0 last_row J.out.old.stride out.old.rgba
+    × RestKept J.out.old.rgba out.old.rgba J.out.old.stride J.w0 last_row
+
+-- What one call of `DecodeImageData` is about, for the rows: the decoded image, the buffer at the start, and the row up
+-- to which the call decodes, and how many pixels of the buffer are the window's.
+pub record Span : Type 0 where
+  pub px : List ℕ
+  pub buf0 : List ℕ
+  pub last : ℕ
+  pub cap : ℕ
+
+-- The same for `ExtractAlphaRows`: the final width, the transforms, and the ALPH decoder that the caller lent.
+pub record AlphaTask : Type 0 where
+  pub w0 : ℕ
+  pub ts : List Transform
+  pub alph : MutValue Alph
+
+abbrev pub alpha_job : ℕ → List ℕ → AlphaTask → AlphaJob
+alpha_job h px J = record { w0 = J.w0; h = h; ts = J.ts; px = px }
+
+-- The rows below `cur` of the plane are in the alpha window, and the predictor finds the row above.
+abbrev pub AlphaIs : AlphaJob → (argb : ℕ) → Alph → (dat : List ℕ) → (cur need : ℕ) → Type 0
+AlphaIs J argb A dat cur need =
+    (A.width ≡ J.w0) × (A.io.width ≡ J.w0) × AlphHeld A (raw_of J) cur need true
+    × (method A.filter ≡ 0 → A.prev_line ≡ None) × (cur ≤ J.h)
+    × (1 ≤ cur → cur < J.h → Carry J.h J.ts J.px dat argb cur)
+
+-- NAMED HYPOTHESES on the call of `DecodeImageData` for an alpha plane: the row function is `ExtractAlphaRows`, the
+-- decoder is `AlphaFixed`, the rows handed on by the calls before are in the window, and the rows up to the last one
+-- asked for fit it.
+abbrev pub AlphaGiven : (w h : ℕ) → Span → AlphaTask → Decoder → RowsFunc → Type 0
+AlphaGiven w h K J dec0 pf0 =
+    (pf0 ≡ RowsFunc.ExtractAlphaRows J.alph) × (dec0.width ≡ w) × AlphaFixed (alpha_job h K.px J) dec0
+    × AlphaIs (alpha_job h K.px J) dec0.argb_cache J.alph.old K.buf0 dec0.last_row J.alph.old.min_needed_row
+    × ((K.last ≤ J.alph.old.min_needed_row + J.alph.old.num_output_rows) ⊎ (K.last ≤ J.alph.old.num_output_rows))
+    × (dec0.last_row ≤ dec0.last_pixel / w) × (dec0.last_row ≤ K.last) × (K.cap + J.w0 ≤ dec0.argb_cache)
+
+abbrev pub AlphaLinked : (h : ℕ) → Span → AlphaTask → (argb last_row : ℕ) → RowsFunc → (buf : List ℕ) → (row : ℕ) → Type 0
+AlphaLinked h K J argb last_row pf buf row =
+    (A : MutValue Alph) × (pf ≡ RowsFunc.ExtractAlphaRows A) × (A.new ≡ J.alph.new) × OutputOnly J.alph.old A.old
+    × (length A.old.output ≡ length J.alph.old.output)
+    × AlphaIs (alpha_job h K.px J) argb A.old buf last_row J.alph.old.min_needed_row
+    × ((last_row ≤ row) × (last_row ≤ K.last))
+
+-- What one call leaves where the row function is `ExtractAlphaRows` (the clause `alpha` of `call_process_func`).
+abbrev pub CalledAlpha : Decoder → Decoder → (row : ℕ) → (wait : Bool) → (dat dat' : List ℕ) → RowsFunc → RowsFunc → Type 0
+CalledAlpha dec dec' row wait dat dat' pf pf' =
+    (A : MutValue Alph) → pf ≡ RowsFunc.ExtractAlphaRows A
+    → (A' : MutValue Alph) × (pf' ≡ RowsFunc.ExtractAlphaRows A') × (A'.new ≡ A.new)
+      × AlphaExtracted dec dec' A.old A'.old dat dat' row wait
+
+abbrev pub Link : (w h : ℕ) → Span → Decoder → RowsFunc → Decoder → RowsFunc → (buf : List ℕ) → (row : ℕ) → Type 0
+Link w h K dec0 pf0 dec pf buf row =
+    ((J : Job) → JobGiven w h K.cap J dec0 pf0
+     → Linked w h K.px J dec0.argb_cache dec.last_row dec.last_out_row pf buf row × (dec.last_row ≤ K.last))
+    × ((J : AlphaTask) → AlphaGiven w h K J dec0 pf0 → AlphaLinked h K J dec0.argb_cache dec.last_row pf buf row)
+
+pub link_start : (w h : ℕ) (K : Span) (dec0 : Decoder) (pf0 : RowsFunc) (buf : List ℕ) (row : ℕ)
+    → K.buf0 ≡ buf → row ≡ dec0.last_pixel / w → Link w h K dec0 pf0 dec0 pf0 buf row
+link_start w h K dec0 pf0 buf row buf_is row_is =
+    ( (λ J G.
+        ( ( J.io, J.out, G.0, refl, refl, G.8, G.9, G.10, refl, refl, G.7 ∙ sym G.6, omega (G.6), omega (G.6)
+          , (λ some. absurd (omega (some, G.6))), (λ y x lt. absurd (omega (lt, G.6))), (λ k off. refl) )
+        , omega (G.6) ))
+    , (λ J G.
+        ( J.alph, G.0, refl, refl, refl
+        , subst (λ b. AlphaIs (alpha_job h K.px J) dec0.argb_cache J.alph.old b dec0.last_row J.alph.old.min_needed_row) buf_is G.3
+        , (subst (λ r. dec0.last_row ≤ r) (sym row_is) G.5, G.6) )) )
+
+pub link_row : (w h : ℕ) (K : Span) (dec0 : Decoder) (pf0 : RowsFunc) (dec : Decoder) (pf : RowsFunc) (buf : List ℕ)
+    (row row' : ℕ) → row ≤ row' → Link w h K dec0 pf0 dec pf buf row → Link w h K dec0 pf0 dec pf buf row'
+link_row w h K dec0 pf0 dec pf buf row row' le link =
+    ( (λ J G.
+        let L = (link.0 J G).0 in
+        ((L.0, L.1, L.2, L.3, L.4, L.5, L.6, L.7, L.8, L.9, L.10, omega (L.11, le), L.12, L.13, L.14, L.15), (link.0 J G).1))
+    , (λ J G.
+        let L = link.1 J G in
+        (L.0, L.1, L.2, L.3, L.4, L.5, (omega (L.6, le), L.6.1))) )
+
+-- Only the rows up to `last` are handed on, also where a backward reference went past it.
+pub link_last : (w h : ℕ) (K : Span) (dec0 : Decoder) (pf0 : RowsFunc) (dec : Decoder) (pf : RowsFunc) (buf : List ℕ)
+    (row : ℕ) → Link w h K dec0 pf0 dec pf buf row → Link w h K dec0 pf0 dec pf buf K.last
+link_last w h K dec0 pf0 dec pf buf row link =
+    ( (λ J G.
+        let L = (link.0 J G).0 in
+        let low = (link.0 J G).1 in
+        ((L.0, L.1, L.2, L.3, L.4, L.5, L.6, L.7, L.8, L.9, L.10, low, L.12, L.13, L.14, L.15), low))
+    , (λ J G.
+        let L = link.1 J G in
+        (L.0, L.1, L.2, L.3, L.4, L.5, (L.6.1, L.6.1))) )
+
+-- `DecodeImageData` writes pixels of the image: the row in front of the cache stays.
+pub link_write : (w h : ℕ) (K : Span) (dec0 : Decoder) (pf0 : RowsFunc) (dec : Decoder) (pf : RowsFunc)
+    (buf buf' : List ℕ) (row : ℕ) → Above K.cap buf buf' → Link w h K dec0 pf0 dec pf buf row
+    → Link w h K dec0 pf0 dec pf buf' row
+link_write w h K dec0 pf0 dec pf buf buf' row above link =
+    let out = dec0.argb_cache in
+    ( (λ J G.
+        let L = (link.0 J G).0 in
+        let stays : Stays (out - J.w0) out buf buf' = λ k low lt. or_of_elem buf' buf k (above k (omega (low, G.5))) in
+        ( ( L.0, L.1, L.2, L.3, L.4, L.5, L.6, L.7, L.8, L.9, L.10, L.11, L.12
+          , (λ some more.
+              carry_stays dec0.transforms h J.ts J.w0 w K.px buf buf' out dec.last_row G.2 (omega (G.5)) stays (L.13 some more))
+          , L.14, L.15 )
+        , (link.0 J G).1 ))
+    , (λ J G.
+        let L = link.1 J G in
+        let F = G.2 in
+        let stays : Stays (out - J.w0) out buf buf' = λ k low lt. or_of_elem buf' buf k (above k (omega (low, G.7))) in
+        let I = L.5 in
+        ( L.0, L.1, L.2, L.3, L.4
+        , ( I.0, I.1, I.2, I.3, I.4
+          , (λ some more.
+              carry_stays dec0.transforms h J.ts J.w0 dec0.width K.px buf buf' out dec.last_row F.0 (omega (F.6)) stays
+                (I.5 some more)) )
+        , L.6 )) )
+
+-- The rows `last_row .. row` written behind those before.
+out_more : (img dat old new : List ℕ) (w0 last row argb stride : ℕ) → w0 * 4 ≤ stride → last ≤ row
+    → OutRows img w0 last stride old → Holds dat argb img (last * w0) ((row - last) * w0)
+    → RowsConverted dat argb w0 w0 (row - last) old new (last * stride) stride → OutRows img w0 row stride new
+out_more img dat old new w0 last row argb stride wide le before held one y x y_lt x_lt =
+    let cases : (y < last) ⊎ (last ≤ y) = omega in
+    elim cases [
+      inl low ↦
+        let split : (y + 1) * stride ≡ y * stride + stride = grind in
+        let top : (y + 1) * stride ≤ last * stride = mul-le-mul_right stride (let t : y + 1 ≤ last = omega (low) in t) in
+        one.1 (y * stride + x) (omega (split, top, x_lt, wide)) ∙ before y x low x_lt
+    | inr high ↦
+        let j = y - last in
+        let y_is : last + j ≡ y = omega (high) in
+        let j_lt : j < row - last = omega (y_lt, high) in
+        let k = j * w0 + x / 4 in
+        let split : (j + 1) * w0 ≡ j * w0 + w0 = grind in
+        let top : (j + 1) * w0 ≤ (row - last) * w0 = mul-le-mul_right w0 (let t : j + 1 ≤ row - last = omega (j_lt) in t) in
+        let place : y * stride + x ≡ last * stride + j * stride + x =
+            ap (λ i. i * stride + x) (sym y_is) ∙ grind in
+        let there : last * w0 + k ≡ y * w0 + x / 4 = grind (y_is) in
+        let near : argb + j * w0 + x / 4 ≡ argb + k = omega in
+        ap (λ i. get_elem? new i) place ∙ one.2 wide j x j_lt x_lt
+        ∙ ap (λ v. Some (rgba_of v (x % 4)))
+            (ap (λ i. get_or dat i 0) near ∙ held k (omega (split, top, x_lt)) ∙ ap (λ i. get_or img i 0) there)
+    ]
+
+-- A byte in none of the first `row` rows was not touched by the first `last` ones, nor by those behind them.
+pub rest_more : (dat old mid new : List ℕ) (w0 last row argb stride : ℕ) → last ≤ row → RestKept old mid stride w0 last
+    → RowsConverted dat argb w0 w0 (row - last) mid new (last * stride) stride → RestKept old new stride w0 row
+rest_more dat old mid new w0 last row argb stride le before one k off =
+    one.3 k
+      (λ j lt.
+        let place : (last + j) * stride ≡ last * stride + j * stride = grind in
+        subst (λ a. Off a (w0 * 4) k) place (off (last + j) (omega (lt))))
+    ∙ before k (λ j lt. off j (omega (lt, le)))
+
+-- What a row function leaves (the `frame` clause of `call_process_func`).
+abbrev pub CallFrame : Decoder → Decoder → Type 0
+CallFrame old new =
+    (new.hdr ≡ old.hdr) × (new.br ≡ old.br) × (new.width ≡ old.width)
+    × (new.height ≡ old.height) × (new.num_window_rows ≡ old.num_window_rows)
+    × (new.window_start_row ≡ old.window_start_row) × (new.last_pixel ≡ old.last_pixel)
+    × (new.argb_cache ≡ old.argb_cache) × (new.next_transform ≡ old.next_transform)
+    × (new.transforms ≡ old.transforms) × (new.status ≡ old.status)
+
+-- `Quiet` after the decoder went on.
+pub quiet_next : (pf0 pf : RowsFunc) (dec0 dec : Decoder) (n : ℕ) → Still pf0 pf
+    → dec.transforms ≡ dec0.transforms → dec.next_transform ≡ dec0.next_transform → dec.width ≡ dec0.width
+    → dec.argb_cache ≡ dec0.argb_cache → Quiet pf0 dec0 n → Quiet pf dec n
+quiet_next pf0 pf dec0 dec n still ts total width out quiet =
+    elim quiet [
+      inl none ↦ inl (still.0 none)
+    | inr keeps ↦
+        inr (λ old new passed.
+          keeps old new
+            (subst (λ x. Passed dec0.transforms dec0.next_transform dec0.width x old new) out
+              (subst (λ x. Passed dec0.transforms dec0.next_transform x dec.argb_cache old new) width
+                (subst (λ x. Passed dec0.transforms x dec.width dec.argb_cache old new) total
+                  (subst (λ x. Passed x dec.next_transform dec.width dec.argb_cache old new) ts passed)))))
+    ]
+
+-- ---- One more call
+
+-- What the loop knows of the decoder and the buffer when it calls the row function: the pixels of the image `px` before
+-- pixel `i` are decoded, and those from the window's first one on are in the buffer, inside the window's `cap` pixels.
+abbrev pub Flow : (w h : ℕ) → Span → Decoder → RowsFunc → Decoder → RowsFunc → (buf : List ℕ) → (row i : ℕ)
+    → Type 0
+Flow w h K dec0 pf0 dec pf buf row i =
+    Link w h K dec0 pf0 dec pf buf row
+    × (dec.transforms ≡ dec0.transforms) × (dec.next_transform ≡ dec0.next_transform)
+    × (dec.argb_cache ≡ dec0.argb_cache) × (dec.width ≡ w)
+    × Free pf w h K.cap K.last dec.window_start_row dec.last_row row
+    × (length K.px ≡ w * h) × (i ≤ w * h)
+    × ((k : ℕ) → dec.window_start_row * w + k < i → get_or buf k 0 ≡ get_or K.px (dec.window_start_row * w + k) 0)
+    × Quiet pf dec K.cap × ((dec.window_start_row * w ≤ i) × (i ≤ dec.window_start_row * w + K.cap))
+
+-- The state of the job after one more call.
+linked_call : (w h : ℕ) (K : Span) (J : Job) (dec0 : Decoder) (pf0 : RowsFunc) (dec dec' : Decoder)
+    (pf pf' : RowsFunc) (buf buf' : List ℕ) (row0 row src : ℕ) (wait : Bool)
+    → JobGiven w h K.cap J dec0 pf0 → Flow w h K dec0 pf0 dec pf buf row0 src
+    → Linked w h K.px J dec.argb_cache dec.last_row dec.last_out_row pf buf row0
+    → row0 ≤ row → row ≤ h → row * w ≤ src → CalledRows dec dec' row wait buf buf' pf pf'
+    → Linked w h K.px J dec.argb_cache dec'.last_row dec'.last_out_row pf' buf' row
+      × (wait ≡ false → dec'.last_row ≡ row)
+linked_call w h K J dec0 pf0 dec dec' pf pf' buf buf' row0 row src wait G flow L up inside there called =
+    let px = K.px in
+    let C = called L.0 L.1 L.2 in
+    let R = C.5 in
+    let E = C.6 in
+    let io' = C.0.old in
+    let out' = C.1.old in
+    let argb = dec.argb_cache in
+    let lr = dec.last_row in
+    let img = apply_inverse_transforms h J.ts px in
+    let stride = J.out.old.stride in
+    let crop : Uncropped io' h =
+        ( ap (λ x. x.crop_left) E.0 ∙ L.5.0, ap (λ x. x.crop_top) E.0 ∙ L.5.1
+        , subst (λ x. h ≤ x) (sym (ap (λ x. x.crop_bottom) E.0)) L.5.2 ) in
+    let wide : io'.width ≡ J.w0 = ap (λ x. x.width) E.0 ∙ L.6 in
+    let right : io'.crop_right ≡ J.w0 = ap (λ x. x.crop_right) E.0 ∙ L.7 in
+    let out_is : out' ≡ record (J.out.old) { rgba = out'.rgba } =
+        E.1 ∙ ap (λ x. record x { rgba = out'.rgba }) L.8 in
+    let len : length out'.rgba ≡ length J.out.old.rgba = E.2 ∙ L.9 in
+    -- nothing was handed on
+    let same : buf' ≡ buf → dec'.last_row ≡ lr → dec'.last_out_row ≡ dec.last_out_row → out'.rgba ≡ L.1.old.rgba
+          → Linked w h px J argb dec'.last_row dec'.last_out_row pf' buf' row = λ b_is r_is o_is rgba_is.
+        ( C.0, C.1, C.2, C.3 ∙ L.3, C.4 ∙ L.4, crop, wide, right, out_is, len
+        , o_is ∙ L.10 ∙ sym r_is, omega (r_is, L.11, up), omega (r_is, L.12)
+        , (λ some more.
+            subst (λ b. Carry h J.ts px b argb dec'.last_row) (sym b_is)
+              (subst (λ r. Carry h J.ts px buf argb r) (sym r_is) (L.13 (omega (some, r_is)) (omega (more, r_is)))))
+        , subst (λ r. OutRows img J.w0 r stride out'.rgba) (sym r_is)
+            (subst (λ b. OutRows img J.w0 lr stride b) (sym rgba_is) L.14)
+        , subst (λ r. RestKept J.out.old.rgba out'.rgba stride J.w0 r) (sym r_is)
+            (subst (λ b. RestKept J.out.old.rgba b stride J.w0 lr) (sym rgba_is) L.15) ) in
+    let cases : ((wait ≡ true) × (row % 16 ≢ 0)) ⊎ ((wait ≡ false) ⊎ (row % 16 ≡ 0)) = grind in
+    elim cases [
+      inl early ↦
+        let r = R.0 early in
+        let e = E.3 (inl early) in
+        (same r.0 r.1 e.0 e.1, λ off. absurd (cc (off, early.0)))
+    | inr late ↦
+        let r = R.1 late in
+        let order : (row ≤ lr) ⊎ (lr < row) = omega in
+        elim order [
+          inl le ↦
+            let e = E.3 (inr le) in
+            (same (r.1 le) (r.0 ∙ omega (le, L.11, up)) e.0 e.1, λ off. r.0)
+        | inr lt ↦
+            let e = E.4 late lt (L.5.0, L.5.1, omega (inside, L.5.2)) (ap (λ x. x.colorspace) L.8 ∙ G.11) in
+            let width_is = flow.4 in
+            let parts : lr * w + (row - lr) * w ≡ row * w = grind (lt) in
+            let st = dec.window_start_row in
+            let low = free_start pf w h K.cap K.last st lr row0 flow.5 in
+            let in0 = (lr - st) * w in
+            let front : st * w + in0 ≡ lr * w =
+                let e : lr ≡ st + (lr - st) = omega (low) in
+                sym (ap (λ x. x * w) e ∙ grind) in
+            let band : BandGiven dec.transforms h J.ts J.w0 w lr row in0 argb buf px =
+                ( subst (λ x. ListHeld x h 0 J.ts J.w0 w) (sym flow.1) G.2
+                , G.3, G.4, lt, inside, omega (flow.6, mul_comm h w)
+                , inr (omega (parts, front, there, flow.10.1, G.5, flow.3))
+                , (λ k k_lt.
+                    let same : st * w + (in0 + k) ≡ lr * w + k = omega (front) in
+                    flow.8 (in0 + k) (omega (k_lt, parts, there, front)) ∙ ap (λ i. get_or px i 0) same)
+                , (λ some. L.13 some (omega (lt, inside))) ) in
+            let given : RowsGiven dec h J.ts J.w0 row buf px =
+                ( flow.2 ∙ G.1, low
+                , subst (λ x. BandGiven dec.transforms h J.ts J.w0 x lr row ((lr - st) * x) argb buf px) (sym width_is) band ) in
+            let H = rows_handed dec h J.ts J.w0 row wait dec'.last_row buf buf' px given R late in
+            let outs : RowsConverted buf' argb J.w0 J.w0 (row - lr) L.1.old.rgba out'.rgba (lr * stride) stride =
+                subst (λ x. RowsConverted buf' argb x J.w0 (row - lr) L.1.old.rgba out'.rgba (lr * stride) stride) L.6
+                  (subst (λ x. RowsConverted buf' argb L.0.old.width x (row - lr) L.1.old.rgba out'.rgba (lr * stride) stride) L.7
+                    (subst (λ x. RowsConverted buf' argb L.0.old.width L.0.old.crop_right (row - lr) L.1.old.rgba out'.rgba
+                                   (x * stride) stride) L.10
+                      (subst (λ x. RowsConverted buf' argb L.0.old.width L.0.old.crop_right (row - lr) L.1.old.rgba
+                                     out'.rgba (dec.last_out_row * x) x) (ap (λ x. x.stride) L.8) e.1))) in
+            ( ( C.0, C.1, C.2, C.3 ∙ L.3, C.4 ∙ L.4, crop, wide, right, out_is, len
+              , e.0 ∙ omega (L.10, lt, r.0), omega (r.0), omega (r.0, inside)
+              , (λ some more.
+                  subst (λ x. Carry h J.ts px buf' argb x) (sym r.0) (H.1.1 (omega (more, r.0))))
+              , subst (λ x. OutRows img J.w0 x stride out'.rgba) (sym r.0)
+                  (out_more img buf' L.1.old.rgba out'.rgba J.w0 lr row argb stride G.12 (omega (lt)) L.14 H.1.0 outs)
+              , subst (λ x. RestKept J.out.old.rgba out'.rgba stride J.w0 x) (sym r.0)
+                  (rest_more buf' J.out.old.rgba L.1.old.rgba out'.rgba J.w0 lr row argb stride (omega (lt)) L.15 outs) )
+            , (λ off. r.0) )
+        ]
+    ]
+
+-- `AlphaFixed` after the decoder went on.
+fixed_next : (J : AlphaJob) (dec0 dec : Decoder) → dec.transforms ≡ dec0.transforms → dec.next_transform ≡ dec0.next_transform
+    → dec.argb_cache ≡ dec0.argb_cache → dec.width ≡ dec0.width → dec.window_start_row ≤ dec.last_row → AlphaFixed J dec0 → AlphaFixed J dec
+fixed_next J dec0 dec ts total out width start F =
+    ( subst (λ x. ListHeld x J.h 0 J.ts J.w0 dec.width) (sym ts) (subst (λ x. ListHeld dec0.transforms J.h 0 J.ts J.w0 x) (sym width) F.0)
+    , total ∙ F.1, F.2, F.3, start, subst (λ x. J.h * x ≤ length J.px) (sym width) F.5
+    , subst (λ x. J.w0 ≤ x) (sym out) F.6
+    , F.7, F.8 )
+
+-- The same for an alpha plane.
+alpha_call : (w h : ℕ) (K : Span) (J : AlphaTask) (dec0 : Decoder) (pf0 : RowsFunc) (dec dec' : Decoder)
+    (pf pf' : RowsFunc) (buf buf' : List ℕ) (row0 row src : ℕ) (wait : Bool)
+    → AlphaGiven w h K J dec0 pf0 → Flow w h K dec0 pf0 dec pf buf row0 src
+    → AlphaLinked h K J dec.argb_cache dec.last_row pf buf row0
+    → row0 ≤ row → row ≤ h → row ≤ K.last → row * w ≤ src → CalledAlpha dec dec' row wait buf buf' pf pf'
+    → AlphaLinked h K J dec.argb_cache dec'.last_row pf' buf' row × (wait ≡ false → dec'.last_row ≡ row)
+alpha_call w h K J dec0 pf0 dec dec' pf pf' buf buf' row0 row src wait G flow L up inside asked there called =
+    let C = called L.0 L.1 in
+    let X = C.3 in
+    let A = L.0.old in
+    let A' = C.0.old in
+    let job = alpha_job h K.px J in
+    let need = J.alph.old.min_needed_row in
+    let I = L.5 in
+    let argb = dec.argb_cache in
+    let cases : ((wait ≡ true) × (row % 16 ≢ 0)) ⊎ ((wait ≡ false) ⊎ (row % 16 ≡ 0)) = grind in
+    elim cases [
+      inl early ↦
+        let e = X.0 early in
+        let lr : dec'.last_row ≡ dec.last_row = ap (λ d. d.last_row) e.0 in
+        ( ( C.0, C.1, C.2 ∙ L.2, subst (λ a. OutputOnly J.alph.old a) (sym e.1) L.3, ap (λ a. length a.output) e.1 ∙ L.4
+          , subst (λ r. AlphaIs job argb A' buf' r need) (sym lr)
+              (subst (λ b. AlphaIs job argb A' b dec.last_row need) (sym e.2)
+                (subst (λ a. AlphaIs job argb a buf dec.last_row need) (sym e.1) I))
+          , (omega (lr, L.6, up), omega (lr, L.6)) )
+        , λ off. absurd (cc (off, early.0)) )
+    | inr late ↦
+        let e = X.1 late in
+        let need_is : A.min_needed_row ≡ need = ap (λ a. a.min_needed_row) L.3 in
+        let rows_is : A.num_output_rows ≡ J.alph.old.num_output_rows = ap (λ a. a.num_output_rows) L.3 in
+        let st = dec.window_start_row in
+        let low = free_start pf w h K.cap K.last st dec.last_row row0 flow.5 in
+        let at : AlphaAt job dec A buf dec.last_row row need =
+            ( I.0, I.1, I.2, I.3, omega (L.6, up), inside
+            , (λ k lt.
+                let same : st * dec.width + k ≡ st * w + k = ap (λ x. st * x + k) flow.4 in
+                flow.8 k (omega (lt, there, same, ap (λ x. row * x) flow.4)) ∙ ap (λ i. get_or K.px i 0) (sym same))
+            , I.5
+            , (let n : (row - st) * dec.width ≡ (row - st) * w = ap (λ x. (row - st) * x) flow.4 in
+               let e : st * w + (row - st) * w ≡ row * w =
+                   let z : row ≡ st + (row - st) = omega (low, L.6, up) in
+                   sym (ap (λ x. x * w) z ∙ grind) in
+               omega (n, e, there, flow.10.1, G.7, flow.3)) ) in
+        let got = e.3 job
+            ( fixed_next job dec0 dec flow.1 flow.2 flow.3 (flow.4 ∙ sym G.1) low G.2
+            , subst (λ n. AlphaAt job dec A buf dec.last_row row n) (sym need_is) at
+            , omega (G.4, asked, need_is, rows_is) ) in
+        let N = got.0 in
+        ( ( C.0, C.1, C.2 ∙ L.2
+          , e.2 ∙ ap (λ a. record a { output = A'.output; prev_line = A'.prev_line; output_start_row = A'.output_start_row }) L.3
+          , got.1 ∙ L.4
+          , subst (λ r. AlphaIs job argb A' buf' r need) (sym e.0)
+              (subst (λ n. AlphaIs job argb A' buf' row n) need_is (N.0, N.1, N.2, N.3, inside, N.7))
+          , (omega (e.0), omega (e.0, asked)) )
+        , λ off. e.0 )
+    ]
+
+-- One more call of the row function, whichever it is, for a row that is decoded.
+pub flow_call : (w h : ℕ) (K : Span) (dec0 : Decoder) (pf0 : RowsFunc) (dec dec' : Decoder) (pf pf' : RowsFunc)
+    (buf buf' : List ℕ) (row0 row src : ℕ) (wait : Bool) → Flow w h K dec0 pf0 dec pf buf row0 src
+    → row0 ≤ row → row ≤ h → row ≤ K.last → row * w ≤ src
+    → Passed dec.transforms dec.next_transform dec.width dec.argb_cache buf buf' → CallFrame dec dec'
+    → (pf ≡ RowsFunc.None → (dec' ≡ dec) × (buf' ≡ buf)) → Still pf pf' → CalledRows dec dec' row wait buf buf' pf pf'
+    → CalledAlpha dec dec' row wait buf buf' pf pf'
+    → (pf ≢ RowsFunc.None → LastRow wait row dec.last_row dec'.last_row) → (wait ≡ false) ⊎ (row ≤ row0 + 1)
+    → Flow w h K dec0 pf0 dec' pf' buf' row src
+      × (wait ≡ false → ((J : Job) → JobGiven w h K.cap J dec0 pf0 → dec'.last_row ≡ row)
+                        × ((J : AlphaTask) → AlphaGiven w h K J dec0 pf0 → dec'.last_row ≡ row))
+flow_call w h K dec0 pf0 dec dec' pf pf' buf buf' row0 row src wait flow up inside asked there passed call none still called alpha rows one =
+    let step = λ (J : Job) (G : JobGiven w h K.cap J dec0 pf0).
+        linked_call w h K J dec0 pf0 dec dec' pf pf' buf buf' row0 row src wait G flow
+          (subst (λ x. Linked w h K.px J x dec.last_row dec.last_out_row pf buf row0) (sym flow.3) (flow.0.0 J G).0) up inside
+          there called in
+    let step' = λ (J : AlphaTask) (G : AlphaGiven w h K J dec0 pf0).
+        alpha_call w h K J dec0 pf0 dec dec' pf pf' buf buf' row0 row src wait G flow
+          (subst (λ x. AlphaLinked h K J x dec.last_row pf buf row0) (sym flow.3) (flow.0.1 J G)) up inside asked there alpha in
+    let start : dec'.window_start_row ≡ dec.window_start_row = call.5 in
+    let below : Below K.cap buf buf' =
+        elim flow.9 [
+          inl nul ↦ λ k lt. ap (λ l. get_elem? l k) (none nul).1
+        | inr keeps ↦ keeps buf buf' passed
+        ] in
+    ( ( ( (λ J G.
+            let now = subst (λ x. Linked w h K.px J x dec'.last_row dec'.last_out_row pf' buf' row) flow.3 (step J G).0 in
+            (now, (let low : dec'.last_row ≤ K.last = omega (now.11, asked) in low)))
+        , (λ J G. subst (λ x. AlphaLinked h K J x dec'.last_row pf' buf' row) flow.3 (step' J G).0) )
+      , call.9 ∙ flow.1, call.8 ∙ flow.2, call.7 ∙ flow.3, call.2 ∙ flow.4
+      , subst (λ s. Free pf' w h K.cap K.last s dec'.last_row row) (sym start)
+          (free_call pf pf' w h K.cap K.last dec.window_start_row dec.last_row dec'.last_row row0 row wait flow.5 up asked one
+             still rows)
+      , flow.6, flow.7
+      , subst (λ s. (k : ℕ) → s * w + k < src → get_or buf' k 0 ≡ get_or K.px (s * w + k) 0) (sym start)
+          (λ k lt. or_of_elem buf' buf k (below k (omega (lt, flow.10.1))) ∙ flow.8 k lt)
+      , quiet_next pf pf' dec dec' K.cap still call.9 call.8 call.2 call.7 flow.9
+      , subst (λ s. (s * w ≤ src) × (src ≤ s * w + K.cap)) (sym start) flow.10 )
+    , λ off. ((λ J G. (step J G).1 off), (λ J G. (step' J G).1 off)) )
+
+pub flow_row : (w h : ℕ) (K : Span) (dec0 : Decoder) (pf0 : RowsFunc) (dec : Decoder) (pf : RowsFunc) (buf : List ℕ)
+    (row row' src : ℕ) → row ≤ row' → K.last ≤ row → Flow w h K dec0 pf0 dec pf buf row src
+    → Flow w h K dec0 pf0 dec pf buf row' src
+flow_row w h K dec0 pf0 dec pf buf row row' src le past flow =
+    ( link_row w h K dec0 pf0 dec pf buf row row' le flow.0, flow.1, flow.2, flow.3, flow.4
+    , free_row pf w h K.cap K.last dec.window_start_row dec.last_row row row' flow.5 past (omega (past, le))
+    , flow.6, flow.7, flow.8, flow.9, flow.10 )

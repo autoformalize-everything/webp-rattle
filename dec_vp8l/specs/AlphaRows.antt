@@ -1,0 +1,258 @@
+-- `ExtractAlphaRows`: the rows of a plane compressed losslessly, from the decoded pixels to the window
+-- (P18; notes/P18.md, C).
+
+from Rattle.dec_vp8l.specs.Inverse use BandGiven, Carry, RowsOut, list_narrow, preds, rows_out
+from Rattle.dec_vp8l.specs.Elems use or_of_elem
+from Rattle.dec_vp8l.specs.Listed use ListHeld
+from Rattle.dec_vp8l.specs.Plane use AlphHeld, FilterApplied, RawHeld, RowsHeld, WindowKept
+from Rattle.dec_vp8l.specs.Window use Below, Inverted, Narrow, passed_more, passed_none, passed_under
+from Rattle.dec_vp8l.types use alpha_dec-ALPHDecoder as Alph
+from Rattle.dec_vp8l.types use vp8l_dec-VP8LDecoder as Decoder
+from Rattle.dsp_lossless.specs.Rows use at_get_or
+from Rattle.dsp_lossless.specs.Unfilter use method
+from Rattle.webp_spec.specs.Bits use byte
+from Rattle.webp_spec.specs.Lossless use Transform, apply_inverse_transforms
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, false, inl, inr, length, refl, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, get_or, get_or-map, get_or-set-ne, get_or-set_same, length-set, set
+from native.Nat use mul-le-mul_right, mul_comm
+from std.List use map
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The specification's alpha bytes before unfiltering: the green channel of the image (`decode_with`).
+abbrev pub greens : List ℕ → List ℕ
+greens px = map (λ p. p / 2 ^ 8 % 256) px
+
+-- `WebPExtractGreen`: after `n` pixels.
+abbrev pub GreenTaken : (src : List ℕ) → (sp n dp : ℕ) → (old new : List ℕ) → Type 0
+GreenTaken src sp n dp old new =
+    (length new ≡ length old)
+    × ((k : ℕ) → k < n → get_or new (dp + k) 0 ≡ get_or src (sp + k) 0 / 2 ^ 8 % 256)
+    × ((k : ℕ) → (k < dp) ⊎ (dp + n ≤ k) → get_or new k 0 ≡ get_or old k 0)
+
+pub green_next : (src : List ℕ) (sp n dp : ℕ) (old cur : List ℕ) (v c : ℕ) → get_elem? src (sp + n) ≡ Some v
+    → dp + n < length cur → c ≡ v / 2 ^ 8 % 256 → GreenTaken src sp n dp old cur
+    → GreenTaken src sp (n + 1) dp old (set cur (dp + n) c)
+green_next src sp n dp old cur v c read room c_is done =
+    ( length-set cur (dp + n) c ∙ done.0
+    , (λ k lt.
+        let cases : (k < n) ⊎ (k ≡ n) = omega (lt) in
+        elim cases [
+          inl before ↦ get_or-set-ne cur (dp + n) (dp + k) c 0 (omega (before)) ∙ done.1 k before
+        | inr here ↦
+            ap (λ i. get_or (set cur (dp + n) c) (dp + i) 0) here ∙ get_or-set_same cur (dp + n) c 0 room ∙ c_is
+            ∙ ap (λ p. p / 2 ^ 8 % 256) (sym (at_get_or src (sp + n) v read)) ∙ ap (λ i. get_or src (sp + i) 0 / 2 ^ 8 % 256) (sym here)
+        ])
+    , (λ k out. get_or-set-ne cur (dp + n) k c 0 (omega (out)) ∙ done.2 k (omega (out))) )
+
+pub greens_at : (px : List ℕ) (k : ℕ) → byte (greens px) k ≡ get_or px k 0 / 2 ^ 8 % 256
+greens_at px k = get_or-map px 0 k (λ p. p / 2 ^ 8 % 256)
+
+-- ---- One batch
+
+-- What the plane is: `px` is the decoded image (`w' × h` pixels, before the transforms `ts`), and the frame is
+-- `w0` wide.
+pub record AlphaJob : Type 0 where
+  pub w0 : ℕ
+  pub h : ℕ
+  pub ts : List Transform
+  pub px : List ℕ
+
+abbrev pub raw_of : AlphaJob → List ℕ
+raw_of J = greens (apply_inverse_transforms J.h J.ts J.px)
+
+-- NAMED HYPOTHESES on the decoder: its transforms stand for `ts`, with at most one predictor; the window of pixels
+-- starts at a row that was handed on or at the next one, and there is a row of the final width in front of the row cache.
+abbrev pub AlphaFixed : AlphaJob → Decoder → Type 0
+AlphaFixed J dec =
+    ListHeld dec.transforms J.h 0 J.ts J.w0 dec.width × (dec.next_transform ≡ length J.ts) × (preds J.ts ≤ 1) × (1 ≤ J.w0)
+    × (dec.window_start_row ≤ dec.last_row) × (J.h * dec.width ≤ length J.px) × (J.w0 ≤ dec.argb_cache)
+    × (J.w0 < 2 ^ 31) × (J.h < 2 ^ 31)
+
+-- The rows below `cur` are in the alpha window, unfiltered; the pixels of the rows below `top` are decoded,
+-- and those in the window lie in front of the row that the predictor reads.
+abbrev pub AlphaAt : AlphaJob → Decoder → Alph → (dat : List ℕ) → (cur top need : ℕ) → Type 0
+AlphaAt J dec A dat cur top need =
+    (A.width ≡ J.w0) × (A.io.width ≡ J.w0) × AlphHeld A (raw_of J) cur need true
+    × (method A.filter ≡ 0 → A.prev_line ≡ None) × (cur ≤ top) × (top ≤ J.h)
+    × ((k : ℕ) → dec.window_start_row * dec.width + k < top * dec.width
+       → get_or dat k 0 ≡ get_or J.px (dec.window_start_row * dec.width + k) 0)
+    × (1 ≤ cur → cur < J.h → Carry J.h J.ts J.px dat dec.argb_cache cur)
+    × ((top - dec.window_start_row) * dec.width + J.w0 ≤ dec.argb_cache)
+
+-- Rows `cur .. cur + num`: the alpha window is shifted (`W`), the transforms undone (`dat'`), the green bytes taken
+-- (`taken`) and the filter undone (`N`).
+pub alpha_batch : (J : AlphaJob) (dec : Decoder) (A W N : Alph) (dat dat' taken : List ℕ) (cur num top need at : ℕ)
+    → AlphaFixed J dec → AlphaAt J dec A dat cur top need → dec.window_start_row ≤ cur → 1 ≤ num → cur + num ≤ top
+    → (cur + num ≤ need + A.num_output_rows) ⊎ (cur + num ≤ A.num_output_rows)
+    → WindowKept A.width A.min_needed_row A.num_output_rows cur (cur + num) A.output_start_row W.output_start_row A.prev_line
+        W.prev_line A.output W.output
+    → A.min_needed_row ≡ need
+    → W ≡ record A { output = W.output; prev_line = W.prev_line; output_start_row = W.output_start_row }
+    → at ≡ (cur - W.output_start_row) * J.w0
+    → Inverted dec.transforms dec.next_transform dec.width cur num ((cur - dec.window_start_row) * dec.width) dec.argb_cache dat dat'
+    → Below ((top - dec.window_start_row) * dec.width) dat dat'
+    → GreenTaken dat' dec.argb_cache (J.w0 * num) at W.output taken
+    → FilterApplied (method W.filter) J.w0 cur (cur + num) at W.prev_line N.prev_line taken N.output
+    → N ≡ record W { output = N.output; prev_line = N.prev_line }
+    → AlphaAt J dec N dat' (cur + num) top need × (length N.output ≡ length A.output)
+alpha_batch J dec A W N dat dat' taken cur num top need at F G low_start some inside room kept need_is W_is at_is inv below green filt N_is =
+    let w = J.w0 in
+    let raw = raw_of J in
+    let img = apply_inverse_transforms J.h J.ts J.px in
+    let m = method A.filter in
+    let H = G.2 in
+    let held : RowsHeld m A.width raw A.output_start_row cur A.num_output_rows A.min_needed_row true A.output A.prev_line =
+        subst (λ x. RowsHeld m A.width raw A.output_start_row cur A.num_output_rows x true A.output A.prev_line) (sym need_is) H in
+    let K = kept m raw true (subst (λ x. 1 ≤ x) (sym G.0) F.3) (subst (λ x. x < 2 ^ 31) (sym G.0) F.7)
+        (omega (inside, G.5, F.8)) held in
+    let s = W.output_start_row in
+    let KH : RowsHeld m w raw s cur A.num_output_rows need true W.output W.prev_line =
+        subst (λ x. RowsHeld m x raw s cur A.num_output_rows need true W.output W.prev_line) G.0
+          (subst (λ x. RowsHeld m A.width raw s cur A.num_output_rows x true W.output W.prev_line) need_is K.0) in
+    let fits : cur + num ≤ s + A.num_output_rows =
+        K.2 (subst (λ x. (cur + num ≤ x + A.num_output_rows) ⊎ (cur + num ≤ A.num_output_rows)) (sym need_is) room) in
+    let st = dec.window_start_row in
+    let in0 = (cur - st) * dec.width in
+    -- the rows in the window: up to `cur`, the batch, up to `top`
+    let front : st * dec.width + in0 ≡ cur * dec.width =
+        let e : cur ≡ st + (cur - st) = omega (low_start) in
+        sym (ap (λ x. x * dec.width) e ∙ grind) in
+    let split : top * dec.width ≡ (cur + num) * dec.width + (top - (cur + num)) * dec.width =
+        let e : top ≡ (cur + num) + (top - (cur + num)) = omega (inside) in
+        ap (λ x. x * dec.width) e ∙ grind in
+    let whole : st * dec.width + (top - st) * dec.width ≡ top * dec.width =
+        let e : top ≡ st + (top - st) = omega (low_start, inside) in
+        sym (ap (λ x. x * dec.width) e ∙ grind) in
+    let parts : (cur + num) * dec.width ≡ cur * dec.width + num * dec.width = grind in
+    let n_is : cur + num - cur ≡ num = omega in
+    let count : (cur + num - cur) * dec.width ≡ num * dec.width = ap (λ x. x * dec.width) n_is in
+    let band : BandGiven dec.transforms J.h J.ts w dec.width cur (cur + num) in0 dec.argb_cache dat J.px =
+        ( F.0, F.2, F.3, omega (some), omega (inside, G.5), F.5
+        , inr (omega (count, parts, split, front, whole, G.8))
+        , (λ k lt.
+            let same : st * dec.width + (in0 + k) ≡ cur * dec.width + k = omega (front) in
+            G.6 (in0 + k) (omega (lt, count, parts, split, front)) ∙ ap (λ i. get_or J.px i 0) same)
+        , (λ later. G.7 later (omega (some, inside, G.5))) ) in
+    let R = rows_out dec.transforms dec.next_transform dec.width J.h J.ts w dec.width cur num in0 dec.argb_cache
+        dat dat' J.px F.1 refl band inv in
+    let n_w : (cur + num - cur) * w ≡ w * num = ap (λ x. x * w) n_is ∙ mul_comm num w in
+    let raw_there : RawHeld w raw cur (cur + num) at taken = λ k lt.
+        green.1 k (omega (lt, n_w)) ∙ ap (λ p. p / 2 ^ 8 % 256) (R.0 k lt) ∙ sym (greens_at img (cur * w + k)) in
+    let f_is : method W.filter ≡ m = ap (λ d. method d.filter) W_is in
+    let s_low : s ≤ cur = omega (KH.0, KH.1) in
+    -- the green bytes are written behind the rows that are there
+    let before : RowsHeld m w raw s cur A.num_output_rows need true taken W.prev_line =
+        ( KH.0, KH.1, KH.2, omega (KH.3, green.0)
+        , (λ y x low lt x_lt.
+            let turn : (y - s + 1) * w ≡ (y - s) * w + w = grind in
+            let top_ : (y - s + 1) * w ≤ (cur - s) * w =
+                mul-le-mul_right w (let t : y - s + 1 ≤ cur - s = omega (low, lt) in t) in
+            green.2 ((y - s) * w + x) (inl (omega (turn, top_, x_lt, at_is))) ∙ KH.4 y x low lt x_lt)
+        , KH.5 ) in
+    let fr : method W.filter ≡ 0 → W.prev_line ≡ None = λ z. K.3 (G.3 (sym f_is ∙ z)) in
+    let X = filt raw s A.num_output_rows need
+        ( F.3, subst (λ x. RowsHeld x w raw s cur A.num_output_rows need true taken W.prev_line) (sym f_is) before
+        , at_is, omega, fits, raw_there, fr ) in
+    let N_at : N ≡ record A { output = N.output; prev_line = N.prev_line; output_start_row = s } =
+        N_is ∙ ap (λ d. record d { output = N.output; prev_line = N.prev_line }) W_is in
+    let Nm : method N.filter ≡ method W.filter = ap (λ d. method d.filter) N_is in
+    let held' : AlphHeld N raw (cur + num) need true =
+        subst (λ d. AlphHeld d raw (cur + num) need true) (sym N_at)
+          (subst (λ x. RowsHeld m x raw s (cur + num) A.num_output_rows need true N.output N.prev_line) (sym G.0)
+            (subst (λ x. RowsHeld x w raw s (cur + num) A.num_output_rows need true N.output N.prev_line) f_is X.0)) in
+    ( ( ap (λ d. d.width) N_at ∙ G.0, ap (λ d. d.io.width) N_at ∙ G.1, held'
+      , (λ z. X.2 (sym Nm ∙ z) ∙ fr (sym Nm ∙ z))
+      , inside, G.5
+      , (λ k lt. or_of_elem dat' dat k (below k (omega (lt, whole))) ∙ G.6 k lt)
+      , (λ later more. R.1 more), G.8 )
+    , X.1 ∙ green.0 ∙ K.1 )
+
+-- Undoing the transforms of a batch leaves the decoded pixels alone.
+pub batch_below : (J : AlphaJob) (dec : Decoder) (dat dat' : List ℕ) (y0 num rows n : ℕ) → AlphaFixed J dec
+    → n + J.w0 ≤ dec.argb_cache
+    → Inverted dec.transforms dec.next_transform dec.width y0 num rows dec.argb_cache dat dat'
+    → Below n dat dat'
+batch_below J dec dat dat' y0 num rows n F room inv k lt =
+    let narrow : Narrow dec.transforms dec.next_transform J.w0 = λ i T i_lt at.
+        list_narrow dec.transforms J.h 0 J.ts J.w0 dec.width F.0 i T omega (omega (i_lt, F.1)) at in
+    passed_under dec.transforms dec.next_transform dec.width dec.argb_cache J.w0 dat dat' narrow
+      (passed_more dec.transforms dec.next_transform dec.width dec.argb_cache dat dat dat' y0 num rows
+        (passed_none dec.transforms dec.next_transform dec.width dec.argb_cache dat dat refl) inv)
+      k (omega (lt, room))
+
+-- ---- `ExtractAlphaRows`
+
+-- NAMED HYPOTHESES on a call for the rows up to `row`: the decoder is `AlphaFixed`, the rows handed on before are in
+-- the window and the pixels up to `row` are decoded (`AlphaAt`), and the rows fit the window behind the first row that
+-- the caller still needs.
+abbrev pub AlphaCall : AlphaJob → Decoder → Alph → (dat : List ℕ) → (row : ℕ) → Type 0
+AlphaCall J dec A dat row =
+    AlphaFixed J dec × AlphaAt J dec A dat dec.last_row row A.min_needed_row
+    × ((row ≤ A.min_needed_row + A.num_output_rows) ⊎ (row ≤ A.num_output_rows))
+
+abbrev pub OutputOnly : Alph → Alph → Type 0
+OutputOnly A A' = A' ≡ record A { output = A'.output; prev_line = A'.prev_line; output_start_row = A'.output_start_row }
+
+-- While the function waits for a full batch nothing happens. Else the rows up to `row` are in the window, unfiltered.
+abbrev pub AlphaExtracted : Decoder → Decoder → Alph → Alph → (dat dat' : List ℕ) → (row : ℕ) → (wait : Bool) → Type 0
+AlphaExtracted dec dec' A A' dat dat' row wait =
+    ((wait ≡ true) × (row % 16 ≢ 0) → (dec' ≡ dec) × (A' ≡ A) × (dat' ≡ dat))
+    × ((wait ≡ false) ⊎ (row % 16 ≡ 0)
+       → (dec'.last_row ≡ row) × (dec'.last_out_row ≡ row) × OutputOnly A A'
+         × ((J : AlphaJob) → AlphaCall J dec A dat row
+            → AlphaAt J dec A' dat' row row A.min_needed_row × (length A'.output ≡ length A.output)))
+
+abbrev pub AlphaLoop : Decoder → Alph → (dat0 : List ℕ) → (row : ℕ) → Alph → (dat : List ℕ) → (cur left in_ : ℕ) → Type 0
+AlphaLoop dec A0 dat0 row A dat cur left in_ =
+    (cur + left ≡ row) × (dec.last_row ≤ cur) × (in_ ≡ (cur - dec.window_start_row) * dec.width)
+    × (dec.window_start_row ≤ dec.last_row) × OutputOnly A0 A
+    × ((J : AlphaJob) → AlphaCall J dec A0 dat0 row
+       → AlphaAt J dec A dat cur row A0.min_needed_row × (length A.output ≡ length A0.output))
+
+pub alpha_loop_next : (dec : Decoder) (A0 A W N : Alph) (dat0 dat dat' taken : List ℕ) (row cur left num in_ at cnt : ℕ)
+    → AlphaLoop dec A0 dat0 row A dat cur left in_ → 1 ≤ num → num ≤ left
+    → WindowKept A.width A.min_needed_row A.num_output_rows cur (cur + num) A.output_start_row W.output_start_row A.prev_line
+        W.prev_line A.output W.output
+    → OutputOnly A W
+    → (W.output_start_row ≤ cur → cur < 2 ^ 31 → W.width < 2 ^ 31 → at ≡ (cur - W.output_start_row) * W.width)
+    → Inverted dec.transforms dec.next_transform dec.width cur num in_ dec.argb_cache dat dat'
+    → cnt ≡ A.io.width * num → GreenTaken dat' dec.argb_cache cnt at W.output taken
+    → FilterApplied (method W.filter) A.io.width cur (cur + num) at W.prev_line N.prev_line taken N.output
+    → N ≡ record W { output = N.output; prev_line = N.prev_line }
+    → AlphaLoop dec A0 dat0 row N dat' (cur + num) (left - num) (in_ + num * dec.width)
+alpha_loop_next dec A0 A W N dat0 dat dat' taken row cur left num in_ at cnt L some few kept W_is at_is inv cnt_is green filt N_is =
+    ( omega (L.0, few), omega (L.1)
+    , (let e : cur + num - dec.window_start_row ≡ (cur - dec.window_start_row) + num = omega (L.1, L.3) in
+       let p : (cur + num - dec.window_start_row) * dec.width ≡ (cur - dec.window_start_row) * dec.width + num * dec.width =
+           ap (λ x. x * dec.width) e ∙ grind in
+       omega (p, L.2))
+    , L.3
+    , N_is ∙ ap (λ d. record d { output = N.output; prev_line = N.prev_line }) W_is
+      ∙ ap (λ d. record d { output = N.output; prev_line = N.prev_line; output_start_row = W.output_start_row }) L.4
+      ∙ ap (λ x. record A0 { output = N.output; prev_line = N.prev_line; output_start_row = x })
+          (sym (ap (λ d. d.output_start_row) N_is))
+    , (λ J C.
+        let F = C.0 in
+        let G = L.5 J C in
+        let need_is : A.min_needed_row ≡ A0.min_needed_row = ap (λ d. d.min_needed_row) L.4 in
+        let rows_is : A.num_output_rows ≡ A0.num_output_rows = ap (λ d. d.num_output_rows) L.4 in
+        let w_is : W.width ≡ J.w0 = ap (λ d. d.width) W_is ∙ G.0.0 in
+        let K = kept (method A.filter) (raw_of J) true (subst (λ x. 1 ≤ x) (sym G.0.0) F.3)
+            (subst (λ x. x < 2 ^ 31) (sym G.0.0) F.7) (omega (L.0, few, some, G.0.5, F.8))
+            (subst (λ x. RowsHeld (method A.filter) A.width (raw_of J) A.output_start_row cur A.num_output_rows x true A.output A.prev_line)
+              (sym need_is) G.0.2) in
+        let at_ : at ≡ (cur - W.output_start_row) * J.w0 =
+            at_is (omega (K.0.0, K.0.1)) (omega (L.0, few, some, G.0.5, F.8)) (subst (λ x. x < 2 ^ 31) (sym w_is) F.7)
+            ∙ ap (λ x. (cur - W.output_start_row) * x) w_is in
+        let inv' = subst (λ x. Inverted dec.transforms dec.next_transform dec.width cur num x dec.argb_cache dat dat') L.2 inv in
+        let green' = subst (λ n. GreenTaken dat' dec.argb_cache n at W.output taken) (cnt_is ∙ ap (λ x. x * num) G.0.1) green in
+        let filt' = subst (λ x. FilterApplied (method W.filter) x cur (cur + num) at W.prev_line N.prev_line taken N.output) G.0.1 filt in
+        let room : (cur + num ≤ A0.min_needed_row + A.num_output_rows) ⊎ (cur + num ≤ A.num_output_rows) =
+            omega (C.2, rows_is, L.0, few) in
+        let B = alpha_batch J dec A W N dat dat' taken cur num row A0.min_needed_row at F G.0 (omega (L.1, L.3)) some
+            (omega (L.0, few)) room kept need_is
+            W_is at_ inv'
+            (batch_below J dec dat dat' cur num ((cur - dec.window_start_row) * dec.width) ((row - dec.window_start_row) * dec.width)
+               F G.0.8 inv') green' filt' N_is in
+        (B.0, B.1 ∙ G.1)) )

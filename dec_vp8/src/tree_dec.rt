@@ -1,0 +1,184 @@
+//! `src/dec/tree_dec.c`: coding trees and probas. The tables are in `tables.rt`.
+//!
+//! `USE_GENERIC_TREE` is 1, as on every target but ARM and WASM: the 4x4 modes are parsed with
+//! the table `kYModesIntra4`.
+
+use crate::common_dec::{
+    DC_PRED, H_PRED, MB_FEATURE_TREE_PROBS, NUM_BANDS, NUM_CTX, NUM_PROBAS, NUM_TYPES, TM_PRED,
+    V_PRED,
+};
+use crate::tables::{COEFFS_PROBA0, COEFFS_UPDATE_PROBA, K_BANDS, K_B_MODES_PROBA, K_Y_MODES_INTRA4};
+use crate::vp8i_dec::{VP8Decoder, VP8Proba};
+use utils_vp8::{vp8_get, vp8_get_bit, vp8_get_value};
+
+/// `VP8ResetProba`.
+pub fn vp8_reset_proba(proba: &mut VP8Proba)
+    ensures { proba.new ≡ record proba.old { segments = specs.reset_segments } }
+{
+    proba.segments = [255; MB_FEATURE_TREE_PROBS];
+    // proba->bands[][] is initialized later
+}
+
+/// `ParseIntraMode`. The C's `br` is `&dec->br`.
+fn parse_intra_mode(dec: &mut VP8Decoder<'_>, mb_x: usize)
+    ensures {
+        specs.ParsesMode dec.old.br dec.old.intra_t dec.old.intra_l dec.old.mb_data mb_x dec.old.segment_hdr.update_map
+          dec.old.proba.segments dec.old.use_skip_proba dec.old.skip_p dec.new.br dec.new.intra_t dec.new.intra_l
+          dec.new.mb_data
+    }
+    ensures kept {
+        dec.new ≡ record dec.old {
+          br = dec.new.br; intra_t = dec.new.intra_t; intra_l = dec.new.intra_l; mb_data = dec.new.mb_data
+        }
+    }
+{
+    let br = &mut dec.br;
+    let top = 4 * mb_x; // the C's `top = dec->intra_t + 4 * mb_x`, as an index in `dec.intra_t`
+    // The C's `left` is `dec->intra_l`.
+    let block = &mut dec.mb_data[mb_x];
+
+    // Note: we don't save segment map (yet), as we don't expect
+    // to decode more than 1 keyframe.
+    if dec.segment_hdr.update_map {
+        // Hardcoded tree parsing
+        block.segment = if vp8_get_bit(br, dec.proba.segments[0] as u32) == 0 {
+            vp8_get_bit(br, dec.proba.segments[1] as u32) as u8
+        } else {
+            vp8_get_bit(br, dec.proba.segments[2] as u32) as u8 + 2
+        };
+    } else {
+        block.segment = 0; // default for intra
+    }
+    if dec.use_skip_proba {
+        block.skip = vp8_get_bit(br, dec.skip_p as u32) != 0;
+    }
+
+    block.is_i4x4 = vp8_get_bit(br, 145) == 0;
+    if !block.is_i4x4 {
+        // Hardcoded 16x16 intra-mode decision tree.
+        let ymode: u8 = if vp8_get_bit(br, 156) != 0 {
+            if vp8_get_bit(br, 128) != 0 { TM_PRED } else { H_PRED }
+        } else {
+            if vp8_get_bit(br, 163) != 0 { V_PRED } else { DC_PRED }
+        };
+        block.imodes[0] = ymode;
+        let mut i = 0;
+        'big: while i < 4 {
+            dec.intra_t[top + i] = ymode;
+            dec.intra_l[i] = ymode;
+            i += 1;
+        }
+    } else {
+        let mut modes = 0; // the C's `modes`, as an index in `block.imodes`
+        let mut y = 0;
+        'row: while y < 4 {
+            let mut ymode: i32 = dec.intra_l[y] as i32;
+            let mut x = 0;
+            'col: while x < 4 {
+                let prob = &K_B_MODES_PROBA[dec.intra_t[top + x] as usize][ymode as usize];
+                // Generic tree-parsing
+                let mut i: i32 = K_Y_MODES_INTRA4[vp8_get_bit(br, prob[0] as u32) as usize] as i32;
+                'tree: while i > 0 {
+                    i = K_Y_MODES_INTRA4
+                        [(2 * i + vp8_get_bit(br, prob[i as usize] as u32) as i32) as usize]
+                        as i32;
+                }
+                ymode = -i;
+                dec.intra_t[top + x] = ymode as u8;
+                x += 1;
+            }
+            let mut k = 0;
+            'copy: while k < 4 {
+                block.imodes[modes + k] = dec.intra_t[top + k];
+                k += 1;
+            }
+            modes += 4;
+            dec.intra_l[y] = ymode as u8;
+            y += 1;
+        }
+    }
+    // Hardcoded UVMode decision tree
+    block.uvmode = if vp8_get_bit(br, 142) == 0 {
+        DC_PRED
+    } else if vp8_get_bit(br, 114) == 0 {
+        V_PRED
+    } else if vp8_get_bit(br, 183) != 0 {
+        TM_PRED
+    } else {
+        H_PRED
+    };
+}
+
+/// `VP8ParseIntraModeRow`: parses one row of intra mode data in partition 0, returns !eof. The
+/// C's `br` is `&dec->br`.
+pub fn vp8_parse_intra_mode_row(dec: &mut VP8Decoder<'_>) -> bool
+    ensures {
+        specs.ParsesModeRow dec.old.br dec.old.intra_t dec.old.intra_l dec.old.mb_data dec.old.mb_w
+          dec.old.segment_hdr.update_map dec.old.proba.segments dec.old.use_skip_proba dec.old.skip_p dec.new.br
+          dec.new.intra_t dec.new.mb_data result
+    }
+    ensures kept {
+        dec.new ≡ record dec.old {
+          br = dec.new.br; intra_t = dec.new.intra_t; intra_l = dec.new.intra_l; mb_data = dec.new.mb_data
+        }
+    }
+{
+    let mut mb_x = 0;
+    'mb: while mb_x < dec.mb_w {
+        parse_intra_mode(dec, mb_x);
+        mb_x += 1;
+    }
+    !dec.br.eof
+}
+
+//------------------------------------------------------------------------------
+// Paragraph 13
+
+/// `VP8ParseProba`. The C's `br` is `&dec->br`.
+pub fn vp8_parse_proba(dec: &mut VP8Decoder<'_>)
+    ensures {
+        specs.ParsesProba dec.old.br dec.new.br dec.new.proba.bands dec.new.proba.bands_ptr dec.new.use_skip_proba
+            dec.new.skip_p
+    }
+    ensures kept {
+        dec.new ≡ record dec.old {
+          br = dec.new.br; use_skip_proba = dec.new.use_skip_proba; skip_p = dec.new.skip_p;
+          proba = record dec.old.proba { bands = dec.new.proba.bands; bands_ptr = dec.new.proba.bands_ptr }
+        }
+    }
+{
+    let br = &mut dec.br;
+    let proba = &mut dec.proba;
+    let mut t = 0;
+    't: while t < NUM_TYPES {
+        let mut b = 0;
+        'b: while b < NUM_BANDS {
+            let mut c = 0;
+            'c: while c < NUM_CTX {
+                let mut p = 0;
+                'p: while p < NUM_PROBAS {
+                    let v: u32 = if vp8_get_bit(br, COEFFS_UPDATE_PROBA[t][b][c][p] as u32) != 0 {
+                        vp8_get_value(br, 8)
+                    } else {
+                        COEFFS_PROBA0[t][b][c][p] as u32
+                    };
+                    proba.bands[t][b].probas[c][p] = v as u8;
+                    p += 1;
+                }
+                c += 1;
+            }
+            b += 1;
+        }
+        b = 0;
+        'ptr: while b < 16 + 1 {
+            // The C stores the pointer &proba->bands[t][kBands[b]].
+            proba.bands_ptr[t][b] = K_BANDS[b];
+            b += 1;
+        }
+        t += 1;
+    }
+    dec.use_skip_proba = vp8_get(br) != 0;
+    if dec.use_skip_proba {
+        dec.skip_p = vp8_get_value(br, 8) as u8;
+    }
+}

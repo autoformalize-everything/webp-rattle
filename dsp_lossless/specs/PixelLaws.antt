@@ -1,0 +1,365 @@
+-- Pixels as four channels: the arithmetic behind libwebp's operations on packed pixels.
+--
+-- libwebp works on a whole `uint32_t` with masks (`0xff00ff00`, `0x00ff00ff`, `0xfefefefe`); the
+-- specification (RFC 9649 §3.5) works channel by channel. Here a word below `2 ^ 32` is the sum of
+-- its four bytes, a mask or a bitwise operation acts byte by byte, and what is left is linear
+-- arithmetic on bytes.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.webp_spec.specs.Lossless use
+    add_green_pixel, add_pixels, argb, average2, ch_a, ch_b, ch_g, ch_r, clamp, clamp_add_subtract_full,
+    clamp_add_subtract_half, select
+from native.Bits use
+    bit_and-div-two-pow, bit_and-eq-zero, bit_and-le_left, bit_and-mod-two-pow, bit_and-two-pow-sub-one,
+    bit_and-zero, bit_and_assoc, bit_and_left_comm, bit_or-div-two-pow, bit_or-eq-add, bit_or-lt-two-pow,
+    bit_or-mod-two-pow, bit_or_comm, bit_xor-add-bit_and, bit_xor-div-two-pow, bit_xor-lt-two-pow,
+    bit_xor-mod-two-pow
+from native.Nat use div-add-mod'
+from RattleIntegers.Integer use magnitude, negative_part, positive_part, ◌/ℤ◌
+from RattleIntegers.Proofs.Integer use integers
+from RattleLanguage.Operators use wrap
+from RattleLanguage.Syntax use i32, i8
+from std.Path use ap, sym, ◌∙◌
+
+-- ---- Bytes of a word
+
+-- `n & 0xff` is `n % 256`.
+pub mask8 : (n : ℕ) → bit_and n 0xff ≡ n % 256
+mask8 n = bit_and-two-pow-sub-one 8 n
+
+-- A bitwise `and` acts on the high part and on the low `k` bits apart.
+pub and_split : (k a b : ℕ)
+    → bit_and a b ≡ bit_and (a / 2 ^ k) (b / 2 ^ k) * 2 ^ k + bit_and (a % 2 ^ k) (b % 2 ^ k)
+and_split k a b =
+    let w = bit_and a b in
+    let whole : w ≡ w / 2 ^ k * 2 ^ k + w % 2 ^ k = sym (div-add-mod' w (2 ^ k)) in
+    whole
+    ∙ ap (λ h. h * 2 ^ k + w % 2 ^ k) (bit_and-div-two-pow k a b)
+    ∙ ap (λ l. bit_and (a / 2 ^ k) (b / 2 ^ k) * 2 ^ k + l) (bit_and-mod-two-pow k a b)
+
+-- The same for `xor`.
+pub xor_split : (k a b : ℕ)
+    → bit_xor a b ≡ bit_xor (a / 2 ^ k) (b / 2 ^ k) * 2 ^ k + bit_xor (a % 2 ^ k) (b % 2 ^ k)
+xor_split k a b =
+    let w = bit_xor a b in
+    let whole : w ≡ w / 2 ^ k * 2 ^ k + w % 2 ^ k = sym (div-add-mod' w (2 ^ k)) in
+    whole
+    ∙ ap (λ h. h * 2 ^ k + w % 2 ^ k) (bit_xor-div-two-pow k a b)
+    ∙ ap (λ l. bit_xor (a / 2 ^ k) (b / 2 ^ k) * 2 ^ k + l) (bit_xor-mod-two-pow k a b)
+
+-- `x & 0xff00ff00`: alpha and green, in place.
+pub mask_ag : (x : ℕ) → x < 2 ^ 32 → bit_and x 0xff00ff00 ≡ x / 2 ^ 24 * 2 ^ 24 + x / 2 ^ 8 % 256 * 2 ^ 8
+mask_ag x small =
+    let hi = x / 2 ^ 16 in
+    let lo = x % 2 ^ 16 in
+    let high : bit_and hi 0xff00 ≡ hi / 2 ^ 8 * 2 ^ 8 =
+        and_split 8 hi 0xff00 ∙ omega (mask8 (hi / 2 ^ 8), bit_and-zero (hi % 2 ^ 8)) in
+    let low : bit_and lo 0xff00 ≡ lo / 2 ^ 8 * 2 ^ 8 =
+        and_split 8 lo 0xff00 ∙ omega (mask8 (lo / 2 ^ 8), bit_and-zero (lo % 2 ^ 8)) in
+    and_split 16 x 0xff00ff00 ∙ omega (high, low)
+
+-- `x & 0x00ff00ff`: red and blue, in place.
+pub mask_rb : (x : ℕ) → x < 2 ^ 32 → bit_and x 0x00ff00ff ≡ x / 2 ^ 16 % 256 * 2 ^ 16 + x % 256
+mask_rb x small =
+    let hi = x / 2 ^ 16 in
+    let lo = x % 2 ^ 16 in
+    let high : bit_and hi 0x00ff ≡ hi % 256 = mask8 hi in
+    let low : bit_and lo 0x00ff ≡ lo % 256 = mask8 lo in
+    and_split 16 x 0x00ff00ff ∙ omega (high, low)
+
+-- Two masked words whose masks share no bit: `or` is `+`.
+pub or_masked : (x y m n : ℕ) → bit_and m n ≡ 0 → bit_or (bit_and x m) (bit_and y n) ≡ bit_and x m + bit_and y n
+or_masked x y m n apart =
+    let none : bit_and (bit_and x m) (bit_and y n) ≡ 0 =
+        bit_and_assoc x m (bit_and y n)
+        ∙ ap (λ t. bit_and x t) (bit_and_left_comm m y n)
+        ∙ ap (λ t. bit_and x (bit_and y t)) apart
+        ∙ ap (λ t. bit_and x t) (bit_and-zero y)
+        ∙ bit_and-zero x in
+    bit_or-eq-add (bit_and x m) (bit_and y n) none
+
+-- `hi | lo` is `hi + lo` when `hi` has none of the `k` low digits and `lo` has no other.
+pub join : (k hi lo : ℕ) → hi % 2 ^ k ≡ 0 → lo < 2 ^ k → bit_or hi lo ≡ hi + lo
+join k hi lo e h = bit_or-eq-add hi lo (bit_and-eq-zero k hi lo e h)
+
+-- Four channels below 256, packed.
+pub packed :
+    (a r g b : ℕ) → a < 256 → r < 256 → g < 256 → b < 256
+    → bit_or (bit_or (bit_or (a * 2 ^ 24) (r * 2 ^ 16)) (g * 2 ^ 8)) b
+      ≡ a * 2 ^ 24 + r * 2 ^ 16 + g * 2 ^ 8 + b
+packed a r g b ha hr hg hb =
+    let s1 : bit_or (a * 2 ^ 24) (r * 2 ^ 16) ≡ a * 2 ^ 24 + r * 2 ^ 16 =
+      join 24 (a * 2 ^ 24) (r * 2 ^ 16) omega omega in
+    let s2 : bit_or (a * 2 ^ 24 + r * 2 ^ 16) (g * 2 ^ 8) ≡ a * 2 ^ 24 + r * 2 ^ 16 + g * 2 ^ 8 =
+      join 16 (a * 2 ^ 24 + r * 2 ^ 16) (g * 2 ^ 8) omega omega in
+    let s3 : bit_or (a * 2 ^ 24 + r * 2 ^ 16 + g * 2 ^ 8) b ≡ a * 2 ^ 24 + r * 2 ^ 16 + g * 2 ^ 8 + b =
+      join 8 (a * 2 ^ 24 + r * 2 ^ 16 + g * 2 ^ 8) b omega hb in
+    ap (λ x. bit_or (bit_or x (g * 2 ^ 8)) b) s1 ∙ ap (λ x. bit_or x b) s2 ∙ s3
+
+-- `argb` takes each argument modulo 256 and packs the four.
+pub argb_sum :
+    (a r g b : ℕ)
+    → argb a r g b ≡ a % 256 * 2 ^ 24 + r % 256 * 2 ^ 16 + g % 256 * 2 ^ 8 + b % 256
+argb_sum a r g b =
+    rw (mask8 a, mask8 r, mask8 g, mask8 b) (packed (a % 256) (r % 256) (g % 256) (b % 256) omega omega omega omega)
+
+-- The four channels of a pixel, as arithmetic.
+pub ch_a_is : (p : ℕ) → ch_a p ≡ p / 2 ^ 24 % 256
+ch_a_is p = mask8 (p / 2 ^ 24)
+
+pub ch_r_is : (p : ℕ) → ch_r p ≡ p / 2 ^ 16 % 256
+ch_r_is p = mask8 (p / 2 ^ 16)
+
+pub ch_g_is : (p : ℕ) → ch_g p ≡ p / 2 ^ 8 % 256
+ch_g_is p = mask8 (p / 2 ^ 8)
+
+pub ch_b_is : (p : ℕ) → ch_b p ≡ p % 256
+ch_b_is p = mask8 p
+
+-- ---- `VP8LAddPixels`
+
+-- libwebp's `VP8LAddPixels`, with the two wrapping sums written out: it is the specification's
+-- `add_pixels`.
+pub add_pixels_packed : (a b : ℕ) → a < 2 ^ 32 → b < 2 ^ 32
+    → bit_or (bit_and ((bit_and a 0xff00ff00 + bit_and b 0xff00ff00) % 2 ^ 32) 0xff00ff00)
+        (bit_and ((bit_and a 0x00ff00ff + bit_and b 0x00ff00ff) % 2 ^ 32) 0x00ff00ff)
+      ≡ add_pixels a b
+add_pixels_packed a b ha hb =
+    let ag = (bit_and a 0xff00ff00 + bit_and b 0xff00ff00) % 2 ^ 32 in
+    let rb = (bit_and a 0x00ff00ff + bit_and b 0x00ff00ff) % 2 ^ 32 in
+    let spec = argb_sum (ch_a a + ch_a b) (ch_r a + ch_r b) (ch_g a + ch_g b) (ch_b a + ch_b b) in
+    or_masked ag rb 0xff00ff00 0x00ff00ff refl
+    ∙ omega (mask_ag ag omega, mask_rb rb omega, mask_ag a ha, mask_ag b hb, mask_rb a ha, mask_rb b hb, spec,
+             ch_a_is a, ch_a_is b, ch_r_is a, ch_r_is b, ch_g_is a, ch_g_is b, ch_b_is a, ch_b_is b)
+
+-- ---- Bitwise operations, byte by byte
+
+-- The four bytes of `op a b`, for an operation that acts bit by bit.
+pub op_byte : (op : ℕ → ℕ → ℕ)
+    → ((k a b : ℕ) → op a b / 2 ^ k ≡ op (a / 2 ^ k) (b / 2 ^ k))
+    → ((k a b : ℕ) → op a b % 2 ^ k ≡ op (a % 2 ^ k) (b % 2 ^ k))
+    → (a b : ℕ)
+    → (op a b / 2 ^ 24 ≡ op (a / 2 ^ 24) (b / 2 ^ 24))
+      × (op a b / 2 ^ 16 % 256 ≡ op (a / 2 ^ 16 % 256) (b / 2 ^ 16 % 256))
+      × (op a b / 2 ^ 8 % 256 ≡ op (a / 2 ^ 8 % 256) (b / 2 ^ 8 % 256))
+      × (op a b % 256 ≡ op (a % 256) (b % 256))
+op_byte op high low a b =
+    ( high 24 a b
+    , ap (λ t. t % 256) (high 16 a b) ∙ low 8 (a / 2 ^ 16) (b / 2 ^ 16)
+    , ap (λ t. t % 256) (high 8 a b) ∙ low 8 (a / 2 ^ 8) (b / 2 ^ 8)
+    , low 8 a b
+    )
+
+pub and_byte : (a b : ℕ)
+    → (bit_and a b / 2 ^ 24 ≡ bit_and (a / 2 ^ 24) (b / 2 ^ 24))
+      × (bit_and a b / 2 ^ 16 % 256 ≡ bit_and (a / 2 ^ 16 % 256) (b / 2 ^ 16 % 256))
+      × (bit_and a b / 2 ^ 8 % 256 ≡ bit_and (a / 2 ^ 8 % 256) (b / 2 ^ 8 % 256))
+      × (bit_and a b % 256 ≡ bit_and (a % 256) (b % 256))
+and_byte = op_byte bit_and bit_and-div-two-pow bit_and-mod-two-pow
+
+pub xor_byte : (a b : ℕ)
+    → (bit_xor a b / 2 ^ 24 ≡ bit_xor (a / 2 ^ 24) (b / 2 ^ 24))
+      × (bit_xor a b / 2 ^ 16 % 256 ≡ bit_xor (a / 2 ^ 16 % 256) (b / 2 ^ 16 % 256))
+      × (bit_xor a b / 2 ^ 8 % 256 ≡ bit_xor (a / 2 ^ 8 % 256) (b / 2 ^ 8 % 256))
+      × (bit_xor a b % 256 ≡ bit_xor (a % 256) (b % 256))
+xor_byte = op_byte bit_xor bit_xor-div-two-pow bit_xor-mod-two-pow
+
+pub or_byte : (a b : ℕ)
+    → (bit_or a b / 2 ^ 24 ≡ bit_or (a / 2 ^ 24) (b / 2 ^ 24))
+      × (bit_or a b / 2 ^ 16 % 256 ≡ bit_or (a / 2 ^ 16 % 256) (b / 2 ^ 16 % 256))
+      × (bit_or a b / 2 ^ 8 % 256 ≡ bit_or (a / 2 ^ 8 % 256) (b / 2 ^ 8 % 256))
+      × (bit_or a b % 256 ≡ bit_or (a % 256) (b % 256))
+or_byte = op_byte bit_or bit_or-div-two-pow bit_or-mod-two-pow
+
+-- ---- `Average2`
+
+-- `t & 0xfe` clears the lowest bit of a byte.
+pub mask_fe : (t : ℕ) → t < 256 → bit_and t 0xfe ≡ t / 2 * 2
+mask_fe t small =
+    and_split 1 t 0xfe ∙ omega (bit_and-two-pow-sub-one 7 (t / 2 ^ 1), bit_and-zero (t % 2 ^ 1))
+
+-- `x & 0xfefefefe`, by bytes.
+pub mask_fefefefe : (x : ℕ) → x < 2 ^ 32
+    → bit_and x 0xfefefefe
+      ≡ x / 2 ^ 24 / 2 * 2 * 2 ^ 24 + x / 2 ^ 16 % 256 / 2 * 2 * 2 ^ 16 + x / 2 ^ 8 % 256 / 2 * 2 * 2 ^ 8
+        + x % 256 / 2 * 2
+mask_fefefefe x small =
+    let m = bit_and x 0xfefefefe in
+    let bytes = and_byte x 0xfefefefe in
+    let below : m ≤ x = bit_and-le_left x 0xfefefefe in
+    omega (bytes.0, bytes.1, bytes.2, bytes.3, below, mask_fe (x / 2 ^ 24) omega, mask_fe (x / 2 ^ 16 % 256) omega,
+           mask_fe (x / 2 ^ 8 % 256) omega, mask_fe (x % 256) omega)
+
+-- libwebp's `Average2`, `(((a0 ^ a1) & 0xfefefefe) >> 1) + (a0 & a1)`, is the specification's
+-- `average2`: per byte, `x + y = (x ^ y) + 2 * (x & y)`.
+pub average2_packed : (a b : ℕ) → a < 2 ^ 32 → b < 2 ^ 32
+    → bit_and (bit_xor a b) 0xfefefefe / 2 ^ 1 + bit_and a b ≡ average2 a b
+unfolding average2
+average2_packed a b ha hb =
+    let x = bit_xor a b in
+    let n = bit_and a b in
+    let x_small : x < 2 ^ 32 = bit_xor-lt-two-pow 32 a b ha hb in
+    let n_small : n ≤ a = bit_and-le_left a b in
+    let xs = xor_byte a b in
+    let ns = and_byte a b in
+    let spec = argb_sum ((ch_a a + ch_a b) / 2) ((ch_r a + ch_r b) / 2) ((ch_g a + ch_g b) / 2) ((ch_b a + ch_b b) / 2) in
+    omega (mask_fefefefe x x_small, x_small, n_small, xs.0, xs.1, xs.2, xs.3, ns.0, ns.1, ns.2, ns.3, spec,
+           bit_xor-add-bit_and (a / 2 ^ 24) (b / 2 ^ 24), bit_xor-add-bit_and (a / 2 ^ 16 % 256) (b / 2 ^ 16 % 256),
+           bit_xor-add-bit_and (a / 2 ^ 8 % 256) (b / 2 ^ 8 % 256), bit_xor-add-bit_and (a % 256) (b % 256),
+           ch_a_is a, ch_a_is b, ch_r_is a, ch_r_is b, ch_g_is a, ch_g_is b, ch_b_is a, ch_b_is b)
+
+-- ---- `Clip255`, `ClampedAddSubtractFull`, `ClampedAddSubtractHalf`
+
+-- A clamped value is a byte.
+pub clamp_lt : (v : ℤ) → clamp v < 256
+unfolding clamp
+clamp_lt v = grind
+
+-- A channel is a byte.
+pub ch_a_lt : (p : ℕ) → ch_a p < 256
+ch_a_lt p = omega (ch_a_is p)
+
+pub ch_r_lt : (p : ℕ) → ch_r p < 256
+ch_r_lt p = omega (ch_r_is p)
+
+pub ch_g_lt : (p : ℕ) → ch_g p < 256
+ch_g_lt p = omega (ch_g_is p)
+
+pub ch_b_lt : (p : ℕ) → ch_b p < 256
+ch_b_lt p = omega (ch_b_is p)
+
+-- `(a << 24) | (r << 16) | (g << 8) | b` on bytes is `argb`.
+pub pack_argb : (a r g b : ℕ) → a < 256 → r < 256 → g < 256 → b < 256
+    → bit_or (bit_or (bit_or (a * 2 ^ 24 % 2 ^ 32) (r * 2 ^ 16 % 2 ^ 32)) (g * 2 ^ 8 % 2 ^ 32)) b ≡ argb a r g b
+pack_argb a r g b ha hr hg hb =
+    let ea : a * 2 ^ 24 % 2 ^ 32 ≡ a * 2 ^ 24 = omega in
+    let er : r * 2 ^ 16 % 2 ^ 32 ≡ r * 2 ^ 16 = omega in
+    let eg : g * 2 ^ 8 % 2 ^ 32 ≡ g * 2 ^ 8 = omega in
+    rw (ea, er, eg) (packed a r g b ha hr hg hb ∙ omega (argb_sum a r g b))
+
+-- ---- Casts between `u32` and `i32`, as a goal shows them
+
+-- `x as i32` of a small `u32`.
+pub cast_small : (n : ℕ) → n < 2 ^ 31 → wrap i32 (pos n) ≡ pos n
+cast_small n small = grind
+
+-- `(p >> 24) as i32` is the alpha channel.
+pub cast_a : (p : ℕ) → p < 2 ^ 32 → wrap i32 (pos (p / 2 ^ 24)) ≡ pos (ch_a p)
+cast_a p small = cast_small (p / 2 ^ 24) omega ∙ ap pos (omega (ch_a_is p))
+
+-- `(v & 0xff) as i32`.
+pub cast_byte : (v : ℕ) → wrap i32 (pos (bit_and v 0xff)) ≡ pos (bit_and v 0xff)
+cast_byte v = cast_small (bit_and v 0xff) (omega (mask8 v))
+
+-- libwebp's `ClampedAddSubtractFull`, given what `AddSubtractComponentFull` returns for each
+-- channel.
+pub clamped_full_packed : (c0 c1 c2 ra rr rg rb : ℕ)
+    → ra ≡ clamp (pos (ch_a c0) +ℤ pos (ch_a c1) -ℤ pos (ch_a c2))
+    → rr ≡ clamp (pos (ch_r c0) +ℤ pos (ch_r c1) -ℤ pos (ch_r c2))
+    → rg ≡ clamp (pos (ch_g c0) +ℤ pos (ch_g c1) -ℤ pos (ch_g c2))
+    → rb ≡ clamp (pos (ch_b c0) +ℤ pos (ch_b c1) -ℤ pos (ch_b c2))
+    → bit_or (bit_or (bit_or (ra * 2 ^ 24 % 2 ^ 32) (rr * 2 ^ 16 % 2 ^ 32)) (rg * 2 ^ 8 % 2 ^ 32)) rb
+      ≡ clamp_add_subtract_full c0 c1 c2
+unfolding clamp_add_subtract_full
+clamped_full_packed c0 c1 c2 ra rr rg rb ea er eg eb =
+    rw (ea, er, eg, eb) (pack_argb _ _ _ _ (clamp_lt _) (clamp_lt _) (clamp_lt _) (clamp_lt _))
+
+-- libwebp's `ClampedAddSubtractHalf`, given what `AddSubtractComponentHalf` returns for each
+-- channel of the average `ave` and of `c2`.
+pub clamped_half_packed : (ave c2 ra rr rg rb : ℕ)
+    → ra ≡ clamp (pos (ch_a ave) +ℤ (pos (ch_a ave) -ℤ pos (ch_a c2)) /ℤ pos 2)
+    → rr ≡ clamp (pos (ch_r ave) +ℤ (pos (ch_r ave) -ℤ pos (ch_r c2)) /ℤ pos 2)
+    → rg ≡ clamp (pos (ch_g ave) +ℤ (pos (ch_g ave) -ℤ pos (ch_g c2)) /ℤ pos 2)
+    → rb ≡ clamp (pos (ch_b ave) +ℤ (pos (ch_b ave) -ℤ pos (ch_b c2)) /ℤ pos 2)
+    → bit_or (bit_or (bit_or (ra * 2 ^ 24 % 2 ^ 32) (rr * 2 ^ 16 % 2 ^ 32)) (rg * 2 ^ 8 % 2 ^ 32)) rb
+      ≡ clamp_add_subtract_half ave c2
+unfolding clamp_add_subtract_half
+clamped_half_packed ave c2 ra rr rg rb ea er eg eb =
+    rw (ea, er, eg, eb) (pack_argb _ _ _ _ (clamp_lt _) (clamp_lt _) (clamp_lt _) (clamp_lt _))
+
+-- ---- `Select`
+
+-- The distance of two bytes.
+abbrev pub dist : ℕ → ℕ → ℕ
+dist x y = (x - y) + (y - x)
+
+-- The estimate `L + T - TL` is as far from `L` as `T` is from `TL`, and as far from `T` as `L` is
+-- from `TL`.
+pub dist_l : (x y z : ℕ) → magnitude (pos x +ℤ pos y -ℤ pos z -ℤ pos x) ≡ dist y z
+dist_l x y z = omega integers
+
+pub dist_t : (x y z : ℕ) → magnitude (pos x +ℤ pos y -ℤ pos z -ℤ pos y) ≡ dist x z
+dist_t x y z = omega integers
+
+-- What libwebp's `Sub3(a, b, c) = abs(b - c) - abs(a - c)` is, by parts.
+pub sub3_parts : (x y z : ℕ) (s : ℤ)
+    → s ≡ pos (magnitude (pos y -ℤ pos z)) -ℤ pos (magnitude (pos x -ℤ pos z))
+    → positive_part s + dist x z ≡ negative_part s + dist y z
+sub3_parts x y z s e = rw e (omega integers)
+
+-- libwebp's `Select(a, b, c)` with `a` = T, `b` = L, `c` = TL: `r` is what its last line returns,
+-- given the four values of `Sub3`. It is the specification's `select L T TL`.
+pub select_packed : (a b c r : ℕ) (s3 s2 s1 s0 : ℤ)
+    → s3 ≡ pos (magnitude (pos (ch_a b) -ℤ pos (ch_a c))) -ℤ pos (magnitude (pos (ch_a a) -ℤ pos (ch_a c)))
+    → s2 ≡ pos (magnitude (pos (ch_r b) -ℤ pos (ch_r c))) -ℤ pos (magnitude (pos (ch_r a) -ℤ pos (ch_r c)))
+    → s1 ≡ pos (magnitude (pos (ch_g b) -ℤ pos (ch_g c))) -ℤ pos (magnitude (pos (ch_g a) -ℤ pos (ch_g c)))
+    → s0 ≡ pos (magnitude (pos (ch_b b) -ℤ pos (ch_b c))) -ℤ pos (magnitude (pos (ch_b a) -ℤ pos (ch_b c)))
+    → ((s3 +ℤ s2 +ℤ s1 +ℤ s0 ≤ℤ pos 0) × (r ≡ a)) ⊎ ((pos 0 <ℤ s3 +ℤ s2 +ℤ s1 +ℤ s0) × (r ≡ b))
+    → r ≡ select b a c
+unfolding select
+select_packed a b c r s3 s2 s1 s0 e3 e2 e1 e0 way =
+    let total = s3 +ℤ s2 +ℤ s1 +ℤ s0 in
+    let to_t = dist (ch_a a) (ch_a c) + dist (ch_r a) (ch_r c) + dist (ch_g a) (ch_g c) + dist (ch_b a) (ch_b c) in
+    let to_l = dist (ch_a b) (ch_a c) + dist (ch_r b) (ch_r c) + dist (ch_g b) (ch_g c) + dist (ch_b b) (ch_b c) in
+    let parts : positive_part total + to_t ≡ negative_part total + to_l =
+        omega (integers, sub3_parts (ch_a a) (ch_a b) (ch_a c) s3 e3, sub3_parts (ch_r a) (ch_r b) (ch_r c) s2 e2,
+               sub3_parts (ch_g a) (ch_g b) (ch_g c) s1 e1, sub3_parts (ch_b a) (ch_b b) (ch_b c) s0 e0) in
+    let p_l : magnitude (pos (ch_a b) +ℤ pos (ch_a a) -ℤ pos (ch_a c) -ℤ pos (ch_a b))
+              + magnitude (pos (ch_r b) +ℤ pos (ch_r a) -ℤ pos (ch_r c) -ℤ pos (ch_r b))
+              + magnitude (pos (ch_g b) +ℤ pos (ch_g a) -ℤ pos (ch_g c) -ℤ pos (ch_g b))
+              + magnitude (pos (ch_b b) +ℤ pos (ch_b a) -ℤ pos (ch_b c) -ℤ pos (ch_b b)) ≡ to_t =
+        omega (dist_l (ch_a b) (ch_a a) (ch_a c), dist_l (ch_r b) (ch_r a) (ch_r c), dist_l (ch_g b) (ch_g a) (ch_g c),
+               dist_l (ch_b b) (ch_b a) (ch_b c)) in
+    let p_t : magnitude (pos (ch_a b) +ℤ pos (ch_a a) -ℤ pos (ch_a c) -ℤ pos (ch_a a))
+              + magnitude (pos (ch_r b) +ℤ pos (ch_r a) -ℤ pos (ch_r c) -ℤ pos (ch_r a))
+              + magnitude (pos (ch_g b) +ℤ pos (ch_g a) -ℤ pos (ch_g c) -ℤ pos (ch_g a))
+              + magnitude (pos (ch_b b) +ℤ pos (ch_b a) -ℤ pos (ch_b c) -ℤ pos (ch_b a)) ≡ to_l =
+        omega (dist_t (ch_a b) (ch_a a) (ch_a c), dist_t (ch_r b) (ch_r a) (ch_r c), dist_t (ch_g b) (ch_g a) (ch_g c),
+               dist_t (ch_b b) (ch_b a) (ch_b c)) in
+    elim way [
+      inl top ↦
+        let not_less : to_l ≤ to_t = omega (integers, parts, top.0.by_parts) in
+        rw (p_l, p_t) (grind only (not_less, top.1))
+    | inr left ↦
+        let less : to_t < to_l = omega (integers, parts, left.0.by_parts) in
+        rw (p_l, p_t) (grind only (less, left.1))
+    ]
+
+-- ---- `VP8LAddGreenToBlueAndRed_C`
+
+-- One pixel of libwebp's `VP8LAddGreenToBlueAndRed_C`, with the names of its locals: it is the
+-- specification's `add_green_pixel`.
+pub add_green_packed : (v green rb rb2 rb3 : ℕ) → v < 2 ^ 32
+    → green ≡ bit_and (v / 2 ^ 8) 255
+    → rb ≡ bit_and v 0x00ff00ff
+    → rb2 ≡ rb + bit_or (green * 2 ^ 16 % 2 ^ 32) green
+    → rb3 ≡ bit_and rb2 0x00ff00ff
+    → bit_or (bit_and v 0xff00ff00) rb3 ≡ add_green_pixel v
+unfolding add_green_pixel
+add_green_packed v green rb rb2 rb3 small e_green e_rb e_rb2 e_rb3 =
+    let g = bit_and (v / 2 ^ 8) 255 in
+    let g_is : g ≡ v / 2 ^ 8 % 256 = mask8 (v / 2 ^ 8) in
+    let shifted : g * 2 ^ 16 % 2 ^ 32 ≡ g * 2 ^ 16 = omega in
+    let both : bit_or (g * 2 ^ 16 % 2 ^ 32) g ≡ g * 2 ^ 16 + g =
+        ap (λ t. bit_or t g) shifted ∙ join 16 (g * 2 ^ 16) g omega omega in
+    let sum = bit_and v 0x00ff00ff + bit_or (g * 2 ^ 16 % 2 ^ 32) g in
+    let sum_small : sum < 2 ^ 32 = omega (both, mask_rb v small, g_is) in
+    let spec = argb_sum (ch_a v) (ch_r v + ch_g v) (ch_g v) (ch_b v + ch_g v) in
+    rw (e_rb3, e_rb2, e_rb, e_green)
+      (or_masked v sum 0xff00ff00 0x00ff00ff refl
+       ∙ omega (mask_ag v small, mask_rb v small, mask_rb sum sum_small, both, g_is, spec, ch_a_is v, ch_r_is v,
+                ch_g_is v, ch_b_is v))

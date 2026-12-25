@@ -1,0 +1,214 @@
+-- That the port's statements compute the model of `Blend.antt`: the masks and shifts are the
+-- channels, the two casts to `uint8_t` and the one of the scaled channel cut nothing off, and
+-- the four shifted channels joined by `|` are their sum.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.demux.specs.Blend use
+    blend_pixel, blend_row, blend_step, chan, dst_factor, lib_alpha, lib_channel, lib_scale, lib_scaled, pack,
+    pixel_at, put_px, turns
+from Rattle.webp_lemmas.specs.BitLaws use byte_at
+from native.Bits use bit_and-two-pow-sub-one, bit_or_comm, mul-two-pow-bit_or
+from native.Nat use mul-div-le, mul-le-mul_left, mul-le-mul_right, mul_assoc
+
+-- `(x & 0xff)` cast to `uint8_t`.
+pub low_byte : (w : ℕ) → bit_and w 255 % 2 ^ 8 ≡ w % 256
+low_byte w = ap (λ x. x % 2 ^ 8) (bit_and-two-pow-sub-one 8 w) ∙ omega
+
+pub nonzero : (n : ℕ) → n ≢ 0 → eqb n 0 ≡ false
+nonzero n ne = grind (ne)
+
+-- ---- `BlendChannelNonPremult`
+
+pub scaled_exact : (x y sc dc sa da scale bu cs : ℕ)
+    → sc ≡ bit_and x 255 % 2 ^ 8 → dc ≡ bit_and y 255 % 2 ^ 8
+    → bu ≡ sc * sa + dc * da → cs ≡ 3 * 8
+    → bu * scale / 2 ^ cs % 2 ^ 8 ≡ lib_scaled (x % 256) sa (y % 256) da scale
+scaled_exact x y sc dc sa da scale bu cs esc edc ebu ecs =
+    let es : sc ≡ x % 256 = esc ∙ low_byte x in
+    let ed : dc ≡ y % 256 = edc ∙ low_byte y in
+    let eu : bu ≡ x % 256 * sa + y % 256 * da = ebu ∙ (λ j. es j * sa + ed j * da) in
+    λ j. eu j * scale / 2 ^ ecs j % 2 ^ 8
+
+-- ---- `BlendPixelNonPremult`
+
+-- `src_a + dst_factor_a < 256` (the C asserts it): neither cast to `uint8_t` cuts anything off.
+pub factor_small : (sa da : ℕ) → 1 ≤ sa → sa ≤ 255 → da ≤ 255 → sa + da * (256 - sa) / 256 ≤ 255
+factor_small sa da h1 h2 h3 =
+    let m : da * (256 - sa) ≤ 255 * (256 - sa) = mul-le-mul_right (256 - sa) h3 in
+    omega (m, h1, h2)
+
+-- `blend_unscaled < 2^32 / scale` (the C asserts it), and the scaled channel is a byte.
+pub channel_small : (sc sa dc dfa : ℕ) → sc ≤ 255 → dc ≤ 255
+    → (sc * sa + dc * dfa) * (16777216 / (sa + dfa)) / 16777216 ≤ 255
+channel_small sc sa dc dfa hs hd =
+    let ba = sa + dfa in
+    let q = 16777216 / ba in
+    let m1 : sc * sa ≤ 255 * sa = mul-le-mul_right sa hs in
+    let m2 : dc * dfa ≤ 255 * dfa = mul-le-mul_right dfa hd in
+    let u : sc * sa + dc * dfa ≤ 255 * ba = omega (m1, m2) in
+    let m3 : (sc * sa + dc * dfa) * q ≤ 255 * ba * q = mul-le-mul_right q u in
+    let m4 : 255 * ba * q ≡ 255 * (ba * q) = mul_assoc 255 ba q in
+    let m5 : ba * q ≤ 16777216 = mul-div-le 16777216 ba in
+    omega (m3, m4, m5)
+
+-- One channel: what `BlendChannelNonPremult` returns is `lib_channel`.
+pub channel_exact : (sc dc sa da dfa scale r : ℕ) → sc ≤ 255 → dc ≤ 255
+    → dfa ≡ dst_factor sa da → scale ≡ lib_scale sa da → r ≡ lib_scaled sc sa dc dfa scale
+    → (r ≡ lib_channel sc sa dc da) × (r ≤ 255)
+channel_exact sc dc sa da dfa scale r hs hd edfa escale er =
+    let small = channel_small sc sa dc (dst_factor sa da) hs hd in
+    let e1 : r ≡ (sc * sa + dc * dst_factor sa da) * lib_scale sa da / 16777216 % 256 =
+        er ∙ (λ j. (sc * sa + dc * edfa j) * escale j / 16777216 % 256) in
+    let e2 : r ≡ lib_channel sc sa dc da = omega (e1, small) in
+    (e2, omega (e2, small))
+
+-- `r | g << 8 | b << 16 | a << 24`.
+pub packed : (r g b a : ℕ) → r < 256 → g < 256 → b < 256 → a < 256
+    → bit_or (bit_or (bit_or r (g * 2 ^ 8)) (b * 2 ^ 16)) (a * 2 ^ 24) ≡ pack r g b a
+packed r g b a hr hg hb ha =
+    let s1 : bit_or r (g * 2 ^ 8) ≡ g * 2 ^ 8 + r =
+        bit_or_comm r (g * 2 ^ 8) ∙ mul-two-pow-bit_or 8 g r (omega (hr)) in
+    let s2 : bit_or (g * 2 ^ 8 + r) (b * 2 ^ 16) ≡ b * 2 ^ 16 + (g * 2 ^ 8 + r) =
+        bit_or_comm (g * 2 ^ 8 + r) (b * 2 ^ 16) ∙ mul-two-pow-bit_or 16 b (g * 2 ^ 8 + r) (omega (hr, hg)) in
+    let s3 : bit_or (b * 2 ^ 16 + (g * 2 ^ 8 + r)) (a * 2 ^ 24) ≡ a * 2 ^ 24 + (b * 2 ^ 16 + (g * 2 ^ 8 + r)) =
+        bit_or_comm (b * 2 ^ 16 + (g * 2 ^ 8 + r)) (a * 2 ^ 24)
+        ∙ mul-two-pow-bit_or 24 a (b * 2 ^ 16 + (g * 2 ^ 8 + r)) (omega (hr, hg, hb)) in
+    ap (λ t. bit_or (bit_or t (b * 2 ^ 16)) (a * 2 ^ 24)) s1 ∙ ap (λ t. bit_or t (a * 2 ^ 24)) s2 ∙ s3 ∙ omega
+
+-- The branch `src_a == 0`.
+pub pixel_kept : (src dst sa v : ℕ) → sa ≡ chan src 3 → sa ≡ 0 → v ≡ dst → v ≡ blend_pixel src dst
+pixel_kept src dst sa v esa zero_a ev =
+    let c : eqb (chan src 3) 0 ≡ true = grind (esa, zero_a) in
+    ev ∙ sym (ap (λ t. cond t dst
+        (pack (lib_channel (chan src 0) (chan src 3) (chan dst 0) (chan dst 3))
+          (lib_channel (chan src 1) (chan src 3) (chan dst 1) (chan dst 3))
+          (lib_channel (chan src 2) (chan src 3) (chan dst 2) (chan dst 3))
+          (lib_alpha (chan src 3) (chan dst 3)))) c)
+
+-- The other branch, with the port's intermediate values.
+pub pixel_blended : (src dst sa da dfa ba scale r g b v : ℕ)
+    → sa ≡ chan src 3 → sa ≢ 0 → da ≡ chan dst 3
+    → dfa ≡ da * (256 - sa) / 2 ^ 8 % 2 ^ 8
+    → ba ≡ (sa + dfa) % 2 ^ 8
+    → scale ≡ 16777216 / ba
+    → r ≡ lib_scaled (chan src 0) sa (chan dst 0) dfa scale
+    → g ≡ lib_scaled (chan src 1) sa (chan dst 1) dfa scale
+    → b ≡ lib_scaled (chan src 2) sa (chan dst 2) dfa scale
+    → v ≡ bit_or (bit_or (bit_or r (g * 2 ^ 8)) (b * 2 ^ 16)) (ba * 2 ^ 24)
+    → v ≡ blend_pixel src dst
+pixel_blended src dst sa da dfa ba scale r g b v esa ne eda edfa eba escale er eg eb ev =
+    let hsa : sa ≤ 255 = omega (esa) in
+    let hda : da ≤ 255 = omega (eda) in
+    let fs : sa + da * (256 - sa) / 256 ≤ 255 = factor_small sa da (omega (ne)) hsa hda in
+    let edfa' : dfa ≡ dst_factor sa da = omega (edfa, fs) in
+    let eba' : ba ≡ lib_alpha sa da = omega (eba, edfa', fs) in
+    let escale' : scale ≡ lib_scale sa da = escale ∙ ap (λ t. 16777216 / t) eba' in
+    let cr = channel_exact (chan src 0) (chan dst 0) sa da dfa scale r omega omega edfa' escale' er in
+    let cg = channel_exact (chan src 1) (chan dst 1) sa da dfa scale g omega omega edfa' escale' eg in
+    let cb = channel_exact (chan src 2) (chan dst 2) sa da dfa scale b omega omega edfa' escale' eb in
+    let p1 : v ≡ pack r g b ba = ev ∙ packed r g b ba (omega (cr.1)) (omega (cg.1)) (omega (cb.1)) (omega (eba', fs)) in
+    let p2 : pack r g b ba
+          ≡ pack (lib_channel (chan src 0) (chan src 3) (chan dst 0) (chan dst 3))
+              (lib_channel (chan src 1) (chan src 3) (chan dst 1) (chan dst 3))
+              (lib_channel (chan src 2) (chan src 3) (chan dst 2) (chan dst 3))
+              (lib_alpha (chan src 3) (chan dst 3)) =
+        (λ j. pack (cr.0 j) (cg.0 j) (cb.0 j) (eba' j))
+        ∙ (λ j. pack (lib_channel (chan src 0) (esa j) (chan dst 0) (eda j))
+              (lib_channel (chan src 1) (esa j) (chan dst 1) (eda j))
+              (lib_channel (chan src 2) (esa j) (chan dst 2) (eda j))
+              (lib_alpha (esa j) (eda j))) in
+    let c : eqb (chan src 3) 0 ≡ false = nonzero (chan src 3) (λ z. ne (esa ∙ z)) in
+    p1 ∙ p2 ∙ sym (ap (λ t. cond t dst
+        (pack (lib_channel (chan src 0) (chan src 3) (chan dst 0) (chan dst 3))
+          (lib_channel (chan src 1) (chan src 3) (chan dst 1) (chan dst 3))
+          (lib_channel (chan src 2) (chan src 3) (chan dst 2) (chan dst 3))
+          (lib_alpha (chan src 3) (chan dst 3)))) c)
+
+-- ---- `get_pixel`, `put_pixel`
+
+pub pixel_read : (canvas : List ℕ) (i p e1 e2 e3 e4 : ℕ) → p ≡ i * 4
+    → get_elem? canvas p ≡ Some e1 → get_elem? canvas (p + 1) ≡ Some e2
+    → get_elem? canvas (p + 2) ≡ Some e3 → get_elem? canvas (p + 3) ≡ Some e4
+    → e1 < 2 ^ 8 → e2 < 2 ^ 8 → e3 < 2 ^ 8 → e4 < 2 ^ 8
+    → bit_or (bit_or (bit_or e1 (e2 * 2 ^ 8 % 2 ^ 32)) (e3 * 2 ^ 16 % 2 ^ 32)) (e4 * 2 ^ 24 % 2 ^ 32)
+      ≡ pixel_at canvas i
+pixel_read canvas i p e1 e2 e3 e4 ep a1 a2 a3 a4 h1 h2 h3 h4 =
+    let b1 : get_or canvas (i * 4) 0 ≡ e1 = ap (λ t. get_or canvas t 0) (sym ep) ∙ byte_at canvas p e1 a1 in
+    let b2 : get_or canvas (i * 4 + 1) 0 ≡ e2 =
+        ap (λ t. get_or canvas (t + 1) 0) (sym ep) ∙ byte_at canvas (p + 1) e2 a2 in
+    let b3 : get_or canvas (i * 4 + 2) 0 ≡ e3 =
+        ap (λ t. get_or canvas (t + 2) 0) (sym ep) ∙ byte_at canvas (p + 2) e3 a3 in
+    let b4 : get_or canvas (i * 4 + 3) 0 ≡ e4 =
+        ap (λ t. get_or canvas (t + 3) 0) (sym ep) ∙ byte_at canvas (p + 3) e4 a4 in
+    let w2 : e2 * 2 ^ 8 % 2 ^ 32 ≡ e2 * 2 ^ 8 = omega (h2) in
+    let w3 : e3 * 2 ^ 16 % 2 ^ 32 ≡ e3 * 2 ^ 16 = omega (h3) in
+    let w4 : e4 * 2 ^ 24 % 2 ^ 32 ≡ e4 * 2 ^ 24 = omega (h4) in
+    (λ j. bit_or (bit_or (bit_or e1 (w2 j)) (w3 j)) (w4 j))
+    ∙ packed e1 e2 e3 e4 (omega (h1)) (omega (h2)) (omega (h3)) (omega (h4))
+    ∙ sym (λ j. pack (b1 j) (b2 j) (b3 j) (b4 j))
+
+pub pixel_written : (canvas new : List ℕ) (i p px : ℕ) → p ≡ i * 4
+    → new ≡ set (set (set (set canvas p (bit_and px 255 % 2 ^ 8)) (p + 1) (bit_and (px / 2 ^ 8) 255 % 2 ^ 8))
+              (p + 2) (bit_and (px / 2 ^ 16) 255 % 2 ^ 8)) (p + 3) (bit_and (px / 2 ^ 24) 255 % 2 ^ 8)
+    → new ≡ put_px canvas i px
+pixel_written canvas new i p px ep en =
+    let b0 : bit_and px 255 % 2 ^ 8 ≡ chan px 0 = low_byte px ∙ omega in
+    let b1 : bit_and (px / 2 ^ 8) 255 % 2 ^ 8 ≡ chan px 1 = low_byte (px / 2 ^ 8) in
+    let b2 : bit_and (px / 2 ^ 16) 255 % 2 ^ 8 ≡ chan px 2 = low_byte (px / 2 ^ 16) in
+    let b3 : bit_and (px / 2 ^ 24) 255 % 2 ^ 8 ≡ chan px 3 = low_byte (px / 2 ^ 24) in
+    en ∙ (λ j. set (set (set (set canvas (ep j) (b0 j)) (ep j + 1) (b1 j)) (ep j + 2) (b2 j)) (ep j + 3) (b3 j))
+
+-- ---- `BlendPixelRowNonPremult`
+
+pub turns_snoc : {S : Type 0} (n i : ℕ) (f : ℕ → S → S) (s : S)
+    → turns (suc n) i f s ≡ f (i + n) (turns n i f s)
+unfolding turns
+turns_snoc zero i f s = let same : i ≡ i + 0 = omega in ap (λ j. f j s) same
+turns_snoc (suc n) i f s =
+    let same : suc i + n ≡ i + suc n = omega in
+    turns_snoc n (suc i) f (f i s) ∙ ap (λ j. f j (turns n (suc i) f (f i s))) same
+
+-- One more turn of a loop that counts from 0.
+pub turns_next : {S : Type 0} (f : ℕ → S → S) (s cur new : S) (n n' : ℕ) → n' ≡ n + 1
+    → cur ≡ turns n 0 f s → new ≡ f n cur → new ≡ turns n' 0 f s
+turns_next f s cur new n n' next at step =
+    let more : n' ≡ suc n = omega in
+    let index : 0 + n ≡ n = omega in
+    step
+    ∙ ap (f n) at
+    ∙ sym (ap (λ j. f j (turns n 0 f s)) index)
+    ∙ sym (turns_snoc n 0 f s)
+    ∙ sym (ap (λ m. turns m 0 f s) more)
+
+-- The alpha test of the row loop, on the pixel just read.
+pub alpha_read : (px a cs : ℕ) → a ≡ bit_and (px / 2 ^ cs) 255 % 2 ^ 8 → cs ≡ 3 * 8 → a ≡ chan px 3
+alpha_read px a cs ea ecs = ea ∙ ap (λ c. bit_and (px / 2 ^ c) 255 % 2 ^ 8) ecs ∙ low_byte (px / 2 ^ 24)
+
+-- A turn that blends.
+pub step_blends : (dst src new : List ℕ) (off i sp dp bp a : ℕ)
+    → sp ≡ pixel_at src (off + i) → a ≡ chan sp 3 → a ≢ 255
+    → dp ≡ pixel_at dst (off + i) → bp ≡ blend_pixel sp dp
+    → new ≡ put_px src (off + i) bp
+    → new ≡ blend_step dst off i src
+step_blends dst src new off i sp dp bp a esp ea ne edp ebp en =
+    let c : eqb (chan (pixel_at src (off + i)) 3) 255 ≡ false = grind (ea, ne, esp) in
+    let e : new ≡ put_px src (off + i) (blend_pixel (pixel_at src (off + i)) (pixel_at dst (off + i))) =
+        en ∙ ap (put_px src (off + i)) (ebp ∙ (λ j. blend_pixel (esp j) (edp j))) in
+    e ∙ sym (ap (λ t. cond t src
+        (put_px src (off + i) (blend_pixel (pixel_at src (off + i)) (pixel_at dst (off + i))))) c)
+
+-- A turn that leaves an opaque pixel alone.
+pub step_keeps : (dst src new : List ℕ) (off i sp a : ℕ)
+    → sp ≡ pixel_at src (off + i) → a ≡ chan sp 3 → a ≡ 255 → new ≡ src
+    → new ≡ blend_step dst off i src
+step_keeps dst src new off i sp a esp ea full en =
+    let c : eqb (chan (pixel_at src (off + i)) 3) 255 ≡ true = grind (ea, full, esp) in
+    en ∙ sym (ap (λ t. cond t src
+        (put_px src (off + i) (blend_pixel (pixel_at src (off + i)) (pixel_at dst (off + i))))) c)

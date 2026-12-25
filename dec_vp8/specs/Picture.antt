@@ -1,0 +1,438 @@
+-- The calls of `io->put`: one for each macroblock row, from top to bottom, and the rows of each are
+-- those of the planes that the specification crops out of its frame buffer.
+--
+-- `Band`, `Handed` and `Cut` are those of the output stage (dec_webp/specs/Emit.antt), which this
+-- crate cannot name.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from native.List use get_or-append, get_or-append_right, get_or-drop, get_or-take, length-append, length-drop, length-take_of_le
+from std.Path use ap, subst, sym, transport, ◌∙◌
+from Rattle.webp_spec_vp8.specs.Basics use extract, for_count, for_range
+from Rattle.webp_spec_vp8.specs.Dixie use crop_plane
+from Rattle.dec_common.types use VP8Io
+from Rattle.dec_vp8.types use vp8i_dec-VP8Decoder as VP8Decoder
+from RattleOwnership.References use RefValue
+from Rattle.dec_vp8.specs.Frame use FrameRun, Final, RowRun, RowShown, WholeFrame, caches, final_size, frame_agrees, g, shape_of, shown, t
+from Rattle.dec_vp8.specs.FrameStep use cache_filter, lines_above
+from Rattle.dec_vp8.specs.LoopRow use GivesRow, HandsRow, PutsRel, RowHolds, extra_rows, for_last, held_above, io_for, puts_same, row_chroma, row_luma, rows_from, rows_to
+from Rattle.dec_vp8.specs.LoopFrame use inner_at, params_at
+from Rattle.dec_vp8.specs.RowPlanes use times_up
+from Rattle.dec_vp8.specs.SpecFrames use geom_facts, seen_at
+from Rattle.dec_vp8.specs.FrameDone use Handing
+from Rattle.dec_vp8.specs.TokenLaws use bool_cases
+from Rattle.dec_vp8.specs.WorkBuffer use KeptRow, row_begun
+from Rattle.webp_spec_vp8.specs.Basics use if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.BoolDecoder use Prims
+from Rattle.webp_spec_vp8.specs.Dixie use Headers
+from Rattle.webp_spec_vp8.specs.Frame use Frame
+from Rattle.webp_spec_vp8.specs.Header use LoopFilterHdr, SegmentHdr
+from Rattle.webp_spec_vp8.specs.LoopFilter use FilterParams
+from Rattle.webp_spec_vp8.specs.ModeMV use MbInfo
+from Rattle.webp_spec_vp8.specs.Predict use Geom, Img, geom_of_mbs
+
+-- ---- `crop_plane`
+
+crop_turn : (b : List ℕ) (origin stride n : ℕ) → ℕ → List ℕ → List ℕ
+crop_turn b origin stride n j out = out ++ extract b (origin + j * stride) (origin + j * stride + n)
+
+crop_is : (b : List ℕ) (origin stride n rows : ℕ) → crop_plane b origin stride n rows ≡ for_count rows 0 [] (crop_turn b origin stride n)
+unfolding crop_plane crop_turn
+crop_is b origin stride n rows =
+    let all : rows - 0 ≡ rows = omega in
+    ap (λ k. for_count k 0 [] (crop_turn b origin stride n)) all
+
+-- Row `r`, column `x` of the cropped plane, if the buffer has the rows.
+crop_at : (b : List ℕ) (origin stride n rows : ℕ) → ((j : ℕ) → j < rows → origin + j * stride + n ≤ length b)
+    → (length (for_count rows 0 [] (crop_turn b origin stride n)) ≡ rows * n)
+      × ((r x : ℕ) → r < rows → x < n
+          → get_or (for_count rows 0 [] (crop_turn b origin stride n)) (r * n + x) 0 ≡ get_or b (origin + r * stride + x) 0)
+unfolding for_count crop_turn
+crop_at b origin stride n zero room = (omega, (λ r x lt lx. absurd (omega (lt))))
+crop_at b origin stride n (suc k) room =
+    let before = crop_at b origin stride n k (λ j lt. room j (omega (lt))) in
+    let so_far : List ℕ = for_count k 0 [] (crop_turn b origin stride n) in
+    let from : ℕ = origin + k * stride in
+    let one : List ℕ = extract b from (from + n) in
+    let is : for_count (suc k) 0 [] (crop_turn b origin stride n) ≡ so_far ++ one =
+        for_last k 0 [] (crop_turn b origin stride n) ∙ (let z : 0 + k ≡ k = omega in ap (λ j. crop_turn b origin stride n j so_far) z) in
+    let width : from + n - from ≡ n = omega in
+    let has : from + n ≤ length b = room k omega in
+    let one_is : one ≡ take n (drop from b) = ap (λ w. take w (drop from b)) width in
+    let one_len : length one ≡ n = ap length one_is ∙ length-take_of_le n (drop from b) (omega (length-drop from b, has)) in
+    let next : suc k * n ≡ k * n + n = grind in
+    ( ap length is ∙ length-append so_far one ∙ omega (before.0, one_len, next)
+    , (λ r x lt lx.
+        (let ways : (r < k) ⊎ (r ≡ k) = omega (lt) in
+         elim ways [
+           inl early ↦
+             (let up : suc r * n ≤ k * n = times_up (suc r) k n early in
+              let row : suc r * n ≡ r * n + n = grind in
+              ap (λ l. get_or l (r * n + x) 0) is ∙ get_or-append so_far one 0 (r * n + x) (omega (before.0, up, row, lx)) ∙ before.1 r x early lx)
+         | inr e ↦
+             (let at : r * n ≡ k * n = ap (λ r. r * n) e in
+              ap (λ l. get_or l (r * n + x) 0) is
+              ∙ get_or-append_right so_far one 0 (r * n + x) (omega (before.0, at))
+              ∙ ap (λ i. get_or one i 0) (let i_is : r * n + x - length so_far ≡ x = omega (before.0, at) in i_is)
+              ∙ ap (λ l. get_or l x 0) one_is ∙ get_or-take n (drop from b) x 0 lx ∙ get_or-drop from b x 0
+              ∙ ap (λ r. get_or b (origin + r * stride + x) 0) (sym e))
+         ])) )
+
+pub crop_pixel : (b : List ℕ) (origin stride n rows r x : ℕ) → ((j : ℕ) → j < rows → origin + j * stride + n ≤ length b)
+    → r < rows → x < n → get_or (crop_plane b origin stride n rows) (r * n + x) 0 ≡ get_or b (origin + r * stride + x) 0
+crop_pixel b origin stride n rows r x room lt lx =
+    ap (λ l. get_or l (r * n + x) 0) (crop_is b origin stride n rows) ∙ (crop_at b origin stride n rows room).1 r x lt lx
+
+-- ---- One call
+
+-- The call for row `r` of `h`, in the constants of the frame: `C` is the filtered cache, `b` what `put` gave.
+abbrev pub CallIs : {S X : Type 0} (Puts : PutsRel S) (alpha : Option X) (r h id s us oy ou ov t : ℕ) (C : Img) (ip io : VP8Io) (hp h' : S) (b : Bool) → Type 0
+CallIs Puts alpha r h id s us oy ou ov t C ip io hp h' b =
+    (a : Option (List ℕ)) × (alpha ≡ None → a ≡ None) × (alpha ≢ None → a ≢ None)
+    × (io ≡ io_for ip (rows_from t r) (rows_to t r h ip.crop_bottom))
+    × Puts hp io (drop (oy - lines_above t r * s + id * 16 * s) C.y) (drop (ou - (lines_above t r / 2) * us + id * 8 * us) C.u)
+        (drop (ov - (lines_above t r / 2) * us + id * 8 * us) C.v) a b h'
+
+and_true : (b : Bool) → (b && true) ≡ b
+and_true true = refl
+and_true false = refl
+
+-- The row of `d` has lines to give: so does `m`, the decoder after `ReconstructRow`.
+pub due_after : (row : ℕ) (d m : VP8Decoder) (bottom : ℕ) → KeptRow (row_begun d) m → d.mb_y ≡ row → d.br_mb_y ≡ d.mb_h
+    → rows_from (extra_rows d.filter_type) row < rows_to (extra_rows d.filter_type) row d.mb_h bottom
+    → rows_from (extra_rows m.filter_type) m.thread_ctx.mb_y < rows_to (extra_rows m.filter_type) m.thread_ctx.mb_y m.br_mb_y bottom
+due_after row d m bottom kept is_row all due =
+    let f : m.filter_type ≡ d.filter_type = ap (λ m. m.filter_type) kept in
+    let y : m.thread_ctx.mb_y ≡ row = ap (λ m. m.thread_ctx.mb_y) kept ∙ is_row in
+    let b : m.br_mb_y ≡ d.mb_h = ap (λ m. m.br_mb_y) kept ∙ all in
+    transport (λ i. rows_from (extra_rows (sym f i)) (sym y i) < rows_to (extra_rows (sym f i)) (sym y i) (sym b i) bottom) due
+
+mod _ {S : Type 0} (Puts : PutsRel S) (seg : SegmentHdr) (lf : LoopFilterHdr) (seen : List MbInfo) (row : ℕ) (d m : VP8Decoder)
+      (ip io : VP8Io) (hp h' : S) (b : Bool) (kept : KeptRow (row_begun d) m) (is_row : d.mb_y ≡ row) (whole : WholeFrame d) (last : row < d.mb_h)
+      (filters : 0 < d.filter_type → RowHolds d.f_info 0 (0 + d.mb_w) (params_at seg lf seen) (inner_at seen))
+      (gives : GivesRow Puts m ip io hp h' b) where
+
+  pub call_is : CallIs Puts d.alpha_data row d.mb_h d.thread_ctx.id d.cache_y_stride d.cache_uv_stride d.cache_y_off d.cache_u_off d.cache_v_off
+      (extra_rows d.filter_type)
+      (cache_filter seg lf seen d.filter_type row d.mb_w d.thread_ctx.id d.cache_y_stride d.cache_uv_stride d.cache_y_off d.cache_u_off d.cache_v_off (caches m))
+      ip io hp h' b
+  call_is =
+      let M : VP8Decoder = record (row_begun d) { yuv_b = m.yuv_b; yuv_t = m.yuv_t; cache_y = m.cache_y; cache_u = m.cache_u; cache_v = m.cache_v } in
+      let c : GivesRow Puts M ip io hp h' b = subst (λ z. GivesRow Puts z ip io hp h' b) kept gives in
+      let PA : ℕ → FilterParams = params_at seg lf seen in
+      let IN : ℕ → Bool = inner_at seen in
+      let ft : ℕ = d.filter_type in
+      let T : ℕ = extra_rows ft in
+      let s : ℕ = d.cache_y_stride in
+      let us : ℕ = d.cache_uv_stride in
+      let id : ℕ = d.thread_ctx.id in
+      let flag : Bool = ltb 0 ft && leb d.tl_mb_y d.mb_y && leb d.mb_y d.br_mb_y in
+      let flag_is : flag ≡ ltb 0 ft =
+          (let a : leb d.tl_mb_y d.mb_y ≡ true = grind (whole.top) in
+           let b : leb d.mb_y d.br_mb_y ≡ true = grind (whole.bottom, is_row, last) in
+           simp (a, b) (and_true (ltb 0 ft && true) ∙ and_true (ltb 0 ft))) in
+      let n_is : d.br_mb_x - d.tl_mb_x ≡ d.mb_w = omega (whole.left, whole.right) in
+      let holds : flag ≡ true → RowHolds d.f_info d.tl_mb_x (d.tl_mb_x + (d.br_mb_x - d.tl_mb_x)) PA IN =
+          λ on. (let some : 0 < ft = grind (sym flag_is ∙ on) in
+                 transport (λ i. RowHolds d.f_info (sym whole.left i) (sym whole.left i + sym n_is i) PA IN) (filters some)) in
+          ( c.0, c.1, c.2
+          , c.3 ∙ (λ i. io_for ip (rows_from T (is_row i)) (rows_to T (is_row i) (whole.bottom i) ip.crop_bottom))
+          , puts_same Puts hp h' refl
+              ((λ i. drop (d.cache_y_off - held_above T (is_row i) * s + id * 16 * s)
+                  (if flag_is i then row_luma PA IN ft (whole.left i) (n_is i) (is_row i) (d.cache_y_off + id * 16 * s) s m.cache_y else m.cache_y))
+               ∙ ap (drop (d.cache_y_off - lines_above T row * s + id * 16 * s))
+                   (elim (bool_cases (ltb 0 ft)) [ inl on ↦ simp (on) refl | inr off ↦ simp (off) refl ]))
+              ((λ i. drop (d.cache_u_off - (held_above T (is_row i) / 2) * us + id * 8 * us)
+                  (if flag_is i then row_chroma PA IN ft (whole.left i) (n_is i) (is_row i) (d.cache_u_off + id * 8 * us) us m.cache_u else m.cache_u))
+               ∙ ap (drop (d.cache_u_off - (lines_above T row / 2) * us + id * 8 * us))
+                   (elim (bool_cases (ltb 0 ft)) [ inl on ↦ simp (on) refl | inr off ↦ simp (off) refl ]))
+              ((λ i. drop (d.cache_v_off - (held_above T (is_row i) / 2) * us + id * 8 * us)
+                  (if flag_is i then row_chroma PA IN ft (whole.left i) (n_is i) (is_row i) (d.cache_v_off + id * 8 * us) us m.cache_v else m.cache_v))
+               ∙ ap (drop (d.cache_v_off - (lines_above T row / 2) * us + id * 8 * us))
+                   (elim (bool_cases (ltb 0 ft)) [ inl on ↦ simp (on) refl | inr off ↦ simp (off) refl ]))
+              refl refl (c.4 PA IN holds) )
+
+-- ---- All calls
+
+-- `rows` holds `n` rows of `w` samples, `stride` apart: the rows of `plane` from row `first` on.
+abbrev pub Band : (rows plane : List ℕ) (stride w first n : ℕ) → Type 0
+Band rows plane stride w first n =
+    (r x : ℕ) → r < n → x < w → get_or rows (r * stride + x) 0 ≡ get_or plane ((first + r) * w + x) 0
+
+-- The three slices are the frame's rows `mb_y .. mb_y + mb_h - 1`, and the chroma rows for them.
+abbrev pub Handed : Frame → VP8Io → (y u v : List ℕ) → Type 0
+Handed f io y u v =
+    Band y f.y io.y_stride f.width io.mb_y io.mb_h
+    × Band u f.u io.uv_stride ((f.width + 1) / 2) (io.mb_y / 2) ((io.mb_h + 1) / 2)
+    × Band v f.v io.uv_stride ((f.width + 1) / 2) (io.mb_y / 2) ((io.mb_h + 1) / 2)
+
+-- At least one row, from an even row on, up to an even row or to the last one.
+abbrev pub Cut : (h : ℕ) → VP8Io → Type 0
+Cut h io =
+    (io.mb_y % 2 ≡ 0) × (1 ≤ io.mb_h)
+    × ((io.mb_y + io.mb_h ≡ h) ⊎ ((io.mb_y + io.mb_h < h) × ((io.mb_y + io.mb_h) % 2 ≡ 0)))
+
+-- The `k` calls from row `n` of the picture on, to its last row: each returned true, and nothing
+-- else happened to the hooks, `h0` before and `h9` after. `io0` is `io` after `VP8InitFrame`.
+abbrev pub CallsFrom : {S X : Type 0} (Puts : PutsRel S) (alpha : Option X) (f : Frame) (io0 : VP8Io) (k n : ℕ) (h0 h9 : S) → Type 0
+CallsFrom Puts alpha f io0 zero n h0 h9 = (n ≡ f.height) × (h9 ≡ h0)
+CallsFrom {S} Puts alpha f io0 (suc k) n h0 h9 =
+    (io : VP8Io) × (y : List ℕ) × (u : List ℕ) × (v : List ℕ) × (a : Option (List ℕ)) × (hp : S)
+    × (io ≡ record io0 { mb_y = n; mb_w = f.width; mb_h = io.mb_h }) × Cut f.height io × Handed f io y u v
+    × (alpha ≡ None → a ≡ None) × (alpha ≢ None → a ≢ None)
+    × Puts h0 io y u v a true hp × CallsFrom Puts alpha f io0 k (n + io.mb_h) hp h9
+
+-- One plane: the cache `C` from `base` on against the cropped plane.
+band_of : (C F : List ℕ) (base base' s O St L0 first count bound cols w rows : ℕ) → base ≡ base' → L0 ≡ first → count ≤ bound → w ≤ cols
+    → first + count ≤ rows → ((j : ℕ) → j < rows → O + j * St + w ≤ length F)
+    → ((i c : ℕ) → i < bound → c < cols → get_or C (base' + i * s + c) 0 ≡ get_or F (O + (L0 + i) * St + c) 0)
+    → Band (drop base C) (crop_plane F O St w rows) s w first count
+band_of C F base base' s O St L0 first count bound cols w rows eb el le lw inside room same i x li lx =
+    get_or-drop base C (i * s + x) 0
+    ∙ ap (λ k. get_or C k 0) (let e : base + (i * s + x) ≡ base' + i * s + x = omega (eb) in e)
+    ∙ same i x (omega (li, le)) (omega (lx, lw))
+    ∙ ap (λ L. get_or F (O + (L + i) * St + x) 0) el
+    ∙ sym (crop_pixel F O St w rows (first + i) x room (omega (li, inside)) lx)
+
+room_of : (O St b z h rows w len : ℕ) → O ≡ b + b * St → len ≡ (h * z + 2 * b) * St → rows ≤ z * h → w + b ≤ St
+    → (j : ℕ) → j < rows → O + j * St + w ≤ len
+room_of O St b z h rows w len o_is len_is le wide j lt =
+    let a : suc j * St ≤ (h * z) * St = times_up (suc j) (h * z) St (let c : h * z ≡ z * h = grind in omega (lt, le, c)) in
+    let e1 : suc j * St ≡ j * St + St = grind in
+    let e2 : (h * z + 2 * b) * St ≡ (h * z) * St + b * St + b * St = grind in
+    omega (a, e1, e2, o_is, len_is, wide)
+
+-- ---- The numbers of the calls: `T` lines are held back, `h` macroblock rows, `ht` lines
+
+mod _ (T h ht : ℕ) where
+
+  abbrev pub first_of : ℕ → ℕ
+  first_of r = rows_from T r
+  abbrev pub end_of : ℕ → ℕ
+  end_of r = rows_to T r h ht
+  -- The lines that the calls for the rows before `r` have given.
+  abbrev pub given_to : ℕ → ℕ
+  given_to r = if eqb r h then ht else rows_from T r
+
+  pub record Numbers (r : ℕ) : Type 0 where
+    pub due : first_of r < end_of r
+    pub even : first_of r % 2 ≡ 0
+    pub ends : end_of r ≡ given_to (suc r)
+    pub cut : (end_of r ≡ ht) ⊎ ((end_of r < ht) × (end_of r % 2 ≡ 0))
+    pub from_y : 16 * r - lines_above T r ≡ first_of r
+    pub from_c : 8 * r - lines_above (T / 2) r ≡ first_of r / 2
+    pub many_y : end_of r - first_of r ≤ lines_above T r + 16 - (if eqb (suc r) h then 0 else T)
+    pub many_c : (end_of r - first_of r + 1) / 2 ≤ lines_above (T / 2) r + 8 - (if eqb (suc r) h then 0 else T / 2)
+    pub inside : end_of r ≤ ht
+    pub half : lines_above T r / 2 ≡ lines_above (T / 2) r
+
+  pub numbers_of : (T ≡ 0) ⊎ (T ≡ 2) ⊎ (T ≡ 8) → h ≡ (ht + 15) / 16 → (r : ℕ) → r < h → Numbers r
+  numbers_of tk h_is r lt =
+      let U : ℕ = lines_above T r in
+      let Uc : ℕ = lines_above (T / 2) r in
+      let K : ℕ = if eqb (suc r) h then 0 else T in
+      let Kc : ℕ = if eqb (suc r) h then 0 else T / 2 in
+      let P : ℕ = if ltb r (h - 1) then T else 0 in
+      let up : ((r ≡ 0) × (U ≡ 0) × (Uc ≡ 0)) ⊎ ((r ≢ 0) × (U ≡ T) × (Uc ≡ T / 2)) =
+          elim (bool_cases (eqb r 0)) [
+            inl on ↦ inl (grind (on), ap (λ b. if b then 0 else T) on, ap (λ b. if b then 0 else T / 2) on)
+          | inr off ↦ inr (grind (off), ap (λ b. if b then 0 else T) off, ap (λ b. if b then 0 else T / 2) off)
+          ] in
+      let kept : ((suc r ≡ h) × (K ≡ 0) × (Kc ≡ 0)) ⊎ ((suc r ≢ h) × (K ≡ T) × (Kc ≡ T / 2)) =
+          elim (bool_cases (eqb (suc r) h)) [
+            inl on ↦ inl (grind (on), ap (λ b. if b then 0 else T) on, ap (λ b. if b then 0 else T / 2) on)
+          | inr off ↦ inr (grind (off), ap (λ b. if b then 0 else T) off, ap (λ b. if b then 0 else T / 2) off)
+          ] in
+      let cap : ((suc r < h) × (P ≡ T)) ⊎ ((h ≤ suc r) × (P ≡ 0)) =
+          elim (bool_cases (ltb r (h - 1))) [
+            inl on ↦ inl (grind (on), ap (λ b. if b then T else 0) on)
+          | inr off ↦ inr (grind (off), ap (λ b. if b then T else 0) off)
+          ] in
+      let next : ((suc r ≡ h) × (given_to (suc r) ≡ ht)) ⊎ ((suc r ≢ h) × (given_to (suc r) ≡ suc r * 16 - T)) =
+          elim (bool_cases (eqb (suc r) h)) [
+            inl on ↦ inl (grind (on), ap (λ b. if b then ht else rows_from T (suc r)) on)
+          | inr off ↦ inr (grind (off), ap (λ b. if b then ht else rows_from T (suc r)) off
+                ∙ (let no_zero : eqb (suc r) 0 ≡ false = grind in ap (λ b. suc r * 16 - (if b then 0 else T)) no_zero))
+          ] in
+      record {
+        due = omega (tk, up, cap, h_is, lt);
+        even = omega (tk, up);
+        ends = omega (tk, up, cap, next, h_is, lt);
+        cut = omega (tk, up, cap, h_is, lt);
+        from_y = omega (tk, up);
+        from_c = omega (tk, up);
+        many_y = omega (tk, up, cap, kept, h_is, lt);
+        many_c = omega (tk, up, cap, kept, h_is, lt);
+        inside = omega;
+        half = omega (tk, up);
+      }
+
+mod _ (Q : Prims) (bytes : List ℕ) (H : Headers) (n h got id s us oy ou ov filter_type : ℕ) (D M E : ℕ → VP8Decoder)
+      (F : FrameRun Q bytes H n h got id s us oy ou ov filter_type D M E)
+      (w ht : ℕ) (n_is : n ≡ (w + 15) / 16) (h_is : h ≡ (ht + 15) / 16) (some : 0 < h) where
+
+  abbrev T : ℕ
+  T = extra_rows filter_type
+  abbrev G : Geom
+  G = geom_of_mbs n
+  abbrev Fin : Img
+  Fin = Final Q bytes H n h got id s us oy ou ov filter_type D M E F
+  abbrev Sh : ℕ → Img
+  Sh = shown Q bytes H n h got id s us oy ou ov filter_type D M E F
+
+  -- The specification's frame, as `decode_with_quirks` crops it.
+  abbrev pub cropped : Frame
+  cropped =
+      record {
+        width = w; height = ht;
+        y = crop_plane Fin.y G.y_origin G.stride w ht;
+        u = crop_plane Fin.u G.uv_origin G.uv_stride ((w + 1) / 2) ((ht + 1) / 2);
+        v = crop_plane Fin.v G.uv_origin G.uv_stride ((w + 1) / 2) ((ht + 1) / 2);
+      }
+
+  abbrev from : ℕ → ℕ
+  from r = rows_from T r
+  abbrev to : ℕ → ℕ
+  to r = rows_to T r h ht
+  numbers : (r : ℕ) → r < h → Numbers T h ht r
+  numbers r lt = numbers_of T h ht F.layout.t_is h_is r lt
+
+  above_le : (t o st r : ℕ) → t * st ≤ o → lines_above t r * st ≤ o
+  above_le t o st r le =
+      elim (bool_cases (eqb r 0)) [ inl on ↦ simp (on) omega | inr off ↦ simp (off) le ]
+
+  -- What `FinishRow` hands over for row `r`, against the cropped planes.
+  handed_at : (r : ℕ) → r < got
+      → Band (drop (oy - lines_above T r * s + id * 16 * s) (Sh r).y) cropped.y s w (from r) (to r - from r)
+        × Band (drop (ou - (lines_above T r / 2) * us + id * 8 * us) (Sh r).u) cropped.u us ((w + 1) / 2) (from r / 2) ((to r - from r + 1) / 2)
+        × Band (drop (ov - (lines_above T r / 2) * us + id * 8 * us) (Sh r).v) cropped.v us ((w + 1) / 2) (from r / 2) ((to r - from r + 1) / 2)
+  handed_at r lt =
+      let N = numbers r (omega (lt, F.le)) in
+      let shows : RowShown Q bytes H n h got id s us oy ou ov filter_type D M E F r = frame_agrees Q bytes H n h got id s us oy ou ov filter_type D M E F r lt in
+      let size = final_size Q bytes H n h got id s us oy ou ov filter_type D M E F some in
+      let gf = geom_facts n in
+      let lay = F.layout in
+      let tc_u : (lines_above T r / 2) * us ≡ lines_above (T / 2) r * us = ap (λ k. k * us) N.half in
+      let ly = above_le T oy s r lay.ly in
+      let lu = above_le (T / 2) ou us r lay.lu in
+      let lv = above_le (T / 2) ov us r lay.lv in
+      let wide : w ≤ 16 * n = omega (n_is) in
+      let wide_c : (w + 1) / 2 ≤ 8 * n = omega (n_is) in
+      let tall : ht ≤ 16 * h = omega (h_is) in
+      let tall_c : (ht + 1) / 2 ≤ 8 * h = omega (h_is) in
+      let rows_c : from r / 2 + (to r - from r + 1) / 2 ≤ (ht + 1) / 2 = omega (N.due, N.even, N.inside) in
+      ( band_of (Sh r).y Fin.y _ (oy + id * 16 * s - lines_above T r * s) s G.y_origin G.stride (16 * r - lines_above T r) (from r) (to r - from r) _ (16 * n) w ht
+          (omega (ly)) N.from_y N.many_y wide (omega (N.due, N.inside))
+          (room_of G.y_origin G.stride 16 16 h ht w (length Fin.y) gf.2 size.0 tall (omega (gf.0, wide))) shows.0
+      , band_of (Sh r).u Fin.u _ (ou + id * 8 * us - lines_above (T / 2) r * us) us G.uv_origin G.uv_stride (8 * r - lines_above (T / 2) r) (from r / 2)
+          ((to r - from r + 1) / 2) _ (8 * n) ((w + 1) / 2) ((ht + 1) / 2)
+          (omega (lu, tc_u)) N.from_c N.many_c wide_c rows_c
+          (room_of G.uv_origin G.uv_stride 8 8 h ((ht + 1) / 2) ((w + 1) / 2) (length Fin.u) gf.3 size.1 tall_c (omega (gf.1, wide_c))) shows.1
+      , band_of (Sh r).v Fin.v _ (ov + id * 8 * us - lines_above (T / 2) r * us) us G.uv_origin G.uv_stride (8 * r - lines_above (T / 2) r) (from r / 2)
+          ((to r - from r + 1) / 2) _ (8 * n) ((w + 1) / 2) ((ht + 1) / 2)
+          (omega (lv, tc_u)) N.from_c N.many_c wide_c rows_c
+          (room_of G.uv_origin G.uv_stride 8 8 h ((ht + 1) / 2) ((w + 1) / 2) (length Fin.v) gf.3 size.2 tall_c (omega (gf.1, wide_c))) shows.2 )
+
+  mod _ {S : Type 0} (Puts : PutsRel S) (io0 : VP8Io) (h0 : S) (left : io0.crop_left ≡ 0) (top : io0.crop_top ≡ 0) (right : io0.crop_right ≡ w)
+        (bottom : io0.crop_bottom ≡ ht) (ys : io0.y_stride ≡ s) (uvs : io0.uv_stride ≡ us) where
+
+    -- `io` keeps all but the three fields that each call sets.
+    abbrev SameIo : VP8Io → Type 0
+    SameIo io = io ≡ record io0 { mb_y = io.mb_y; mb_w = io.mb_w; mb_h = io.mb_h }
+
+    -- A `FinishRow` that gave true called `put`.
+    pub gives_of : (r : ℕ) (lt : r < got) (ip io : VP8Io) (hp h' : S) → SameIo ip → HandsRow Puts (M r) ip io hp h' true → GivesRow Puts (M r) ip io hp h' true
+    gives_of r lt ip io hp h' keeps hands =
+        let N = numbers r (omega (lt, F.le)) in
+        subst
+          (λ z. rows_from (extra_rows z.filter_type) r < rows_to (extra_rows z.filter_type) r z.h ip.crop_bottom → GivesRow Puts (M r) ip io hp h' true)
+          (F.shape r lt)
+          (λ due.
+            (let kept : KeptRow (row_begun (D r)) (M r) = (F.run r lt).1 in
+             elim ((hands (ap (λ i. i.crop_left) keeps ∙ left) (ap (λ i. i.crop_top) keeps ∙ top)).1
+                     (due_after r (D r) (M r) ip.crop_bottom kept (F.at_row r lt) (F.whole r lt).bottom due)) [
+               inl bad ↦ absurd (grind (bad.0))
+             | inr gives ↦ gives
+             ]))
+          (subst (λ b. from r < rows_to T r h b) (sym (ap (λ i. i.crop_bottom) keeps ∙ bottom)) N.due)
+
+    call_at : (r : ℕ) (lt : r < got) (ip io : VP8Io) (hp h' : S) (b : Bool) → GivesRow Puts (M r) ip io hp h' b
+        → CallIs Puts (D r).alpha_data r h id s us oy ou ov T (Sh r) ip io hp h' b
+    call_at r lt ip io hp h' b gives =
+        subst
+          (λ z. r < z.h
+              → CallIs Puts (D r).alpha_data r z.h z.id z.s z.us z.oy z.ou z.ov (extra_rows z.filter_type)
+                  (cache_filter H.seg H.lf (seen_at Q bytes H n h r) z.filter_type r z.n z.id z.s z.us z.oy z.ou z.ov (caches (M r))) ip io hp h' b)
+          (F.shape r lt)
+          (λ last.
+            call_is Puts H.seg H.lf (seen_at Q bytes H n h r) r (D r) (M r) ip io hp h' b (F.run r lt).1 (F.at_row r lt) (F.whole r lt) last
+              (F.parsed r lt).filters gives)
+          (omega (lt, F.le))
+
+    mod _ (al : Option (RefValue (List ℕ))) (same_alpha : (r : ℕ) → r < got → (D r).alpha_data ≡ al) where
+
+      -- The call for row `r`, and the line that the next one begins with.
+      abbrev pub CallFor : (r : ℕ) (io : VP8Io) (hp h' : S) (b : Bool) → Type 0
+      CallFor r io hp h' b =
+          (y : List ℕ) × (u : List ℕ) × (v : List ℕ) × (a : Option (List ℕ))
+          × (io ≡ record io0 { mb_y = from r; mb_w = w; mb_h = io.mb_h }) × Cut ht io × Handed cropped io y u v
+          × (al ≡ None → a ≡ None) × (al ≢ None → a ≢ None) × Puts hp io y u v a b h'
+
+      pub call_of : (r : ℕ) (lt : r < got) (ip io : VP8Io) (hp h' : S) (b : Bool) → SameIo ip → GivesRow Puts (M r) ip io hp h' b
+          → SameIo io × (from r + io.mb_h ≡ given_to T h ht (suc r)) × CallFor r io hp h' b
+      call_of r lt ip io hp h' b keeps gives =
+          let N = numbers r (omega (lt, F.le)) in
+          let c = call_at r lt ip io hp h' b gives in
+          let full : io ≡ record io0 { mb_y = from r; mb_w = w; mb_h = to r - from r } =
+              c.3 ∙ (λ i. record (keeps i) {
+                  mb_y = from r; mb_w = (ap (λ i. i.crop_right) keeps ∙ right) i;
+                  mb_h = rows_to T r h ((ap (λ i. i.crop_bottom) keeps ∙ bottom) i) - from r }) in
+          let high : io.mb_h ≡ to r - from r = ap (λ i. i.mb_h) full in
+          let cut : Cut ht (record io0 { mb_y = from r; mb_w = w; mb_h = to r - from r }) = (N.even, omega (N.due), omega (N.due, N.cut)) in
+          let Y : List ℕ = drop (oy - lines_above T r * s + id * 16 * s) (Sh r).y in
+          let U : List ℕ = drop (ou - (lines_above T r / 2) * us + id * 8 * us) (Sh r).u in
+          let V : List ℕ = drop (ov - (lines_above T r / 2) * us + id * 8 * us) (Sh r).v in
+          let handed = transport
+                (λ i. Band Y cropped.y (sym ys i) w (from r) (to r - from r)
+                      × Band U cropped.u (sym uvs i) ((w + 1) / 2) (from r / 2) ((to r - from r + 1) / 2)
+                      × Band V cropped.v (sym uvs i) ((w + 1) / 2) (from r / 2) ((to r - from r + 1) / 2)) (handed_at r lt) in
+          ( full ∙ (λ i. record io0 { mb_y = (sym full i).mb_y; mb_w = (sym full i).mb_w; mb_h = (sym full i).mb_h })
+          , omega (high, N.due, N.ends)
+          , ( Y, U, V, c.0
+            , full ∙ (λ i. record io0 { mb_y = from r; mb_w = w; mb_h = sym high i })
+            , subst (Cut ht) (sym full) cut
+            , subst (λ z. Handed cropped z Y U V) (sym full) handed
+            , (λ none. c.1 (same_alpha r lt ∙ none)), (λ there none. c.2 (λ gone. there (sym (same_alpha r lt) ∙ gone)) none)
+            , c.4 ) )
+
+      -- The calls for the rows before `k`, put before those that follow.
+      chain : (k rest : ℕ) → k + rest ≡ h → k ≤ got → (io : VP8Io) (h' : S) → Handing Puts M k io0 io h0 h'
+          → SameIo io × ((h9 : S) → CallsFrom Puts al cropped io0 rest (given_to T h ht k) h' h9 → CallsFrom Puts al cropped io0 h 0 h0 h9)
+      chain zero rest e le io h' before =
+          let none : given_to T h ht 0 ≡ 0 =
+              (let off : eqb 0 h ≡ false = grind (some) in ap (λ b. if b then ht else rows_from T 0) off) in
+          let all : rest ≡ h = omega (e) in
+          ( before.0 ∙ (λ i. record io0 { mb_y = (sym before.0 i).mb_y; mb_w = (sym before.0 i).mb_w; mb_h = (sym before.0 i).mb_h })
+          , (λ h9 rest_calls. transport (λ i. CallsFrom Puts al cropped io0 (all i) (none i) (before.1 i) h9) rest_calls) )
+      chain (suc k) rest e le io h' (ip, hp, before, hands) =
+          let lt : k < got = omega (le) in
+          let ih = chain k (suc rest) (omega (e)) (omega (le)) ip hp before in
+          let c = call_of k lt ip io hp h' true ih.0 (gives_of k lt ip io hp h' ih.0 hands) in
+          let x = c.2 in
+          let at_k : given_to T h ht k ≡ from k =
+              (let off : eqb k h ≡ false = grind (lt, F.le) in ap (λ b. if b then ht else rows_from T k) off) in
+          ( c.0
+          , (λ h9 rest_calls.
+              ih.1 h9
+                (subst (λ n. CallsFrom Puts al cropped io0 (suc rest) n hp h9) (sym at_k)
+                  (io, x.0, x.1, x.2, x.3, h', x.4, x.5, x.6, x.7, x.8, x.9, subst (λ n. CallsFrom Puts al cropped io0 rest n h' h9) (sym c.1) rest_calls))) )
+
+      pub all_calls : got ≡ h → (io : VP8Io) (h9 : S) → Handing Puts M h io0 io h0 h9 → CallsFrom Puts al cropped io0 h 0 h0 h9
+      all_calls all io h9 run =
+          let end : given_to T h ht h ≡ ht = (let on : eqb h h ≡ true = grind in ap (λ b. if b then ht else rows_from T h) on) in
+          (chain h 0 omega (omega (all)) io h9 run).1 h9 (end, refl)

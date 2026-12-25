@@ -1,0 +1,479 @@
+-- Undoing the transforms band by band: after `ApplyInverseTransforms` on the rows `y0 .. y1`, the cache holds
+-- those rows of the specification's `apply_inverse_transforms` of the whole image (P14; notes/P14.md, D).
+
+from Rattle.dec_vp8l.specs.Listed use ListHeld, StandsFor
+from Rattle.dec_vp8l.specs.Palette use expanded
+from Rattle.dec_vp8l.specs.Window use Applied, BandOf, Inverted, Narrow, Quiet, RowsProcessed, copied_to, passed_under
+from Rattle.dec_vp8l.types use vp8l_dec-ProcessRowsFunc as RowsFunc
+from Rattle.dec_vp8l.types use vp8l_dec-VP8LDecoder as Decoder
+from Rattle.dsp_lossless.specs.Bands use Holds
+from Rattle.dsp_lossless.specs.Indexing use byte_in_row, packed_le, padded_at
+from Rattle.dsp_lossless.specs.Scan use inverse_color_indexing_length, inverse_color_length, inverse_predictor_length
+from Rattle.dsp_lossless.specs.Transforms use TransformBand, spec_transform
+from Rattle.dsp_lossless.types use lossless-VP8LImageTransformType as Kind
+from Rattle.dsp_lossless.types use lossless-VP8LTransform as PortTransform
+from Rattle.webp_spec.specs.Bits use read_bits_val
+from Rattle.webp_spec.specs.Core use elem
+from Rattle.webp_spec.specs.Lossless use
+    Transform, Transform-inverse, add_green_pixel, apply_inverse_transforms, delta_decode_palette, inverse_color, inverse_color_indexing,
+    inverse_predictor, inverse_subtract_green, read_transforms, spec_prims, sub_sample_size
+from native.Bits use two-pow-pos
+from native.List use elements, get_elem?, get_or, length-append, length-map, lengths, replicate
+from native.Nat use div-add-mod', lt_of_mul-lt-mul_right, mod-lt, mul-le-mul, mul-le-mul_right, mul_comm
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], drop, eqb, false, inl, inr, length, refl, take, true, ℕ, ⊤, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌,
+    ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from std.List use append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Lists
+
+pub unsnoc : (n : ℕ) (l : List Transform) → length l ≡ suc n
+    → (a : List Transform) × (x : Transform) × (l ≡ a ++ [ x ]) × (length a ≡ n)
+unsnoc n [] len = absurd (omega (len))
+unsnoc zero (x ∷ []) len = ([], x, refl, refl)
+unsnoc zero (x ∷ y ∷ r) len = absurd (omega (len))
+unsnoc (suc n) (x ∷ []) len = absurd (omega (len))
+unsnoc (suc n) (x ∷ y ∷ r) len =
+    let u = unsnoc n (y ∷ r) (omega (len)) in
+    (x ∷ u.0, u.1, ap (λ l. x ∷ l) u.2, ap (λ k. suc k) u.3)
+
+-- Where an element of `a ++ [ s ]` stands.
+pub split_last : (a : List Transform) (s : Transform) (a1 : List Transform) (t : Transform) (r : List Transform)
+    → a ++ [ s ] ≡ a1 ++ (t ∷ r)
+    → ((r ≡ []) × (t ≡ s)) ⊎ ((r' : List Transform) × (r ≡ r' ++ [ s ]) × (a ≡ a1 ++ (t ∷ r')))
+split_last [] s [] t r e = inl (cc (e), cc (e))
+split_last [] s (x ∷ xs) t r e = absurd (omega (ap (λ l. length l) e, length-append xs (t ∷ r)))
+split_last (y ∷ ys) s [] t r e =
+    let tail_is : ys ++ [ s ] ≡ r = cc (e) in
+    let head_is : y ≡ t = cc (e) in
+    inr (ys, sym tail_is, ap (λ z. z ∷ ys) head_is)
+split_last (y ∷ ys) s (x ∷ xs) t r e =
+    let tail_is : ys ++ [ s ] ≡ xs ++ (t ∷ r) = cc (e) in
+    let head_is : y ≡ x = cc (e) in
+    elim (split_last ys s xs t r tail_is) [
+      inl last ↦ inl last
+    | inr before ↦ inr (before.0, before.1, ap (λ z. z ∷ ys) head_is ∙ ap (λ l. x ∷ l) before.2)
+    ]
+
+pub inverse_snoc : (h : ℕ) (a : List Transform) (s : Transform) (img : List ℕ)
+    → apply_inverse_transforms h (a ++ [ s ]) img ≡ apply_inverse_transforms h a (Transform-inverse h s img)
+unfolding apply_inverse_transforms
+inverse_snoc h [] s img = refl
+inverse_snoc h (t ∷ a) s img = ap (λ i. Transform-inverse h t i) (inverse_snoc h a s img)
+
+-- ---- The port's transforms, from the last one down
+
+pub list_last : (port : List PortTransform) (h i : ℕ) (a : List Transform) (s : Transform) (w w' : ℕ)
+    → ListHeld port h i (a ++ [ s ]) w w'
+    → (T : PortTransform) × (w1 : ℕ) × (get_elem? port (i + length a) ≡ Some T) × ListHeld port h i a w w1
+      × StandsFor T w1 h s w'
+unfolding ListHeld
+list_last port h i [] s w w' held =
+    let here : i + 0 ≡ i = omega in
+    (held.0, w, ap (λ k. get_elem? port k) here ∙ held.1, refl, subst (λ x. StandsFor held.0 w h s x) (sym held.4) held.3)
+list_last port h i (t ∷ a) s w w' held =
+    let rest = list_last port h (i + 1) a s held.2 w' held.4 in
+    let next : i + length (t ∷ a) ≡ i + 1 + length a = omega in
+    (rest.0, rest.1, ap (λ k. get_elem? port k) next ∙ rest.2, (held.0, held.1, held.2, held.3, rest.3), rest.4)
+
+sub_pos : (w b : ℕ) → 1 ≤ w → 1 ≤ sub_sample_size w b
+sub_pos w b wide = byte_in_row w (2 ^ b) 0 (two-pow-pos b) (omega (wide))
+
+stands_width : (T : PortTransform) (w h : ℕ) (s : Transform) (w' : ℕ) → StandsFor T w h s w'
+    → (w' ≤ w) × (1 ≤ w → 1 ≤ w')
+stands_width T w h s w' stands =
+    elim stands.2 [
+      inl plain ↦ (omega (plain.2), λ wide. omega (plain.2, wide))
+    | inr index ↦
+        ( subst (λ x. x ≤ w) (sym index.4) (packed_le w T.bits)
+        , λ wide. subst (λ x. 1 ≤ x) (sym index.4) (sub_pos w T.bits wide) )
+    ]
+
+-- The widths only get smaller.
+pub list_width : (port : List PortTransform) (h i : ℕ) (ts : List Transform) (w w' : ℕ) → ListHeld port h i ts w w'
+    → (w' ≤ w) × (1 ≤ w → 1 ≤ w')
+unfolding ListHeld
+list_width port h i [] w w' held = (omega (held), λ wide. omega (held, wide))
+list_width port h i (t ∷ r) w w' held =
+    let one = stands_width held.0 w h t held.2 held.3 in
+    let rest = list_width port h (i + 1) r held.2 w' held.4 in
+    (omega (one.0, rest.0), λ wide. rest.1 (one.1 wide))
+
+pub list_narrow : (port : List PortTransform) (h i : ℕ) (ts : List Transform) (w w' : ℕ) → ListHeld port h i ts w w'
+    → (k : ℕ) (T : PortTransform) → i ≤ k → k < i + length ts → get_elem? port k ≡ Some T → T.xsize ≤ w
+unfolding ListHeld
+list_narrow port h i [] w w' held k T low high at = absurd (omega (low, high))
+list_narrow port h i (t ∷ r) w w' held k T low high at =
+    let cases : (k ≡ i) ⊎ (i + 1 ≤ k) = omega (low) in
+    elim cases [
+      inl here ↦
+        let same : T ≡ held.0 = cc (sym at ∙ ap (λ j. get_elem? port j) here ∙ held.1) in
+        omega (ap (λ x. x.xsize) same, held.3.0)
+    | inr later ↦
+        omega (list_narrow port h (i + 1) r held.2 w' held.4 k T later (omega (high)) at,
+               (stands_width held.0 w h t held.2 held.3).0)
+    ]
+
+-- `Quiet` for an image with transforms: the cache starts at least one row of the final image above the
+-- `n` decoded pixels. `AllocateInternalBuffers32b` sets `argb_cache = num_pixels + final_width`.
+pub quiet_rows : (pf : RowsFunc) (dec : Decoder) (h w0 w' n : ℕ) (ts : List Transform)
+    → ListHeld dec.transforms h 0 ts w0 w' → dec.next_transform ≡ length ts → n + w0 ≤ dec.argb_cache → Quiet pf dec n
+quiet_rows pf dec h w0 w' n ts held count room =
+    let narrow : Narrow dec.transforms dec.next_transform w0 = λ i T lt at.
+        list_narrow dec.transforms h 0 ts w0 w' held i T omega (omega (lt, count)) at in
+    inr (λ old new passed k lt.
+      passed_under dec.transforms dec.next_transform dec.width dec.argb_cache w0 old new narrow passed k (omega (lt, room)))
+
+empty_width : (port : List PortTransform) (h : ℕ) (ts : List Transform) (w w' : ℕ) → length ts ≡ 0
+    → ListHeld port h 0 ts w w' → w ≡ w'
+unfolding ListHeld
+empty_width port h [] w w' z held = sym held
+empty_width port h (t ∷ r) w w' z held = absurd (omega (z))
+
+-- ---- The predictor's carried row
+
+unfoldable pub pred_of : Transform → ℕ
+pred_of (Transform.predictor w bits sub) = 1
+pred_of (Transform.color w bits sub) = 0
+pred_of Transform.subtract_green = 0
+pred_of (Transform.color_indexing w bits pal) = 0
+
+-- How many predictor transforms there are.
+unfoldable pub preds : List Transform → ℕ
+preds [] = 0
+preds (t ∷ r) = pred_of t + preds r
+
+pub preds_none : preds [] ≡ 0
+unfolding preds
+preds_none = refl
+
+pub preds_append : (a b : List Transform) → preds (a ++ b) ≡ preds a + preds b
+unfolding preds
+preds_append [] b = omega
+preds_append (t ∷ a) b = omega (preds_append a b)
+
+-- Just before the band that starts at row `y`, the buffer `b` holds row `y - 1` of what the predictor `t`
+-- makes of `img`; the other kinds carry nothing.
+pub CarryOf : (h : ℕ) → Transform → (img b : List ℕ) → (out y : ℕ) → Type 0
+CarryOf h (Transform.predictor w bits sub) img b out y =
+    (w ≤ out) × Holds b (out - w) (inverse_predictor w h bits sub img) ((y - 1) * w) w
+CarryOf h (Transform.color w bits sub) img b out y = ⊤
+CarryOf h Transform.subtract_green img b out y = ⊤
+CarryOf h (Transform.color_indexing w bits pal) img b out y = ⊤
+
+abbrev pub Carry : (h : ℕ) → List Transform → (img b : List ℕ) → (out y : ℕ) → Type 0
+Carry h ts img b out y =
+    (a : List Transform) (t : Transform) (r : List Transform) → ts ≡ a ++ (t ∷ r)
+    → CarryOf h t (apply_inverse_transforms h r img) b out y
+
+-- The pixels from `low` to `out` stay.
+abbrev pub Stays : (low out : ℕ) → List ℕ → List ℕ → Type 0
+Stays low out old new = (k : ℕ) → low ≤ k → k < out → get_or new k 0 ≡ get_or old k 0
+
+carry_of_kept : (h : ℕ) (t : Transform) (img b b' : List ℕ) (out y : ℕ) → (pred_of t ≡ 1 → Stays 0 out b b')
+    → CarryOf h t img b out y → CarryOf h t img b' out y
+unfolding CarryOf pred_of
+carry_of_kept h (Transform.predictor w bits sub) img b b' out y stays given =
+    (given.0, λ k lt. stays refl (out - w + k) omega (omega (lt, given.0)) ∙ given.1 k lt)
+carry_of_kept h (Transform.color w bits sub) img b b' out y stays given = tt
+carry_of_kept h Transform.subtract_green img b b' out y stays given = tt
+carry_of_kept h (Transform.color_indexing w bits pal) img b b' out y stays given = tt
+
+-- ---- One transform on one band
+
+pub green_length : (img : List ℕ) → length (inverse_subtract_green img) ≡ length img
+unfolding inverse_subtract_green
+green_length img = length-map img (λ p. add_green_pixel p)
+
+abbrev pub StepDone : (h : ℕ) → Transform → (w y0 y1 out : ℕ) → (old new img : List ℕ) → Type 0
+StepDone h s w y0 y1 out old new img =
+    Holds new out (Transform-inverse h s img) (y0 * w) ((y1 - y0) * w)
+    × (pred_of s ≡ 0 → Stays 0 out old new)
+    × (y1 < h → CarryOf h s img new out y1)
+    × (h * w ≤ length (Transform-inverse h s img))
+
+-- In place, or from rows that end before the cache.
+abbrev pub Placed : (in0 count out : ℕ) → Type 0
+Placed in0 count out = (in0 ≡ out) ⊎ (in0 + count ≤ out)
+
+kind_step : (kind : Kind) (sub : List ℕ) (bits w h y0 y1 in0 out : ℕ) (old new img : List ℕ)
+    → kind ≢ Kind.ColorIndexingTransform → (kind ≡ Kind.PredictorTransform → 1 ≤ bits)
+    → TransformBand kind sub bits w h y0 y1 in0 out old new → 1 ≤ w → y0 < y1 → y1 ≤ h → h * w ≤ length img
+    → Placed in0 ((y1 - y0) * w) out → Holds old in0 img (y0 * w) ((y1 - y0) * w)
+    → (1 ≤ y0 → CarryOf h (spec_transform kind w bits sub) img old out y0)
+    → StepDone h (spec_transform kind w bits sub) w y0 y1 out old new img
+unfolding CarryOf Transform-inverse pred_of
+kind_step Kind.PredictorTransform sub bits w h y0 y1 in0 out old new img plain wide band one more inside fits placed held
+    carry =
+    let b = band h img inside fits (wide refl, one, more) (elim placed [ inl e ↦ inl (omega (e)) | inr r ↦ inr r ]) held
+        (λ some. (carry some).1) in
+    ( b.1, (λ z. absurd (omega (z)))
+    , (λ lt. let c = b.3 (λ e. omega (e, lt)) in (c.0, c.1))
+    , omega (inverse_predictor_length w h bits sub img fits, fits) )
+kind_step Kind.CrossColorTransform sub bits w h y0 y1 in0 out old new img plain wide band one more inside fits placed held
+    carry =
+    let b = band h img inside fits (elim placed [ inl e ↦ inl (omega (e)) | inr r ↦ inr r ]) held in
+    ( b.1, (λ z k low lt. b.2 k (inl lt)), (λ lt. tt), omega (inverse_color_length w h bits sub img fits, fits) )
+kind_step Kind.SubtractGreenTransform sub bits w h y0 y1 in0 out old new img plain wide band one more inside fits placed
+    held carry =
+    let b = band h img inside fits (elim placed [ inl e ↦ inl (omega (e)) | inr r ↦ inr r ]) held in
+    let len : length (inverse_subtract_green img) ≡ length img = green_length img in
+    (b.1, (λ z k low lt. b.2 k (inl lt)), (λ lt. tt), omega (len, fits))
+kind_step Kind.ColorIndexingTransform sub bits w h y0 y1 in0 out old new img plain wide band one more inside fits placed
+    held carry = absurd (plain refl)
+
+index_step : (sub raw : List ℕ) (bits w h y0 y1 in0 out : ℕ) (old new img : List ℕ) → sub ≡ expanded raw bits → bits ≤ 3
+    → TransformBand Kind.ColorIndexingTransform sub bits w h y0 y1 in0 out old new → 1 ≤ w → y0 < y1 → y1 ≤ h
+    → Placed in0 ((y1 - y0) * sub_sample_size w bits) out
+    → Holds old in0 img (y0 * sub_sample_size w bits) ((y1 - y0) * sub_sample_size w bits)
+    → StepDone h (Transform.color_indexing w bits (delta_decode_palette raw)) w y0 y1 out old new img
+unfolding CarryOf Transform-inverse expanded pred_of
+index_step sub raw bits w h y0 y1 in0 out old new img sub_is small band one more inside placed held =
+    let pal = delta_decode_palette raw in
+    let b = band h img inside small (elim placed [ inl e ↦ inl e | inr r ↦ inr (inl r) ]) held in
+    ( (λ k lt.
+        let i = y0 * w + k in
+        let parts : i / w * w + i % w ≡ i = div-add-mod' i w in
+        let rows : (y1 - y0) * w + y0 * w ≡ y1 * w = grind (more) in
+        let top : y1 * w ≤ h * w = mul-le-mul_right w inside in
+        let y_lt : i / w < h = lt_of_mul-lt-mul_right w {m = i / w} {n = h} (omega (parts, lt, rows, top)) in
+        b.1 k lt
+        ∙ ap (λ l. get_or (inverse_color_indexing w h bits l img) i 0) sub_is
+        ∙ ap (λ j. get_or (inverse_color_indexing w h bits (expanded raw bits) img) j 0) (sym parts)
+        ∙ padded_at w h bits pal img (2 ^ (8 / 2 ^ bits) - length raw) (i / w) (i % w) (mod-lt i one) y_lt
+        ∙ ap (λ j. get_or (inverse_color_indexing w h bits pal img) j 0) parts)
+    , (λ z k low lt. b.2 k (inl lt)), (λ lt. tt)
+    , omega (inverse_color_indexing_length w h bits pal img, mul_comm w h) )
+
+pub stand_step : (T : PortTransform) (w h : ℕ) (s : Transform) (w1 y0 y1 in0 out : ℕ) (old new img : List ℕ)
+    → StandsFor T w h s w1 → BandOf T y0 y1 in0 out old new → 1 ≤ w → y0 < y1 → y1 ≤ h → h * w1 ≤ length img
+    → Placed in0 ((y1 - y0) * w1) out → Holds old in0 img (y0 * w1) ((y1 - y0) * w1)
+    → (1 ≤ y0 → CarryOf h s img old out y0) → StepDone h s w y0 y1 out old new img
+stand_step T w h s w1 y0 y1 in0 out old new img stands band one more inside fits placed held carry =
+    let band' : TransformBand T.type_ T.data T.bits w h y0 y1 in0 out old new =
+        subst (λ x. TransformBand T.type_ T.data T.bits x h y0 y1 in0 out old new) stands.0
+          (subst (λ y. TransformBand T.type_ T.data T.bits T.xsize y y0 y1 in0 out old new) stands.1 band.0) in
+    elim stands.2 [
+      inl plain ↦
+        subst (λ z. StepDone h z w y0 y1 out old new img) (sym plain.1)
+          (kind_step T.type_ T.data T.bits w h y0 y1 in0 out old new img plain.0 plain.3 band' one more inside
+            (subst (λ x. h * x ≤ length img) plain.2 fits) (subst (λ x. Placed in0 ((y1 - y0) * x) out) plain.2 placed)
+            (subst (λ x. Holds old in0 img (y0 * x) ((y1 - y0) * x)) plain.2 held)
+            (λ some. subst (λ z. CarryOf h z img old out y0) plain.1 (carry some)))
+    | inr index ↦
+        subst (λ z. StepDone h z w y0 y1 out old new img) (sym index.3)
+          (index_step T.data index.1 T.bits w h y0 y1 in0 out old new img index.2 index.5
+            (subst (λ k. TransformBand k T.data T.bits w h y0 y1 in0 out old new) index.0 band') one more inside
+            (subst (λ x. Placed in0 ((y1 - y0) * x) out) index.4 placed)
+            (subst (λ x. Holds old in0 img (y0 * x) ((y1 - y0) * x)) index.4 held))
+    ]
+
+-- ---- All of them on one band
+
+abbrev pub BandDone : (h : ℕ) → List Transform → (w0 y0 y1 in0 out : ℕ) → (old new : List ℕ) (last : ℕ) (img : List ℕ)
+    → Type 0
+BandDone h ts w0 y0 y1 in0 out old new last img =
+    ((1 ≤ length ts → last ≡ out) × (length ts ≡ 0 → (last ≡ in0) × (new ≡ old)))
+    × Holds new last (apply_inverse_transforms h ts img) (y0 * w0) ((y1 - y0) * w0)
+    × (preds ts ≡ 0 → Stays 0 out old new)
+    × (y1 < h → Carry h ts img new out y1)
+
+abbrev pub BandGiven : (port : List PortTransform) (h : ℕ) → List Transform → (w0 w' y0 y1 in0 out : ℕ)
+    → (old img : List ℕ) → Type 0
+BandGiven port h ts w0 w' y0 y1 in0 out old img =
+    ListHeld port h 0 ts w0 w' × (preds ts ≤ 1) × (1 ≤ w0) × (y0 < y1) × (y1 ≤ h) × (h * w' ≤ length img)
+    × Placed in0 ((y1 - y0) * w') out × Holds old in0 img (y0 * w') ((y1 - y0) * w')
+    × (1 ≤ y0 → Carry h ts img old out y0)
+
+none_here : (a : List Transform) (t : Transform) (r : List Transform) → [] ≢ a ++ (t ∷ r)
+none_here a t r e = omega (ap (λ l. length l) e, length-append a (t ∷ r))
+
+pub band_done : (n : ℕ) (port : List PortTransform) (h : ℕ) (ts : List Transform) (w0 w' y0 y1 in0 out : ℕ)
+    (old new : List ℕ) (last : ℕ) (img : List ℕ) → length ts ≡ n → BandGiven port h ts w0 w' y0 y1 in0 out old img
+    → Applied port n y0 y1 in0 out old new last → BandDone h ts w0 y0 y1 in0 out old new last img
+unfolding Applied ListHeld apply_inverse_transforms preds
+band_done zero port h (t ∷ r) w0 w' y0 y1 in0 out old new last img len given done = absurd (omega (len))
+band_done zero port h [] w0 w' y0 y1 in0 out old new last img len given done =
+    ( ((λ some. absurd (omega (some))), (λ z. (done.1, done.0)))
+    , (λ k lt.
+        ap (λ l. get_or l (last + k) 0) done.0 ∙ ap (λ i. get_or old (i + k) 0) done.1
+        ∙ subst (λ x. Holds old in0 img (y0 * x) ((y1 - y0) * x)) given.0 given.7 k lt)
+    , (λ z k low lt. ap (λ l. get_or l k 0) done.0)
+    , (λ lt a t r e. absurd (none_here a t r e)) )
+band_done (suc n) port h ts w0 w' y0 y1 in0 out old new last img len given done =
+    let u = unsnoc n ts len in
+    let a = u.0 in
+    let s = u.1 in
+    let G : BandGiven port h (a ++ [ s ]) w0 w' y0 y1 in0 out old img =
+        subst (λ l. BandGiven port h l w0 w' y0 y1 in0 out old img) u.2 given in
+    let ll = list_last port h 0 a s w0 w' G.0 in
+    let w1 = ll.1 in
+    let widths = list_width port h 0 a w0 w1 ll.3 in
+    let at : 0 + length a ≡ n = omega (u.3) in
+    let T_is : done.0 ≡ ll.0 = cc (sym done.1 ∙ ap (λ k. get_elem? port k) (sym at) ∙ ll.2) in
+    let mid = done.2 in
+    let img' = Transform-inverse h s img in
+    let count : preds a + (pred_of s + 0) ≤ 1 = omega (preds_append a [ s ], G.1) in
+    let step = stand_step ll.0 w1 h s w' y0 y1 in0 out old mid img ll.4
+        (subst (λ t. BandOf t y0 y1 in0 out old mid) T_is done.3) (widths.1 G.2) G.3 G.4 G.5 G.6 G.7
+        (λ some. G.8 some a s [] refl) in
+    let rest = band_done n port h a w0 w1 y0 y1 out out mid new last img' u.3
+        ( ll.3, omega (count), G.2, G.3, G.4, step.3, inl refl, step.0
+        , (λ some a1 t r e.
+            carry_of_kept h t (apply_inverse_transforms h r img') old mid out y0
+              (λ one. step.1 (omega (count, ap preds e, preds_append a1 (t ∷ r), one)))
+              (subst (λ i. CarryOf h t i old out y0) (inverse_snoc h r s img)
+                (G.8 some a1 t (r ++ [ s ]) (ap (λ l. l ++ [ s ]) e ∙ append_assoc a1 (t ∷ r) [ s ])))) )
+        done.4 in
+    let last_is : last ≡ out =
+        (let cases : (1 ≤ length a) ⊎ (length a ≡ 0) = omega in
+         elim cases [ inl some ↦ rest.0.0 some | inr z ↦ (rest.0.1 z).0 ]) in
+    subst (λ l. BandDone h l w0 y0 y1 in0 out old new last img) (sym u.2)
+      ( ((λ some. last_is), (λ z. absurd (omega (z, length-append a [ s ]))))
+      , (λ k lt.
+          rest.1 k lt ∙ ap (λ l. get_or l (y0 * w0 + k) 0) (sym (inverse_snoc h a s img)))
+      , (λ z k low lt.
+          rest.2 (omega (z, preds_append a [ s ])) k low lt ∙ step.1 (omega (z, preds_append a [ s ])) k low lt)
+      , (λ lt a1 t r e.
+          elim (split_last a s a1 t r e) [
+            inl here ↦
+              subst (λ l. CarryOf h t (apply_inverse_transforms h l img) new out y1) (sym here.0)
+                (subst (λ z. CarryOf h z img new out y1) (sym here.1)
+                  (carry_of_kept h s img mid new out y1 (λ one. rest.2 (omega (count, one))) (step.2 lt)))
+          | inr before ↦
+              subst (λ l. CarryOf h t (apply_inverse_transforms h l img) new out y1) (sym before.1)
+                (subst (λ i. CarryOf h t i new out y1) (sym (inverse_snoc h before.0 s img))
+                  (rest.3 lt a1 t before.0 before.2))
+          ]) )
+
+-- With the copy that `ApplyInverseTransforms` makes when there is no transform.
+abbrev pub RowsOut : (h : ℕ) → List Transform → (w0 y0 y1 out : ℕ) → (new img : List ℕ) → Type 0
+RowsOut h ts w0 y0 y1 out new img =
+    Holds new out (apply_inverse_transforms h ts img) (y0 * w0) ((y1 - y0) * w0) × (y1 < h → Carry h ts img new out y1)
+
+copied_there : (out last count : ℕ) (mid : List ℕ) (k : ℕ) → k < count → out + count ≤ length mid → last + count ≤ out
+    → get_or (copied_to out last count mid) (out + k) 0 ≡ get_or mid (last + k) 0
+copied_there out last count mid k lt fits before = grind (elements, lengths)
+
+pub rows_out : (port : List PortTransform) (total width h : ℕ) (ts : List Transform) (w0 w' y0 num rows out : ℕ)
+    (old new img : List ℕ) → total ≡ length ts → width ≡ w' → BandGiven port h ts w0 w' y0 (y0 + num) rows out old img
+    → Inverted port total width y0 num rows out old new → RowsOut h ts w0 y0 (y0 + num) out new img
+unfolding ListHeld
+rows_out port total width h ts w0 w' y0 num rows out old new img total_is width_is given inv =
+    let mid = inv.0 in
+    let last = inv.1 in
+    let B = band_done total port h ts w0 w' y0 (y0 + num) rows out old mid last img (sym total_is) given inv.2 in
+    let same : last ≡ out → RowsOut h ts w0 y0 (y0 + num) out new img = λ e.
+        let new_is = inv.3 e in
+        ( (λ k lt.
+            ap (λ l. get_or l (out + k) 0) new_is ∙ ap (λ i. get_or mid (i + k) 0) (sym e) ∙ B.1 k lt)
+        , (λ lt. subst (λ l. Carry h ts img l out (y0 + num)) (sym new_is) (B.3 lt)) ) in
+    let cases : (1 ≤ length ts) ⊎ (length ts ≡ 0) = omega in
+    elim cases [
+      inl some ↦ same (B.0.0 some)
+    | inr z ↦
+        let here = B.0.1 z in
+        elim given.6 [
+          inl e ↦ same (here.0 ∙ e)
+        | inr before ↦
+            let n_is : y0 + num - y0 ≡ num = omega in
+            let count : width * num ≡ (y0 + num - y0) * w' = ap (λ x. x * num) width_is ∙ mul_comm w' num ∙ ap (λ x. x * w') (sym n_is) in
+            let some_px : 1 * 1 ≤ num * w' =
+                mul-le-mul {n₁ = 1} {m₁ = 1} {n₂ = num} {m₂ = w'} (omega (given.3)) ((list_width port h 0 ts w0 w' given.0).1 given.2) in
+            let apart : last ≢ out = λ e. omega (e, here.0, before, count, some_px, mul_comm width num, ap (λ x. num * x) width_is) in
+            let got = inv.4 apart in
+            let w_is : w0 ≡ w' = empty_width port h ts w0 w' z given.0 in
+            ( (λ k lt.
+                let lt' : k < width * num = omega (count, lt, ap (λ x. (y0 + num - y0) * x) w_is) in
+                ap (λ l. get_or l (out + k) 0) got.1
+                ∙ copied_there out last (width * num) mid k lt' got.0 (omega (here.0, before, count))
+                ∙ B.1 k lt)
+            , (λ lt a t r e. absurd (omega (z, ap (λ l. length l) e, length-append a (t ∷ r)))) )
+        ]
+    ]
+
+-- ---- `ProcessRows`
+
+-- NAMED HYPOTHESIS: the rows `last_row .. row` of the decoded image `img` are in the buffer (which starts at
+-- row 0), the decoder's transforms stand for `ts`, and the predictor's row above is in front of the cache
+-- (the previous call of `ProcessRows` leaves it there, and `DecodeImageData` writes below it).
+abbrev pub RowsGiven : Decoder → (h : ℕ) → List Transform → (w0 row : ℕ) → (old img : List ℕ) → Type 0
+RowsGiven dec h ts w0 row buf img =
+    (dec.next_transform ≡ length ts) × (dec.window_start_row ≤ dec.last_row)
+    × BandGiven dec.transforms h ts w0 dec.width dec.last_row row ((dec.last_row - dec.window_start_row) * dec.width)
+        dec.argb_cache buf img
+
+-- What `ProcessRows` hands on (the rows at `argb_cache`, when it does not wait for a full batch) are the rows
+-- `last_row .. row` of the specification's `apply_inverse_transforms`; and the next call finds its carried row.
+pub rows_handed : (dec : Decoder) (h : ℕ) (ts : List Transform) (w0 row : ℕ) (wait : Bool) (last_row' : ℕ)
+    (old new img : List ℕ) → RowsGiven dec h ts w0 row old img
+    → RowsProcessed dec.transforms dec.next_transform dec.width dec.window_start_row dec.argb_cache dec.last_row row wait
+        last_row' old new
+    → (wait ≡ false) ⊎ (row % 16 ≡ 0)
+    → (last_row' ≡ row) × RowsOut h ts w0 dec.last_row row dec.argb_cache new img
+rows_handed dec h ts w0 row wait last_row' old new img given rows now =
+    let B = given.2 in
+    let done = rows.1 now in
+    let num = row - dec.last_row in
+    let row_is : dec.last_row + num ≡ row = omega (B.3) in
+    let in0 = (dec.last_row - dec.window_start_row) * dec.width in
+    let inv = done.2 B.3 in
+    ( done.0
+    , subst (λ y. RowsOut h ts w0 dec.last_row y dec.argb_cache new img) row_is
+        (rows_out dec.transforms dec.next_transform dec.width h ts w0 dec.width dec.last_row num in0
+           dec.argb_cache old new img given.0 refl
+           (subst (λ y. BandGiven dec.transforms h ts w0 dec.width dec.last_row y in0 dec.argb_cache
+                          old img) (sym row_is) B)
+           inv) )
+
+-- The clause of `ProcessRows`: `rows_handed` for every image and list of transforms.
+abbrev pub RowsHanded : Decoder → (row : ℕ) → Bool → (last_row' : ℕ) → (old new : List ℕ) → Type 0
+RowsHanded dec row wait last_row' old new =
+    (h : ℕ) (ts : List Transform) (w0 : ℕ) (img : List ℕ) → RowsGiven dec h ts w0 row old img
+    → (wait ≡ false) ⊎ (row % 16 ≡ 0)
+    → (last_row' ≡ row) × RowsOut h ts w0 dec.last_row row dec.argb_cache new img
+
+-- ---- From one call to the next
+
+kind_width : (kind : Kind) (w0 b : ℕ) (d : List ℕ) (w bits : ℕ) (sub : List ℕ)
+    → Transform.predictor w bits sub ≡ spec_transform kind w0 b d → w ≡ w0
+kind_width Kind.PredictorTransform w0 b d w bits sub e = cc (e)
+kind_width Kind.CrossColorTransform w0 b d w bits sub e = absurd (cc (e))
+kind_width Kind.SubtractGreenTransform w0 b d w bits sub e = absurd (cc (e))
+kind_width Kind.ColorIndexingTransform w0 b d w bits sub e = absurd (cc (e))
+
+-- A predictor of the list is no wider than the image.
+pred_narrow : (port : List PortTransform) (h i : ℕ) (a : List Transform) (w bits : ℕ) (sub : List ℕ) (r : List Transform)
+    (w0 w' : ℕ) → ListHeld port h i (a ++ (Transform.predictor w bits sub ∷ r)) w0 w' → w ≤ w0
+unfolding ListHeld
+pred_narrow port h i [] w bits sub r w0 w' held =
+    elim held.3.2 [
+      inl plain ↦ omega (kind_width held.0.type_ w0 held.0.bits held.0.data w bits sub plain.1)
+    | inr index ↦ absurd (cc (index.3))
+    ]
+pred_narrow port h i (t ∷ a) w bits sub r w0 w' held =
+    omega (pred_narrow port h (i + 1) a w bits sub r held.2 w' held.4, (stands_width held.0 w0 h t held.2 held.3).0)
+
+carry_of_stays : (h : ℕ) (t : Transform) (img b b' : List ℕ) (out y low : ℕ)
+    → ((w bits : ℕ) (sub : List ℕ) → t ≡ Transform.predictor w bits sub → low + w ≤ out) → Stays low out b b'
+    → CarryOf h t img b out y → CarryOf h t img b' out y
+unfolding CarryOf
+carry_of_stays h (Transform.predictor w bits sub) img b b' out y low narrow stays given =
+    let room = narrow w bits sub refl in
+    (given.0, λ k lt. stays (out - w + k) (omega (room)) (omega (lt, given.0)) ∙ given.1 k lt)
+carry_of_stays h (Transform.color w bits sub) img b b' out y low narrow stays given = tt
+carry_of_stays h Transform.subtract_green img b b' out y low narrow stays given = tt
+carry_of_stays h (Transform.color_indexing w bits pal) img b b' out y low narrow stays given = tt
+
+-- Pixels written in front of the last `w0` before the cache (`DecodeImageData` writes the decoded image there)
+-- leave the carried row alone.
+pub carry_stays : (port : List PortTransform) (h : ℕ) (ts : List Transform) (w0 w' : ℕ) (img b b' : List ℕ) (out y : ℕ)
+    → ListHeld port h 0 ts w0 w' → w0 ≤ out → Stays (out - w0) out b b' → Carry h ts img b out y → Carry h ts img b' out y
+carry_stays port h ts w0 w' img b b' out y held room stays carry a t r e =
+    carry_of_stays h t (apply_inverse_transforms h r img) b b' out y (out - w0)
+      (λ w bits sub is.
+        let at : ts ≡ a ++ (Transform.predictor w bits sub ∷ r) = e ∙ ap (λ z. a ++ (z ∷ r)) is in
+        omega (pred_narrow port h 0 a w bits sub r w0 w' (subst (λ l. ListHeld port h 0 l w0 w') at held), room))
+      stays (carry a t r e)

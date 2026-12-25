@@ -1,0 +1,331 @@
+-- libwebp's VP8LColorCache against the specification's color cache (`cache_size`, `cache_index`,
+-- `cache_insert` of `spec/specs/Lossless.antt`).
+
+from Rattle.utils_vp8l.types use color_cache_utils-VP8LColorCache as ColorCache
+from Rattle.webp_spec.specs.Lossless use cache_index, cache_insert, cache_size
+from RattleLanguage.Operators use wrap
+from RattleLanguage.Syntax use i32, u32, u64
+from RattleLanguage.Target use Target, bits32, bits64, unsigned_word
+from RattleLanguage.Value use width
+from Rattle.utils_vp8l.specs.Ints use wrap_pos
+from Rattle.core.specs.Traits.Clone use Appends, Equal, or_itself
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_copies
+from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff
+from native.Bits use two-pow-le-two-pow, two-pow-lt-two-pow, two-pow-pos
+from native.Nat use div-lt_iff_lt-mul, pow-add
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    drop_of_length-le, elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append, length-drop,
+    length-replicate, length-set, length-take_of_le, lengths, replicate, set, take-nil, take_of_length-le
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The port's cache `cc` is the specification's cache list `cache` of `bits` bits: libwebp keeps
+-- `hash_bits = bits` and `hash_shift = 32 - bits`, and `colors` is the list itself, of
+-- `2 ^ bits` (`= cache_size bits`) entries. `1 ≤ bits ≤ 11` is the format's range
+-- (`read_color_cache_info`); with `bits = 0` the specification has no cache and libwebp
+-- allocates none.
+abbrev pub Caches : ColorCache → ℕ → List ℕ → Type 0
+Caches cc bits cache =
+    (1 ≤ bits) × (bits ≤ 11) × (cc.hash_bits ≡ bits) × (cc.hash_shift ≡ 32 - bits)
+    × (cc.colors ≡ cache) × (length cache ≡ 2 ^ bits)
+
+-- `VP8LColorCache::new`: what `InitMetadata`'s memset gives.
+abbrev pub Empty : ColorCache → Type 0
+Empty cc = (cc.colors ≡ []) × (cc.hash_shift ≡ 0) × (cc.hash_bits ≡ 0)
+
+-- `VP8LHashPix(argb, shift)` with `shift = 32 - bits`.
+abbrev pub Hashes : ℕ → ℕ → ℕ → Type 0
+Hashes argb shift result = (bits : ℕ) → 1 ≤ bits → bits ≤ 32 → shift ≡ 32 - bits → result ≡ cache_index bits argb
+
+-- `VP8LColorCacheLookup`, exactly: the key is inside `colors`, and the result is the entry.
+abbrev pub Found : ColorCache → ℕ → ℕ → Type 0
+Found cc key result = get_elem? cc.colors key ≡ Some result
+
+-- `VP8LColorCacheLookup` on a represented cache: the specification's `get_or cache key 0`.
+abbrev pub Looked : ColorCache → ℕ → ℕ → Type 0
+Looked cc key result = (bits : ℕ) (cache : List ℕ) → Caches cc bits cache → result ≡ get_or cache key 0
+
+-- `VP8LColorCacheSet`, exactly.
+abbrev pub Put : ColorCache → ℕ → ℕ → ColorCache → Type 0
+Put old key argb new =
+    (key < length old.colors) × (new.colors ≡ set old.colors key argb) × (new.hash_shift ≡ old.hash_shift)
+    × (new.hash_bits ≡ old.hash_bits)
+
+-- `VP8LColorCacheSet` on a represented cache; at the color's own key it is `cache_insert`.
+abbrev pub Sets : ColorCache → ℕ → ℕ → ColorCache → Type 0
+Sets old key argb new =
+    (bits : ℕ) (cache : List ℕ) → Caches old bits cache
+    → Caches new bits (set cache key argb)
+      × (key ≡ cache_index bits argb → Caches new bits (cache_insert bits cache argb))
+
+-- `VP8LColorCacheInsert` on a represented cache.
+abbrev pub Inserts : ColorCache → ℕ → ColorCache → Type 0
+Inserts old argb new =
+    (bits : ℕ) (cache : List ℕ) → Caches old bits cache → Caches new bits (cache_insert bits cache argb)
+
+-- `VP8LColorCacheGetIndex` on a represented cache.
+abbrev pub Indexed : ColorCache → ℕ → ℕ → Type 0
+Indexed cc argb result = (bits : ℕ) (cache : List ℕ) → Caches cc bits cache → result ≡ cache_index bits argb
+
+-- `VP8LColorCacheContains`, exactly (`as_int` is the C's `(int)` of the key).
+abbrev pub as_int : ℕ → ℤ
+as_int key = wrap i32 (pos key)
+
+abbrev pub contains : ColorCache → ℕ → ℤ
+contains cc argb =
+    cond (eqb (get_or cc.colors (cache_index (32 - cc.hash_shift) argb) 0) argb)
+      (as_int (cache_index (32 - cc.hash_shift) argb)) (pos 0 -ℤ pos 1)
+
+-- `VP8LColorCacheContains` on a represented cache.
+abbrev pub Contains : ColorCache → ℕ → ℤ → Type 0
+Contains cc argb result =
+    (bits : ℕ) (cache : List ℕ) → Caches cc bits cache
+    → (get_or cache (cache_index bits argb) 0 ≡ argb → result ≡ pos (cache_index bits argb))
+      × (get_or cache (cache_index bits argb) 0 ≢ argb → result ≡ pos 0 -ℤ pos 1)
+
+-- `VP8LColorCacheInit`, exactly.
+abbrev pub Fresh : ℕ → ColorCache → Type 0
+Fresh hash_bits new =
+    (hash_bits ≤ 32) × (new.hash_bits ≡ hash_bits) × (new.hash_shift ≡ 32 - hash_bits)
+    × (new.colors ≡ replicate (2 ^ hash_bits) 0)
+
+-- `VP8LColorCacheInit` gives the specification's initial cache (`decode_data`).
+abbrev pub Inits : ℕ → ColorCache → Type 0
+Inits hash_bits new = 1 ≤ hash_bits → hash_bits ≤ 11 → Caches new hash_bits (replicate (cache_size hash_bits) 0)
+
+-- `VP8LColorCacheClear`, exactly.
+abbrev pub Cleared : ColorCache → ColorCache → Type 0
+Cleared old new = (new.colors ≡ []) × (new.hash_shift ≡ old.hash_shift) × (new.hash_bits ≡ old.hash_bits)
+
+-- `VP8LColorCacheCopy`, exactly: the first `1 << dst->hash_bits` entries are `src`'s.
+abbrev pub Copied : ColorCache → ColorCache → ColorCache → Type 0
+Copied src old new =
+    (2 ^ old.hash_bits ≤ length src.colors) × (2 ^ old.hash_bits ≤ length old.colors)
+    × (new.colors ≡ take (2 ^ old.hash_bits) src.colors ++ drop (2 ^ old.hash_bits) old.colors)
+    × (new.hash_shift ≡ old.hash_shift) × (new.hash_bits ≡ old.hash_bits)
+
+-- `VP8LColorCacheCopy` between two represented caches of the same size.
+abbrev pub Copies : ColorCache → ColorCache → ColorCache → Type 0
+Copies src old new =
+    (bits : ℕ) (cache other : List ℕ) → Caches src bits cache → Caches old bits other → Caches new bits cache
+
+-- The loop of `vp8l_color_cache_copy`, after `i` entries.
+abbrev pub Copying : ColorCache → ColorCache → ColorCache → ℕ → Type 0
+Copying src old cur i =
+    (i ≤ length src.colors) × (i ≤ length old.colors) × (cur.colors ≡ take i src.colors ++ drop i old.colors)
+    × (cur.hash_shift ≡ old.hash_shift) × (cur.hash_bits ≡ old.hash_bits)
+
+-- ---- Lemmas
+
+-- The specification with a cache (`bits ≥ 1`).
+pub size_is : (bits : ℕ) → 1 ≤ bits → cache_size bits ≡ 2 ^ bits
+size_is bits some = grind
+
+pub insert_is : (bits : ℕ) (cache : List ℕ) (c : ℕ) → 1 ≤ bits
+    → cache_insert bits cache c ≡ set cache (cache_index bits c) c
+unfolding cache_insert
+insert_is bits cache c some = grind
+
+-- libwebp's `(argb * kHashMul) >> shift` in `uint32_t` is the specification's index for
+-- `bits = 32 - shift`, at every shift that C allows (`shift < 32`).
+pub hash_is : (argb shift : ℕ) → shift < 32 → argb * 506832829 % 2 ^ 32 / 2 ^ shift ≡ cache_index (32 - shift) argb
+unfolding cache_index
+hash_is argb shift small =
+    let count : shift ≡ (32 - (32 - shift)) % 32 = omega in
+    let product : argb * 506832829 ≡ 506832829 * argb = omega in
+    ap (λ p. p % 2 ^ 32 / 2 ^ shift) product ∙ ap (λ k. 506832829 * argb % 2 ^ 32 / 2 ^ k) count
+
+-- `hash_shift = 32 - hash_bits` gives back `bits`.
+pub index_bits : (bits shift c : ℕ) → bits ≤ 32 → shift ≡ 32 - bits → cache_index (32 - shift) c ≡ cache_index bits c
+index_bits bits shift c small is =
+    let same : 32 - shift ≡ bits = omega in
+    ap (λ b. cache_index b c) same
+
+-- The specification's index is inside a cache of `bits` bits.
+pub index_lt : (bits c : ℕ) → 1 ≤ bits → bits ≤ 32 → cache_index bits c < 2 ^ bits
+unfolding cache_index
+index_lt bits c some small =
+    let count : (32 - bits) % 32 ≡ 32 - bits = omega in
+    let split : 2 ^ (bits + (32 - bits)) ≡ 2 ^ bits * 2 ^ (32 - bits) = pow-add 2 bits (32 - bits) in
+    let whole : bits + (32 - bits) ≡ 32 = omega in
+    let prod : 2 ^ bits * 2 ^ (32 - bits) ≡ 2 ^ 32 = sym split ∙ ap (λ e. 2 ^ e) whole in
+    let below : 506832829 * c % 2 ^ 32 < 2 ^ bits * 2 ^ (32 - bits) = omega (prod) in
+    let lt : 506832829 * c % 2 ^ 32 / 2 ^ (32 - bits) < 2 ^ bits =
+        (div-lt_iff_lt-mul {k = 2 ^ (32 - bits)} (two-pow-pos (32 - bits))).1 below in
+    subst (λ k. 506832829 * c % 2 ^ 32 / 2 ^ k < 2 ^ bits) (sym count) lt
+
+pub index_in : (cc : ColorCache) (bits : ℕ) (cache : List ℕ) (c : ℕ) → Caches cc bits cache
+    → cache_index bits c < length cc.colors
+index_in cc bits cache c caches =
+    let lt : cache_index bits c < 2 ^ bits = index_lt bits c caches.0 omega in
+    omega (lt, caches.5, ap length caches.4)
+
+-- ---- From what the code does to the claims
+
+pub hashes : (argb shift result : ℕ) → result ≡ cache_index (32 - shift) argb → Hashes argb shift result
+hashes argb shift result exact bits some small is = exact ∙ index_bits bits shift argb small is
+
+pub looked : (own : ColorCache) (key v : ℕ) → Found own key v → Looked own key v
+looked own key v found bits cache caches =
+    let inside : key < length own.colors = at_bound own.colors key found in
+    let other : get_elem? own.colors key ≡ Some (get_or own.colors key 0) = get_elem?-eq-get_or own.colors 0 inside in
+    let same : v ≡ get_or own.colors key 0 = grind only (found, other) in
+    same ∙ ap (λ l. get_or l key 0) caches.4
+
+pub put_sets : (old new : ColorCache) (key argb : ℕ) → Put old key argb new → Sets old key argb new
+put_sets old new key argb put bits cache caches =
+    let kept : Caches new bits (set cache key argb) =
+        ( caches.0, caches.1, put.3 ∙ caches.2, put.2 ∙ caches.3, put.1 ∙ ap (λ l. set l key argb) caches.4
+        , length-set cache key argb ∙ caches.5 ) in
+    ( kept
+    , λ own. subst (λ l. Caches new bits l)
+        (ap (λ k. set cache k argb) own ∙ sym (insert_is bits cache argb caches.0)) kept )
+
+pub put_inserts : (old new : ColorCache) (argb : ℕ) → Put old (cache_index (32 - old.hash_shift) argb) argb new
+    → Inserts old argb new
+put_inserts old new argb put bits cache caches =
+    let key : cache_index (32 - old.hash_shift) argb ≡ cache_index bits argb =
+        index_bits bits old.hash_shift argb (omega (caches.1)) caches.3 in
+    (put_sets old new (cache_index (32 - old.hash_shift) argb) argb put bits cache caches).1 key
+
+pub fresh_inits : (hash_bits : ℕ) (new : ColorCache) → Fresh hash_bits new → Inits hash_bits new
+fresh_inits hash_bits new fresh some small =
+    let size : cache_size hash_bits ≡ 2 ^ hash_bits = size_is hash_bits some in
+    ( some, small, fresh.1, fresh.2, fresh.3 ∙ ap (λ n. replicate n 0) (sym size)
+    , length-replicate (cache_size hash_bits) 0 ∙ size )
+
+set_middle : (front : List ℕ) (x v : ℕ) (rest : List ℕ) → set (front ++ x ∷ rest) (length front) v ≡ front ++ v ∷ rest
+set_middle [] x v rest = refl
+set_middle (a ∷ front) x v rest = ap (λ l. a ∷ l) (set_middle front x v rest)
+
+-- One turn of the copy loop.
+pub copy_step : (src old cur new : List ℕ) (i v : ℕ) → i ≤ length src → cur ≡ take i src ++ drop i old
+    → i < length cur → get_elem? src i ≡ Some v → new ≡ set cur i v
+    → (new ≡ take (i + 1) src ++ drop (i + 1) old) × (i + 1 ≤ length src) × (i + 1 ≤ length old)
+copy_step src old cur new i v le is inside found put =
+    let front : length (take i src) ≡ i = length-take_of_le i src le in
+    let lt : i < length old =
+        omega (ap length is, length-append (take i src) (drop i old), front, length-drop i old, inside) in
+    let there = has_some old i lt in
+    let back : drop i old ≡ there.0 ∷ drop (i + 1) old = drop_next old i there.1 in
+    let one : new ≡ set (take i src ++ there.0 ∷ drop (i + 1) old) (length (take i src)) v =
+        put ∙ ap (λ l. set l i v) (is ∙ ap (λ d. take i src ++ d) back)
+        ∙ ap (λ k. set (take i src ++ there.0 ∷ drop (i + 1) old) k v) (sym front) in
+    let two : take (i + 1) src ≡ take i src ++ [ v ] = take_next src i found in
+    ( one ∙ set_middle (take i src) there.0 v (drop (i + 1) old)
+      ∙ sym (ap (λ t. t ++ drop (i + 1) old) two ∙ append_assoc (take i src) [ v ] (drop (i + 1) old))
+    , omega (at_bound src i found)
+    , omega (lt) )
+
+-- At the loop's end.
+pub copied_caches : (src old new : ColorCache) → Copied src old new → Copies src old new
+copied_caches src old new copied bits cache other from to =
+    let n : 2 ^ old.hash_bits ≡ 2 ^ bits = ap (λ b. 2 ^ b) to.2 in
+    let all_src : length src.colors ≡ 2 ^ old.hash_bits = ap length from.4 ∙ from.5 ∙ sym n in
+    let all_old : length old.colors ≡ 2 ^ old.hash_bits = ap length to.4 ∙ to.5 ∙ sym n in
+    let whole : take (2 ^ old.hash_bits) src.colors ≡ src.colors =
+        take_of_length-le src.colors {i = 2 ^ old.hash_bits} (omega (all_src)) in
+    let none : drop (2 ^ old.hash_bits) old.colors ≡ [] =
+        drop_of_length-le old.colors {i = 2 ^ old.hash_bits} (omega (all_old)) in
+    ( to.0, to.1, copied.4 ∙ to.2, copied.3 ∙ to.3
+    , copied.2 ∙ ap (λ t. t ++ drop (2 ^ old.hash_bits) old.colors) whole
+      ∙ ap (λ d. src.colors ++ d) none ∙ append-nil src.colors ∙ from.4
+    , from.5 )
+
+-- A shift of a `usize` on a 64-bit target: the amount is below 64.
+pub word_bits : (target : Target) → target.pointer_size ≡ bits64 → width (unsigned_word target) ≡ 64
+word_bits target wide = ap (λ ps. width (elim ps [ bits32 ↦ u32 | bits64 ↦ u64 ])) wide
+
+-- `1 << bits` as a `usize`.
+pub shift_one : (bits a : ℕ) → bits < 64 → a ≡ 2 ^ 64 → 1 * 2 ^ bits % a ≡ 2 ^ bits
+shift_one bits a small wide =
+    let lt : 2 ^ bits < 2 ^ 64 = two-pow-lt-two-pow bits 64 small in
+    ap (λ m. 1 * 2 ^ bits % m) wide ∙ omega (lt)
+
+-- The next index of the copy loop.
+pub next_turn : (i n a : ℕ) → a ≡ 2 ^ 64 → i < n → n < a → (i + 1) % a ≡ i + 1
+next_turn i n a wide lt small = ap (λ m. (i + 1) % m) wide ∙ omega (lt, small, wide)
+
+pub copy_turn : (src old cur new : List ℕ) (i k v : ℕ) → k ≡ i + 1 → i ≤ length src → cur ≡ take i src ++ drop i old
+    → i < length cur → get_elem? src i ≡ Some v → new ≡ set cur i v
+    → (k ≤ length src) × (k ≤ length old) × (new ≡ take k src ++ drop k old)
+copy_turn src old cur new i k v next le is inside found put =
+    let step = copy_step src old cur new i v le is inside found put in
+    subst (λ m. (m ≤ length src) × (m ≤ length old) × (new ≡ take m src ++ drop m old)) (sym next)
+      (step.1, step.2, step.0)
+
+-- A write `colors[key] = argb`, from the facts that the code leaves.
+pub put_at : (old new : ColorCache) (key argb : ℕ) (before after : List ℕ)
+    → before ≡ old.colors → new.colors ≡ after → key < length before → after ≡ set before key argb
+    → new.hash_shift ≡ old.hash_shift → new.hash_bits ≡ old.hash_bits → Put old key argb new
+put_at old new key argb before after same_old same_new inside put shift bits =
+    ( subst (λ l. key < length l) same_old inside
+    , same_new ∙ put ∙ ap (λ l. set l key argb) same_old, shift, bits )
+
+-- `colors.resize(len, 0)` on an empty vector.
+pub resized : (start new : List ℕ) (len : ℕ) → start ≡ []
+    → Appends (or_itself Equal) (take len start) (replicate (len - length start) 0) new → new ≡ replicate len 0
+resized start new len empty (clones, all, whole) =
+    let same : clones ≡ replicate (len - length start) 0 = equal_copies (replicate (len - length start) 0) clones all in
+    let less : len - 0 ≡ len = omega in
+    whole ∙ ap (λ c. take len start ++ c) same
+    ∙ ap (λ s. take len s ++ replicate (len - length s) 0) empty
+    ∙ ap (λ t. t ++ replicate (len - 0) 0) (take-nil len)
+    ∙ ap (λ n. replicate n 0) less
+
+-- The two ways of `VP8LColorCacheContains`.
+pub contains_hit : (own : ColorCache) (argb key v : ℕ) (result : ℤ) → key ≡ cache_index (32 - own.hash_shift) argb
+    → get_elem? own.colors key ≡ Some v → v ≡ argb → result ≡ as_int key → result ≡ contains own argb
+contains_hit own argb key v result is found hit cast =
+    let inside : key < length own.colors = at_bound own.colors key found in
+    let other : get_elem? own.colors key ≡ Some (get_or own.colors key 0) = get_elem?-eq-get_or own.colors 0 inside in
+    let same : get_or own.colors key 0 ≡ argb = grind only (found, other, hit) in
+    let test : eqb (get_or own.colors key 0) argb ≡ true = (eqb-eq-true_iff (get_or own.colors key 0) argb).1 same in
+    cast ∙ sym (ap (λ b. cond b (as_int key) (pos 0 -ℤ pos 1)) test)
+    ∙ ap (λ k. cond (eqb (get_or own.colors k 0) argb) (as_int k) (pos 0 -ℤ pos 1)) is
+
+pub contains_miss : (own : ColorCache) (argb key v : ℕ) (result : ℤ) → key ≡ cache_index (32 - own.hash_shift) argb
+    → get_elem? own.colors key ≡ Some v → v ≢ argb → result ≡ pos 0 -ℤ pos 1 → result ≡ contains own argb
+contains_miss own argb key v result is found miss none =
+    let inside : key < length own.colors = at_bound own.colors key found in
+    let other : get_elem? own.colors key ≡ Some (get_or own.colors key 0) = get_elem?-eq-get_or own.colors 0 inside in
+    let same : get_or own.colors key 0 ≡ v = grind only (found, other) in
+    let test : eqb (get_or own.colors key 0) argb ≡ false =
+        (eqb-eq-false_iff (get_or own.colors key 0) argb).1 (λ hit. miss (sym same ∙ hit)) in
+    none ∙ sym (ap (λ b. cond b (as_int key) (pos 0 -ℤ pos 1)) test)
+    ∙ ap (λ k. cond (eqb (get_or own.colors k 0) argb) (as_int k) (pos 0 -ℤ pos 1)) is
+
+pub contains_caches : (own : ColorCache) (argb : ℕ) (result : ℤ) → result ≡ contains own argb → Contains own argb result
+contains_caches own argb result exact bits cache caches =
+    let key : cache_index (32 - own.hash_shift) argb ≡ cache_index bits argb =
+        index_bits bits own.hash_shift argb (omega (caches.1)) caches.3 in
+    let at : result ≡ cond (eqb (get_or cache (cache_index bits argb) 0) argb) (as_int (cache_index bits argb)) (pos 0 -ℤ pos 1) =
+        exact ∙ ap (λ k. cond (eqb (get_or own.colors k 0) argb) (as_int k) (pos 0 -ℤ pos 1)) key
+        ∙ ap (λ l. cond (eqb (get_or l (cache_index bits argb) 0) argb) (as_int (cache_index bits argb)) (pos 0 -ℤ pos 1)) caches.4 in
+    let lt : cache_index bits argb < 2 ^ bits = index_lt bits argb caches.0 (omega (caches.1)) in
+    let small : cache_index bits argb < 2 ^ 31 = omega (lt, two-pow-le-two-pow bits 11 caches.1) in
+    ( λ hit. at
+        ∙ ap (λ b. cond b (as_int (cache_index bits argb)) (pos 0 -ℤ pos 1))
+            ((eqb-eq-true_iff (get_or cache (cache_index bits argb) 0) argb).1 hit)
+        ∙ wrap_pos (cache_index bits argb) small
+    , λ miss. at
+        ∙ ap (λ b. cond b (as_int (cache_index bits argb)) (pos 0 -ℤ pos 1))
+            ((eqb-eq-false_iff (get_or cache (cache_index bits argb) 0) argb).1 miss) )
+
+-- ---- Why `Inits` has `1 ≤ hash_bits`
+
+-- At `hash_bits = 0` the port's `vp8l_color_cache_init` returns with one entry (`1 << 0`), and the
+-- specification's cache for 0 bits is empty (`cache_size 0 = 0`: no cache). libwebp asserts
+-- `hash_bits > 0` and calls it only for `color_cache_bits > 0`.
+pub init_zero : (new : ColorCache) → Fresh 0 new
+    → (length new.colors ≡ 1) × (length {A = ℕ} (replicate (cache_size 0) 0) ≡ 0)
+init_zero new fresh = (ap length fresh.3 ∙ length-replicate (2 ^ 0) 0, length-replicate (cache_size 0) 0)

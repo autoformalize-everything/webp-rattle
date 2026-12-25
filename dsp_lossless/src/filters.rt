@@ -1,0 +1,191 @@
+//! Spatial prediction using various filters: the unfilter functions of libwebp's
+//! `src/dsp/filters.c`. The filter functions of the encoder are not ported.
+//!
+//! What differs from the C:
+//! - An unfilter function takes three pointers: `prev` (the line above in the output, or NULL),
+//!   `in` and `out`. The decoder calls it with `in == out` (`AlphaApplyFilter` of
+//!   `vp8l_dec.c`, in place) or with `in` in the ALPH chunk (`ALPHDecode` of `alpha_dec.c`),
+//!   and `prev` is always a line of the buffer of `out`. So here: `out` is that buffer with the
+//!   offset `out_pos`, `prev` is an offset in it or `None` for NULL, and `input` is the buffer
+//!   of `in` with the offset `in_pos`, or `None` if `in` is in the buffer of `out` too.
+//! - `WebPUnfilters[WEBP_FILTER_LAST]` is the function `webp_unfilters` with a `match`.
+
+/// `WEBP_FILTER_TYPE` of `src/dsp/dsp.h`, without the meta-types of the encoder.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WebPFilterType {
+    None = 0,
+    Horizontal = 1,
+    Vertical = 2,
+    Gradient = 3,
+}
+
+/// `WEBP_FILTER_LAST`: end marker
+pub const WEBP_FILTER_LAST: u32 = 4;
+
+ghost { from native.List use get_elem? };
+
+/// `in[i]`
+fn in_at(input: Option<&[u8]>, out: &[u8], pos: usize) -> u8
+    ensures { get_elem? (specs.source input out.now) pos ≡ Some result }
+{
+    match input {
+        Some(input) => input[pos],
+        None => out[pos],
+    }
+}
+
+//------------------------------------------------------------------------------
+// Gradient filter.
+
+/// `GradientPredictor_C`
+fn gradient_predictor_c(a: u8, b: u8, c: u8) -> i32
+    ensures { result ≡ pos (specs.alpha.clip (pos a +ℤ pos b -ℤ pos c)) }
+{
+    let g: i32 = (a as i32) + (b as i32) - (c as i32);
+    // clip to 8bit
+    if (g & !0xff) == 0 {
+        g
+    } else if g < 0 {
+        0
+    } else {
+        255
+    }
+}
+
+//------------------------------------------------------------------------------
+
+/// `NoneUnfilter_C`
+pub fn none_unfilter_c(
+    _prev: Option<usize>,
+    input: Option<&[u8]>,
+    in_pos: usize,
+    out: &mut [u8],
+    out_pos: usize,
+    width: usize,
+)
+    ensures copy { specs.CopyPart (specs.source input out.old) in_pos out.old out_pos width out.new }
+    ensures {
+        specs.Unfiltered 0 _prev input in_pos out.old out_pos width out.new
+    }
+{
+    // if (out != in) memcpy(out, in, width * sizeof(*out));
+    match input {
+        Some(input) => {
+            'copy: for i in 0..width {
+                out[out_pos + i] = input[in_pos + i];
+            }
+        }
+        None => {
+            if out_pos != in_pos {
+                out.copy_within(in_pos..in_pos + width, out_pos);
+            }
+        }
+    }
+}
+
+/// `HorizontalUnfilter_C`
+pub fn horizontal_unfilter_c(
+    prev: Option<usize>,
+    input: Option<&[u8]>,
+    in_pos: usize,
+    out: &mut [u8],
+    out_pos: usize,
+    width: usize,
+)
+    ensures {
+        (m : ℕ) → specs.Leftwards m prev → specs.Unfiltered m prev input in_pos out.old out_pos width out.new
+    }
+{
+    let mut pred: u8 = match prev {
+        None => 0,
+        Some(prev) => out[prev],
+    };
+    'pixels: for i in 0..width {
+        // (uint8_t)(pred + in[i])
+        out[out_pos + i] = pred.wrapping_add(in_at(input, out, in_pos + i));
+        pred = out[out_pos + i];
+    }
+}
+
+/// `VerticalUnfilter_C`
+pub fn vertical_unfilter_c(
+    prev: Option<usize>,
+    input: Option<&[u8]>,
+    in_pos: usize,
+    out: &mut [u8],
+    out_pos: usize,
+    width: usize,
+)
+    ensures {
+        specs.Unfiltered 2 prev input in_pos out.old out_pos width out.new
+    }
+{
+    match prev {
+        None => {
+            horizontal_unfilter_c(None, input, in_pos, out, out_pos, width);
+        }
+        Some(prev) => {
+            'pixels: for i in 0..width {
+                // (uint8_t)(prev[i] + in[i])
+                out[out_pos + i] = out[prev + i].wrapping_add(in_at(input, out, in_pos + i));
+            }
+        }
+    }
+}
+
+/// `GradientUnfilter_C`
+pub fn gradient_unfilter_c(
+    prev: Option<usize>,
+    input: Option<&[u8]>,
+    in_pos: usize,
+    out: &mut [u8],
+    out_pos: usize,
+    width: usize,
+)
+    ensures {
+        specs.Unfiltered 3 prev input in_pos out.old out_pos width out.new
+    }
+{
+    match prev {
+        None => {
+            horizontal_unfilter_c(None, input, in_pos, out, out_pos, width);
+        }
+        Some(prev) => {
+            let mut top: u8 = out[prev];
+            let mut top_left: u8 = top;
+            let mut left: u8 = top;
+            'pixels: for i in 0..width {
+                top = out[prev + i]; // need to read this first, in case prev==out
+                // (uint8_t)(in[i] + GradientPredictor_C(left, top, top_left))
+                left = ((in_at(input, out, in_pos + i) as i32) + gradient_predictor_c(left, top, top_left)) as u8;
+                top_left = top;
+                out[out_pos + i] = left;
+            }
+        }
+    }
+}
+
+//------------------------------------------------------------------------------
+// Init function
+
+/// `WebPUnfilters[filter]`, as `VP8FiltersInit` fills it with the C functions.
+pub fn webp_unfilters(
+    filter: WebPFilterType,
+    prev: Option<usize>,
+    input: Option<&[u8]>,
+    in_pos: usize,
+    out: &mut [u8],
+    out_pos: usize,
+    width: usize,
+)
+    ensures {
+        specs.Unfiltered (specs.method filter) prev input in_pos out.old out_pos width out.new
+    }
+{
+    match filter {
+        WebPFilterType::None => none_unfilter_c(prev, input, in_pos, out, out_pos, width),
+        WebPFilterType::Horizontal => horizontal_unfilter_c(prev, input, in_pos, out, out_pos, width),
+        WebPFilterType::Vertical => vertical_unfilter_c(prev, input, in_pos, out, out_pos, width),
+        WebPFilterType::Gradient => gradient_unfilter_c(prev, input, in_pos, out, out_pos, width),
+    }
+}

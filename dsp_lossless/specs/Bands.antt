@@ -1,0 +1,622 @@
+-- A transform of libwebp on a band of rows, against the specification's transform of the whole
+-- image.
+--
+-- The decoder gives a transform function the rows `y_start .. y_end` of its input image, at an
+-- offset of a buffer, and takes the same rows of the output image at another offset (or the same:
+-- in place). Rows are `w` pixels; pixel `k` of the band is pixel `y_start * w + k` of the image.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.webp_spec.specs.Lossless use
+    add_green_pixel, add_pixels, ch_b, ch_g, ch_r, inverse_color, inverse_color_indexing, inverse_color_pixel,
+    inverse_predictor, inverse_subtract_green, predict, sub_sample_size
+from std.List use map
+from Rattle.dsp_lossless.specs.Rows use
+    Added, LeftAdded, RowMapped, TopAdded, add_black, color_pixel, color_pixel_is
+from Rattle.dsp_lossless.specs.Scan use
+    inverse_color_at, inverse_predictor_at, predict_cong, prediction, prediction_first, prediction_inner,
+    prediction_left, prediction_top
+from native.List use get_or
+from native.Bits use bit_and-two-pow-sub-one, bit_and-zero
+from native.Nat use
+    add-mul, div-add-mod', div-eq_of_lt, div-eq_of_lt-le, div-mul-le_self, eq_of_mul-eq-mul_right, lt_of_mul-lt-mul_right, mod-eq_of_lt,
+    mod-lt, mul-add-div_right, mul-add-mod_self_right, mul-div_left, mul-le-mul_right, mul-mod_left, one-le-pow, pow-add, pow-le-pow_right
+from Rattle.dsp_lossless.specs.PixelLaws use and_split, ch_g_is
+from RattleLanguage.Syntax use u32, u64
+from RattleLanguage.Target use Target, bits32, bits64, unsigned_word
+from RattleLanguage.Value use width
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Blocks: `1 << bits`, its masks, and block indices
+
+pub block_pos : (bits : ℕ) → 0 < 2 ^ bits
+block_pos bits = one-le-pow bits 2 omega
+
+pub block_small : (bits : ℕ) → bits < 64 → 2 ^ bits ≤ 2 ^ 63
+block_small bits lt =
+    let le : bits ≤ 63 = omega in
+    let two : 0 < 2 = omega in
+    pow-le-pow_right {n = 2} two {i = bits} {j = 63} le
+
+-- A shift of a `usize` on a 64-bit target: the amount is below 64.
+pub word_bits : (target : Target) → target.pointer_size ≡ bits64 → width (unsigned_word target) ≡ 64
+word_bits target wide = ap (λ ps. width (elim ps [ bits32 ↦ u32 | bits64 ↦ u64 ])) wide
+
+-- `1 << bits` in a 64-bit word.
+pub shift_one : (bits a : ℕ) → bits < 64 → a ≡ 2 ^ 64 → (1 * 2 ^ bits) % a ≡ 2 ^ bits
+shift_one bits a lt space =
+    let direct : (1 * 2 ^ bits) % 2 ^ 64 ≡ 2 ^ bits = omega (block_small bits lt) in
+    subst (λ t. (1 * 2 ^ bits) % t ≡ 2 ^ bits) (sym space) direct
+
+-- `x & ~((1 << bits) - 1)`: `x` rounded down to a multiple of the block size.
+pub and_not_mask : (x bits a : ℕ) → bits < 64 → x < a → a ≡ 2 ^ 64
+    → bit_and x (a - 1 - (2 ^ bits - 1)) ≡ x / 2 ^ bits * 2 ^ bits
+and_not_mask x bits a lt xlt space =
+    let blk = 2 ^ bits in
+    let q = 2 ^ (64 - bits) in
+    let bpos : 0 < blk = block_pos bits in
+    let qpos : 0 < q = block_pos (64 - bits) in
+    let e64 : 64 - bits + bits ≡ 64 = omega in
+    let whole : 2 ^ 64 ≡ q * blk = sym (ap (λ e. 2 ^ e) e64) ∙ pow-add 2 (64 - bits) bits in
+    let split : (q - 1 + 1) * blk ≡ (q - 1) * blk + 1 * blk = add-mul (q - 1) 1 blk in
+    let q_back : q - 1 + 1 ≡ q = omega (qpos) in
+    let back : (q - 1 + 1) * blk ≡ q * blk = ap (λ t. t * blk) q_back in
+    let m_direct : 2 ^ 64 - 1 - (blk - 1) ≡ (q - 1) * blk = omega (whole, split, back, bpos) in
+    let m_is : a - 1 - (blk - 1) ≡ (q - 1) * blk =
+        subst (λ t. t - 1 - (blk - 1) ≡ (q - 1) * blk) (sym space) m_direct in
+    let small : x / blk < q =
+        lt_of_mul-lt-mul_right blk {m = x / blk} {n = q} (omega (div-mul-le_self x blk, xlt, space, whole)) in
+    let high : bit_and (x / blk) ((q - 1) * blk / blk) ≡ x / blk =
+        ap (λ t. bit_and (x / blk) t) (mul-div_left (q - 1) {n = blk} bpos)
+        ∙ bit_and-two-pow-sub-one (64 - bits) (x / blk)
+        ∙ mod-eq_of_lt small in
+    let low : bit_and (x % blk) ((q - 1) * blk % blk) ≡ 0 =
+        ap (λ t. bit_and (x % blk) t) (mul-mod_left (q - 1) blk) ∙ bit_and-zero (x % blk) in
+    ap (λ m. bit_and x m) m_is
+    ∙ and_split bits x ((q - 1) * blk)
+    ∙ ap (λ t. t * blk + bit_and (x % blk) ((q - 1) * blk % blk)) high
+    ∙ ap (λ t. x / blk * blk + t) low
+    ∙ omega
+
+-- The block row of `y + 1`.
+pub div_next : (y blk : ℕ) → 0 < blk
+    → ((y + 1) % blk ≡ 0 → (y + 1) / blk ≡ y / blk + 1) × ((y + 1) % blk ≢ 0 → (y + 1) / blk ≡ y / blk)
+div_next y blk bpos =
+    let q = y / blk in
+    let r = y % blk in
+    let whole : q * blk + r ≡ y = div-add-mod' y blk in
+    let rlt : r < blk = mod-lt y bpos in
+    let cases : (r + 1 < blk) ⊎ (r + 1 ≡ blk) = omega (rlt) in
+    elim cases [
+      inl inside ↦
+        let next : y + 1 ≡ q * blk + (r + 1) = omega (whole) in
+        let div_is : (y + 1) / blk ≡ q =
+            ap (λ t. t / blk) next ∙ mul-add-div_right bpos q (r + 1) ∙ omega (div-eq_of_lt inside) in
+        let mod_is : (y + 1) % blk ≡ r + 1 =
+            ap (λ t. t % blk) next ∙ mul-add-mod_self_right q blk (r + 1) ∙ mod-eq_of_lt inside in
+        ((λ z. absurd (omega (z, mod_is))), (λ nz. div_is))
+    | inr last ↦
+        let next : y + 1 ≡ (q + 1) * blk = omega (whole, last, add-mul q 1 blk) in
+        let div_is : (y + 1) / blk ≡ q + 1 = ap (λ t. t / blk) next ∙ mul-div_left (q + 1) {n = blk} bpos in
+        let mod_is : (y + 1) % blk ≡ 0 = ap (λ t. t % blk) next ∙ mul-mod_left (q + 1) blk in
+        ((λ z. div_is), (λ nz. absurd (nz mod_is)))
+    ]
+
+-- A whole block at `xo = t * blk`, before the last whole block's end, fits.
+pub tile_fits : (w blk t xo : ℕ) → 0 < blk → xo ≡ t * blk → xo < w / blk * blk
+    → (xo + blk ≤ w / blk * blk) × (w / blk * blk ≤ w)
+tile_fits w blk t xo bpos e lt =
+    let tlt : t < w / blk = lt_of_mul-lt-mul_right blk {m = t} {n = w / blk} (omega (e, lt)) in
+    let succ : t + 1 ≤ w / blk = omega (tlt) in
+    let next : (t + 1) * blk ≤ w / blk * blk = mul-le-mul_right blk succ in
+    (omega (next, add-mul t 1 blk, e), div-mul-le_self w blk)
+
+-- The next block.
+pub tile_next : (blk t xo t' xo' : ℕ) → xo ≡ t * blk → xo' ≡ xo + blk → t' ≡ t + 1 → xo' ≡ t' * blk
+tile_next blk t xo t' xo' e ex et = omega (e, ex, ap (λ q. q * blk) et, add-mul t 1 blk)
+
+-- The part of a row after its whole blocks.
+pub tile_rest : (w blk t xo : ℕ) → 0 < blk → xo ≡ t * blk → xo ≡ w / blk * blk
+    → (t ≡ w / blk) × (w - xo < blk) × (xo ≤ w)
+tile_rest w blk t xo bpos e full =
+    ( eq_of_mul-eq-mul_right blk bpos t (w / blk) (sym e ∙ full)
+    , omega (full, div-add-mod' w blk, mod-lt w bpos)
+    , omega (full, div-mul-le_self w blk)
+    )
+
+-- ---- Rows of a band
+
+-- Row `y` of the band `y0 .. y1` lies inside it.
+pub band_row : (w y0 y1 y d xo : ℕ) → y0 ≤ y → y < y1 → y * w + xo ≡ y0 * w + d
+    → d + w ≤ (y1 - y0) * w + xo
+band_row w y0 y1 y d xo ge lt e =
+    let back : y - y0 + y0 ≡ y = omega (ge) in
+    let succ : y - y0 + 1 ≤ y1 - y0 = omega (ge, lt) in
+    omega (e, add-mul (y - y0) y0 w, ap (λ t. t * w) back, mul-le-mul_right w succ, add-mul (y - y0) 1 w)
+
+-- When the rows are done, the whole band is.
+pub band_exit : (w y0 y1 y d : ℕ) → y0 ≤ y → (y ≤ y1) ⊎ (y ≡ y0) → y1 ≤ y → y * w ≡ y0 * w + d
+    → d ≡ (y1 - y0) * w
+band_exit w y0 y1 y d ge within done e =
+    let back : y - y0 + y0 ≡ y = omega (ge) in
+    elim within [
+      inl le ↦
+        let same : y1 - y0 ≡ y - y0 = omega (le, done) in
+        omega (e, add-mul (y - y0) y0 w, ap (λ t. t * w) back, ap (λ t. t * w) same)
+    | inr first ↦
+        let none : y1 - y0 ≡ 0 = omega (first, done) in
+        omega (e, ap (λ t. t * w) first, ap (λ t. t * w) none)
+    ]
+
+-- The next row.
+pub band_next : (w y0 y d y' d' : ℕ) → y * w ≡ y0 * w + d → y' ≡ y + 1 → d' ≡ d + w → y' * w ≡ y0 * w + d'
+band_next w y0 y d y' d' e ey ed = omega (e, ed, ap (λ t. t * w) ey, add-mul y 1 w)
+
+-- Induction: what holds at `k` whenever it holds before `k`, holds everywhere.
+pub upto : (P : ℕ → Type 0) → ((k : ℕ) → ((j : ℕ) → j < k → P j) → P k) → (m k : ℕ) → k < m → P k
+upto P step zero k lt = absurd (omega (lt))
+upto P step (suc m) k lt = step k (λ j jlt. upto P step m j (omega (jlt, lt)))
+
+-- The buffer holds `n` pixels of the image, from the image's pixel `base`, at the offset `off`.
+abbrev pub Holds : List ℕ → ℕ → List ℕ → (base n : ℕ) → Type 0
+Holds buf off image base n = (k : ℕ) → k < n → get_or buf (off + k) 0 ≡ get_or image (base + k) 0
+
+-- ---- `ColorSpaceInverseTransform_C`
+
+-- After `d` pixels of the band: wherever the buffer held the band's rows of an image `img` (of `h`
+-- rows, the band inside it), the `d` pixels at `dst0` are those of `inverse_color` of the whole
+-- image, and nothing else has changed. The writes must not run ahead into what is still to be
+-- read: `dst0 ≤ src0` (in place, or moving down), or the two bands apart.
+abbrev pub ColorDone : List ℕ → (bits w y0 y1 src0 dst0 : ℕ) → List ℕ → ℕ → List ℕ → Type 0
+ColorDone sub bits w y0 y1 src0 dst0 old d cur =
+    (h : ℕ) (img : List ℕ) → y1 ≤ h → h * w ≤ length img
+    → (dst0 ≤ src0) ⊎ (src0 + (y1 - y0) * w ≤ dst0)
+    → Holds old src0 img (y0 * w) ((y1 - y0) * w)
+    → (length cur ≡ length old)
+      × Holds cur dst0 (inverse_color w h bits sub img) (y0 * w) d
+      × ((k : ℕ) → (k < dst0) ⊎ (dst0 + d ≤ k) → get_or cur k 0 ≡ get_or old k 0)
+
+-- The whole band.
+abbrev pub ColorBand : List ℕ → (bits w y0 y1 src0 dst0 : ℕ) → List ℕ → List ℕ → Type 0
+ColorBand sub bits w y0 y1 src0 dst0 old new = ColorDone sub bits w y0 y1 src0 dst0 old ((y1 - y0) * w) new
+
+-- Nothing done yet.
+pub color_none : (sub : List ℕ) (bits w y0 y1 src0 dst0 : ℕ) (old : List ℕ) (d : ℕ) → d ≡ 0
+    → ColorDone sub bits w y0 y1 src0 dst0 old d old
+color_none sub bits w y0 y1 src0 dst0 old d none h img inside fits apart held =
+    (refl, (λ k lt. absurd (omega (lt, none))), (λ k side. refl))
+
+-- The same under other names.
+pub color_as : (sub : List ℕ) (bits w y0 y1 src0 dst0 : ℕ) (old : List ℕ) (d d' : ℕ) (cur cur' : List ℕ)
+    → d' ≡ d → cur' ≡ cur
+    → ColorDone sub bits w y0 y1 src0 dst0 old d cur
+    → ColorDone sub bits w y0 y1 src0 dst0 old d' cur'
+color_as sub bits w y0 y1 src0 dst0 old d d' cur cur' ed ec done = rw (ed, ec) done
+
+color_cong : (a b c a' b' c' p : ℕ) → (a ≡ a') × (b ≡ b') × (c ≡ c')
+    → color_pixel a b c p ≡ color_pixel a' b' c' p
+color_cong a b c a' b' c' p e = rw (e.0, e.1, e.2) refl
+
+-- The block row of the next row, as libwebp keeps it: `if ((y & mask) == 0) pred_row += tiles_per_row`.
+pub block_row_next : (y y' bits mask blk tpr p p' : ℕ) → y' ≡ y + 1 → blk ≡ 2 ^ bits → mask ≡ blk - 1
+    → p ≡ y / 2 ^ bits * tpr
+    → ((bit_and y' mask ≡ 0) × (p' ≡ p + tpr)) ⊎ ((bit_and y' mask ≢ 0) × (p' ≡ p))
+    → p' ≡ y' / 2 ^ bits * tpr
+block_row_next y y' bits mask blk tpr p p' ey eb em ep ways =
+    let dn = div_next y (2 ^ bits) (block_pos bits) in
+    let masked : bit_and y' mask ≡ (y + 1) % 2 ^ bits =
+        ap (λ m. bit_and y' m) (em ∙ ap (λ q. q - 1) eb)
+        ∙ bit_and-two-pow-sub-one bits y'
+        ∙ ap (λ q. q % 2 ^ bits) ey in
+    let named : y' / 2 ^ bits * tpr ≡ (y + 1) / 2 ^ bits * tpr = ap (λ q. q / 2 ^ bits * tpr) ey in
+    elim ways [
+      inl way ↦
+        let up : (y + 1) / 2 ^ bits ≡ y / 2 ^ bits + 1 = dn.0 (sym masked ∙ way.0) in
+        omega (way.1, ep, named, ap (λ q. q * tpr) up, add-mul (y / 2 ^ bits) 1 tpr)
+    | inr way ↦
+        let stay : (y + 1) / 2 ^ bits ≡ y / 2 ^ bits = dn.1 (λ z. way.0 (masked ∙ z)) in
+        omega (way.1, ep, named, ap (λ q. q * tpr) stay)
+    ]
+
+-- One call of `VP8LTransformColorInverse_C` on (a part of) a block of row `y`: `n` more pixels.
+pub color_tile : (sub : List ℕ) (bits w y0 y1 src0 dst0 : ℕ) (old cur new : List ℕ)
+    (src dst d y xo t n blk tpr pred g2r g2b r2b code : ℕ)
+    → ColorDone sub bits w y0 y1 src0 dst0 old d cur
+    → RowMapped (color_pixel g2r g2b r2b) cur src n dst new
+    → src ≡ src0 + d → dst ≡ dst0 + d
+    → y0 ≤ y → y < y1
+    → y * w + xo ≡ y0 * w + d
+    → blk ≡ 2 ^ bits → xo ≡ t * blk → n ≤ blk → xo + n ≤ w
+    → tpr ≡ sub_sample_size w bits → pred ≡ y / 2 ^ bits * tpr + t → code ≡ get_or sub pred 0
+    → (g2r ≡ ch_b code) × (g2b ≡ ch_g code) × (r2b ≡ ch_r code)
+    → ColorDone sub bits w y0 y1 src0 dst0 old (d + n) new
+color_tile sub bits w y0 y1 src0 dst0 old cur new src dst d y xo t n blk tpr pred g2r g2b r2b code
+    done row src_is dst_is ge lt at_row blk_is xo_is n_le n_fits tpr_is pred_is code_is m_is
+    h img inside fits apart held =
+    let c = done h img inside fits apart held in
+    let band : d + w ≤ (y1 - y0) * w + xo = band_row w y0 y1 y d xo ge lt at_row in
+    let m = row (omega (apart, src_is, dst_is, band, n_fits)) in
+    let image = inverse_color w h bits sub img in
+    let bpos : 0 < 2 ^ bits = block_pos bits in
+    let xo_two : xo ≡ t * 2 ^ bits = xo_is ∙ ap (λ q. t * q) blk_is in
+    let code_at : code ≡ get_or sub (y / 2 ^ bits * sub_sample_size w bits + t) 0 =
+        code_is ∙ ap (λ q. get_or sub q 0) (pred_is ∙ ap (λ q. y / 2 ^ bits * q + t) tpr_is) in
+    ( m.0 ∙ c.0
+    , (λ k klt.
+        let cases : (k < d) ⊎ (d ≤ k) = omega in
+        elim cases [
+          inl before ↦ m.2 (dst0 + k) (omega (dst_is, before)) ∙ c.1 k before
+        | inr here ↦
+            let j = k - d in
+            let jlt : j < n = omega (here, klt) in
+            let jblk : j < 2 ^ bits = omega (jlt, n_le, blk_is) in
+            let x = xo + j in
+            let xlt : x < w = omega (jlt, n_fits) in
+            let ylt : y < h = omega (lt, inside) in
+            let block : x / 2 ^ bits ≡ t =
+                ap (λ q. (q + j) / 2 ^ bits) xo_two ∙ mul-add-div_right bpos t j ∙ omega (div-eq_of_lt jblk) in
+            let at_out : dst0 + k ≡ dst + j = omega (dst_is, here) in
+            let at_in : src + j ≡ src0 + k = omega (src_is, here) in
+            let at_img : y0 * w + k ≡ y * w + x = omega (at_row, here) in
+            let unread : (src + j < dst0) ⊎ (dst0 + d ≤ src + j) =
+                omega (apart, src_is, band, n_fits, jlt, here) in
+            let pixel : get_or cur (src + j) 0 ≡ get_or img (y * w + x) 0 =
+                c.2 (src + j) unread
+                ∙ ap (λ q. get_or old q 0) at_in
+                ∙ held k (omega (band, n_fits, klt))
+                ∙ ap (λ q. get_or img q 0) at_img in
+            ap (λ q. get_or new q 0) at_out
+            ∙ m.1 j jlt
+            ∙ ap (λ p. color_pixel g2r g2b r2b p) pixel
+            ∙ color_cong g2r g2b r2b (ch_b code) (ch_g code) (ch_r code) (get_or img (y * w + x) 0) m_is
+            ∙ sym (color_pixel_is code (get_or img (y * w + x) 0))
+            ∙ ap (λ c. inverse_color_pixel c (get_or img (y * w + x) 0))
+                (code_at ∙ ap (λ q. get_or sub (y / 2 ^ bits * sub_sample_size w bits + q) 0) (sym block))
+            ∙ sym (inverse_color_at w h bits sub img y x fits xlt ylt)
+            ∙ ap (λ q. get_or image q 0) (sym at_img)
+        ])
+    , (λ k side. m.2 k (omega (side, dst_is)) ∙ c.2 k (omega (side)))
+    )
+
+-- ---- `PredictorInverseTransform_C`
+
+-- After `d` pixels of the band. As for the color transform, with the row above the band: the
+-- predictor reads it, and libwebp keeps it just before `out0` (the last row of the band before).
+-- Three hypotheses say what a call of libwebp's function is: a block is at least two pixels wide
+-- (the format has `bits ≥ 2`; with `bits = 0` libwebp takes the mode of the block on the left),
+-- and the band and the rows are not empty (it writes the first pixel of a row without a test).
+abbrev pub PredDone : List ℕ → (bits w y0 y1 in0 out0 : ℕ) → List ℕ → ℕ → List ℕ → Type 0
+PredDone sub bits w y0 y1 in0 out0 old d cur =
+    (h : ℕ) (img : List ℕ) → y1 ≤ h → h * w ≤ length img
+    → (1 ≤ bits) × (1 ≤ w) × (y0 < y1)
+    → (out0 ≤ in0) ⊎ (in0 + (y1 - y0) * w ≤ out0)
+    → Holds old in0 img (y0 * w) ((y1 - y0) * w)
+    → (1 ≤ y0 → Holds old (out0 - w) (inverse_predictor w h bits sub img) ((y0 - 1) * w) w)
+    → (length cur ≡ length old)
+      × Holds cur out0 (inverse_predictor w h bits sub img) (y0 * w) d
+      × ((k : ℕ) → (k < out0) ⊎ (out0 + d ≤ k) → get_or cur k 0 ≡ get_or old k 0)
+
+-- The whole band.
+abbrev pub PredBand : List ℕ → (bits w y0 y1 in0 out0 : ℕ) → List ℕ → List ℕ → Type 0
+PredBand sub bits w y0 y1 in0 out0 old new = PredDone sub bits w y0 y1 in0 out0 old ((y1 - y0) * w) new
+
+pub pred_none : (sub : List ℕ) (bits w y0 y1 in0 out0 : ℕ) (old : List ℕ) (d : ℕ) → d ≡ 0
+    → PredDone sub bits w y0 y1 in0 out0 old d old
+pred_none sub bits w y0 y1 in0 out0 old d none h img inside fits real apart held above =
+    (refl, (λ k lt. absurd (omega (lt, none))), (λ k side. refl))
+
+-- The same under other names (the count may be given for a real call only).
+pub pred_as : (sub : List ℕ) (bits w y0 y1 in0 out0 : ℕ) (old : List ℕ) (d d' : ℕ) (cur cur' : List ℕ)
+    → ((1 ≤ bits) × (1 ≤ w) × (y0 < y1) → d' ≡ d) → cur' ≡ cur
+    → PredDone sub bits w y0 y1 in0 out0 old d cur
+    → PredDone sub bits w y0 y1 in0 out0 old d' cur'
+pred_as sub bits w y0 y1 in0 out0 old d d' cur cur' ed ec done h img inside fits real apart held above =
+    rw (ed real, ec) (done h img inside fits real apart held above)
+
+-- The first row of the image: `PredictorAdd0_C` on its first pixel, `PredictorAdd1_C` on the rest.
+pub pred_first_row : (sub : List ℕ) (bits w y0 y1 in0 out0 : ℕ) (old mid new : List ℕ)
+    → y0 ≡ 0
+    → RowMapped add_black old in0 1 out0 mid
+    → LeftAdded mid (in0 + 1) (w - 1) (out0 + 1) new
+    → PredDone sub bits w y0 y1 in0 out0 old w new
+pred_first_row sub bits w y0 y1 in0 out0 old mid new first black left h img inside fits real apart held above =
+    let image = inverse_predictor w h bits sub img in
+    let rows : 1 ≤ y1 - y0 = omega (real.2) in
+    let band : 1 * w ≤ (y1 - y0) * w = mul-le-mul_right w rows in
+    let base : y0 * w ≡ 0 = omega (ap (λ t. t * w) first) in
+    let r = black (omega (apart, band, real.1)) in
+    let l = left (omega (apart, band, real.1), omega) in
+    let ylt : 0 < h = omega (real.2, inside) in
+    let res : (k : ℕ) → k < w → get_or old (in0 + k) 0 ≡ get_or img (0 * w + k) 0 =
+        λ k lt. held k (omega (band, lt)) ∙ ap (λ q. get_or img q 0) (omega (base)) in
+    let pixel0 : get_or new (out0 + 0) 0 ≡ get_or image (0 * w + 0) 0 =
+        l.2 (out0 + 0) omega
+        ∙ r.1 0 omega
+        ∙ ap (λ v. add_pixels v 0xff000000) (res 0 (omega (real.1)))
+        ∙ sym (inverse_predictor_at w h bits sub img 0 0 fits (omega (real.1)) ylt) in
+    let row0 : (k : ℕ) → k < w → get_or new (out0 + k) 0 ≡ get_or image (0 * w + k) 0 =
+        λ k. upto (λ k. k < w → get_or new (out0 + k) 0 ≡ get_or image (0 * w + k) 0)
+          (λ k before klt.
+            let cases : (k ≡ 0) ⊎ (1 ≤ k) = omega in
+            elim cases [
+              inl c ↦ subst (λ t. get_or new (out0 + t) 0 ≡ get_or image (0 * w + t) 0) (sym c) pixel0
+            | inr c ↦
+                let j = k - 1 in
+                let jlt : j < w - 1 = omega (c, klt) in
+                let at_out : out0 + k ≡ out0 + 1 + j = omega (c) in
+                let at_left : out0 + 1 + j - 1 ≡ out0 + j = omega in
+                let at_in : in0 + 1 + j ≡ in0 + k = omega (c) in
+                let at_img : 0 * w + j ≡ 0 * w + k - 1 = omega (c) in
+                let unread : (in0 + 1 + j < out0) ⊎ (out0 + 1 ≤ in0 + 1 + j) = omega (apart, band, jlt) in
+                ap (λ q. get_or new q 0) at_out
+                ∙ l.1 j jlt
+                ∙ ap (λ v. add_pixels v (get_or new (out0 + 1 + j - 1) 0))
+                    (r.2 (in0 + 1 + j) unread ∙ ap (λ q. get_or old q 0) at_in ∙ res k klt)
+                ∙ ap (λ t. add_pixels (get_or img (0 * w + k) 0) t)
+                    (ap (λ q. get_or new q 0) at_left
+                     ∙ before j (omega (c)) (omega (c, klt))
+                     ∙ ap (λ q. get_or image q 0) at_img
+                     ∙ sym (prediction_top w bits sub image k c))
+                ∙ sym (inverse_predictor_at w h bits sub img 0 k fits klt ylt)
+            ])
+          (k + 1) k omega in
+    ( l.0 ∙ r.0
+    , (λ k lt. row0 k lt ∙ ap (λ q. get_or image q 0) (omega (base)))
+    , (λ k side. l.2 k (omega (side)) ∙ r.2 k (omega (side, real.1)))
+    )
+
+-- The first pixel of a later row: `PredictorAdd2_C`, the pixel above.
+pub pred_left : (sub : List ℕ) (bits w y0 y1 in0 out0 : ℕ) (old cur new : List ℕ) (in_ out d y : ℕ)
+    → PredDone sub bits w y0 y1 in0 out0 old d cur
+    → TopAdded cur in_ (out - w) 1 out new
+    → in_ ≡ in0 + d → out ≡ out0 + d → w ≤ out
+    → y0 ≤ y → y < y1 → 1 ≤ y
+    → y * w ≡ y0 * w + d
+    → PredDone sub bits w y0 y1 in0 out0 old (d + 1) new
+pred_left sub bits w y0 y1 in0 out0 old cur new in_ out d y done top in_is out_is room ge lt later at_row
+    h img inside fits real apart held above =
+    let c = done h img inside fits real apart held above in
+    let image = inverse_predictor w h bits sub img in
+    let at_cell : y * w + 0 ≡ y0 * w + d = omega (at_row) in
+    let band : d + w ≤ (y1 - y0) * w + 0 = band_row w y0 y1 y d 0 ge lt at_cell in
+    let a = top (omega (apart, in_is, out_is, band, real.1), omega (room, real.1)) in
+    let ylt : y < h = omega (lt, inside) in
+    let cases : (y ≡ y0) ⊎ (y0 + 1 ≤ y) = omega (ge) in
+    let above_is : get_or cur (out - w + 0) 0 ≡ get_or image (y * w + 0 - w) 0 =
+        elim cases [
+          inl first ↦
+            let none : d ≡ 0 = omega (at_row, ap (λ t. t * w) first) in
+            let prev : 1 ≤ y0 = omega (first, later) in
+            let back : y0 - 1 + 1 ≡ y0 = omega (prev) in
+            let rows : (y0 - 1) * w + 1 * w ≡ y0 * w = sym (add-mul (y0 - 1) 1 w) ∙ ap (λ t. t * w) back in
+            let at_buf : out - w + 0 ≡ out0 - w + 0 = omega (out_is, none) in
+            let at_img : (y0 - 1) * w + 0 ≡ y * w + 0 - w = omega (rows, at_row, none) in
+            c.2 (out - w + 0) (omega (out_is, none, real.1, room))
+            ∙ ap (λ q. get_or old q 0) at_buf
+            ∙ above prev 0 (omega (real.1))
+            ∙ ap (λ q. get_or image q 0) at_img
+        | inr next ↦
+            let gap : (y0 + 1) * w ≤ y * w = mul-le-mul_right w next in
+            let far : w ≤ d = omega (gap, add-mul y0 1 w, at_row) in
+            let at_buf : out - w + 0 ≡ out0 + (d - w) = omega (out_is, far) in
+            let at_img : y0 * w + (d - w) ≡ y * w + 0 - w = omega (at_row, far) in
+            ap (λ q. get_or cur q 0) at_buf
+            ∙ c.1 (d - w) (omega (far, real.1))
+            ∙ ap (λ q. get_or image q 0) at_img
+        ] in
+    let unread : (in_ + 0 < out0) ⊎ (out0 + d ≤ in_ + 0) = omega (apart, in_is, band, real.1) in
+    let at_in : in_ + 0 ≡ in0 + d = omega (in_is) in
+    let pixel : get_or new (out + 0) 0 ≡ get_or image (y * w + 0) 0 =
+        a.1 0 omega
+        ∙ ap (λ v. add_pixels v (get_or cur (out - w + 0) 0))
+            (c.2 (in_ + 0) unread
+             ∙ ap (λ q. get_or old q 0) at_in
+             ∙ held d (omega (band, real.1))
+             ∙ ap (λ q. get_or img q 0) (sym at_cell))
+        ∙ ap (λ t. add_pixels (get_or img (y * w + 0) 0) t)
+            (above_is ∙ sym (prediction_left w bits sub image y later))
+        ∙ sym (inverse_predictor_at w h bits sub img y 0 fits (omega (real.1)) ylt) in
+    ( a.0 ∙ c.0
+    , (λ k klt.
+        let spot : (k < d) ⊎ (k ≡ d) = omega (klt) in
+        elim spot [
+          inl before ↦ a.2 (out0 + k) (omega (out_is, before)) ∙ c.1 k before
+        | inr here ↦
+            let at_out : out0 + k ≡ out + 0 = omega (out_is, here) in
+            let at_img : y * w + 0 ≡ y0 * w + k = omega (at_row, here) in
+            ap (λ q. get_or new q 0) at_out ∙ pixel ∙ ap (λ q. get_or image q 0) at_img
+        ])
+    , (λ k side. a.2 k (omega (side, out_is)) ∙ c.2 k (omega (side)))
+    )
+
+-- The rest of a block's part of a later row: `VP8LPredictorsAdd[mode]` on `n` pixels from column `x`.
+pub pred_segment : (sub : List ℕ) (bits w y0 y1 in0 out0 : ℕ) (old cur new : List ℕ)
+    (in_ out d y x n mode tpr pm code : ℕ)
+    → PredDone sub bits w y0 y1 in0 out0 old d cur
+    → Added (predict mode) cur in_ (out - w) n out new
+    → in_ ≡ in0 + d → out ≡ out0 + d → w + x ≤ out
+    → y0 ≤ y → y < y1 → 1 ≤ y → 1 ≤ x
+    → y * w + x ≡ y0 * w + d
+    → x + n ≤ w
+    → x + n ≤ x / 2 ^ bits * 2 ^ bits + 2 ^ bits
+    → tpr ≡ sub_sample_size w bits
+    → (1 ≤ bits → pm ≡ y / 2 ^ bits * tpr + x / 2 ^ bits)
+    → code ≡ get_or sub pm 0
+    → mode ≡ ch_g code % 16
+    → PredDone sub bits w y0 y1 in0 out0 old (d + n) new
+pred_segment sub bits w y0 y1 in0 out0 old cur new in_ out d y x n mode tpr pm code
+    done added in_is out_is room ge lt later later_x at_row n_fits block_fits tpr_is pm_is code_is mode_is
+    h img inside fits real apart held above =
+    let c = done h img inside fits real apart held above in
+    let image = inverse_predictor w h bits sub img in
+    let band : d + w ≤ (y1 - y0) * w + x = band_row w y0 y1 y d x ge lt at_row in
+    let up : 1 * w ≤ y * w = mul-le-mul_right w later in
+    let ylt : y < h = omega (lt, inside) in
+    let a = added (omega (apart, in_is, out_is, band, n_fits), omega (room, later_x, n_fits), omega (room, later_x)) in
+    let cases : (y ≡ y0) ⊎ (y0 + 1 ≤ y) = omega (ge) in
+    let shape : (w + x ≤ d) ⊎ ((d ≡ x) × (1 ≤ y0) × (w ≤ out0)) =
+        elim cases [
+          inl first ↦
+            let same : d ≡ x = omega (at_row, ap (λ t. t * w) first) in
+            inr (same, omega (first, later), omega (room, out_is, same))
+        | inr next ↦
+            let gap : (y0 + 1) * w ≤ y * w = mul-le-mul_right w next in
+            inl (omega (gap, add-mul y0 1 w, at_row))
+        ] in
+    let low : (p : ℕ) → out ≤ p + w + 1 → p < out → get_or cur p 0 ≡ get_or image (y * w + x + p - out) 0 =
+        λ p near below.
+          let spot : (out0 ≤ p) ⊎ (p < out0) = omega in
+          elim spot [
+            inl inband ↦
+              let at_buf : p ≡ out0 + (p - out0) = omega (inband) in
+              let at_img : y0 * w + (p - out0) ≡ y * w + x + p - out = omega (at_row, out_is, inband, below) in
+              ap (λ q. get_or cur q 0) at_buf
+              ∙ c.1 (p - out0) (omega (inband, below, out_is))
+              ∙ ap (λ q. get_or image q 0) at_img
+          | inr before ↦
+              elim shape [
+                inl far ↦ absurd (omega (far, near, before, out_is))
+              | inr s ↦
+                  let back : y0 - 1 + 1 ≡ y0 = omega (s.1) in
+                  let rows : (y0 - 1) * w + 1 * w ≡ y0 * w = sym (add-mul (y0 - 1) 1 w) ∙ ap (λ t. t * w) back in
+                  let kk = p + w - out0 in
+                  let at_buf : p ≡ out0 - w + kk = omega (before, s.2, near, out_is, s.0, later_x) in
+                  let at_img : (y0 - 1) * w + kk ≡ y * w + x + p - out =
+                      omega (rows, at_row, out_is, s.0, before, near, later_x) in
+                  c.2 p (omega (before))
+                  ∙ ap (λ q. get_or old q 0) at_buf
+                  ∙ above s.1 kk (omega (before))
+                  ∙ ap (λ q. get_or image q 0) at_img
+              ]
+          ] in
+    let seg : (j : ℕ) → j < n → get_or new (out + j) 0 ≡ get_or image (y * w + x + j) 0 =
+        λ j. upto (λ j. j < n → get_or new (out + j) 0 ≡ get_or image (y * w + x + j) 0)
+          (λ j before jlt.
+            let nb : (p : ℕ) → out ≤ p + w + 1 → p < out + j
+                → get_or new p 0 ≡ get_or image (y * w + x + p - out) 0 =
+                λ p near below.
+                  let spot : (p < out) ⊎ (out ≤ p) = omega in
+                  elim spot [
+                    inl outside ↦ a.2 p (omega (outside)) ∙ low p near outside
+                  | inr written ↦
+                      let jj = p - out in
+                      let at_buf : p ≡ out + jj = omega (written) in
+                      let at_img : y * w + x + jj ≡ y * w + x + p - out = omega (written) in
+                      ap (λ q. get_or new q 0) at_buf
+                      ∙ before jj (omega (written, below)) (omega (written, below, jlt))
+                      ∙ ap (λ q. get_or image q 0) at_img
+                  ] in
+            let xj = x + j in
+            let xlt : xj < w = omega (jlt, n_fits) in
+            let i = y * w + xj in
+            let unread : (in_ + j < out0) ⊎ (out0 + d ≤ in_ + j) = omega (apart, in_is, band, n_fits, jlt) in
+            let at_in : in_ + j ≡ in0 + (d + j) = omega (in_is) in
+            let at_res : y0 * w + (d + j) ≡ i = omega (at_row) in
+            let residual : get_or cur (in_ + j) 0 ≡ get_or img i 0 =
+                c.2 (in_ + j) unread
+                ∙ ap (λ q. get_or old q 0) at_in
+                ∙ held (d + j) (omega (band, n_fits, jlt))
+                ∙ ap (λ q. get_or img q 0) at_res in
+            let block : xj / 2 ^ bits ≡ x / 2 ^ bits =
+                div-eq_of_lt-le {k = x / 2 ^ bits} (2 ^ bits) {m = xj} (omega (div-mul-le_self x (2 ^ bits)))
+                  (omega (block_fits, jlt, add-mul (x / 2 ^ bits) 1 (2 ^ bits))) in
+            let mode_at : mode ≡ ch_g (get_or sub (y / 2 ^ bits * sub_sample_size w bits + xj / 2 ^ bits) 0) % 16 =
+                mode_is
+                ∙ ap (λ cc. ch_g cc % 16)
+                    (code_is
+                     ∙ ap (λ q. get_or sub q 0)
+                         (pm_is real.0
+                          ∙ ap (λ q. y / 2 ^ bits * q + x / 2 ^ bits) tpr_is
+                          ∙ ap (λ q. y / 2 ^ bits * sub_sample_size w bits + q) (sym block))) in
+            let e1 : y * w + x + (out + j - 1) - out ≡ i - 1 = omega (room, later_x) in
+            let e2 : y * w + x + (out - w + j) - out ≡ i - w = omega (room, up) in
+            let e3 : y * w + x + (out - w + j + 1) - out ≡ i - w + 1 = omega (room, up) in
+            let e4 : y * w + x + (out - w + j - 1) - out ≡ i - w - 1 = omega (room, up, later_x) in
+            let n1 = get_or new (out + j - 1) 0 in
+            let n2 = get_or new (out - w + j) 0 in
+            let n3 = get_or new (out - w + j + 1) 0 in
+            let n4 = get_or new (out - w + j - 1) 0 in
+            let v1 : n1 ≡ get_or image (i - 1) 0 =
+                nb (out + j - 1) (omega (room, later_x)) (omega (room, later_x)) ∙ ap (λ q. get_or image q 0) e1 in
+            let v2 : n2 ≡ get_or image (i - w) 0 =
+                nb (out - w + j) (omega (room)) (omega (room, later_x, n_fits)) ∙ ap (λ q. get_or image q 0) e2 in
+            let v3 : n3 ≡ get_or image (i - w + 1) 0 =
+                nb (out - w + j + 1) (omega (room)) (omega (room, later_x, n_fits, jlt))
+                ∙ ap (λ q. get_or image q 0) e3 in
+            let v4 : n4 ≡ get_or image (i - w - 1) 0 =
+                nb (out - w + j - 1) (omega (room, later_x)) (omega (room, later_x, n_fits))
+                ∙ ap (λ q. get_or image q 0) e4 in
+            let at_cell : y * w + xj ≡ y * w + x + j = omega in
+            a.1 j jlt
+            ∙ ap (λ v. add_pixels v (predict mode n1 n2 n3 n4)) residual
+            ∙ ap (λ t. add_pixels (get_or img i 0) t)
+                (ap (λ mm. predict mm n1 n2 n3 n4) mode_at
+                 ∙ predict_cong _ _ _ _ _ _ _ _ _ v1 v2 v3 v4
+                 ∙ sym (prediction_inner w bits sub image y xj later (omega (later_x))))
+            ∙ sym (inverse_predictor_at w h bits sub img y xj fits xlt ylt)
+            ∙ ap (λ q. get_or image q 0) at_cell)
+          (j + 1) j omega in
+    ( a.0 ∙ c.0
+    , (λ k klt.
+        let spot : (k < d) ⊎ (d ≤ k) = omega in
+        elim spot [
+          inl before ↦ a.2 (out0 + k) (omega (out_is, before)) ∙ c.1 k before
+        | inr here ↦
+            let j = k - d in
+            let at_out : out0 + k ≡ out + j = omega (out_is, here) in
+            let at_img : y * w + x + j ≡ y0 * w + k = omega (at_row, here) in
+            ap (λ q. get_or new q 0) at_out ∙ seg j (omega (here, klt)) ∙ ap (λ q. get_or image q 0) at_img
+        ])
+    , (λ k side. a.2 k (omega (side, out_is)) ∙ c.2 k (omega (side)))
+    )
+
+-- A block is at least two pixels wide when `bits ≥ 1`.
+pub block_two : (bits : ℕ) → 1 ≤ bits → 1 < 2 ^ bits
+block_two bits ge =
+    let two : 0 < 2 = omega in
+    omega (pow-le-pow_right {n = 2} two {i = 1} {j = bits} ge)
+
+-- The end of a block is the start of the next.
+pub next_block : (x blk xe : ℕ) → 0 < blk → xe ≡ x / blk * blk + blk → xe / blk ≡ x / blk + 1
+next_block x blk xe bpos e =
+    let whole : xe ≡ (x / blk + 1) * blk = omega (e, add-mul (x / blk) 1 blk) in
+    ap (λ t. t / blk) whole ∙ mul-div_left (x / blk + 1) {n = blk} bpos
+
+-- The mode of a block as libwebp reads it: `(code >> 8) & 0xf`.
+pub mode_of : (v : ℕ) → bit_and (v / 2 ^ 8) 15 ≡ ch_g v % 16
+mode_of v = omega (bit_and-two-pow-sub-one 4 (v / 2 ^ 8), ch_g_is v)
+
+-- ---- `VP8LAddGreenToBlueAndRed_C` on a band: §3.5.3, `inverse_subtract_green`
+
+map_at : (f : ℕ → ℕ) (l : List ℕ) (k : ℕ) → k < length l → get_or (map f l) k 0 ≡ f (get_or l k 0)
+map_at f [] k lt = absurd (omega (lt))
+map_at f (a ∷ l) zero lt = refl
+map_at f (a ∷ l) (suc k) lt = map_at f l k (omega (lt))
+
+pub inverse_subtract_green_at : (img : List ℕ) (k : ℕ) → k < length img
+    → get_or (inverse_subtract_green img) k 0 ≡ add_green_pixel (get_or img k 0)
+unfolding inverse_subtract_green
+inverse_subtract_green_at img k lt = map_at add_green_pixel img k lt
+
+-- What the contract of `vp8l_add_green_to_blue_and_red_c` (`RowMapped add_green_pixel`) says of a
+-- band: wherever the `n` pixels at `src` are those of an image `img` from its pixel `base`, the
+-- `n` pixels at `dst` are those of `inverse_subtract_green img`, and nothing else has changed.
+pub green_band : (old new : List ℕ) (src n dst : ℕ) → RowMapped add_green_pixel old src n dst new
+    → (img : List ℕ) (base : ℕ) → base + n ≤ length img
+    → (dst ≤ src) ⊎ (src + n ≤ dst)
+    → Holds old src img base n
+    → (length new ≡ length old)
+      × Holds new dst (inverse_subtract_green img) base n
+      × ((k : ℕ) → (k < dst) ⊎ (dst + n ≤ k) → get_or new k 0 ≡ get_or old k 0)
+green_band old new src n dst row img base fits apart held =
+    let m = row apart in
+    ( m.0
+    , (λ k lt.
+        m.1 k lt
+        ∙ ap (λ p. add_green_pixel p) (held k lt)
+        ∙ sym (inverse_subtract_green_at img (base + k) (omega (lt, fits))))
+    , m.2
+    )

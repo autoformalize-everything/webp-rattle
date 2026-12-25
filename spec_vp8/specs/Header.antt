@@ -1,0 +1,368 @@
+-- Frame header parsing (RFC 6386 §9, §19.1–§19.2; reference source §20.4 `dixie.c`).
+-- Translated from webp-lean/WebP/Spec/VP8/Header.lean.
+--
+-- Transcription of `vp8_parse_frame_header`, `decode_segmentation_header`,
+-- `decode_loopfilter_header`, `decode_and_init_token_partitions`, `decode_quantizer_header`,
+-- `decode_reference_header`, `decode_entropy_header` and `dequant_init`, specialised to a key
+-- frame decoded with a fresh (zero-initialised, then `vp8_dixie_decode_init`) decoder context:
+--   * every `memset(hdr, 0, …)` done for key frames, and the `calloc`'d context, give zero
+--     defaults;
+--   * the "previous" quantizer index used by `decode_quantizer_header` is `0`;
+--   * the dequantization cache `dequant_factors[i].quant_idx` starts at `-1` with all factors
+--     `0` (`dequant_global_init`; the factors are zero because the context is zero-initialised).
+--
+-- Rendering: Lean's `throw` is `None`; a `let mut` variable that a branch assigns is bound again
+-- by a `let` (or a `←`) whose value is the `if`; an `Array` built by `push` in a loop is a list
+-- built by `++ [ x ]`; the frame, Lean's `data`, is `buf` (`data` is a reserved word).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, bit_or, eqb, false, leb, ltb, not, pos, true, ℕ, ℤ, ◌*◌,
+    ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌||◌, ◌∷◌
+from RattleIntegers.Integer use eqb_ℤ, ltb_ℤ, negsuc, ◌*ℤ◌, ◌+ℤ◌, ◌/ℤ◌
+from Rattle.webp_spec_vp8.specs.Basics use
+    and_then, basics_computes, for_each, for_range, for_range_opt, to_nat, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.BoolDecoder use
+    BoolM, Prims, bool_decoder_computes, byte_at, for_range_m, get, get_bit, get_uint, maybe_get_int,
+    pure, ◌>>=◌
+from Rattle.webp_spec_vp8.specs.Tables use
+    ac_q_lookup, dc_q_lookup, k_coeff_entropy_update_probs, k_default_coeff_probs, tables_compute
+from native.List use get_or, set
+
+-- Lean `FrameHdr`: `struct vp8_frame_hdr` (§9.1, §19.1).
+pub record FrameHdr : Type 0 where
+  pub is_keyframe : Bool
+  pub is_experimental : Bool
+  pub version : ℕ
+  pub is_shown : Bool
+  -- size of the first partition, in bytes
+  pub part0_sz : ℕ
+  pub w : ℕ
+  pub h : ℕ
+  pub scale_w : ℕ
+  pub scale_h : ℕ
+
+-- Lean `parseFrameHeader`: `vp8_parse_frame_header(data, sz, hdr)`: the 3-byte frame tag and,
+-- for key frames, the start code and the dimensions.
+unfoldable pub parse_frame_header : (buf : List ℕ) (sz : ℕ) → Option FrameHdr
+parse_frame_header buf sz =
+    if ltb sz 10 then None else
+    let b : ℕ → ℕ = λ i. byte_at buf i in
+    -- "The frame header is defined as a three-byte little endian value"
+    let raw : ℕ = bit_or (bit_or (b 0) (b 1 * 2 ^ 8)) (b 2 * 2 ^ 16) in
+    let is_keyframe : Bool = eqb (bit_and raw 1) 0 in
+    let version : ℕ = bit_and (raw / 2 ^ 1) 3 in
+    let is_experimental : Bool = eqb (bit_and (raw / 2 ^ 3) 1) 1 in
+    let is_shown : Bool = eqb (bit_and (raw / 2 ^ 4) 1) 1 in
+    let part0_sz : ℕ = bit_and (raw / 2 ^ 5) 0x7ffff in
+    if leb sz (part0_sz + (if is_keyframe then 10 else 3)) then None else
+    if is_keyframe then
+      (if not (eqb (b 3) 0x9d) || not (eqb (b 4) 0x01) || not (eqb (b 5) 0x2a) then None else
+        -- **[interp]** `data[9] << 24` overflows `int` when `data[9] ≥ 128` (undefined in C); it
+        -- is read as the intended unsigned bit pattern (only bits 30–31 = scale_h depend on it).
+        let raw : ℕ = bit_or (bit_or (bit_or (b 6) (b 7 * 2 ^ 8)) (b 8 * 2 ^ 16)) (b 9 * 2 ^ 24) in
+        let w : ℕ = bit_and raw 0x3fff in
+        let h : ℕ = bit_and (raw / 2 ^ 16) 0x3fff in
+        if eqb w 0 || eqb h 0 then None else
+        Some
+          (record {
+            is_keyframe = is_keyframe;
+            is_experimental = is_experimental;
+            version = version;
+            is_shown = is_shown;
+            part0_sz = part0_sz;
+            w = w;
+            h = h;
+            scale_w = bit_and (raw / 2 ^ 14) 3;
+            scale_h = bit_and (raw / 2 ^ 30) 3;
+          }))
+    else
+      Some
+        (record {
+          is_keyframe = is_keyframe;
+          is_experimental = is_experimental;
+          version = version;
+          is_shown = is_shown;
+          part0_sz = part0_sz;
+          w = 0;
+          h = 0;
+          scale_w = 0;
+          scale_h = 0;
+        })
+
+-- Lean `SegmentHdr`: `struct vp8_segment_hdr` (§9.3).
+pub record SegmentHdr : Type 0 where
+  pub enabled : Bool
+  pub update_data : Bool
+  pub update_map : Bool
+  -- `abs`: 0 = deltas, 1 = absolute values
+  pub abs : Bool
+  pub tree_probs : List ℕ
+  pub lf_level : List ℤ
+  pub quant_idx : List ℤ
+
+-- Lean `LoopFilterHdr`: `struct vp8_loopfilter_hdr` (§9.6).
+pub record LoopFilterHdr : Type 0 where
+  pub use_simple : Bool
+  pub level : ℕ
+  pub sharpness : ℕ
+  pub delta_enabled : Bool
+  pub ref_delta : List ℤ
+  pub mode_delta : List ℤ
+
+-- Lean `QuantHdr`: `struct vp8_quant_hdr` (§9.6).
+pub record QuantHdr : Type 0 where
+  pub q_index : ℕ
+  pub delta_update : Bool
+  pub y1_dc_delta_q : ℤ
+  pub y2_dc_delta_q : ℤ
+  pub y2_ac_delta_q : ℤ
+  pub uv_dc_delta_q : ℤ
+  pub uv_ac_delta_q : ℤ
+
+-- Lean `EntropyHdr`: `struct vp8_entropy_hdr`, key frame part (§9.9–§9.11, §13.4).
+pub record EntropyHdr : Type 0 where
+  -- `coeff_probs[4][8][3][11]`, flattened
+  pub coeff_probs : List ℕ
+  pub coeff_skip_enabled : Bool
+  pub coeff_skip_prob : ℕ
+
+mod _ (P : Prims) where
+  -- Lean `decodeSegmentationHeader`: `decode_segmentation_header` for a key frame (§9.3, §19.2).
+  unfoldable pub decode_segmentation_header : BoolM SegmentHdr
+  decode_segmentation_header = do
+    -- key frame: memset(hdr, 0, sizeof(*hdr))
+    let hdr : SegmentHdr =
+      record {
+        enabled = false;
+        update_data = false;
+        update_map = false;
+        abs = false;
+        tree_probs = [ 0, 0, 0 ];
+        lf_level = [ pos 0, pos 0, pos 0, pos 0 ];
+        quant_idx = [ pos 0, pos 0, pos 0, pos 0 ];
+      }
+    enabled ← get_bit P
+    let hdr : SegmentHdr = record hdr { enabled = enabled }
+    if enabled then
+      (do
+        update_map ← get_bit P
+        update_data ← get_bit P
+        let hdr : SegmentHdr = record hdr { update_map = update_map; update_data = update_data }
+        hdr ←
+          if update_data then
+            (do
+              abs ← get_bit P
+              quant_idx ←
+                for_range_m {S = List ℤ} 0 4 [] λ _ quant_idx. do
+                  x ← maybe_get_int P 7
+                  pure (quant_idx ++ [ x ])
+              lf_level ←
+                for_range_m {S = List ℤ} 0 4 [] λ _ lf_level. do
+                  x ← maybe_get_int P 6
+                  pure (lf_level ++ [ x ])
+              pure (record hdr { abs = abs; quant_idx = quant_idx; lf_level = lf_level }))
+            else pure hdr
+        if update_map then
+          (do
+            tree_probs ←
+              for_range_m {S = List ℕ} 0 3 [] λ _ tree_probs. do
+                b ← get_bit P
+                x ← if b then get_uint P 8 else pure 255
+                pure (tree_probs ++ [ x ])
+            pure (record hdr { tree_probs = tree_probs }))
+          else pure hdr)
+      else pure (record hdr { update_map = false; update_data = false })
+
+  -- Lean `decodeLoopfilterHeader`: `decode_loopfilter_header` for a key frame (§9.6).
+  -- The two arrays that the inner branch assigns are its result, a pair.
+  unfoldable pub decode_loopfilter_header : BoolM LoopFilterHdr
+  decode_loopfilter_header = do
+    -- key frame: memset(hdr, 0, sizeof(*hdr))
+    use_simple ← get_bit P
+    level ← get_uint P 6
+    sharpness ← get_uint P 3
+    delta_enabled ← get_bit P
+    let ref_delta : List ℤ = [ pos 0, pos 0, pos 0, pos 0 ]
+    let mode_delta : List ℤ = [ pos 0, pos 0, pos 0, pos 0 ]
+    -- `if (hdr->delta_enabled && bool_get_bit(bool))`
+    deltas ←
+      if delta_enabled then
+        (do
+          update ← get_bit P
+          if update then
+            (do
+              ref_delta ←
+                for_range_m {S = List ℤ} 0 4 [] λ _ ref_delta. do
+                  x ← maybe_get_int P 6
+                  pure (ref_delta ++ [ x ])
+              mode_delta ←
+                for_range_m {S = List ℤ} 0 4 [] λ _ mode_delta. do
+                  x ← maybe_get_int P 6
+                  pure (mode_delta ++ [ x ])
+              pure {A = List ℤ × List ℤ} (ref_delta, mode_delta))
+            else pure {A = List ℤ × List ℤ} (ref_delta, mode_delta))
+        else pure {A = List ℤ × List ℤ} (ref_delta, mode_delta)
+    pure
+      (record {
+        use_simple = use_simple;
+        level = level;
+        sharpness = sharpness;
+        delta_enabled = delta_enabled;
+        ref_delta = deltas.0;
+        mode_delta = deltas.1;
+      })
+
+  -- Lean `decodeQuantizerHeader`: `decode_quantizer_header` (§9.6) with `last_q = 0` (fresh
+  -- context).
+  unfoldable pub decode_quantizer_header : BoolM QuantHdr
+  decode_quantizer_header = do
+    let last_q : ℕ = 0
+    q_index ← get_uint P 7
+    y1_dc_delta_q ← maybe_get_int P 4
+    y2_dc_delta_q ← maybe_get_int P 4
+    y2_ac_delta_q ← maybe_get_int P 4
+    uv_dc_delta_q ← maybe_get_int P 4
+    uv_ac_delta_q ← maybe_get_int P 4
+    -- `update = last_q != q_index; update |= (delta = …)` for each of the five deltas
+    let delta_update : Bool =
+      not (eqb last_q q_index)
+        || not (eqb_ℤ y1_dc_delta_q (pos 0))
+        || not (eqb_ℤ y2_dc_delta_q (pos 0))
+        || not (eqb_ℤ y2_ac_delta_q (pos 0))
+        || not (eqb_ℤ uv_dc_delta_q (pos 0))
+        || not (eqb_ℤ uv_ac_delta_q (pos 0))
+    pure
+      (record {
+        q_index = q_index;
+        delta_update = delta_update;
+        y1_dc_delta_q = y1_dc_delta_q;
+        y2_dc_delta_q = y2_dc_delta_q;
+        y2_ac_delta_q = y2_ac_delta_q;
+        uv_dc_delta_q = uv_dc_delta_q;
+        uv_ac_delta_q = uv_ac_delta_q;
+      })
+
+  -- Lean `decodeReferenceHeader`: `decode_reference_header` for a key frame (§9.7, §9.8): the
+  -- only bit read is `refresh_entropy_probs`, which is returned. (`refresh_gf = refresh_arf =
+  -- refresh_last = 1`, `copy_gf = copy_arf = 0`, `sign_bias = 0` are not read on key frames.)
+  abbrev pub decode_reference_header : BoolM Bool
+  decode_reference_header = get_bit P
+
+  -- Lean `decodeEntropyHeader`: `decode_entropy_header` for a key frame (§9.9, §9.11, §13.4),
+  -- starting from the default coefficient probabilities `k_default_coeff_probs` (copied for
+  -- every key frame in `decode_frame`).
+  unfoldable pub decode_entropy_header : BoolM EntropyHdr
+  decode_entropy_header = do
+    -- for i < BLOCK_TYPES, j < COEFF_BANDS, k < PREV_COEFF_CONTEXTS, l < ENTROPY_NODES
+    coeff_probs ←
+      for_range_m 0 (4 * 8 * 3 * 11) k_default_coeff_probs λ n coeff_probs. do
+        b ← get P (get_or k_coeff_entropy_update_probs n 0)
+        if b then
+          (do
+            x ← get_uint P 8
+            pure (set coeff_probs n x))
+          else pure coeff_probs
+    coeff_skip_enabled ← get_bit P
+    -- `coeff_skip_prob` keeps its zero-initialised value when not enabled
+    coeff_skip_prob ← if coeff_skip_enabled then get_uint P 8 else pure 0
+    pure
+      (record {
+        coeff_probs = coeff_probs;
+        coeff_skip_enabled = coeff_skip_enabled;
+        coeff_skip_prob = coeff_skip_prob;
+      })
+
+-- Lean `Partitions`: the data partitions (§9.5): `(offset, size)` of each token partition in
+-- the frame buffer.
+abbrev pub Partitions : Type 0
+Partitions = List (ℕ × ℕ)
+
+-- Lean `tokenPartitions`: `decode_and_init_token_partitions`, after
+-- `partitions = 1 << bool_get_uint(bool, 2)` has been read: `off` is the offset of the partition
+-- sizes (right after the first partition) and `sz` the number of bytes from there to the end of
+-- the frame.
+-- The first loop's state is the pair `(sz, sizes)`, the second loop's is `(start, parts)`.
+unfoldable pub token_partitions : (buf : List ℕ) (num_partitions off sz : ℕ) → Option Partitions
+token_partitions buf num_partitions off sz =
+    if ltb sz (3 * (num_partitions - 1)) then None else
+    let sz : ℕ = sz - 3 * (num_partitions - 1) in
+    and_then
+      (for_range_opt {S = ℕ × List ℕ} 0 num_partitions (sz, []) λ i st.
+        let sz : ℕ = st.0 in
+        let sizes : List ℕ = st.1 in
+        let psz : ℕ =
+          if ltb i (num_partitions - 1) then
+            (let p : ℕ = off + 3 * i in
+              bit_or (bit_or (byte_at buf (p + 2) * 2 ^ 16) (byte_at buf (p + 1) * 2 ^ 8))
+                (byte_at buf p))
+          else sz in
+        if ltb sz psz then None else Some (sz - psz, sizes ++ [ psz ]))
+      λ st.
+        let sizes : List ℕ = st.1 in
+        -- the partitions follow the 3-byte sizes, in order
+        let start : ℕ = off + 3 * (num_partitions - 1) in
+        Some
+          (for_each {S = ℕ × Partitions} sizes (start, []) λ psz st.
+            (st.0 + psz, st.1 ++ [ (st.0, psz) ])).1
+
+-- ---- Dequantization factors (§9.6, §14.1; `dequant_init`)
+
+-- Lean `clampQ`: `clamp_q`.
+unfoldable pub clamp_q : ℤ → ℕ
+clamp_q q = if ltb_ℤ q (pos 0) then 0 else if ltb_ℤ (pos 127) q then 127 else to_nat q
+
+-- Lean `dcQ`: `dc_q`.
+unfoldable pub dc_q : ℤ → ℤ
+dc_q q = pos (get_or dc_q_lookup (clamp_q q) 0)
+
+-- Lean `acQ`: `ac_q`.
+unfoldable pub ac_q : ℤ → ℤ
+ac_q q = pos (get_or ac_q_lookup (clamp_q q) 0)
+
+-- Lean `DequantFactors`: `struct dequant_factors`: `factor[TOKEN_BLOCK_Y1 = 0 |
+-- TOKEN_BLOCK_UV = 1 | TOKEN_BLOCK_Y2 = 2][DC = 0 | AC = 1]`, flattened to `factor[2 * type + i]`.
+pub record DequantFactors : Type 0 where
+  pub quant_idx : ℤ
+  pub factor : List ℤ
+
+-- Lean `cdiv`: C `/` on `int` (truncating division).
+abbrev pub cdiv : ℤ → ℤ → ℤ
+cdiv a b = a /ℤ b
+
+-- Lean `dequantInit`: `dequant_init(factors, seg, quant_hdr)`, starting from the fresh-context
+-- cache (`quant_idx = -1`, factors zero). **Note** (a property of the reference decoder,
+-- transcribed as is): a segment whose quantizer index `q` is `-1` keeps all-zero factors unless
+-- one of the quantizer deltas is non-zero or `q_index ≠ 0` (`delta_update`).
+unfoldable pub dequant_init : SegmentHdr → QuantHdr → List DequantFactors
+dequant_init seg quant =
+    for_range {S = List DequantFactors} 0 4 [] λ i out.
+      -- dequant_global_init + zero-initialised context
+      let dqf : DequantFactors =
+        record { quant_idx = negsuc 0; factor = [ pos 0, pos 0, pos 0, pos 0, pos 0, pos 0 ] } in
+      let dqf : DequantFactors =
+        if ltb i (if seg.enabled then 4 else 1) then
+          (let q : ℤ = pos quant.q_index in
+            let q : ℤ =
+              if seg.enabled then
+                (if not seg.abs then q +ℤ get_or seg.quant_idx i (pos 0)
+                else get_or seg.quant_idx i (pos 0))
+              else q in
+            if not (eqb_ℤ dqf.quant_idx q) || quant.delta_update then
+              (let y1dc : ℤ = dc_q (q +ℤ quant.y1_dc_delta_q) in
+                let y1ac : ℤ = ac_q q in
+                let uvdc : ℤ = dc_q (q +ℤ quant.uv_dc_delta_q) in
+                let uvac : ℤ = ac_q (q +ℤ quant.uv_ac_delta_q) in
+                let y2dc : ℤ = dc_q (q +ℤ quant.y2_dc_delta_q) *ℤ pos 2 in
+                let y2ac : ℤ = cdiv (ac_q (q +ℤ quant.y2_ac_delta_q) *ℤ pos 155) (pos 100) in
+                let y2ac : ℤ = if ltb_ℤ y2ac (pos 8) then pos 8 else y2ac in
+                let uvdc : ℤ = if ltb_ℤ (pos 132) uvdc then pos 132 else uvdc in
+                record { quant_idx = q; factor = [ y1dc, y1ac, uvdc, uvac, y2dc, y2ac ] })
+            else dqf)
+        else dqf in
+      out ++ [ dqf ]
+
+pub unfolding header_computes =
+    (bool_decoder_computes, tables_compute, parse_frame_header, decode_segmentation_header,
+      decode_loopfilter_header, decode_quantizer_header, decode_entropy_header, token_partitions,
+      clamp_q, dc_q, ac_q, dequant_init)

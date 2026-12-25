@@ -1,0 +1,111 @@
+-- The order in which libwebp's `EmitFancyRGB` (`io_dec.c`) calls the upsampler, over all its
+-- calls for a picture: the row 0 alone, with the chroma row 0 as both chroma rows; then the
+-- rows `2k - 1` and `2k` with the chroma rows `k - 1` and `k`, for every `k ≥ 1` with
+-- `2k < height`; then, where the height is even, the last row alone with the last chroma row
+-- twice. The specification's `frame_to_rgba` is that order: these lemmas give it as a first
+-- call, a step and an end, which is the form that a loop invariant over the calls takes.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.dsp_yuv.specs.Frames use RowOf
+from Rattle.dsp_yuv.specs.Upsample use for_count_snoc
+from Rattle.webp_spec_vp8.specs.Basics use basics_computes, for_count, for_range, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.Frame use Frame
+from Rattle.webp_spec_vp8.specs.ToRGBA use frame_to_rgba, rd_plane, upsample_line_pair
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, get_or-drop, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The picture before any call: `4 * width * height` zero bytes.
+abbrev pub blank : Frame → List ℕ
+blank f = replicate (4 * f.width * f.height) 0
+
+-- The first call: the row 0 alone.
+abbrev pub fancy_first : Frame → List ℕ
+fancy_first f = upsample_line_pair f (blank f) 0 None 0 0
+
+-- The call `k ≥ 1` of the loop: the rows `2k - 1` and `2k`.
+abbrev pub fancy_pair : (f : Frame) (k : ℕ) (out : List ℕ) → List ℕ
+fancy_pair f k out = upsample_line_pair f out (2 * k - 1) (Some (2 * k)) (k - 1) k
+
+-- The last call, for an even height: the last row alone.
+abbrev pub fancy_last : (f : Frame) (out : List ℕ) → List ℕ
+fancy_last f out = upsample_line_pair f out (f.height - 1) None (f.height / 2 - 1) (f.height / 2 - 1)
+
+-- The picture after the first call and `n` calls of the loop: its rows `0 .. 2n` are final.
+unfoldable pub fancy_after : (f : Frame) (n : ℕ) → List ℕ
+fancy_after f n = for_count n 1 (fancy_first f) (fancy_pair f)
+
+pub fancy_start : (f : Frame) → fancy_after f 0 ≡ fancy_first f
+unfolding fancy_after for_count
+fancy_start f = refl
+
+pub fancy_next : (f : Frame) (n : ℕ)
+    → fancy_after f (suc n)
+      ≡ upsample_line_pair f (fancy_after f n) (2 * n + 1) (Some (2 * n + 2)) n (n + 1)
+unfolding fancy_after
+fancy_next f n =
+    let prev = for_count n 1 (fancy_first f) (fancy_pair f) in
+    let top : 2 * (1 + n) - 1 ≡ 2 * n + 1 = omega in
+    let bottom : 2 * (1 + n) ≡ 2 * n + 2 = omega in
+    let above : 1 + n - 1 ≡ n = omega in
+    let here : 1 + n ≡ n + 1 = omega in
+    for_count_snoc n 1 (fancy_first f) (fancy_pair f)
+    ∙ ap (λ a. upsample_line_pair f prev a (Some (2 * (1 + n))) (1 + n - 1) (1 + n)) top
+    ∙ ap (λ a. upsample_line_pair f prev (2 * n + 1) (Some a) (1 + n - 1) (1 + n)) bottom
+    ∙ ap (λ a. upsample_line_pair f prev (2 * n + 1) (Some (2 * n + 2)) a (1 + n)) above
+    ∙ ap (λ a. upsample_line_pair f prev (2 * n + 1) (Some (2 * n + 2)) n a) here
+
+-- `frame_to_rgba`, by whether the frame is empty (`c`) and by the height modulo 2 (`e`).
+abbrev frame_body : (f : Frame) (c : Bool) (e : ℕ) → List ℕ
+frame_body f c e =
+    if c then blank f else
+    (let out : List ℕ = for_range 1 ((f.height + 1) / 2) (fancy_first f) (fancy_pair f) in
+      if eqb e 0 then fancy_last f out else out)
+
+frame_parts : (f : Frame) → frame_to_rgba f ≡ frame_body f (eqb f.width 0 || eqb f.height 0) (f.height % 2)
+unfolding frame_to_rgba
+frame_parts f = refl
+
+nonzero : (n : ℕ) → 1 ≤ n → eqb n 0 ≡ false
+nonzero n ge = grind (ge)
+
+-- An empty frame has an empty or blank picture, and no call is made.
+pub fancy_empty : (f : Frame) → (f.width ≡ 0) ⊎ (f.height ≡ 0) → frame_to_rgba f ≡ blank f
+fancy_empty f empty =
+    let c : eqb f.width 0 || eqb f.height 0 ≡ true =
+        elim empty [ inl w ↦ grind (w) | inr h ↦ grind (h) ] in
+    frame_parts f ∙ ap (λ c. frame_body f c (f.height % 2)) c
+
+-- An odd height: the picture is done after `height / 2` calls of the loop.
+pub fancy_odd : (f : Frame) → 1 ≤ f.width → f.height % 2 ≡ 1 → frame_to_rgba f ≡ fancy_after f (f.height / 2)
+unfolding fancy_after
+fancy_odd f wide odd =
+    let c : eqb f.width 0 || eqb f.height 0 ≡ false =
+        ap (λ b. b || eqb f.height 0) (nonzero f.width wide) ∙ nonzero f.height omega in
+    let turns : (f.height + 1) / 2 - 1 ≡ f.height / 2 = omega in
+    frame_parts f
+    ∙ ap (λ c. frame_body f c (f.height % 2)) c
+    ∙ ap (λ e. frame_body f false e) odd
+    ∙ ap (λ n. for_count n 1 (fancy_first f) (fancy_pair f)) turns
+
+-- An even height: after `height / 2 - 1` calls of the loop, the last row is left.
+pub fancy_even : (f : Frame) → 1 ≤ f.width → 1 ≤ f.height → f.height % 2 ≡ 0
+    → frame_to_rgba f ≡ fancy_last f (fancy_after f (f.height / 2 - 1))
+unfolding fancy_after
+fancy_even f wide high even =
+    let c : eqb f.width 0 || eqb f.height 0 ≡ false =
+        ap (λ b. b || eqb f.height 0) (nonzero f.width wide) ∙ nonzero f.height high in
+    let turns : (f.height + 1) / 2 - 1 ≡ f.height / 2 - 1 = omega in
+    frame_parts f
+    ∙ ap (λ c. frame_body f c (f.height % 2)) c
+    ∙ ap (λ e. frame_body f false e) even
+    ∙ ap (λ n. fancy_last f (for_count n 1 (fancy_first f) (fancy_pair f))) turns
+
+-- The rows that the caller passes are parts of its planes from an offset (`&y[cur_y..]`):
+-- such a part holds the samples of the plane from there.
+pub row_of_drop : (plane : List ℕ) (start n : ℕ) → RowOf plane start n (drop start plane)
+row_of_drop plane start n x small = get_or-drop start plane x 0

@@ -1,0 +1,105 @@
+-- Canonical prefix codes.
+-- Translated from webp-lean/WebP/Spec/Prefix.lean (RFC 9649 §3.7).
+--
+-- "Most of the data is coded using a canonical prefix code [Huffman]. Hence, the codes are
+-- transmitted by sending the prefix code lengths, as opposed to the actual prefix codes."
+--
+-- RFC 9649 does not spell out the canonical code assignment; it is the classical one of DEFLATE
+-- (RFC 1951 §3.2.2), which is what libwebp implements:
+--
+-- 1. `bl_count[l]` = number of symbols with code length `l`;
+-- 2. `next_code[1] = 0`, `next_code[l+1] = (next_code[l] + bl_count[l]) << 1`;
+-- 3. symbols of equal length get consecutive codes in increasing symbol order;
+--
+-- and codes are packed starting with their most significant bit (i.e. the first bit read from
+-- the stream is the MSB of the codeword).
+--
+-- Validity (§3.7.2.1): "The described tree must be a complete binary tree. A single leaf node is
+-- considered a complete binary tree". "Complete" is formalized as the Kraft equality
+-- `Σ 2^-len = 1`. A code with exactly one used symbol is the single-leaf tree: decoding it
+-- consumes no bits ("even when no bits are consumed when that single leaf node tree is used"),
+-- whatever nonzero length was transmitted for it (libwebp and image-webp agree). A code with no
+-- used symbol at all is not a tree and is rejected (the RFC notes encoders send such "empty"
+-- codes as a single symbol 0).
+--
+-- A list of code lengths is a `List ℕ`; `Except String` is `Option`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], eqb, leb, length, ltb, not, take, ℕ, ◌&&◌, ◌*◌, ◌+◌,
+    ◌-◌, ◌^◌, ◌∷◌
+from Rattle.webp_spec.specs.Bits use bit
+from Rattle.webp_spec.specs.Core use any, filter, find, list_count, range, if◌then◌else◌
+from native.List use get_or
+from std.List use foldl
+
+-- Lean `Spec.Code`: a prefix code, represented by its decoding function: given a bit position,
+-- return the decoded symbol and the position after its codeword.
+pub record Code : Type 0 where
+  pub decode : ℕ → Option (ℕ × ℕ)
+
+-- Lean `Prefix.maxLen`: maximum code length (code lengths are coded with the literals `0..15`,
+-- §3.7.2.1.2).
+abbrev pub max_len : ℕ
+max_len = 15
+
+-- Lean `Prefix.count`: `bl_count[l]`, the number of symbols with code length `l`.
+abbrev pub count : List ℕ → ℕ → ℕ
+count lens l = list_count lens l
+
+-- Lean `Prefix.firstCode`: `next_code[l]` of RFC 1951 §3.2.2, the first canonical codeword of
+-- length `l`.
+unfoldable pub first_code : List ℕ → ℕ → ℕ
+first_code lens zero = 0
+first_code lens (suc l) = (first_code lens l + (if eqb l 0 then 0 else count lens l)) * 2
+
+-- Lean `Prefix.codeword`: the canonical codeword of symbol `s` (only meaningful when
+-- `lens[s] ≠ 0`).
+unfoldable pub codeword : List ℕ → ℕ → ℕ
+codeword lens s =
+    let l = get_or lens s 0 in
+    first_code lens l + list_count (take s lens) l
+
+-- Lean `Prefix.bitsMSB`: value of the `n` stream bits starting at `pos`, the first bit being the
+-- most significant.
+unfoldable pub bits_msb : List ℕ → ℕ → ℕ → ℕ
+bits_msb d pos zero = 0
+bits_msb d pos (suc n) = bits_msb d pos n * 2 + bit d (pos + n)
+
+-- Lean `Prefix.matchesAt`: symbol `s` has a codeword and the stream at `pos` starts with exactly
+-- that codeword.
+unfoldable pub matches_at : List ℕ → List ℕ → ℕ → ℕ → Bool
+matches_at d lens pos s =
+    let l = get_or lens s 0 in
+    not (eqb l 0) && leb (pos + l) (8 * length d) && eqb (bits_msb d pos l) (codeword lens s)
+
+-- Lean `Prefix.kraft`: Kraft sum scaled by `2^15`; the code is complete iff this equals `2^15`.
+unfoldable pub kraft : List ℕ → ℕ
+kraft lens = foldl (λ acc l. if eqb l 0 then acc else acc + 2 ^ (max_len - l)) 0 lens
+
+-- Lean `Prefix.coded`: symbols that have a codeword, in increasing order.
+unfoldable pub coded : List ℕ → List ℕ
+coded lens = filter (λ s. not (eqb (get_or lens s 0) 0)) (range (length lens))
+
+-- Lean `Prefix.buildErr` and `Prefix.symErr` have no counterpart: the messages are dropped.
+
+-- Lean `Prefix.build`: building the prefix code from its code lengths (§3.7.2.1, last paragraph
+-- of §3.7.2.1.2). The `match` on `coded lens` is the `elim`.
+unfoldable pub build : List ℕ → List ℕ → Option Code
+build d lens =
+    if any lens (λ l. ltb max_len l) then None else
+      elim (coded lens) [
+        [] ↦ None
+      | s ∷ [] ↦ Some (record { decode = λ pos. Some (s, pos) })
+      | s ∷ t ∷ rest ↦
+          if eqb (kraft lens) (2 ^ max_len) then
+            Some (record {
+              decode = λ pos.
+                elim (find (matches_at d lens pos) (range (length lens))) [
+                  Some s' ↦ Some (s', pos + get_or lens s' 0)
+                | None ↦ None
+                ] })
+          else None
+      ]
+
+pub unfolding prefix_defs = (first_code, codeword, bits_msb, matches_at, kraft, coded, build)

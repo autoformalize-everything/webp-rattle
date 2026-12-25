@@ -1,0 +1,344 @@
+-- The images inside the image (`DecodeImageStream` with `is_level0` false): what the functions on
+-- the way there leave of the decoder (P10b; notes/P10b.md, E).
+
+from Rattle.dec_vp8l.specs.Groups use GroupsGiven
+from Rattle.dec_vp8l.specs.Held use single_held
+from Rattle.dec_vp8l.specs.Main use ImageDone, ImageGiven, Task
+from Rattle.dec_vp8l.specs.Monad use bind_some, guard_bind, if_some, pure_some, rb_bind
+from Rattle.dec_vp8l.specs.Groups use GroupsRead
+from Rattle.dec_vp8l.specs.Main use Masked
+from Rattle.dec_vp8l.specs.Reader use read_at, read_on
+from Rattle.dec_vp8l.specs.Tables use GroupsHeld, GroupsStored, Injective, Maps, listed
+from Rattle.dec_vp8l.types use vp8l_dec-ProcessRowsFunc as RowsFunc
+from Rattle.dec_vp8l.types use vp8l_dec-VP8LDecoder as Decoder
+from Rattle.dec_vp8l.types use vp8l_dec-VP8LMetadata as Metadata
+from Rattle.utils_vp8l.specs.BitReader use Loaded, Reads, Ready, Room, position, ready_loaded, ready_room
+from Rattle.utils_vp8l.specs.ColorCache use Caches, Inits
+from Rattle.dec_vp8l.specs.Reader use InPlace, ready_place, room_less
+from Rattle.utils_vp8l.types use bit_reader_utils-VP8LBitReader as BitReader
+from Rattle.utils_vp8l.types use color_cache_utils-VP8LColorCache as ColorCache
+from Rattle.utils_vp8l.types use huffman_utils-HTreeGroup as HTreeGroup
+from Rattle.utils_vp8l.types use huffman_utils-HuffmanTables as HuffmanTables
+from Rattle.webp_lemmas.specs.PrefixKeys use read_bits_val_lt
+from Rattle.webp_spec.specs.Bits use read_bits_val
+from Rattle.webp_spec.specs.Lossless use
+    Group, cache_size, decode_data, decode_entropy_coded_image, decode_pixels, read_color_cache_info, read_groups,
+    spec_prims
+from RattleIntegers.Proofs.Integer use integers
+from native.Bits use two-pow-lt-two-pow
+from native.List use ext_get_or, get_elem?, get_elem?-eq-get_or, get_or, length-replicate, replicate
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], eqb, false, inl, inr, length, ltb, refl, true, ℕ, ℤ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌||◌,
+    ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The reader and the status alone changed.
+abbrev pub OnlyRead : Decoder → Decoder → Type 0
+OnlyRead old new = new ≡ record old { br = new.br; status = new.status }
+
+pub only_refl : (dec : Decoder) → OnlyRead dec dec
+only_refl dec = refl
+
+pub only_trans : (a b c : Decoder) → OnlyRead a b → OnlyRead b c → OnlyRead a c
+only_trans a b c p q = q ∙ ap (λ x. record x { br = c.br; status = c.status }) p
+
+pub only_is : (a b c : Decoder) → OnlyRead a b → c ≡ b → OnlyRead a c
+only_is a b c p is = is ∙ p ∙ ap (λ x. record a { br = x.br; status = x.status }) (sym is)
+
+-- ---- `color-cache-info`, and `decode_entropy_coded_image` in parts
+
+abbrev pub CacheInfo : List ℕ → (at cb q : ℕ) → Type 0
+CacheInfo d at cb q =
+    (at + 1 ≤ 8 * length d)
+    × (((read_bits_val d at 1 ≢ 1) × (cb ≡ 0) × (q ≡ at + 1))
+       ⊎ ((read_bits_val d at 1 ≡ 1) × (at + 1 + 4 ≤ 8 * length d) × (cb ≡ read_bits_val d (at + 1) 4)
+          × (1 ≤ cb) × (cb ≤ 11) × (q ≡ at + 1 + 4)))
+
+pub cache_info : (d : List ℕ) (at : ℕ) (r : ℕ × ℕ) → read_color_cache_info spec_prims d at ≡ Some r
+    → CacheInfo d at r.0 r.1
+unfolding read_color_cache_info
+cache_info d at r given =
+    let one = rb_bind d 1 at _ r given in
+    let v = read_bits_val d at 1 in
+    ( one.0
+    , elim (if_some (eqb v 1) _ _ (at + 1) r one.1) [
+        inl some ↦
+          let four = rb_bind d 4 (at + 1) _ r some.1 in
+          let bits = read_bits_val d (at + 1) 4 in
+          let guard = guard_bind (ltb bits 1 || ltb 11 bits) (at + 1 + 4) _ r four.1 in
+          let last = pure_some bits (at + 1 + 4) r guard.1 in
+          let low : 1 ≤ bits = grind only (guard.0) in
+          let high : bits ≤ 11 = grind only (guard.0) in
+          inr (grind only (some.0), four.0, last.0, omega (low, last.0), omega (high, last.0), last.1)
+      | inr none ↦
+          let last = pure_some 0 (at + 1) r none.1 in
+          inl (grind only (none.0), last.0, last.1)
+      ] )
+
+abbrev pub SubParts : List ℕ → (w h at : ℕ) → List ℕ × ℕ → Type 0
+SubParts d w h at R =
+    (cb : ℕ) × (q : ℕ) × (r : List Group × ℕ) × CacheInfo d at cb q
+    × (read_groups spec_prims d cb 1 [] q ≡ Some r)
+    × (decode_pixels spec_prims d w h cb r.0 None 0 (replicate (w * h) 0) (replicate (cache_size cb) 0) r.1 ≡ Some R)
+
+pub sub_parts : (d : List ℕ) (w h at : ℕ) (R : List ℕ × ℕ)
+    → decode_entropy_coded_image spec_prims d w h at ≡ Some R → SubParts d w h at R
+unfolding decode_data decode_entropy_coded_image
+sub_parts d w h at R given =
+    let c = bind_some (read_color_cache_info spec_prims d at) _ R given in
+    let g = bind_some (read_groups spec_prims d c.0 1 [] c.1) _ R c.3 in
+    (c.0, c.1, (g.0, g.1), cache_info d at (c.0, c.1) c.2, g.2, g.3)
+
+-- ---- `ReadHuffmanCodes` without recursion
+
+-- What it leaves of the decoder: the header's groups, tables and image of group indices changed.
+abbrev pub OnlyCodes : Decoder → Decoder → Type 0
+OnlyCodes old new =
+    new ≡ record old {
+      br = new.br; status = new.status;
+      hdr = record (old.hdr) {
+        huffman_image = new.hdr.huffman_image; num_htree_groups = new.hdr.num_htree_groups;
+        htree_groups = new.hdr.htree_groups; huffman_tables = new.hdr.huffman_tables } }
+
+-- Where the specification reads one group: the port succeeds, its reader is where the
+-- specification's is, and the header holds the group.
+abbrev pub CodesHeld : Decoder → Decoder → List Group × ℕ → Bool → Type 0
+CodesHeld old new r result =
+    (result ≡ true) × Loaded new.br × Room new.br 1 × (position new.br ≡ r.1) × (new.br.buf.now ≡ old.br.buf.now)
+    × GroupsHeld old.br.buf.now new.hdr.huffman_tables None new.hdr.htree_groups r.0 1
+    × OnlyCodes old new
+
+pub none_injective : (n : ℕ) → Injective None n
+none_injective n i1 i2 gi l1 l2 m1 m2 =
+    let id : (i : ℕ) → Maps None i gi → gi ≡ i = λ i m. elim m [ inl a ↦ a.1 | inr b ↦ absurd (cc b.1) ] in
+    sym (id i1 m1) ∙ id i2 m2
+
+-- The same for a main image without an entropy image: the bit in front of the codes is 0.
+abbrev pub PlainGiven : ℕ → BitReader → List Group × ℕ → Type 0
+PlainGiven cb br r =
+    Loaded br × Room br 1 × (position br + 1 ≤ 8 * length br.buf.now) × (read_bits_val br.buf.now (position br) 1 ≡ 0)
+    × (read_groups spec_prims br.buf.now cb 1 [] (position br + 1) ≡ Some r)
+
+-- ---- `DecodeImageStream` for an image inside the image
+
+-- The caller's side: no window, a header without an image of group indices (`InitMetadata` and
+-- `ClearMetadata` leave it so), and the specification accepts.
+abbrev pub SubGiven : Decoder → (w h : ℕ) → List ℕ × ℕ → Type 0
+SubGiven old w h R =
+    (w < 2 ^ 31) × Loaded old.br × Room old.br 1 × (old.last_pixel ≡ 0) × (old.window_start_row ≡ 0)
+    × (old.hdr.huffman_subsample_bits ≡ 0)
+    × (decode_entropy_coded_image spec_prims old.br.buf.now w h (position old.br) ≡ Some R)
+
+abbrev pub OnlySub : Decoder → Decoder → Type 0
+OnlySub old new =
+    new ≡ record old { br = new.br; status = new.status; width = new.width; height = new.height;
+                       last_pixel = new.last_pixel; hdr = new.hdr }
+
+abbrev pub SubDone : Decoder → Decoder → List ℕ × ℕ → Bool → Type 0
+SubDone old new R result =
+    (result ≡ true) × InPlace new.br × (position new.br ≡ R.1) × (new.br.buf.now ≡ old.br.buf.now)
+    × (new.last_pixel ≡ 0) × (new.hdr.huffman_subsample_bits ≡ 0)
+    × OnlySub old new
+
+-- The task of the call to `DecodeImageData`.
+abbrev pub sub_task : List ℕ → (w h cb : ℕ) → List Group → List ℕ × ℕ → Task
+sub_task d w h cb groups R = record { d = d; w = w; h = h; cb = cb; groups = groups; mi = None; R = R; last = h; buf0 = [];
+                                       cap = w * h; s = 0 }
+
+-- The buffer is the specification's image, as a list.
+pub same_image : (n : ℕ) (buf img : List ℕ) → length buf ≡ n → length img ≡ n
+    → ((k : ℕ) → k < n → get_elem? buf k ≡ Some (get_or img k 0)) → buf ≡ img
+same_image n buf img bl il each =
+    ext_get_or 0 buf img (bl ∙ sym il) (λ k lt.
+      cc (sym (get_elem?-eq-get_or buf 0 lt) ∙ each k (omega (lt, bl))))
+
+-- ---- `ReadHuffmanCodes` without recursion, its proof
+
+pub listed_none : {R : Type 0} → (f : R → List ℤ) (o : Option R) → o ≡ None → listed f o ≡ None
+unfolding listed
+listed_none f None is = refl
+listed_none f (Some m) is = absurd (cc is)
+
+-- What the helper's contract says for one group and no mapping.
+abbrev pub OneRead : Decoder → Decoder → HuffmanTables → List HTreeGroup → List Group × ℕ → Bool → Type 0
+OneRead old dec1 tables groups r res =
+    (res ≡ true) × Loaded dec1.br × Room dec1.br 1 × (position dec1.br ≡ r.1) × (dec1.br.buf.now ≡ old.br.buf.now)
+    × GroupsHeld old.br.buf.now tables None groups r.0 1 × OnlyRead old dec1
+
+pub one_read : (cb m : ℕ) (mapping : Option (List ℤ)) (old dec0 dec1 : Decoder) (tables : HuffmanTables)
+    (groups : List HTreeGroup) (r : List Group × ℕ) (res : Bool) → GroupsGiven cb 1 old.br r
+    → dec0 ≡ old → m ≡ 1 → mapping ≡ None → GroupsRead cb m dec0.br dec1.br res
+    → GroupsStored cb m mapping dec0.br tables groups → OnlyRead dec0 dec1 → OneRead old dec1 tables groups r res
+one_read cb m mapping old dec0 dec1 tables groups r res given dec_is m_is none read stored only =
+    let given' : GroupsGiven cb m dec0.br r =
+        subst (λ d. GroupsGiven cb m d.br r) (sym dec_is) (subst (λ k. GroupsGiven cb k old.br r) (sym m_is) given) in
+    let got = read r given' in
+    let held = stored r given' (subst (λ x. Injective x m) (sym none) (none_injective m)) in
+    ( got.0, got.1, got.2, got.3, got.4 ∙ ap (λ d. d.br.buf.now) dec_is
+    , subst (λ d. GroupsHeld d.br.buf.now tables None groups r.0 1) dec_is
+        (subst (λ x. GroupsHeld dec0.br.buf.now tables x groups r.0 1) none
+          (subst (λ k. GroupsHeld dec0.br.buf.now tables mapping groups r.0 k) m_is held))
+    , only ∙ ap (λ x. record x { br = dec1.br; status = dec1.status }) dec_is )
+
+pub codes_held : (old dec1 new : Decoder) (image : List ℕ) (num : ℕ) (tables : HuffmanTables)
+    (groups : List HTreeGroup) (r : List Group × ℕ) (res : Bool)
+    → new ≡ record dec1 { hdr = record (dec1.hdr) { huffman_image = image; num_htree_groups = num;
+                                                    htree_groups = groups; huffman_tables = tables } }
+    → OneRead old dec1 tables groups r res → CodesHeld old new r res
+codes_held old dec1 new image num tables groups r res is one =
+    subst (λ x. CodesHeld old x r res) (sym is)
+      ( one.0, one.1, one.2, one.3, one.4, one.5
+      , ap (λ x. record x { br = dec1.br; status = dec1.status;
+                            hdr = record (x.hdr) { huffman_image = image; num_htree_groups = num;
+                                                   htree_groups = groups; huffman_tables = tables } }) one.6 )
+
+-- The bit in front of the codes: it is 0, and the codes are read from the next one.
+pub plain_start : (cb : ℕ) (b0 b1 : BitReader) (v : ℕ) (r : List Group × ℕ) → PlainGiven cb b0 r → Reads b0 1 b1 v
+    → (v ≡ 0) × GroupsGiven cb 1 b1 r × (b1.buf.now ≡ b0.buf.now)
+plain_start cb b0 b1 v r given read =
+    let d = b0.buf.now in
+    let one = read_at d b0 b1 1 1 v (position b0) read given.0 given.1 omega omega refl refl given.2 in
+    ( one.0 ∙ given.3
+    , ( ready_loaded b1 one.1, room_less b1 56 1 (ready_room b1 one.1) omega
+      , ap (λ x. read_groups spec_prims x cb 1 [] (position b1)) one.3
+        ∙ ap (λ x. read_groups spec_prims d cb 1 [] x) one.2 ∙ given.4 )
+    , one.3 )
+
+pub plain_held : (old new : Decoder) (b1 : BitReader) (r : List Group × ℕ) (res : Bool) → b1.buf.now ≡ old.br.buf.now
+    → CodesHeld (record old { br = b1 }) new r res → CodesHeld old new r res
+plain_held old new b1 r res same held =
+    ( held.0, held.1, held.2, held.3, held.4 ∙ same
+    , subst (λ x. GroupsHeld x new.hdr.huffman_tables None new.hdr.htree_groups r.0 1) same held.5, held.6 )
+
+-- ---- `DecodeImageStream` for an image inside the image, its proof
+
+-- The reader at the position `q` of the data `d`.
+abbrev pub BrAt : List ℕ → ℕ → BitReader → Type 0
+BrAt d q b = Loaded b × Room b 1 × (position b ≡ q) × (b.buf.now ≡ d)
+
+pub info_none : (d : List ℕ) (at cb q : ℕ) (b0 b1 : BitReader) (v : ℕ) → CacheInfo d at cb q → Reads b0 1 b1 v
+    → BrAt d at b0 → v ≡ 0 → BrAt d q b1 × (cb ≡ 0)
+info_none d at cb q b0 b1 v info read here zero =
+    let one = read_at d b0 b1 1 1 v at read here.0 here.1 omega omega here.3 here.2 info.0 in
+    elim info.1 [
+      inl off ↦
+        ( (ready_loaded b1 one.1, room_less b1 56 1 (ready_room b1 one.1) omega, one.2 ∙ sym off.2, one.3), off.1 )
+    | inr yes_ ↦ absurd (omega (one.0, zero, yes_.0))
+    ]
+
+pub info_some : (d : List ℕ) (at cb q : ℕ) (b0 b1 b2 : BitReader) (v w : ℕ) → CacheInfo d at cb q → Reads b0 1 b1 v
+    → Reads b1 4 b2 w → BrAt d at b0 → v ≢ 0 → BrAt d q b2 × (w ≡ cb) × (1 ≤ cb) × (cb ≤ 11)
+info_some d at cb q b0 b1 b2 v w info read read2 here some =
+    let one = read_at d b0 b1 1 1 v at read here.0 here.1 omega omega here.3 here.2 info.0 in
+    let bit : read_bits_val d at 1 < 2 ^ 1 = read_bits_val_lt d 1 at in
+    elim info.1 [
+      inl off ↦ absurd (grind (one.0, some, off.0, bit))
+    | inr y ↦
+        let four = read_on d b1 b2 4 w (at + 1) read2 one.1 omega one.3 one.2 y.1 in
+        ( (ready_loaded b2 four.1, room_less b2 56 1 (ready_room b2 four.1) omega, four.2 ∙ sym y.5, four.3)
+        , four.0 ∙ sym y.2, y.3, y.4 )
+    ]
+
+pub groups_here : (d : List ℕ) (q cb cb' : ℕ) (b : BitReader) (r : List Group × ℕ) → BrAt d q b → cb' ≡ cb
+    → read_groups spec_prims d cb 1 [] q ≡ Some r → GroupsGiven cb' 1 b r
+groups_here d q cb cb' b r here cb_is read =
+    ( here.0, here.1
+    , ap (λ x. read_groups spec_prims x cb' 1 [] (position b)) here.3
+      ∙ ap (λ x. read_groups spec_prims d x 1 [] (position b)) cb_is
+      ∙ ap (λ x. read_groups spec_prims d cb 1 [] x) here.2 ∙ read )
+
+-- The header's color cache, as `DecodeImageStream` sets it up.
+abbrev pub CacheNow : ℕ → ℕ → ColorCache → Type 0
+CacheNow cb size kc = (size ≡ cache_size cb) × ((cb ≡ 0) ⊎ Caches kc cb (replicate (cache_size cb) 0))
+
+pub cache_off : (cb cb' size : ℕ) (kc : ColorCache) → cb' ≡ cb → cb' ≤ 0 → size ≡ 0 → CacheNow cb size kc
+cache_off cb cb' size kc is none size_is =
+    let zero : cb ≡ 0 = omega (is, none) in
+    (size_is ∙ ap cache_size (sym zero), inl zero)
+
+pub cache_on : (cb cb' size space : ℕ) (kc kc' : ColorCache) → cb' ≡ cb → 0 < cb' → cb ≤ 11 → space ≡ 2 ^ 64
+    → size ≡ 1 * 2 ^ cb' % space → kc' ≡ kc → Inits (cb' % 2 ^ 32) kc → CacheNow cb size kc'
+cache_on cb cb' size space kc kc' is some small space_is size_is kc_is inits =
+    let pow : 2 ^ cb < 2 ^ 12 = two-pow-lt-two-pow cb 12 omega in
+    let low : cb' % 2 ^ 32 ≡ cb = omega (is, small) in
+    let value : size ≡ cache_size cb =
+        size_is ∙ ap (λ x. 1 * 2 ^ x % space) is ∙ grind (integers, pow, space_is, some, is) in
+    ( value
+    , inr (subst (λ x. Caches x cb (replicate (cache_size cb) 0)) (sym kc_is)
+        (subst (λ x. 1 ≤ x → x ≤ 11 → Caches kc x (replicate (cache_size x) 0)) low inits (omega (some, is)) small)) )
+
+-- The decoder that is handed to `DecodeImageData`.
+abbrev pub Handed : Decoder → Decoder → BitReader → (xs h size : ℕ) → ColorCache → Decoder → Type 0
+Handed old d1 b xs h size kc d3 =
+    (d3.width ≡ xs) × (d3.height ≡ h) × Masked d1.hdr.huffman_subsample_bits d3.hdr.huffman_mask
+    × (d3 ≡ record d1 {
+         width = d3.width; height = d3.height;
+         hdr = record (d1.hdr) { color_cache_size = size; color_cache = kc;
+                                 huffman_xsize = d3.hdr.huffman_xsize; huffman_mask = d3.hdr.huffman_mask } })
+
+pub handed_only : (old d1 d3 : Decoder) (b : BitReader) (xs h size : ℕ) (kc : ColorCache)
+    → OnlyCodes (record old { br = b }) d1 → Handed old d1 b xs h size kc d3 → OnlySub old d3
+handed_only old d1 d3 b xs h size kc codes handed =
+    let to : Decoder → Decoder = λ x.
+        record x { br = d3.br; status = d3.status; width = d3.width; height = d3.height;
+                   last_pixel = d3.last_pixel; hdr = d3.hdr } in
+    ap to handed.3 ∙ ap to codes
+
+pub sub_image : (old d1 d3 : Decoder) (b : BitReader) (d : List ℕ) (w h cb q size xs n : ℕ) (kc : ColorCache)
+    (r : List Group × ℕ) (R : List ℕ × ℕ) (data0 : List ℕ) (res : Bool)
+    → SubGiven old w h R → old.br.buf.now ≡ d → BrAt d q b → read_groups spec_prims d cb 1 [] q ≡ Some r
+    → decode_pixels spec_prims d w h cb r.0 None 0 (replicate (w * h) 0) (replicate (cache_size cb) 0) r.1 ≡ Some R
+    → CodesHeld (record old { br = b }) d1 r res → CacheNow cb size kc → Handed old d1 b xs h size kc d3 → xs ≡ w
+    → length data0 ≡ n → n ≡ xs * h
+    → ImageGiven (sub_task d w h cb r.0 R) (replicate (w * h) 0) (replicate (cache_size cb) 0) d3 RowsFunc.None
+        data0 xs h h
+sub_image old d1 d3 b d w h cb q size xs n kc r R data0 res given d_is here groups pixels codes cache handed xs_is
+    len n_is =
+    let S = sub_task d w h cb r.0 R in
+    let br_is : d3.br ≡ d1.br = ap (λ x. x.br) handed.3 in
+    let hdr_is = ap (λ x. x.hdr) handed.3 in
+    let last_is : d3.last_pixel ≡ 0 =
+        ap (λ x. x.last_pixel) handed.3 ∙ ap (λ x. x.last_pixel) codes.6 ∙ given.3 in
+    let start_is : d3.window_start_row ≡ 0 =
+        ap (λ x. x.window_start_row) handed.3 ∙ ap (λ x. x.window_start_row) codes.6 ∙ given.4 in
+    let bits : d3.hdr.huffman_subsample_bits ≡ 0 =
+        ap (λ x. x.huffman_subsample_bits) hdr_is ∙ ap (λ x. x.hdr.huffman_subsample_bits) codes.6 ∙ given.5 in
+    let start : GroupsGiven cb 1 b r = groups_here d q cb cb b r here refl groups in
+    let held : GroupsHeld b.buf.now d3.hdr.huffman_tables None d3.hdr.htree_groups r.0 1 =
+        subst (λ x. GroupsHeld b.buf.now x.huffman_tables None x.htree_groups r.0 1) (sym hdr_is) codes.5 in
+    let cache_is : d3.hdr.color_cache ≡ kc = ap (λ x. x.color_cache) hdr_is in
+    let buf_is : d3.br.buf.now ≡ d = ap (λ x. x.buf.now) br_is ∙ codes.4 ∙ here.3 in
+    ( xs_is, refl, refl, given.0, handed.0 ∙ xs_is, last_is, start_is, inl refl, inl refl
+    , single_held S d3.hdr b r here.3 refl start refl held bits (ap (λ x. x.color_cache_size) hdr_is ∙ cache.0)
+    , elim cache.1 [
+        inl none ↦ inl none
+      | inr on ↦ inr (subst (λ x. Caches x cb (replicate (cache_size cb) 0)) (sym cache_is) on)
+      ]
+    , buf_is, subst (λ x. InPlace x) (sym br_is) (codes.1, codes.2), length-replicate (w * h) 0
+    , omega (len, n_is, ap (λ x. x * h) xs_is)
+    , ap (λ p. decode_pixels spec_prims d w h cb r.0 None 0 (replicate (w * h) 0) (replicate (cache_size cb) 0) p)
+        (ap position br_is ∙ codes.3) ∙ pixels )
+
+-- After `DecodeImageData`.
+abbrev pub SubEnd : Decoder → List ℕ × ℕ → Decoder → List ℕ → Type 0
+SubEnd old R dec buf =
+    InPlace dec.br × (position dec.br ≡ R.1) × (dec.br.buf.now ≡ old.br.buf.now) × (buf ≡ R.0) × OnlySub old dec
+
+pub sub_end : (old d3 dec : Decoder) (d : List ℕ) (w h cb : ℕ) (groups : List Group) (R : List ℕ × ℕ)
+    (buf : List ℕ) (res : Bool) → old.br.buf.now ≡ d → OnlySub old d3
+    → ImageDone (sub_task d w h cb groups R) d3 RowsFunc.None dec buf res → length buf ≡ w * h → SubEnd old R dec buf
+sub_end old d3 dec d w h cb groups R buf res d_is only done len =
+    ( done.4, done.5, done.3 ∙ sym d_is, same_image (w * h) buf R.0 len done.2 done.1
+    , (let to : Decoder → Decoder = λ x.
+           record x { br = dec.br; status = dec.status; width = dec.width; height = dec.height;
+                      last_pixel = dec.last_pixel; hdr = dec.hdr } in
+       done.8 refl ∙ ap (λ x. record x { br = dec.br; hdr = dec.hdr; last_pixel = dec.last_pixel; status = dec.status }) only
+       ∙ ap (λ x. record old { br = dec.br; status = dec.status; width = x.width; height = x.height;
+                               last_pixel = dec.last_pixel; hdr = dec.hdr }) (sym (done.8 refl))) )
+
+pub sub_done : (old dec new : Decoder) (R : List ℕ × ℕ) (buf : List ℕ) (last : ℕ) (hdr : Metadata) (res : Bool)
+    → SubEnd old R dec buf → new ≡ record dec { last_pixel = last; hdr = hdr } → last ≡ 0
+    → hdr.huffman_subsample_bits ≡ 0 → res ≡ true → SubDone old new R res
+sub_done old dec new R buf last hdr res end_ is last_is bits ok =
+    subst (λ x. SubDone old x R res) (sym is)
+      ( ok, end_.0, end_.1, end_.2, last_is, bits, ap (λ x. record x { last_pixel = last; hdr = hdr }) end_.4 )

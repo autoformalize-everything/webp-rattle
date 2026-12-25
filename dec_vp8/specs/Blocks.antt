@@ -1,0 +1,103 @@
+-- The helpers of `ReconstructRow`: the copies, `CheckMode`, `DoTransform`, `DoUVTransform`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+from RattleIntegers.Integer use ltb_ℤ
+from Rattle.dsp_dec.specs.Idct use
+    Bytes, FourDc, OnlyAc3, OnlyDc, ShortsAt, dc_is_idct_add, dc_pixel, dc_row, dc_uv_is_idct_add, idct_add_four,
+    store_nothing, transform_dc, transform_dc_uv
+from Rattle.dsp_dec.specs.Wht use at, turns
+pub from Rattle.dec_vp8.specs.LoopRow use copied_in
+from Rattle.dec_vp8.specs.LoopRow use for_last
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.webp_spec_vp8.specs.Basics use for_count, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.IdctAdd use idct_add
+
+-- The same from another buffer.
+abbrev pub copied_from : (n : ℕ) (dst : List ℕ) (dst_off : ℕ) (src : List ℕ) (src_off : ℕ) → List ℕ
+copied_from n dst dst_off src src_off = for_count n 0 dst (λ i b. set b (dst_off + i) (get_or src (src_off + i) 0))
+
+-- `memset(buf + at, v, n)`.
+abbrev pub filled : (n at v : ℕ) (buf : List ℕ) → List ℕ
+filled n at v buf = for_count n 0 buf (λ i b. set b (at + i) v)
+
+-- `CheckMode`: the DC predictor (0) without a row above (4), a left column (5) or both (6).
+abbrev pub checked_mode : (mb_x mb_y mode : ℕ) → ℕ
+checked_mode mb_x mb_y mode =
+    if eqb mode 0 then
+      (if eqb mb_x 0 then (if eqb mb_y 0 then 6 else 5) else (if eqb mb_y 0 then 4 else 0))
+    else mode
+
+-- The block `c` is as its code says: 0 all zero, 1 only the DC, 2 at most the coefficients 0, 1, 4.
+abbrev pub CodeFits : (code : ℕ) (c : List ℤ) → Type 0
+CodeFits code c =
+    (code ≤ 2 → OnlyAc3 c) × (code ≤ 1 → OnlyDc c) × (code ≡ 0 → at c 0 ≡ pos 0)
+
+-- The four chroma blocks at `c` are as the bits of `DoUVTransform` say, two for each block: no bit
+-- of `0xaa`, only DCs; no bit of `0xff`, all zero.
+abbrev pub CodesFit : (bits : ℕ) (c : List ℤ) → Type 0
+CodesFit bits c =
+    (bit_and bits 170 ≡ 0 → FourDc c)
+    × (bit_and bits 255 ≡ 0 → FourDc c × (at c 0 ≡ pos 0) × (at c 16 ≡ pos 0) × (at c 32 ≡ pos 0) × (at c 48 ≡ pos 0))
+
+-- The coefficients `c` that a transform is told of: those at `src`, or, if the codes `bits` are 0, any
+-- others, because then it does not look at `src`. (A macroblock without coefficients keeps those of the
+-- row above in `VP8MBData`: `VP8DecodeMB` clears only their codes.)
+abbrev pub StandsFor : (bits : ℕ) (src c : List ℤ) → Type 0
+StandsFor bits src c = (src ≡ c) ⊎ ((bits ≡ 0) × ShortsAt c)
+
+-- ---- A block of zeros adds nothing, where libwebp does not call a transform
+
+same_rows : (n : ℕ) (b : List ℕ) (f : ℕ → List ℕ → List ℕ) → ((i : ℕ) → f i b ≡ b) → turns n b f ≡ b
+same_rows zero b f same = refl
+same_rows (suc n) b f same = ap (f n) (same_rows n b f same) ∙ same n
+
+pub zero_adds : (c : List ℤ) (b : List ℕ) (off : ℕ) → ShortsAt c → Bytes b → OnlyDc c → at c 0 ≡ pos 0
+    → b ≡ idct_add b off 32 c 0
+zero_adds c b off shorts bytes only none =
+    let four : at c 0 +ℤ pos 4 ≡ pos 4 = ap (λ z. z +ℤ pos 4) none in
+    let nothing : transform_dc c b off ≡ b =
+        ap (λ v. turns 4 b (dc_row v off)) four
+        ∙ same_rows 4 b (dc_row (pos 4) off)
+            (λ j. same_rows 4 b (dc_pixel (pos 4) off j) (λ i. store_nothing b (off + j * 32 + i) bytes)) in
+    sym nothing ∙ dc_is_idct_add c b off shorts only
+
+pub zero_adds_four : (c : List ℤ) (b : List ℕ) (off : ℕ) → ShortsAt c → Bytes b → FourDc c
+    → at c 0 ≡ pos 0 → at c 16 ≡ pos 0 → at c 32 ≡ pos 0 → at c 48 ≡ pos 0 → b ≡ idct_add_four b off c 0
+zero_adds_four c b off shorts bytes only z0 z1 z2 z3 =
+    let nothing : transform_dc_uv c b off ≡ b = simp (z0, z1, z2, z3) refl in
+    sym nothing ∙ dc_uv_is_idct_add c b off shorts bytes only
+
+-- ---- The loops of the copies
+
+-- A loop of `n` turns over a buffer, after `i` of them.
+abbrev pub Turned : (n i : ℕ) (old new : List ℕ) (f : ℕ → List ℕ → List ℕ) → Type 0
+Turned n i old new f = (i ≤ n) × (new ≡ for_count i 0 old f)
+
+pub turned_start : (n : ℕ) (old : List ℕ) (f : ℕ → List ℕ → List ℕ) → Turned n 0 old old f
+unfolding for_count
+turned_start n old f = (omega, refl)
+
+pub turned_next : (n i i' : ℕ) (old b b' : List ℕ) (f : ℕ → List ℕ → List ℕ)
+    → Turned n i old b f → i < n → i' ≡ i + 1 → b' ≡ f i b → Turned n i' old b' f
+turned_next n i i' old b b' f inv lt next turn =
+    let more : suc i ≡ i' = omega (next) in
+    let first : i ≡ 0 + i = omega in
+    ( omega (lt, next)
+    , turn ∙ ap (f i) inv.1 ∙ ap (λ k. f k (for_count i 0 old f)) first ∙ sym (for_last i 0 old f) ∙ ap (λ k. for_count k 0 old f) more )
+
+pub turned_done : (n i : ℕ) (old b : List ℕ) (f : ℕ → List ℕ → List ℕ)
+    → Turned n i old b f → n ≤ i → b ≡ for_count n 0 old f
+turned_done n i old b f inv past = inv.1 ∙ ap (λ k. for_count k 0 old f) (omega (inv.0, past))
+
+-- The byte that was read is `get_or`.
+pub read_is : (l : List ℕ) (k v : ℕ) → get_elem? l k ≡ Some v → v ≡ get_or l k 0
+read_is l k v at =
+    let inside : k < length l = at_bound l k at in
+    cc (get_elem?-eq-get_or l 0 inside, at)

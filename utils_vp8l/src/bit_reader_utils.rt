@@ -1,0 +1,180 @@
+//! Bitreader for lossless format: the VP8L half of libwebp's `src/utils/bit_reader_utils.{c,h}`.
+//!
+//! What differs from the C:
+//! - `VP8LBitReader.buf` is a slice, so the C's `len` is `buf.len()` and there is no `len` field.
+//! - `bit_pos` is never negative, so it is a `u32`; `eos` is a `bool`.
+//! - `VP8LBitReaderSetBuffer` (incremental decoding) is not ported.
+//! - The asserts on the arguments (`br != NULL`, `length < 0xfffffff8u`) are not ported.
+
+/// maximum number of bits (inclusive) the bit-reader can handle:
+pub const VP8L_MAX_NUM_BIT_READ: u32 = 24;
+
+/// Number of bits prefetched (= bit-size of vp8l_val_t).
+pub const VP8L_LBITS: u32 = 64;
+/// Minimum number of bytes ready after VP8LFillBitWindow.
+pub const VP8L_WBITS: u32 = 32;
+/// Number of bytes needed to store VP8L_WBITS bits.
+pub const VP8L_LOG8_WBITS: usize = 4;
+
+/// `VP8LBitReader`. (`vp8l_val_t` is `u64`: right now, this bit-reader can only use 64bit.)
+#[derive(Clone, Copy)]
+pub struct VP8LBitReader<'a> {
+    /// pre-fetched bits
+    pub val: u64,
+    /// input byte buffer (the C's `buf` and `len`)
+    pub buf: &'a [u8],
+    /// byte position in buf
+    pub pos: usize,
+    /// current bit-reading position in val
+    pub bit_pos: u32,
+    /// true if a bit was read past the end of buffer
+    pub eos: bool,
+}
+
+impl<'a> VP8LBitReader<'a> {
+    /// A reader of no bytes: what the C has after `WebPSafeCalloc` of the decoder, before
+    /// `VP8LInitBitReader`.
+    pub fn new() -> VP8LBitReader<'a> {
+        VP8LBitReader { val: 0, buf: &[], pos: 0, bit_pos: 0, eos: false }
+    }
+}
+
+/// `kBitMask`
+const K_BIT_MASK: [u32; 25] = [
+    0, 0x000001, 0x000003, 0x000007, 0x00000f, 0x00001f, 0x00003f, 0x00007f, 0x0000ff, 0x0001ff,
+    0x0003ff, 0x0007ff, 0x000fff, 0x001fff, 0x003fff, 0x007fff, 0x00ffff, 0x01ffff, 0x03ffff,
+    0x07ffff, 0x0fffff, 0x1fffff, 0x3fffff, 0x7fffff, 0xffffff,
+];
+
+/// `VP8LInitBitReader`
+pub fn vp8l_init_bit_reader<'a>(br: &mut VP8LBitReader<'a>, start: &'a [u8])
+    ensures { specs.Started start.now br.new }
+{
+    let mut length = start.len();
+    let mut value: u64 = 0;
+
+    br.buf = start;
+    br.bit_pos = 0;
+    br.eos = false;
+
+    // sizeof(br->val)
+    if length > 8 {
+        length = 8;
+    }
+    'load: for i in 0..length {
+        value |= (start[i] as u64) << (8 * i);
+    }
+    br.val = value;
+    br.pos = length;
+}
+
+/// `VP8LPrefetchBits`: Return the prefetched bits, so they can be looked up.
+pub fn vp8l_prefetch_bits(br: &VP8LBitReader<'_>) -> u32
+    ensures { result ≡ br.now.val / 2 ^ (bit_and br.now.bit_pos 63) % 2 ^ 32 }
+{
+    (br.val >> (br.bit_pos & (VP8L_LBITS - 1))) as u32
+}
+
+/// `VP8LIsEndOfStream`: Returns true if there was an attempt at reading bit past the end of
+/// the buffer. Doesn't set br->eos flag.
+pub fn vp8l_is_end_of_stream(br: &VP8LBitReader<'_>) -> bool
+    ensures { result ≡ specs.is_end_of_stream br.now }
+{
+    br.eos || ((br.pos == br.buf.len()) && (br.bit_pos > VP8L_LBITS))
+}
+
+/// `VP8LSetBitPos`: For jumping over a number of bits in the bit stream when accessed with
+/// VP8LPrefetchBits and VP8LFillBitWindow.
+/// This function does *not* set br->eos, since it's speed-critical.
+/// Use with extreme care!
+pub fn vp8l_set_bit_pos(br: &mut VP8LBitReader<'_>, val: u32)
+    ensures { specs.Moved br.old val br.new }
+{
+    br.bit_pos = val;
+}
+
+/// `VP8LSetEndOfStream`
+fn vp8l_set_end_of_stream(br: &mut VP8LBitReader<'_>)
+    ensures { specs.Ended br.old br.new }
+{
+    br.eos = true;
+    br.bit_pos = 0; // To avoid undefined behaviour with shifts.
+}
+
+/// `HToLE32(WebPMemToUint32(br->buf + br->pos))`: the four bytes at `pos`, little-endian.
+fn webp_mem_to_uint32(buf: &[u8], pos: usize) -> u32
+    ensures { (result ≡ specs.le buf.now pos 4) × (pos + 4 ≤ length buf.now) }
+{
+    (buf[pos] as u32)
+        | ((buf[pos + 1] as u32) << 8)
+        | ((buf[pos + 2] as u32) << 16)
+        | ((buf[pos + 3] as u32) << 24)
+}
+
+/// `ShiftBytes`: If not at EOS, reload up to VP8L_LBITS byte-by-byte
+fn shift_bytes(br: &mut VP8LBitReader<'_>)
+    ensures { specs.Shifting br.old → specs.Shifted br.old br.new }
+{
+    'shift: while br.bit_pos >= 8 && br.pos < br.buf.len() {
+        br.val >>= 8;
+        br.val |= (br.buf[br.pos] as u64) << (VP8L_LBITS - 8);
+        br.pos += 1;
+        br.bit_pos -= 8;
+    }
+    if vp8l_is_end_of_stream(br) {
+        vp8l_set_end_of_stream(br);
+    }
+}
+
+/// `VP8LDoFillBitWindow`. The C is compiled with `VP8L_USE_FAST_LOAD` on x86-64.
+pub fn vp8l_do_fill_bit_window(br: &mut VP8LBitReader<'_>)
+    ensures { specs.Loaded br.old → specs.Filled br.old br.new }
+{
+    // sizeof(br->val) is 8
+    if br.pos + 8 < br.buf.len() {
+        br.val >>= VP8L_WBITS;
+        br.bit_pos -= VP8L_WBITS;
+        br.val |= (webp_mem_to_uint32(br.buf, br.pos) as u64) << (VP8L_LBITS - VP8L_WBITS);
+        br.pos += VP8L_LOG8_WBITS;
+        return;
+    }
+    shift_bytes(br); // Slow path.
+}
+
+/// `VP8LFillBitWindow`: Advances the read buffer by 4 bytes to make room for reading next 32
+/// bits. The common fast path is inlined; the near-end-of-buffer fallback is handled by the
+/// non-inlined VP8LDoFillBitWindow.
+pub fn vp8l_fill_bit_window(br: &mut VP8LBitReader<'_>)
+    ensures { specs.Loaded br.old → specs.Filled br.old br.new }
+{
+    if br.bit_pos >= VP8L_WBITS {
+        if br.pos + 8 < br.buf.len() {
+            br.val = (br.val >> VP8L_WBITS)
+                | ((webp_mem_to_uint32(br.buf, br.pos) as u64) << (VP8L_LBITS - VP8L_WBITS));
+            br.bit_pos -= VP8L_WBITS;
+            br.pos += VP8L_LOG8_WBITS;
+            return;
+        }
+        vp8l_do_fill_bit_window(br);
+    }
+}
+
+/// `VP8LReadBits`: Reads the specified number of bits from read buffer.
+/// Flags an error in case end_of_stream or n_bits is more than the allowed limit
+/// of VP8L_MAX_NUM_BIT_READ (inclusive).
+/// Flags 'eos' if this read attempt is going to cross the read buffer.
+pub fn vp8l_read_bits(br: &mut VP8LBitReader<'_>, n_bits: u32) -> u32
+    ensures { specs.Reads br.old n_bits br.new result }
+{
+    // Flag an error if end_of_stream or n_bits is more than allowed limit.
+    if !br.eos && n_bits <= VP8L_MAX_NUM_BIT_READ {
+        let val = vp8l_prefetch_bits(br) & K_BIT_MASK[n_bits as usize];
+        let new_bits = br.bit_pos + n_bits;
+        br.bit_pos = new_bits;
+        shift_bytes(br);
+        val
+    } else {
+        vp8l_set_end_of_stream(br);
+        0
+    }
+}

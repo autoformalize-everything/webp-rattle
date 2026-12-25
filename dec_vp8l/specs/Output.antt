@@ -1,0 +1,118 @@
+-- The output of a lossless image: `SetCropWindow`, `EmitRows`, and what one call of `ProcessRows` adds to the
+-- RGBA buffer (P18; notes/P18.md, B).
+
+from Rattle.dec_common.types use VP8Io, WebPCspMode, WebPDecBuffer
+from Rattle.dec_vp8l.specs.Window use RowsProcessed
+from Rattle.dec_vp8l.types use vp8l_dec-ProcessRowsFunc as RowsFunc
+from Rattle.dec_vp8l.types use vp8l_dec-VP8LDecoder as Decoder
+from Rattle.dsp_lossless.specs.Convert use Converted, rgba_of
+from RattleOwnership.References use MutValue
+from native.List use get_elem?, get_or
+from native.Nat use mul-le-mul_right
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, false, inl, inr, length, refl, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- The bytes beside the rows (P23; notes/P23.md)
+
+-- `k` is none of the `n` bytes from `a` on (`Off` of dec_webp/specs/PixelRows.antt).
+abbrev pub Off : (a n k : ℕ) → Type 0
+Off a n k = (k < a) ⊎ (a + n ≤ k)
+
+-- `k` is no byte of the first `n` rows of `w` pixels, `stride` bytes apart (`OffRows` of dec_webp/specs/Emit.antt, from
+-- row 0 on).
+abbrev pub OffRows : (stride w n k : ℕ) → Type 0
+OffRows stride w n k = (j : ℕ) → j < n → Off (j * stride) (w * 4) k
+
+-- Every other byte is as it was.
+abbrev pub RestKept : (old new : List ℕ) → (stride w n : ℕ) → Type 0
+RestKept old new stride w n = (k : ℕ) → OffRows stride w n k → get_elem? new k ≡ get_elem? old k
+
+-- ---- `EmitRows`
+
+-- `n` rows of `w` pixels, from `sp` on in `data` (rows `sin` pixels apart), are in `new` as r, g, b, a bytes, from
+-- `pos` on (rows `stride` bytes apart); the bytes in front of `pos` stay, and so does every byte that is in none of
+-- these rows: between two of them, and behind the last one.
+abbrev pub RowsConverted : (dat : List ℕ) → (sp sin w n : ℕ) → (old new : List ℕ) → (pos stride : ℕ) → Type 0
+RowsConverted dat sp sin w n old new pos stride =
+    (length new ≡ length old)
+    × ((k : ℕ) → k < pos → get_elem? new k ≡ get_elem? old k)
+    × (w * 4 ≤ stride
+       → (y x : ℕ) → y < n → x < w * 4
+       → get_elem? new (pos + y * stride + x) ≡ Some (rgba_of (get_or dat (sp + y * sin + x / 4) 0) (x % 4)))
+    × ((k : ℕ) → ((j : ℕ) → j < n → Off (pos + j * stride) (w * 4) k) → get_elem? new k ≡ get_elem? old k)
+
+pub rows_converted_none : (dat : List ℕ) (sp sin w : ℕ) (old : List ℕ) (pos stride : ℕ)
+    → RowsConverted dat sp sin w 0 old old pos stride
+rows_converted_none dat sp sin w old pos stride = (refl, (λ k lt. refl), (λ wide y x lt. absurd (omega (lt))), (λ k off. refl))
+
+row_before : (y n stride : ℕ) → y < n → y * stride + stride ≤ n * stride
+row_before y n stride lt =
+    let split : (y + 1) * stride ≡ y * stride + stride = grind in
+    omega (split, mul-le-mul_right stride (let h : y + 1 ≤ n = omega (lt) in h))
+
+-- One more row.
+pub rows_converted_next : (dat : List ℕ) (sp sin w n : ℕ) (old mid new : List ℕ) (pos stride : ℕ)
+    → RowsConverted dat sp sin w n old mid pos stride
+    → Converted dat (sp + n * sin) w (pos + n * stride) mid new
+    → RowsConverted dat sp sin w (n + 1) old new pos stride
+rows_converted_next dat sp sin w n old mid new pos stride rows one =
+    ( one.0 ∙ rows.0
+    , (λ k lt. one.1 k (inl (omega (lt))) ∙ rows.1 k lt)
+    , (λ wide y x y_lt x_lt.
+        let cases : (y < n) ⊎ (y ≡ n) = omega (y_lt) in
+        elim cases [
+          inl before ↦
+            one.1 (pos + y * stride + x) (inl (omega (row_before y n stride before, wide, x_lt)))
+            ∙ rows.2 wide y x before x_lt
+        | inr here ↦
+            subst (λ i. get_elem? new (pos + i * stride + x) ≡ Some (rgba_of (get_or dat (sp + i * sin + x / 4) 0) (x % 4)))
+              (sym here) (one.2 x x_lt)
+        ])
+    , (λ k off. one.1 k (off n omega) ∙ rows.3 k (λ j lt. off j (omega (lt)))) )
+
+-- ---- `SetCropWindow`
+
+-- The rows are not cropped: the crop window starts at the top left corner and goes at least to row `row`.
+abbrev pub Uncropped : VP8Io → (row : ℕ) → Type 0
+Uncropped io row = (io.crop_left ≡ 0) × (io.crop_top ≡ 0) × (row ≤ io.crop_bottom)
+
+-- `SetCropWindow(io, y_start, y_end, &in_data, pixel_stride)` writes `mb_y`, `mb_w`, `mb_h`; without cropping it
+-- takes all rows and leaves the data pointer.
+abbrev pub CropSet : VP8Io → VP8Io → (y0 y1 at at' : ℕ) → Bool → Type 0
+CropSet io io' y0 y1 at at' result =
+    (io' ≡ record io { mb_y = io'.mb_y; mb_w = io'.mb_w; mb_h = io'.mb_h })
+    × (Uncropped io y1 → y0 < y1
+       → (result ≡ true) × (at' ≡ at) × (io'.mb_w ≡ io.crop_right) × (io'.mb_h ≡ y1 - y0))
+
+-- ---- `ProcessRows`
+
+-- What one call adds to the output: nothing but `rgba` changes there, and of `io` only the three fields that
+-- `SetCropWindow` sets. While the function waits for a full batch, or without a new row, nothing is written. Else, for
+-- an RGBA output and rows that are not cropped, the rows at the cache (`RowsHanded` says which these are) are written
+-- as r, g, b, a bytes from output row `last_out_row` on, and `last_out_row` counts them.
+abbrev pub Emitted : Decoder → (row : ℕ) → (wait : Bool) → (last_out_row' : ℕ) → (dat' : List ℕ) → VP8Io → VP8Io
+    → WebPDecBuffer → WebPDecBuffer → Type 0
+Emitted dec row wait last_out_row' dat' io io' out out' =
+    (io' ≡ record io { mb_y = io'.mb_y; mb_w = io'.mb_w; mb_h = io'.mb_h })
+    × (out' ≡ record out { rgba = out'.rgba })
+    × (length out'.rgba ≡ length out.rgba)
+    × (((wait ≡ true) × (row % 16 ≢ 0)) ⊎ (row ≤ dec.last_row)
+       → (last_out_row' ≡ dec.last_out_row) × (out'.rgba ≡ out.rgba))
+    × ((wait ≡ false) ⊎ (row % 16 ≡ 0) → dec.last_row < row → Uncropped io row → out.colorspace ≡ WebPCspMode.Rgba
+       → (last_out_row' ≡ dec.last_out_row + (row - dec.last_row))
+         × RowsConverted dat' dec.argb_cache io.width io.crop_right (row - dec.last_row) out.rgba out'.rgba
+             (dec.last_out_row * out.stride) out.stride)
+
+-- ---- `CallProcessFunc` with `ProcessRows`
+
+-- The references to `io` and to the output go on to the next call: what they will hold in the end stays the same.
+abbrev pub CalledRows : Decoder → Decoder → (row : ℕ) → (wait : Bool) → (dat dat' : List ℕ) → RowsFunc → RowsFunc
+    → Type 0
+CalledRows dec dec' row wait dat dat' pf pf' =
+    (io : MutValue VP8Io) (out : MutValue WebPDecBuffer) → pf ≡ RowsFunc.ProcessRows io out
+    → (io' : MutValue VP8Io) × (out' : MutValue WebPDecBuffer) × (pf' ≡ RowsFunc.ProcessRows io' out')
+      × (io'.new ≡ io.new) × (out'.new ≡ out.new)
+      × RowsProcessed dec.transforms dec.next_transform dec.width dec.window_start_row dec.argb_cache dec.last_row row
+          wait dec'.last_row dat dat'
+      × Emitted dec row wait dec'.last_out_row dat' io.old io'.old out.old out'.old

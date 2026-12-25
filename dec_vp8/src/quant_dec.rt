@@ -1,0 +1,78 @@
+//! `src/dec/quant_dec.c`: quantizer initialization. The tables are in `tables.rt`.
+
+use crate::common_dec::NUM_MB_SEGMENTS;
+use crate::tables::{K_AC_TABLE, K_DC_TABLE};
+use crate::vp8i_dec::VP8Decoder;
+use utils_vp8::{vp8_get, vp8_get_signed_value, vp8_get_value};
+
+/// `clip`. The result is in [0, M], and every use is an index.
+fn clip(v: i32, m: i32) -> usize
+    ensures { specs.ClipIs v m result }
+{
+    (if v < 0 {
+        0
+    } else if v > m {
+        m
+    } else {
+        v
+    }) as usize
+}
+
+//------------------------------------------------------------------------------
+// Paragraph 9.6
+
+/// `VP8ParseQuant`.
+pub fn vp8_parse_quant(dec: &mut VP8Decoder<'_>)
+    ensures { specs.ParsesQuant dec.old.br dec.old.segment_hdr dec.new.br dec.new.dqm }
+    ensures kept { dec.new.segment_hdr ≡ dec.old.segment_hdr }
+    ensures rest { dec.new ≡ record dec.old { br = dec.new.br; dqm = dec.new.dqm } }
+{
+    let br = &mut dec.br;
+    let base_q0 = vp8_get_value(br, 7) as i32;
+    let dqy1_dc = if vp8_get(br) != 0 { vp8_get_signed_value(br, 4) } else { 0 };
+    let dqy2_dc = if vp8_get(br) != 0 { vp8_get_signed_value(br, 4) } else { 0 };
+    let dqy2_ac = if vp8_get(br) != 0 { vp8_get_signed_value(br, 4) } else { 0 };
+    let dquv_dc = if vp8_get(br) != 0 { vp8_get_signed_value(br, 4) } else { 0 };
+    let dquv_ac = if vp8_get(br) != 0 { vp8_get_signed_value(br, 4) } else { 0 };
+
+    let hdr = &dec.segment_hdr;
+
+    let mut i = 0;
+    'seg: while i < NUM_MB_SEGMENTS {
+        let mut q: i32;
+        if hdr.use_segment {
+            q = hdr.quantizer[i] as i32;
+            if !hdr.absolute_delta {
+                q += base_q0;
+            }
+        } else {
+            if i > 0 {
+                dec.dqm[i] = dec.dqm[0];
+                i += 1;
+                continue;
+            } else {
+                q = base_q0;
+            }
+        }
+        {
+            let m = &mut dec.dqm[i];
+            m.y1_mat[0] = K_DC_TABLE[clip(q + dqy1_dc, 127)] as i32;
+            m.y1_mat[1] = K_AC_TABLE[clip(q + 0, 127)] as i32;
+
+            m.y2_mat[0] = K_DC_TABLE[clip(q + dqy2_dc, 127)] as i32 * 2;
+            // For all x in [0..284], x*155/100 is bitwise equal to (x*101581) >> 16.
+            // The smallest precision for that is '(x*6349) >> 12' but 16 is a good
+            // word size.
+            m.y2_mat[1] = (K_AC_TABLE[clip(q + dqy2_ac, 127)] as i32 * 101581) >> 16;
+            if m.y2_mat[1] < 8 {
+                m.y2_mat[1] = 8;
+            }
+
+            m.uv_mat[0] = K_DC_TABLE[clip(q + dquv_dc, 117)] as i32;
+            m.uv_mat[1] = K_AC_TABLE[clip(q + dquv_ac, 127)] as i32;
+
+            m.uv_quant = q + dquv_ac; // for dithering strength evaluation
+        }
+        i += 1;
+    }
+}

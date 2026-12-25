@@ -1,0 +1,191 @@
+-- Bits of little-endian words and of the stream.
+-- Translated from webp-lean/WebP/Proofs/Bits.lean, with the laws of an eight-byte window that
+-- libwebp's reader needs in place of the four-byte one of the Lean decoder.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, bit_or, cond, inl, inr, leb, length, ltb, refl, ℕ, ◌%◌,
+    ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.webp_spec.specs.Bits use bit, byte, le, read_bits, read_bits_val
+from native.Bits use
+    bit_and-two-pow-sub-one, bit_or_comm, eq_of_test_bit-eq, mul-two-pow-bit_or, test_bit-mod-two-pow,
+    two-pow-lt-two-pow
+from native.List use get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, get_or-eq_default
+from native.Nat use
+    add-mul-mod_self_left, div-add-mod, div-div-eq-div-mul, mod-eq_of_lt, mod-lt, mod-one, mod-zero, pow-add,
+    pow-suc, zero-lt-suc
+from std.Path use ap, sym, ◌∙◌
+
+-- Every element is a byte. A `&[u8]`'s `ranges` fact has this form.
+abbrev pub Bytes : List ℕ → Type 0
+Bytes d = (i x : ℕ) → get_elem? d i ≡ Some x → x < 256
+
+pub byte_lt : (d : List ℕ) → Bytes d → (i : ℕ) → byte d i < 256
+byte_lt d h i =
+    let cases : (i < length d) ⊎ (length d ≤ i) = omega in
+    elim cases [
+      inl lt ↦ h i (get_or d i 0) (get_elem?-eq-get_or d 0 lt)
+    | inr ge ↦ omega (get_or-eq_default d 0 ge)
+    ]
+
+-- An index's fact, as `byte` says it.
+pub byte_at : (d : List ℕ) (i b : ℕ) → get_elem? d i ≡ Some b → byte d i ≡ b
+byte_at d i b at =
+    let cases : (i < length d) ⊎ (length d ≤ i) = omega in
+    elim cases [
+      inl lt ↦ cc (get_elem?-eq-get_or d 0 lt, at)
+    | inr ge ↦ grind (get_elem?-eq-none d ge, at)
+    ]
+
+-- A little-endian integer of `n` bytes is below 256 ^ n.
+pub le_lt : (d : List ℕ) → Bytes d → (n k : ℕ) → le d k n < 256 ^ n
+unfolding le
+le_lt d h zero k = omega
+le_lt d h (suc n) k = omega (byte_lt d h k, le_lt d h n (suc k), pow-suc 256 n)
+
+-- The last byte of a little-endian integer is its most significant.
+pub le_snoc : (d : List ℕ) (n k : ℕ) → le d k (suc n) ≡ le d k n + 256 ^ n * byte d (k + n)
+unfolding le
+le_snoc d zero k = grind
+le_snoc d (suc n) k = grind (le_snoc d n (suc k), pow-suc 256 n)
+
+-- Dropping the lowest byte of a window and taking in the next one: one turn of `ShiftBytes`.
+pub le_shift : (d : List ℕ) → Bytes d → (k b : ℕ) → get_elem? d (k + 8) ≡ Some b
+    → le d (suc k) 8 ≡ bit_or (le d k 8 / 2 ^ 8) (b * 2 ^ 56 % 2 ^ 64)
+le_shift d h k b at =
+    let rest = le d (suc k) 7 in
+    let small : b < 256 = h (k + 8) b at in
+    let same : suc k + 7 ≡ k + 8 = omega in
+    let is_byte : byte d (suc k + 7) ≡ b = ap (byte d) same ∙ byte_at d (k + 8) b at in
+    let bound : rest < 2 ^ 56 = le_lt d h 7 (suc k) in
+    let low : le d k 8 / 2 ^ 8 ≡ rest = unfold le in omega (byte_lt d h k) in
+    let high : le d (suc k) 8 ≡ rest + b * 2 ^ 56 = omega (le_snoc d 7 (suc k), is_byte) in
+    let whole : b * 2 ^ 56 % 2 ^ 64 ≡ b * 2 ^ 56 = omega in
+    let joined : bit_or rest (b * 2 ^ 56) ≡ b * 2 ^ 56 + rest =
+        bit_or_comm rest (b * 2 ^ 56) ∙ mul-two-pow-bit_or 56 b rest bound in
+    high ∙ omega (joined) ∙ ap (λ x. bit_or rest x) (sym whole) ∙ ap (λ x. bit_or x (b * 2 ^ 56 % 2 ^ 64)) (sym low)
+
+-- ---- Bit fields (Lean `Proofs/Bits.lean`)
+
+mod_mul_two : (n c : ℕ) → n % (c * 2) ≡ n / 2 % c * 2 + n % 2
+mod_mul_two n zero = omega (mod-zero n, mod-zero (n / 2))
+mod_mul_two n (suc c) =
+    let low = n / 2 % suc c * 2 + n % 2 in
+    let parts : n ≡ low + suc c * 2 * (n / 2 / suc c) = omega (div-add-mod (n / 2) (suc c)) in
+    ap (λ x. x % (suc c * 2)) parts
+    ∙ add-mul-mod_self_left low (suc c * 2) (n / 2 / suc c)
+    ∙ mod-eq_of_lt (omega (mod-lt (n / 2) (zero-lt-suc c)))
+
+-- Lean `mod_two_pow_succ`: splitting off the lowest bit of a truncated value.
+pub mod_two_pow_suc : (y n : ℕ) → y % 2 ^ suc n ≡ y % 2 + 2 * (y / 2 % 2 ^ n)
+mod_two_pow_suc y n = ap (λ x. y % x) (pow-suc 2 n) ∙ mod_mul_two y (2 ^ n) ∙ omega
+
+div_two_pow_suc : (x s : ℕ) → x / 2 ^ suc s ≡ x / 2 ^ s / 2
+div_two_pow_suc x s = ap (λ c. x / c) (pow-suc 2 s) ∙ sym (div-div-eq-div-mul x (2 ^ s) 2)
+
+-- Lean `readBitsVal_eq_field`: if stream bits `pos`, `pos + 1`, .. are bits `s`, `s + 1`, .. of
+-- `x`, then `ReadBits(n)` is that bit field of `x`.
+pub read_bits_val_eq_field : (d : List ℕ) (x n pos s : ℕ)
+    → ((j : ℕ) → j < n → bit d (pos + j) ≡ x / 2 ^ (s + j) % 2)
+    → read_bits_val d pos n ≡ x / 2 ^ s % 2 ^ n
+unfolding read_bits_val
+read_bits_val_eq_field d x zero pos s h = omega (mod-one (x / 2 ^ s))
+read_bits_val_eq_field d x (suc n) pos s h =
+    let here : pos + 0 ≡ pos = omega in
+    let place : s + 0 ≡ s = omega in
+    let first : bit d pos ≡ x / 2 ^ s % 2 =
+        sym (ap (bit d) here) ∙ h 0 omega ∙ ap (λ e. x / 2 ^ e % 2) place in
+    let rest : read_bits_val d (suc pos) n ≡ x / 2 ^ suc s % 2 ^ n =
+        read_bits_val_eq_field d x n (suc pos) (suc s) (λ j lt.
+            let there : suc pos + j ≡ pos + suc j = omega in
+            let digit : suc s + j ≡ s + suc j = omega in
+            ap (bit d) there ∙ h (suc j) omega ∙ sym (ap (λ e. x / 2 ^ e % 2) digit)) in
+    let halved : read_bits_val d (suc pos) n ≡ x / 2 ^ s / 2 % 2 ^ n =
+        rest ∙ ap (λ v. v % 2 ^ n) (div_two_pow_suc x s) in
+    omega (first, halved, mod_two_pow_suc (x / 2 ^ s) n)
+
+low_bit : (b l t : ℕ) → t < 8 → (b + 256 * l) / 2 ^ t % 2 ≡ b / 2 ^ t % 2
+low_bit b l zero h = omega
+low_bit b l (suc zero) h = omega
+low_bit b l (suc (suc zero)) h = omega
+low_bit b l (suc (suc (suc zero))) h = omega
+low_bit b l (suc (suc (suc (suc zero)))) h = omega
+low_bit b l (suc (suc (suc (suc (suc zero))))) h = omega
+low_bit b l (suc (suc (suc (suc (suc (suc zero)))))) h = omega
+low_bit b l (suc (suc (suc (suc (suc (suc (suc zero))))))) h = omega
+low_bit b l (suc (suc (suc (suc (suc (suc (suc (suc t)))))))) h = absurd omega
+
+-- Lean `le_bit`: bits of a little-endian multi-byte integer.
+pub le_bit : (d : List ℕ) → Bytes d → (m k t : ℕ) → t < 8 * m
+    → le d k m / 2 ^ t % 2 ≡ byte d (k + t / 8) / 2 ^ (t % 8) % 2
+unfolding le
+le_bit d h zero k t lt = absurd omega
+le_bit d h (suc m) k t lt =
+    let rest = le d (suc k) m in
+    let cases : (t < 8) ⊎ (8 ≤ t) = omega in
+    elim cases [
+      inl low ↦
+        let index : k ≡ k + t / 8 = omega in
+        let shift : t ≡ t % 8 = omega in
+        low_bit (byte d k) rest t low
+        ∙ ap (λ i. byte d i / 2 ^ t % 2) index
+        ∙ ap (λ e. byte d (k + t / 8) / 2 ^ e % 2) shift
+    | inr high ↦
+        let split : t ≡ 8 + (t - 8) = omega in
+        let power : 2 ^ t ≡ 256 * 2 ^ (t - 8) = ap (λ e. 2 ^ e) split ∙ pow-add 2 8 (t - 8) in
+        let dropped : (byte d k + 256 * rest) / 256 ≡ rest = omega (byte_lt d h k) in
+        let shifted : (byte d k + 256 * rest) / 2 ^ t ≡ rest / 2 ^ (t - 8) =
+            ap (λ c. (byte d k + 256 * rest) / c) power
+            ∙ sym (div-div-eq-div-mul (byte d k + 256 * rest) 256 (2 ^ (t - 8)))
+            ∙ ap (λ v. v / 2 ^ (t - 8)) dropped in
+        let index : suc k + (t - 8) / 8 ≡ k + t / 8 = omega in
+        let shift : (t - 8) % 8 ≡ t % 8 = omega in
+        ap (λ v. v % 2) shifted
+        ∙ le_bit d h m (suc k) (t - 8) omega
+        ∙ ap (λ i. byte d i / 2 ^ ((t - 8) % 8) % 2) index
+        ∙ ap (λ e. byte d (k + t / 8) / 2 ^ e % 2) shift
+    ]
+
+-- Bits `b`, `b + 1`, .. of the eight-byte window at byte `k` are the stream's bits from
+-- `8 * k + b` (Lean `window_eq_readBitsVal`, for libwebp's 64-bit window).
+pub window_bits : (d : List ℕ) → Bytes d → (k b n : ℕ) → b + n ≤ 64
+    → le d k 8 / 2 ^ b % 2 ^ n ≡ read_bits_val d (8 * k + b) n
+window_bits d h k b n fits =
+    sym (read_bits_val_eq_field d (le d k 8) n (8 * k + b) b (λ j lt.
+        let index : (8 * k + b + j) / 8 ≡ k + (b + j) / 8 = omega in
+        let shift : (8 * k + b + j) % 8 ≡ (b + j) % 8 = omega in
+        ap (λ i. byte d i / 2 ^ ((8 * k + b + j) % 8) % 2) index
+        ∙ ap (λ e. byte d (k + (b + j) / 8) / 2 ^ e % 2) shift
+        ∙ sym (le_bit d h 8 k (b + j) omega)))
+
+-- Truncating twice is truncating to the shorter width.
+pub mod_mod_two_pow : (x n m : ℕ) → n ≤ m → x % 2 ^ m % 2 ^ n ≡ x % 2 ^ n
+mod_mod_two_pow x n m le =
+    eq_of_test_bit-eq (x % 2 ^ m % 2 ^ n) (x % 2 ^ n) (λ i.
+        grind (test_bit-mod-two-pow n (x % 2 ^ m) i, test_bit-mod-two-pow m x i, test_bit-mod-two-pow n x i))
+
+read_none : (d : List ℕ) (p n y : ℕ) → n ≡ 0 → y % 2 ^ n ≡ read_bits_val d p n
+unfolding read_bits_val
+read_none d p zero y e = omega (mod-one y)
+read_none d p (suc n) y e = absurd omega
+
+-- libwebp's `VP8LReadBits`: `VP8LPrefetchBits(br) & kBitMask[n_bits]`, where the window is the
+-- eight bytes at `k` and `bp` of its bits are used up. It is the specification's `ReadBits(n)`.
+pub prefetch_masked : (d : List ℕ) → Bytes d → (k bp n : ℕ) → n ≤ 24 → bp + n ≤ 64
+    → bit_and (le d k 8 / 2 ^ bit_and bp 63 % 2 ^ 32) (1 * 2 ^ n % 2 ^ 32 - 1) ≡ read_bits_val d (8 * k + bp) n
+prefetch_masked d h k bp n small fits =
+    let fetched = le d k 8 / 2 ^ bit_and bp 63 % 2 ^ 32 in
+    let below : 2 ^ n < 2 ^ 32 = two-pow-lt-two-pow n 32 omega in
+    let mask : 1 * 2 ^ n % 2 ^ 32 - 1 ≡ 2 ^ n - 1 = omega (below) in
+    let masked : bit_and fetched (1 * 2 ^ n % 2 ^ 32 - 1) ≡ fetched % 2 ^ n =
+        ap (λ m. bit_and fetched m) mask ∙ bit_and-two-pow-sub-one n fetched in
+    let cases : (bp < 64) ⊎ (n ≡ 0) = omega in
+    elim cases [
+      inl inside ↦
+        let place : bit_and bp 63 ≡ bp = bit_and-two-pow-sub-one 6 bp ∙ omega in
+        masked
+        ∙ ap (λ e. le d k 8 / 2 ^ e % 2 ^ 32 % 2 ^ n) place
+        ∙ mod_mod_two_pow (le d k 8 / 2 ^ bp) n 32 omega
+        ∙ window_bits d h k bp n fits
+    | inr none ↦ masked ∙ read_none d (8 * k + bp) n fetched none
+    ]

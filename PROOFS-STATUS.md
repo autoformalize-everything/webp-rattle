@@ -1,0 +1,319 @@
+# What is proved about the port, and what is not
+
+"Proved" below means: `bazel build` of the crate exits 0 with the contract in the source, no hole,
+no axiom, nothing marked unproved, and a bug planted in the body was refused. Every statement is
+conditional in the way `PROOFS.md` describes. Exact contracts and lemma statements are in the
+`notes/` file named in each row.
+
+## The main theorem: from a file to its pixels
+
+`demux/specs/Port.antt`, for every kind of file: stills and animations, lossless, lossy, and lossy with alpha. If the
+specification decodes a file, in libwebp's mode (the quirks below), and the file meets the conditions in the
+table, then, if the calls return:
+
+- **a still image**: `webp_decode_rgba` gives `Ok` with exactly the specification's size and RGBA bytes;
+- **an animation**: `webp_anim_decoder_new` gives a decoder, and any sequence of calls of `get_next` shows the
+  specification's canvases in order, all of them, and then `None`.
+
+| Theorem | For |
+|---|---|
+| `port_decodes` | all files that meet the conditions |
+| `port_decodes_lossless` | files with lossless images only; no condition on the image data |
+| `port_decodes_exact` | the specification without quirks, for files on which no quirk matters (`QuirkFree`) |
+
+Each condition is on the bytes of the file:
+
+| Condition | Files that it leaves out | `../FINDINGS.md` |
+|---|---|---|
+| `Vp8xTen` | a 'VP8X' chunk longer than ten bytes | 11 |
+| `NoReservedFlags`, `AllPacked` (animations) | reserved 'VP8X' flags set; an unknown chunk in front of a frame's image | 17, 18 |
+| `HeadersPass` (lossy) | a partition that starts with 255, an empty last partition | VP8 table 3, 4 |
+| `StreamFits` (lossy) | segmentation without data, levels, quantizers and coefficients out of range | VP8 table 6 to 10 |
+| `StreamLasts` (lossy) | compressed data that run out too early | VP8 table 1, 2 |
+| `AlphaPlain` (lossy with alpha) | reserved bits or a preprocessing above 1 in the 'ALPH' header | 10 |
+| `QuirkFree` (exact theorem only) | a macroblock where the inner-edge rules differ; frames that blend and are not opaque | VP8 table 11; 12, 16 |
+
+`demux/specs/PortWitness.antt` proves all conditions, and applies the theorems, on six small files: a lossless still, a
+lossy still, lossy stills with raw and with compressed alpha, an animation with a lossless and a lossy frame,
+and one whose lossy frame has alpha. libwebp, the Lean decoder and the port show the same pixels on them.
+
+**Not proved:**
+
+- **that the calls return.** No function is marked `#[never_panics]` or `#[total]`. Every function is proved free of undefined
+  behaviour, but a panic or an endless loop on some file is not excluded. None of the tests had one;
+- anything about files that the specification refuses, or that the conditions leave out;
+- a still image given to the animation decoder;
+- `has_alpha`, times, loop counts and the background colour are not in this statement (for `has_alpha` and
+  times see the table below);
+- `StreamLasts` is sufficient, not necessary: libwebp also decodes some files that miss it by a few bits. With bit counters
+  in an instrumented libwebp, all 88 lossy files of libwebp's test data and 564 other valid ones meet
+  its equivalent; the condition itself was not evaluated on them;
+- that the translated specification says what the RFCs say (it is tested against the Lean original).
+
+A failed lossy decode cannot be reported as Ok (`lossy_ok`, on `decode_into`, `webp_decode` and `webp_decode_rgba`).
+
+## Proved
+
+| Code | Against the specification's | Notes |
+|---|---|---|
+| `pilot`: `VP8LReadBits` + `ShiftBytes` (slow path; the study that `PROOFS.md` walks through, superseded by `utils_vp8l`) | `read_bits_val` (`spec/specs/Bits.antt`) | `PROOFS.md` |
+| `dsp_yuv`: `mult_hi`, `vp8_clip8`, `vp8_yuv_to_r/g/b`, `vp8_yuv_to_rgb(a)` | `mul_hi`, `clip8`, `yuv_to_r/g/b`, `put_rgba` (`spec_vp8/specs/ToRGBA.antt`) | `notes/P6.md` |
+| `dsp_yuv`: `upsample_rgba_line_pair`, `load_uv` (every width ≥ 1, with or without a bottom row) | `upsample_line_pair` | `notes/P6.md` |
+| `dsp_yuv`: `yuv_to_rgba_row`, `webp_sampler_process_plane`, `dispatch_alpha` | the per-pixel conversion (the specification has no point sampler); an exact description of the bytes written and of the returned flag | `notes/P6.md` |
+| `utils_vp8`: `vp8_init_bit_reader` (with `vp8_bit_reader_set_buffer`, `vp8_load_new_bytes`, `vp8_load_final_bytes`) | `init_bool_decoder` (`spec_vp8/specs/BoolDecoder.antt`), for one byte, and for two bytes or more whose first is not 0xff | `notes/P4.md`, `notes/P17.md` |
+| `utils_vp8`: `vp8_get_bit`, `vp8_get`, `vp8_get_value`, `vp8_get_signed_value`, `vp8_get_signed` | `bool_get`, `get_uint`, `get_int`, and the sign step of `Tokens.antt`, under `Within` (see below) | `notes/P4.md` |
+| `dsp_lossless`: `vp8l_add_pixels`, `average2/3/4`, `clip255`, `clamped_add_subtract_full/half`, `select`, `color_transform_delta`, `vp8l_sub_sample_size` | `add_pixels`, `average2`, `clamp_add_subtract_full/half`, `select`, `color_transform_delta`, `sub_sample_size` (`spec/specs/Lossless.antt`) | `notes/P3.md` |
+| `dsp_lossless`: `vp8l_predictor0_c` .. `13_c`; `predictor_add0_c` .. `13_c`, `vp8l_predictors_add` (rows) | `predict mode left top top_right top_left` | `notes/P3.md` |
+| `dsp_lossless`: `vp8l_add_green_to_blue_and_red_c`, `vp8l_transform_color_inverse_c` (rows) | `inverse_subtract_green`, `inverse_color_pixel` | `notes/P3.md` |
+| `dsp_lossless`: `color_space_inverse_transform_c`, `predictor_inverse_transform_c` on a band of rows, in the layout `apply_inverse_transforms` uses, so that bands chain | the same rows of `inverse_color`, `inverse_predictor` of the whole image | `notes/P3.md` |
+| `dsp_dec`: clip tables `vp8_ksclip1/2`, `vp8_kclip1`, `vp8_kabs0`, `clip_8b` | `saturate_int8`, `saturate_int5`, `saturate_uint8`, `iabs`, `clamp255` (`spec_vp8/specs`) | `notes/P7.md` |
+| `dsp_dec`: `transform_wht_c`; `transform_one_c`, `transform_dc_c`, `transform_ac3_c`, `transform_two_c`, `transform_uv_c`, `transform_dc_uv_c` and the `vp8_transform*` wrappers | `walsh`; `idct_add` (`IdctAdd.antt`), under `WalshFits` / `ColumnsFit`; each also has an `exact` clause that holds on every input | `notes/P7.md` |
+| `dsp_dec`: `hev`, `needs_filter(2)_c`, `do_filter2/4/6_c`; `simple_v/h_filter16(i)_c`, `filter_loop26/24_c`, `v/h_filter16(i)_c`, `v/h_filter8(i)_c` and the `vp8_*filter*` wrappers | `high_edge_variance`, `simple_threshold`, `normal_threshold`, `filter_common`, `filter_mb_edge` and the three edge loops (`LoopFilter.antt`); no hypothesis on the data | `notes/P7.md` |
+| `dsp_dec`: 16x16 and 8x8 predictors (TM, V, H, DC and the border variants), `tm4_c`, `dc4_c`, `vp8_pred_luma16`, `vp8_pred_chroma8` | `predict_tm_nxn`, `predict_v_nxn`, `predict_h_nxn`, `predict_dc_nxn` (`Predict.antt`); the border variants under `SameBorders` / `Borders` | `notes/P7.md` |
+| `dsp_dec`: the 4x4 predictors `ve4_c`, `he4_c`, `rd4_c`, `vr4_c`, `ld4_c`, `vl4_c`, `hd4_c`, `hu4_c`, and `vp8_pred_luma4` for all ten modes | `predict4x4` at the specification's mode number (libwebp's 4, 5, 6 are the specification's 5, 6, 4) | `notes/P7b.md` |
+| `utils_vp8l`: `vp8l_init_bit_reader`, `vp8l_read_bits`, `shift_bytes`, `vp8l_prefetch_bits`, `vp8l_set_bit_pos`, `vp8l_is_end_of_stream`, `vp8l_fill_bit_window`, `vp8l_do_fill_bit_window` (with the 4-byte fast path) | `read_bits_val` at the specification's bit position; after a fill 32 bits are in the window or the stream is at its end; eos is not set while the position is inside the data | `notes/P2.md` |
+| `utils_vp8l`: `get_next_key`, `replicate_value`, `next_table_bit_size`, `build_huffman_table`, `vp8l_build_huffman_table` | `build` (`spec/specs/Prefix.antt`): if the specification accepts the code lengths, both passes return the same nonzero size and the stored two-level table, looked up as `ReadSymbol` does, gives `code.decode` (`table_decodes`, `stored_decodes`); conversely a nonzero result means the specification accepts (`accepted_build`) | `notes/P2.md` |
+| `utils_vp8l`: the color cache (`vp8l_hash_pix`, `vp8l_color_cache_init/lookup/set/insert/get_index/contains/clear/copy`) | `cache_index`, `cache_insert`, the initial cache of `cache_size bits` zeros (`spec/specs/Lossless.antt`), for `1 ≤ bits ≤ 11` | `notes/P11.md` |
+| `dsp_lossless`: alpha unfilters `none/horizontal/vertical/gradient_unfilter_c`, `gradient_predictor_c`, `webp_unfilters` (a row at a time, first row and first pixel included, in place or from an input slice) | `value`, hence that row of `unfilter` (`spec/specs/Alpha.antt`) | `notes/P5.md` |
+| `dsp_lossless`: `map_argb_c`, `map_alpha_c`, `color_index_inverse_transform_c`, `vp8l_color_index_inverse_transform_alpha` (bits 0..3, the unrolled and tail loops, in place) | the same rows of `inverse_color_indexing` | `notes/P5.md` |
+| `dsp_lossless`: `vp8l_inverse_transform` (all four kinds on a band, with the predictor's carried row so that bands chain) | one step of `apply_inverse_transforms` (`transform_step`, `apply_step`) | `notes/P5.md` |
+| `dec_webp`: `get_le16/24/32`, `has_tag`, `parse_riff`, `parse_vp8x`, `parse_optional_chunks`, `parse_vp8_header` | the specification's `u16/u24/u32`, tags, `RiffFile` header, VP8X chunk, and the walk along `ChunkSeq` to the bitstream chunk with the last ALPH before it (`spec/specs/Container.antt`) | `notes/P9.md` |
+| `dec_webp`: `webp_get_features`, `get_features`, `webp_get_info` | under `Vp8xTen`, for every file that the specification decodes in libwebp mode: status OK, and width, height, `has_animation` and `has_alpha` are the output's (`FeaturesOf`). Against RFC 9649's own output the same, with `has_alpha` under `AlphaMatches` (`FeaturesOfExact`) | `notes/P16.md` |
+| `dec_webp`: `parse_headers_internal`, `webp_parse_headers`, `mkfourcc`, `check_size_overflow` | the layout's bitstream, alpha chunk and canvas; a raw VP8/VP8L chunk; a still gives OK and its headers, an animation libwebp's error status | `notes/P9.md`, `notes/P16.md` |
+| `dec_vp8`: `get_large_value`, `get_coeffs_fast` / `get_coeffs` | `token_value`, `block_tokens` (`spec_vp8/specs/Tokens.antt`): the stored coefficients are the specification's block (dequantized, zigzag order, `to_short` on both sides), `min result 15` is its end position, the readers agree afterwards | `notes/P8.md` |
+| `dec_vp8`: `parse_residuals` | `decode_mb_tokens`: readers, left and above non-zero contexts and the 384 coefficients, with libwebp's WHT (and its DC-only shortcut) in place of the specification's; under `WalshFits` that is `fixup_dc_coeffs` | `notes/P8.md` |
+| `dec_webp`: `min_buffer_size`, `check_dec_buffer`, `allocate_buffer`, `webp_allocate_dec_buffer`, `webp_free_dec_buffer`, `custom_setup`, `emit_fancy_rgb`, `emit_sampled_rgb`, `get_alpha_source_row`, `emit_alpha_rgb`, `custom_put`, `custom_teardown` | `output_is_picture`: calls of `custom_put` that hand in a frame's rows from top to bottom, in any split that `Cut` allows, leave the specification's `frame_to_rgba` (with the alpha plane, if there is one) in the buffer and change no other byte. RGBA, without cropping, scaling or flipping | `notes/P19.md` |
+| `dec_webp`: `decode_into`, `webp_decode` | for a lossless still of the specification the status is OK (under `Vp8xTen`, `Provided`). For the data of an animation frame: a lossless one is painted at the canvas's stride and all other bytes are kept (`frame_lossless`); a lossy one goes to `vp8_decode` with exactly the chunk's payload and the ALPH chunk's (`frame_lossy`) | `notes/P19.md`, `notes/P21.md` |
+| `dec_common`: `VP8IoHooks` | the trait's ghost relations `Sets`, `Puts`, `Tears`, which `dec_webp`'s hooks satisfy: how the lossy decoder can speak of its calls | `notes/P20.md` |
+| `demux`: `blend_channel_non_premult`, `blend_pixel_non_premult`, `blend_pixel_row_non_premult`, `get_pixel`, `put_pixel`, `channel_shift` | `exact`: a pure model of libwebp's integer blend. Against `blend_alpha` / `blend_color` (`spec/specs/Anim.antt`): see "Animation" below | `notes/P12.md` |
+| `demux`: `is_full_frame`, `zero_fill_frame_rect`, `find_blend_range_at_row`, `zero_fill_canvas`, `copy_canvas` | `dispose_frame` on the rectangle; the blank canvas; exact descriptions | `notes/P12.md`, `notes/P16.md` |
+| `demux`: `is_key_frame`, `webp_anim_decoder_get_next`, `webp_anim_decoder_reset`, `webp_demux_get_frame` | one successful call is one `step_with libwebp_quirks` (`spec/specs/AnimQuirks.antt`); `n` successful calls show the first `n` canvases of the specification's output in libwebp mode (`run_is_decodes`) and return its first `n` timestamps (`run_timestamps`). Unconditional for lossless frames: see "Animation" | `notes/P13.md`, `notes/P16.md`, `notes/P21.md` |
+| `demux`: `webp_demux`, `webp_demux_internal`, `read_header`, `parse_vp8x`, `parse_vp8x_chunks`, `parse_animation_frame`, `store_frame`, `webp_anim_decoder_new` | if a demuxer (a decoder) is returned for an animation of the specification, its canvas, flags, background, loop count, frame count and every frame, in order, are the specification's (`DemuxShows`, `DecoderShows`, hence `frames_show`) | `notes/P12.md`, `notes/P16.md` |
+| `dec_vp8`: `parse_residuals`, the rest of its output | `non_zero_y`, `non_zero_uv`, `dither` and the returned flag, against the stored coefficients. The flag is not the specification's `eob_mask == 0`: see "Lossy images" | `notes/P8b.md` |
+| `dec_vp8`: `vp8_check_signature`, `vp8_get_info` | `parse_frame_header` | `notes/P8b.md` |
+| `dec_vp8`: `vp8_parse_quant`, `vp8_parse_proba`, `parse_segment_header`, `parse_filter_header`, `parse_partitions` | `decode_quantizer_header`, `decode_entropy_header`, `decode_segmentation_header`, `decode_loopfilter_header`, `token_partitions` | `notes/P8b.md` |
+| `dec_vp8`: `parse_intra_mode`, `vp8_parse_intra_mode_row` | `modemv_process_row` | `notes/P8b.md` |
+| `dec_vp8`: `vp8_get_headers` | `decode_headers`: whenever it returns true on a frame the specification accepts, the decoder holds the specification's headers; it returns true if no partition starts with 0xFF and the last is not empty | `notes/P8b.md` |
+| `dec_vp8`: `precompute_filter_strengths`, the filter entry in `vp8_decode_mb` | the specification's filter parameters per macroblock, with libwebp's inner-edge test (`spec_vp8/specs/Quirks.antt`); under `LevelInRange` | `notes/P15.md` |
+| `dec_vp8`: `reconstruct_row` (with `check_mode`, `do_transform`, `do_uv_transform` and the copies) | `predict_process_row` on a whole row: pixels, saved top samples, the pixels to the right; under `MbOk` | `notes/P15.md` |
+| `dec_vp8`: `do_filter`, `filter_row`, `finish_row`, `vp8_process_row` | `loopfilter_process_row` in libwebp mode, with the delayed lines accounted for; without alpha | `notes/P15.md` |
+| `dec_vp8`: `vp8_decode` (with `vp8_enter_critical`, `allocate_memory`, `init_io`, `vp8_init_frame`, `parse_frame`, `finish_row`, `vp8_exit_critical`) | `whole_lossy`: from the bytes of the chunk to the rows handed to `put`. See "Lossy images" | `notes/P15.md`, `notes/P20.md` |
+| `dec_vp8l`: `vp8l_check_signature`, `read_image_info`, `vp8l_get_info` | `read_header`, `read_header_only` | `notes/P10.md` |
+| `dec_vp8l`: `read_symbol`, `get_copy_distance`, `get_copy_length`, `plane_code_to_distance`, `read_huffman_code_lengths`, `read_huffman_code`, `read_huffman_codes_helper`, the packed-table and trivial-literal shortcuts | `read_sym`, `read_code_lengths`, `read_prefix_code`, `read_groups`; a shortcut gives the pixel and position of the separate reads | `notes/P10.md`, `notes/P10b.md` |
+| `dec_vp8l`: `get_meta_index`, `get_htree_group_for_pos`, `copy_block_32b`, `copy_block_8b` and their pattern copies | `group_index`, `copy_pixels` | `notes/P10b.md` |
+| `dec_vp8l`: `decode_image_data` | `decode_pixels`: where the specification accepts, it succeeds with the specification's pixels and position; its calls of `process_rows` hand on all rows in order, also while the pixel window moves | `notes/P10b.md`, `notes/P18.md` |
+| `dec_vp8l`: `read_huffman_codes`, `read_transform` (all four kinds), `expand_color_map`, `decode_image_stream` at both levels | `read_groups` with and without an entropy image, the specification's transforms, `decode_entropy_coded_image`, `decode_image_stream` | `notes/P10b.md`, `notes/P14.md` |
+| `dec_vp8l`: `vp8l_decode_header` | on a new decoder, for every payload the specification accepts: returns true with the image's width and height, and the decoder holds the specification's entropy-coded image and transforms | `notes/P14.md` |
+| `dec_vp8l`: `vp8l_decode_image` (with `process_rows`, `emit_rows`, `set_crop_window`, `shift_window_32b`) | `whole_rgba_all`: for every lossless image of the specification, of any size, the output buffer is `argb_to_rgba` of its pixels; with a larger stride the rows are, and all other bytes are kept (`whole_rows_all`) | `notes/P14.md`, `notes/P18.md`, `notes/P23.md` |
+| `dec_vp8l`: the alpha plane (`alph_init`, `alph_decode`, `vp8_decompress_alpha_rows`, `vp8l_decode_alpha_header`, `decode_alpha_data`, `extract_alpha_rows`, `extract_paletted_alpha_rows`, `shift_window_8b`, ...) | `alpha_handed`: each call gives the next rows of the plane of `Alpha.decode_with`, for both compression methods; reserved bits 0 and preprocessing ≤ 1 (`../FINDINGS.md` 10) | `notes/P18.md` |
+| `dsp_lossless`: `vp8l_convert_bgra_to_rgba_c`, `vp8l_convert_from_bgra` (RGBA) | `argb_to_rgba` on a run of pixels | `notes/P18.md` |
+| `dsp_lossless`: `vp8l_inverse_transform`, frame clause | it writes nothing below `out - xsize` | `notes/P14.md` |
+
+## Named hypotheses, and the inputs that make them necessary
+
+Each of these is a place where libwebp and the specification give different results; the input
+is recorded in the notes file and was replayed.
+
+| Hypothesis | Where | Without it |
+|---|---|---|
+| `Within br`: the reader's position is at most the partition's length in bits at entry to a read | every boolean-decoder read | `VP8LoadFinalBytes` shifts in one zero byte past the end and then stops shifting; the specification reads zeros for ever. Partition `[219, 255]`, probability 128: the read that starts at position 17 gives 0 in libwebp and 1 in the specification. A caller that tests `eof` after a read needs no such hypothesis: `eof` false implies `Within`. |
+| first byte of the partition is not 0xff, for two bytes or more | `vp8_init_bit_reader` | libwebp refuses the partition, the specification decodes it (`../FINDINGS.md`). |
+| `1 ≤ bits`, `y_start < y_end`, `1 ≤ w` | `predictor_inverse_transform_c` | With `bits = 0` libwebp takes the mode of block `x - 1` for pixel `x`; with an empty band it still transforms row 0; with width 0 it still writes one pixel per row. None can come from a stream: the format has `bits = 2 + ReadBits(3)`, and the decoder calls it with non-empty bands of non-empty images. |
+| `WalshFits`, `ColumnsFit`, `NoOverflow`: the intermediate values of the WHT / the IDCT's column pass / the two constant products fit 32 bits | inverse transforms | libwebp's arithmetic wraps at 32 bits, the specification's is exact: `in[0] = in[12] = 32767` gives 8192 from libwebp's WHT and 0 from `walsh`; `in[0] = in[8] = 32767` gives pixel 255 from libwebp's IDCT and 0 from `idct_add` (both sides by `refl` in `dsp_dec/specs/Witness.antt`). Such coefficients come only from corrupted streams. |
+| `SameBorders`, `Borders`: the border pixels are what the specification's `fixup_left` / `fixup_above` leave (127 above, 129 to the left) | DC predictors at frame edges | libwebp special-cases the edges, the specification reads a filled border; on other border contents they differ (witnesses in the same file). The decoder's border is the caller's to establish. |
+| `code_lengths_size ≤ 2 ^ 16` (table contents), `< 2 ^ 31` (converse) | `build_huffman_table` | `symbol as u16` and the `as i32` casts truncate beyond these. libwebp's own callers pass at most 2,328 symbols. (Worked out from the code, not executed.) |
+| `1 ≤ bits` | `vp8l_color_cache_init` | With `bits = 0` libwebp makes a one-entry cache, the specification's is empty (lemma `init_zero`). libwebp asserts `hash_bits > 0`; the format gives 1..11. |
+| `bits ≤ 3` | color indexing | With `bits = 4`, 16 pixels, index byte `0x21`, libwebp writes two pixels and the specification sixteen. The format has only 0..3. |
+| `Above`, `Layout` | alpha unfilters | How the rows may lie: no previous row only for row 0; the previous row apart from the written one and already unfiltered; in place, the input not after the output. These are what the decoder's calls satisfy, not restrictions on streams. |
+| `33 ≤ off` | `ld4_c`, `vl4_c` | An artefact of how the specification is rendered, not of VP8: at `off = 32` its `p - stride - 1` stops at 0 in ℕ and shifts the row above by one (witness in `dsp_dec/specs/Witness.antt`: 0 against 191 and 64). libwebp's first block is at offset 40. |
+| the token reader's `eof` is false after the macroblock | `get_coeffs`, `parse_residuals` | The boolean decoder's `Within`, in the form the decoder has it: `VP8DecodeMB` tests `!token_br->eof` after the call. |
+| `Started d`: the specification's range is at most 254 | `vp8_get_signed` | Right after initialisation (range 255) libwebp's `VP8GetSigned` shifts by one where the specification shifts by none. Every other reader establishes `Started` for its result, and the decoder never reads a sign first. |
+
+## Files the specification accepts and libwebp treats differently
+
+These are not corrupted streams. Each was run through libwebp, the port and the Lean decoder; the
+files and the outputs are in `findings/container/`.
+
+| File | Specification | libwebp and the port | In the theorems |
+|---|---|---|---|
+| `vp8x-12-bytes.webp`: a VP8X chunk whose payload is longer than ten bytes (`../FINDINGS.md` 11) | a 16x16 still | status 3 | hypothesis `Vp8xTen` on every container theorem |
+| `alph-without-flag.webp`, `flag-without-hint.webp`, `hint-without-flag.webp`: the VP8X alpha flag disagrees with the ALPH chunk or the VP8L `alpha_is_used` bit (`../FINDINGS.md` 14) | `has_alpha` is the VP8X flag | `has_alpha` from the ALPH chunk or the VP8L bit | a quirk (`alpha_flag`): proved in libwebp mode without a hypothesis, in exact mode under `AlphaMatches` |
+| `../fuzz/repro/libwebp-demux-reserved-flags/`: a reserved VP8X flag bit in an animation (17) | decodes | the demuxer refuses | the theorems speak of a demuxer that was returned |
+| `../fuzz/repro/libwebp-demux-unknown-chunk/`: an unknown chunk before the bitstream in an ANMF (18; the file is malformed, the specification tolerates it) | decodes | the demuxer refuses | as above |
+
+The `has_alpha` case concerns only what `WebPGetFeatures` reports, not the decoded pixels. The first
+row stays an exclusion, as the user decided on 2026-12-19. All differences are listed in
+`../FINDINGS.md`.
+
+## Animation: libwebp does not compute the specification's canvas
+
+This is a difference on valid files, and the theorems say so instead of hiding it. With `sa`, `da`
+the source and destination alpha (`demux/specs/BlendSpec.antt`, `KeyFrame.antt`, witnesses in
+`Witness.antt`; the exhaustive model is `demux/model/`):
+
+| Case | libwebp against the specification | Status |
+|---|---|---|
+| `sa = 255` | equal | proved |
+| `sa = 0`, and `da ≥ 1` or the channel is 0 | equal | proved |
+| `sa = 0`, `da = 0`, channel not 0 | libwebp keeps the channel, the specification gives 0 | proved |
+| alpha, any input | within 1; equal when `da` is 0 or 255 | proved |
+| `1 ≤ sa ≤ 254` over `da = 255` (translucent over opaque) | equal or one less; exactly when is proved | proved |
+| `1 ≤ sa ≤ 254` over `da = 0` | equal or one less; exactly when is proved | proved |
+| `1 ≤ sa ≤ 254` over `1 ≤ da ≤ 254` | up to 127 apart at low result alpha, at most 2 at result alpha ≥ 192 | measured over all 2^32 inputs, not proved; witnesses proved |
+| a frame that covers the canvas, blends, and is marked as having no alpha while a pixel's alpha is below 255 (`../FINDINGS.md` 12) | libwebp does not blend, the specification does | proved on both sides (`is_key_frame` equals the quirks mode's `lib_key_frame`) |
+
+### The quirks option
+
+The user asked for an option in the specification for this. `spec/specs/AnimQuirks.antt` has
+`Quirks { blending, alpha_flag : exact | libwebp }`; `alpha_flag` is the reported `has_alpha`, on which no canvas depends. With `no_quirks` (the default) composition is proved equal
+to the translated Lean `compose` on every input (`spec/proofs/QuirksFacts.antt`). With
+`libwebp_quirks` it is libwebp's integer blend, its key-frame rule, and no blending inside a
+rectangle that the previous frame's disposal cleared. It is not from RFC 9649 and not in `webp-lean`.
+60 `refl` tests hold both modes to real outputs: libwebp's for one, the Lean decoder's for the other.
+
+**The theorem for lossless animations** (`lossless_file_plays`, `demux/specs/Played.antt`), from the bytes of the
+file to the canvases: if the specification accepts and decodes the file, all its frames are
+lossless, and `Vp8xTen`, `NoReservedFlags` and `AllPacked` hold (`../FINDINGS.md` 11, 17, 18), then
+`webp_anim_decoder_new` gives a decoder; any number of successful calls of `get_next` show the first
+canvases of the specification's output in libwebp mode; and a call gives `None` exactly when all
+have been shown. Nothing is assumed about a decoder. `demux/specs/FileWitness.antt` is a 132-byte file
+that meets all of it.
+
+With lossy frames too: `mixed_animation` (`demux/specs/Mixed.antt`), without hypotheses on calls; see "The main
+theorem" for what it leaves open.
+
+`webp_demux` and `webp_anim_decoder_new` do return one (`passes`, `notes/P19.md`) for every animation of
+the specification under `Vp8xTen`, without reserved VP8X flag bits and without an unknown chunk
+before a frame's bitstream. This also proves the deliberate deviation for an ALPH chunk before VP8L.
+After the last frame `get_next` gives `None` and changes nothing; an earlier `None` means that
+`webp_decode` refused the frame (`run_ends`), and nothing says yet that it does not. Of
+1,350 animations in the corpus that the specification decodes, the port's demuxer opens 1,319; the
+other 31 have a reserved flag bit or an unknown chunk before the bitstream (17, 18).
+
+`demux/specs/RunWitness.antt` gives a concrete two-call run that meets the hypotheses.
+
+Code changed for the proof: five enum comparisons in `anim_decode.rt` became calls of four `match`
+helpers, since `==` on an enum is opaque to the prover. Corpus output is unchanged.
+
+## Lossless images: what is and is not a theorem
+
+`whole_rgba_all` (`dec_vp8l/specs/Whole.antt`): for every payload that the specification decodes, of any size,
+`vp8l_decode_header` and `vp8l_decode_image` on a new decoder return true, and the RGBA buffer holds
+exactly the specification's bytes. No disagreement with the specification was found.
+
+The moving pixel window was also run, not only proved: on the 1,183 files of
+`dec_vp8l/tools/gen_window_tests.py` the port equals libwebp wherever `tools/test_lossless.sh` compares them, and on
+the 91 intact ones (42 of them over 2,096,912 pixels) libwebp, the port and Lean give the same RGBA
+bytes (`runs_tmp/check_tall2.py`).
+
+- There the buffer is RGBA with rows of `4 * width` bytes. `whole_rows_all` is the same for a frame in a
+  larger picture: any stride whose rows do not overlap, and every byte outside the rows is kept.
+- It speaks of the decoder crate, given the chunk's payload, which is what `decode_into` gives it.
+  `webp_decode` has the whole statement for the data of an animation frame (`frame_lossless`) and
+  for a still image file (`still_shown`, `dec_webp/specs/StillPixels.antt`, at any stride).
+
+## Lossy images: what is and is not a theorem
+
+**The quirk.** libwebp skips the inner edges of the loop filter on macroblocks where RFC 6386 filters
+them (`../FINDINGS.md`, VP8 table, 11). As the user decided, the specification has an option for it:
+`spec_vp8/specs/Quirks.antt`, `Quirks { inner_edges : exact | libwebp }`. With `no_quirks` (the default)
+it is proved equal to the translated decoder on every input (`decode_quirks_exact`); the libwebp mode
+is tested by `refl` against libwebp's output.
+
+**The theorem** (`whole_lossy`, `dec_vp8/specs/Whole.antt`): for a chunk whose headers the specification
+accepts, without alpha, `vp8_decode` either
+
+- returns true, has called `setup` once, then `put` with the rows of the frame of
+  `decode_quirks libwebp_quirks`, in order, then `teardown`; or
+- returns false, because one of its bit readers was at its end where libwebp tests for it
+  (`ReaderEnds`; `../FINDINGS.md`, VP8 table, 1 and 2), or because `put` refused (`PutRefused`).
+
+`whole_alpha` is the same with alpha data: each call of `put` also gets the rows of the specification's alpha
+plane. Under `StreamLasts` (`Lasts.antt`), a condition on the stream in terms of the specification's own decoder, no reader ends
+too early (`no_reader_ends`, `headers_open`), so with a `put` that accepts, the result is true (`lossy_true`,
+`alpha_true`). `notes/P22.md`.
+
+Nothing is assumed about the decoder's state. Its hypotheses about the stream exclude the known
+differences: `HeadersPass` (3, 4), `LevelInRange` (7), no stale segment quantizer (8), segment data
+present (6), and coefficients that fit 16 and 32 bits. `proofs/Witness.antt` applies it to a real 58-byte chunk.
+
+`lossy_joined` (`dec_webp/specs/LossyJoin.antt`) joins this to the output stage, with `put` proved to accept.
+Cropping is not covered.
+
+## Limits of the contracts here
+
+The contracts speak of normal returns. In the Rust dialect an overflowing checked operator stops
+the program, and a change to the code that only turns a result into such a stop satisfies the same
+contract: `value > split` changed to `value >= split` in `vp8_get_bit` is such a change (it then
+underflows on the next line when the two are equal). The corpus comparison, not the proofs, is
+what shows that the port does not stop where libwebp goes on.
+
+A dispatcher is only as distinguishing as its callees' clauses: `vp8_pred_chroma8` could call
+`dc8uv_no_left_c` where it calls `dc8uv_no_top_c` and still satisfy its `spec` clauses, since under
+`SameBorders` both are the specification's DC. Their `exact` clauses tell them apart.
+
+## Lemmas (pure AnTT, no code)
+
+| File | Contents | Lean source |
+|---|---|---|
+| `lemmas/specs/BitLaws.antt` | little-endian windows, `read_bits_val` as a bit field, the 64-bit window of libwebp's reader | `Proofs/Bits.lean`, extended |
+| `lemmas/specs/PrefixLaws.antt` | canonical codes are prefix-free (`matches_unique`) | `Proofs/Prefix.lean` up to `matches_unique` |
+| `lemmas/specs/PrefixKeys.antt` | bit reversal; libwebp's `GetNextKey` is the reversed increment; a codeword starts the stream iff `ReadBits` gives its reversal | new |
+| `lemmas/specs/PrefixKraft.antt` | libwebp's acceptance test (`num_open`, `num_nodes == 2n - 1`) is the specification's Kraft equality (`complete_iff`) | new |
+| `lemmas/specs/PrefixOrder.antt`, `PrefixBuild.antt` | codewords in (length, symbol) order; what a successful `build` gives | new |
+| `lemmas/specs/WindowLaws.antt` | the 64-bit window between fills | new |
+| `lemmas/specs/HuffmanTable.antt`, `HuffmanSort.antt`, `HuffmanSize.antt`, `HuffmanFill.antt`, `HuffmanAccept.antt` | a model of libwebp's two-level table and its lookup; the counting sort; the table size; that the fill loops produce the model; acceptance | new (takes the place of the `puff` and lookup-table sections of `Proofs/Prefix.lean`, which are about the Lean project's own decoder) |
+| `lemmas_vp8/specs/BoolLaws.antt` | table-driven renormalisation is the specification's bit-by-bit `normalize` | `Proofs/VP8Bool.lean` |
+| `lemmas_vp8/specs/ReaderLaws.antt`, `CoreLaws.antt`, `IntLaws.antt` | libwebp's `value`/`range - 1`/`bits` representation against the specification's `value`/`range`/`bit_count` (a Python model of both is in `lemmas_vp8/model/`) | new |
+| `dsp_lossless/specs/Scan.antt` | what `inverse_color`, `inverse_predictor`, `inverse_color_indexing` leave at each pixel | new |
+| `dsp_lossless/specs/AlphaLaws.antt` | the alpha predictor by cases; `value` without fuel; `unfilter` at each pixel | `Proofs/Alpha.lean` (`predictor_congr`, `value_eq`) |
+| `dsp_yuv/specs/Order.antt` | `frame_to_rgba` in the order `EmitFancyRGB` calls the upsampler | new |
+| `spec/proofs/SpecFacts.antt`, `SpecUnique.antt` | 19 theorems about the specification alone | `Proofs/SpecFacts.lean`, `SpecUnique.lean` |
+
+## Not proved
+
+Everything not listed above. In `demux`: still images in the demuxer, the partial
+demuxer.
+In `dec_vp8l`: cropping.
+In `dec_vp8`: cropping.
+In `dec_webp`: `webp_decode` into a buffer that is neither the caller's memory nor empty (a configuration used
+twice): the status is covered, the bytes are not. Output other than RGBA.
+For whole files, see the list under "The main theorem".
+
+## Where the port follows the specification and not libwebp
+
+Decided by the user on 2026-12-19. Everywhere else the port follows libwebp.
+
+- **In the tree: a VP8 partition of one byte** (`../FINDINGS.md`, VP8 table, 12). The byte is ignored,
+  zeros are read and the end of the partition is never reported, as in RFC 6386; libwebp reads the
+  byte. Proved in `utils_vp8` for any number of reads (`one_byte_run`, `notes/P17.md`). Four files of
+  the corpora differ from libwebp for this reason: three now equal the specification, the fourth
+  (`af008bf8...`) gives another error than libwebp's, because its token data runs out as well.
+- **In the tree: an ALPH chunk before a VP8L chunk** is ignored; libwebp's demuxer refuses the file
+  (`../FINDINGS.md` 15). 44 files of the corpora differ from libwebp for this reason; on each the port's
+  animation output equals libwebp's on the file without these chunks (`runs_tmp/check_alph.py`). That
+  such animations are accepted is proved (`passes`, `notes/P19.md`).
+
+- **In the tree: the VP8 decoder's data ends where the 'VP8 ' chunk ends** (`../FINDINGS.md` 9).
+  libwebp goes on into the padding byte and later chunks. Proved in `decode_into`:
+  the slice is the chunk's payload (`notes/P19.md`). 70 stills and 3 animations of the corpora differ from libwebp for this reason, all
+  of them files of the fuzzer whose token data runs out inside the chunk; none is from libwebp's own
+  test files (`runs_tmp/check_cut.py`, `check_short.py`):
+  - 53 stills are refused by the specification too; libwebp decodes 47 of them from bytes outside
+    the chunk, and gives another error code on 6;
+  - 17 stills and the 3 animations are decoded by the specification, which reads zeros once the data
+    has run out, where libwebp's reader reports an error (`../FINDINGS.md`, VP8 table, 1 and 2). The
+    port now gives that error (the animations stop at that frame). Before, 15 of the 17 stills had
+    other pixels than the specification's and 2 had the same.
+
+- **In the tree: the same for a 'VP8L' chunk** (`runs_tmp/check_cutl.py`, proof in `notes/P21.md`): 22 more
+  stills and 2 more animations differ from libwebp, all files of the fuzzer, and the specification
+  refuses every one of them. On the 22 stills the port gives what libwebp gives on the file cut at the
+  chunk's end.
+
+## Future work
+
+- **The quirks option in the Lean specification.** The user decided on 2026-12-19 not to add it to
+  `webp-lean` now; it exists only in `spec/specs/AnimQuirks.antt` and `DecodeQuirks.antt`. A mirror
+  would be counterparts of those definitions beside `Spec/Anim.lean` and `Spec/Decode.lean`, plus
+  the theorems that the default equals the existing definitions. `notes/P13.md` lists the names.

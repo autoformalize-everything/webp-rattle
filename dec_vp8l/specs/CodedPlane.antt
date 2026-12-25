@@ -1,0 +1,217 @@
+-- `VP8DecompressAlphaRows` for an ALPH chunk with a lossless stream (`C = 1`), against the specification's `decode_with`
+-- (P18; notes/P18.md, C).
+
+from RattleGenerated.Prelude use []
+from native.List use drop_of_length-le
+from Rattle.dec_common.types use VP8Io, VP8StatusCode
+from Rattle.dec_vp8l.specs.AlphaHeader use StreamStarted
+from Rattle.dec_vp8l.specs.AlphaRows use greens
+from Rattle.dec_vp8l.specs.AlphaStream use RoomFor, StreamAdvanced, StreamAt
+from Rattle.dec_vp8l.specs.Plane use AlphHeld, rows_need
+from Rattle.dec_vp8l.specs.RawPlane use RowsAt, plane_of, window_room
+from Rattle.dec_vp8l.specs.Window use window_rows
+from Rattle.dec_vp8l.types use alpha_dec-ALPHDecoder as Alph
+from Rattle.dec_vp8l.types use alpha_dec-AlphaState as State
+from Rattle.dsp_lossless.specs.AlphaLaws use unfilter_at
+from Rattle.dsp_lossless.specs.Unfilter use method
+from Rattle.webp_spec.specs.Alpha use decode_with, unfilter, value
+from Rattle.webp_spec.specs.Bits use byte
+from Rattle.webp_spec.specs.Core use extract, if◌then◌else◌, ◌>>=◌
+from Rattle.webp_spec.specs.Lossless use decode_stream, lossless_defs
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, drop, eqb, false, inl, inr, length, ltb, refl, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌,
+    ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_or, length-drop, take_of_length-le
+from native.Nat use mul-le-mul_right, mul_comm
+from std.List use map
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- NAMED HYPOTHESES on the chunk `dat` of a `w × h` frame. The specification decodes it to `plane`, with its own decoder of
+-- lossless streams (`decode_stream`); it is compressed (`C = 1`); what libwebp asks beyond the specification is as in
+-- `RawChunk` (FINDINGS.md, row 10); and a frame is at most 2^14 wide.
+abbrev pub CodedChunk : (dat : List ℕ) → (w h : ℕ) → (plane : List ℕ) → Type 0
+CodedChunk dat w h plane =
+    (decode_with unfilter decode_stream dat w h ≡ Some plane)
+    × (byte dat 0 % 4 ≡ 1) × (byte dat 0 / 64 ≡ 0) × (byte dat 0 / 16 % 4 ≤ 1)
+    × (1 ≤ w) × (1 ≤ h) × (w ≤ 2 ^ 14) × (h < 2 ^ 31)
+
+-- The pixels of the stream behind the header byte.
+abbrev pub StreamOf : (dat : List ℕ) → (w h : ℕ) → (px : List ℕ) → Type 0
+StreamOf dat w h px = decode_stream (drop 1 dat) w h ≡ Some px
+
+-- A stream without bits is no stream.
+stream_empty : (w h : ℕ) → decode_stream [] w h ≡ None
+unfolding lossless_defs
+stream_empty w h = refl
+
+stream_short : (dat : List ℕ) (w h : ℕ) (px : List ℕ) → StreamOf dat w h px → 2 ≤ length dat
+stream_short dat w h px is =
+    let cases : (2 ≤ length dat) ⊎ (length dat ≤ 1) = omega in
+    elim cases [
+      inl long ↦ long
+    | inr short ↦
+        let nil : drop 1 dat ≡ [] = drop_of_length-le dat short in
+        absurd (cc (sym is ∙ ap (λ d. decode_stream d w h) nil ∙ stream_empty w h))
+    ]
+
+coded_shape : (dat : List ℕ) (w h : ℕ) (plane : List ℕ) (s : Option (List ℕ))
+    → decode_stream (extract dat 1 (length dat)) w h ≡ s → decode_with unfilter decode_stream dat w h ≡ Some plane
+    → byte dat 0 % 4 ≡ 1 → (px : List ℕ) × (s ≡ Some px) × (plane ≡ unfilter (byte dat 0 / 4 % 4) w h (greens px))
+unfolding decode_with
+coded_shape dat w h plane None got given one = absurd (grind (got, given, one))
+coded_shape dat w h plane (Some px) got given one = (px, refl, grind (got, given, one))
+
+-- What the specification says of such a chunk.
+pub coded_chunk : (dat : List ℕ) (w h : ℕ) (plane : List ℕ) → CodedChunk dat w h plane
+    → (2 ≤ length dat)
+      × (px : List ℕ) × StreamOf dat w h px × (plane ≡ unfilter (byte dat 0 / 4 % 4) w h (greens px))
+coded_chunk dat w h plane G =
+    let s = decode_stream (extract dat 1 (length dat)) w h in
+    let S = coded_shape dat w h plane s refl G.0 G.1 in
+    let body : extract dat 1 (length dat) ≡ drop 1 dat = take_of_length-le (drop 1 dat) (omega (length-drop 1 dat)) in
+    let is : StreamOf dat w h S.0 = ap (λ d. decode_stream d w h) (sym body) ∙ S.1 in
+    (stream_short dat w h S.0 is, S.0, is, S.2)
+
+-- ---- `ALPHInit`
+
+abbrev pub CodedStarted : Alph → (dat : List ℕ) → VP8Io → (out : List ℕ) → Alph → VP8StatusCode → Type 0
+CodedStarted old dat io out new result =
+    (px : List ℕ) → StreamOf dat io.width io.height px
+    → (byte dat 0 % 4 ≡ 1) → (byte dat 0 / 64 ≡ 0) → (byte dat 0 / 16 % 4 ≤ 1) → 2 ≤ length dat
+    → 1 ≤ io.width → 1 ≤ io.height → io.width ≤ 2 ^ 14 → io.height < 2 ^ 31
+    → io.crop_top ≡ 0 → old.prev_line ≡ None → old.output_start_row ≡ 0 → old.num_output_rows * io.width ≤ length out
+    → (result ≡ VP8StatusCode.Ok) × (new.method ≡ 1) × (method new.filter ≡ byte dat 0 / 4 % 4)
+      × (new.io.crop_bottom ≡ io.crop_bottom) × (new.num_output_rows ≡ old.num_output_rows)
+      × StreamAt new 0 io.width io.height (greens px) 0
+
+-- ---- `ALPHDecode`
+
+abbrev pub CodedDecoded : Alph → (row num : ℕ) → Alph → (done0 done result : Bool) → Type 0
+CodedDecoded old row num new done0 done result =
+    (w h : ℕ) (raw : List ℕ) → old.method ≡ 1 → StreamAt old (row - 1) w h raw row → 1 ≤ num → row + num ≤ h
+    → RoomFor old (row - 1) (row + num)
+    → StreamAt new (row - 1) w h raw (row + num) × (length new.output ≡ length old.output)
+      × (new ≡ record old { min_needed_row = row - 1; output = new.output; prev_line = new.prev_line;
+                            output_start_row = new.output_start_row; vp8l_dec = new.vp8l_dec })
+      × (result ≡ true) × (old.io.crop_bottom ≤ row + num → done ≡ true)
+      × (row + num < old.io.crop_bottom → done ≡ done0)
+
+-- ---- `VP8DecompressAlphaRows`
+
+-- A decoder that holds the rows below `row`, as `ALPHInit` and `ALPHDecode` leave it.
+abbrev pub CodedReady : Alph → (dat : List ℕ) → VP8Io → (row : ℕ) → Type 0
+CodedReady D dat io row =
+    (D.method ≡ 1) × (method D.filter ≡ byte dat 0 / 4 % 4) × (D.io.crop_bottom ≡ io.crop_bottom)
+    × (D.num_output_rows ≡ window_rows io.width io.crop_bottom 25)
+    × (px : List ℕ) × StreamOf dat io.width io.height px × StreamAt D (row - 1) io.width io.height (greens px) row
+
+-- Between two calls, as `RawState`.
+abbrev pub CodedState : State → (dat : List ℕ) → VP8Io → (row : ℕ) → Type 0
+CodedState st dat io row =
+    (st.is_alpha_decoded ≡ false)
+    × (((st.alph_dec ≡ None) × (st.is_allocated ≡ false) × (row ≡ 0))
+       ⊎ ((D : Alph) × (st.alph_dec ≡ Some D) × CodedReady D dat io row))
+
+-- THE THEOREM for one call, as `RawRows`: the frame is not cropped, and at most 64 rows are asked for at once.
+abbrev pub CodedRows : State → (dat : List ℕ) → VP8Io → (row num : ℕ) → State → Option ℕ → Type 0
+CodedRows old dat io row num new result =
+    (plane : List ℕ) → CodedChunk dat io.width io.height plane → io.crop_top ≡ 0 → io.crop_bottom ≡ io.height
+    → CodedState old dat io row → 1 ≤ num → num ≤ 64 → row + num ≤ io.height
+    → (pos : ℕ) × (result ≡ Some pos) × RowsAt plane io.width row num (plane_of new) pos
+      × (row + num < io.height → CodedState new dat io (row + num))
+      × (io.height ≤ row + num → new.is_alpha_decoded ≡ true)
+
+-- A later first row to keep.
+pub stream_need : (D : Alph) (need need' w h : ℕ) (raw : List ℕ) (row : ℕ) → StreamAt D need w h raw row → need ≤ need'
+    → need' ≤ row - 1 → StreamAt D need' w h raw row
+stream_need D need need' w h raw row S up last =
+    ( S.0, S.1, S.2, S.3, S.4, S.5, S.6, S.7, S.8
+    , rows_need (method D.filter) D.width raw D.output_start_row row D.num_output_rows need need' true D.output D.prev_line up
+        last S.9
+    , S.10, S.11, S.12 )
+
+-- `ALPHDecode` after `VP8LDecodeAlphaImageStream`.
+pub coded_end : (old new : Alph) (row num need : ℕ) (done0 done ok : Bool) → need ≡ row - 1
+    → StreamAdvanced (record old { min_needed_row = need }) new (row + num) ok
+    → (old.io.crop_bottom ≤ row + num → done ≡ true) → (row + num < old.io.crop_bottom → done ≡ done0)
+    → CodedDecoded old row num new done0 done ok
+coded_end old new row num need done0 done ok need_is ran past before w h raw one at some inside room =
+    let R = (subst (λ n. StreamAdvanced (record old { min_needed_row = n }) new (row + num) ok) need_is ran) w h raw row at
+        (omega (some)) inside room in
+    (R.1, R.3, R.2, R.0, past, before)
+
+-- A new decoder, with its plane of `rows` rows.
+pub coded_new : (D0 D : Alph) (dat : List ℕ) (io : VP8Io) (out plane : List ℕ) (result : VP8StatusCode)
+    → CodedChunk dat io.width io.height plane → io.crop_top ≡ 0 → CodedStarted D0 dat io out D result
+    → D0.prev_line ≡ None → D0.output_start_row ≡ 0 → D0.num_output_rows ≡ window_rows io.width io.crop_bottom 25
+    → length out ≡ io.width * window_rows io.width io.crop_bottom 25
+    → (result ≡ VP8StatusCode.Ok) × CodedReady D dat io 0
+coded_new D0 D dat io out plane result G top started prev start rows room =
+    let C = coded_chunk dat io.width io.height plane G in
+    let W = window_rows io.width io.crop_bottom 25 in
+    let len : D0.num_output_rows * io.width ≤ length out =
+        omega (ap (λ x. x * io.width) rows, mul_comm W io.width, room) in
+    let S = started C.1 C.2 G.1 G.2 G.3 C.0 G.4 G.5 G.6 G.7 top prev start len in
+    (S.0, (S.1, S.2, S.3, S.4 ∙ rows, C.1, C.2, S.5))
+
+coded_room : (D : Alph) (dat : List ℕ) (io : VP8Io) (row num : ℕ) → CodedReady D dat io row → io.crop_bottom ≡ io.height
+    → num ≤ 64 → row + num ≤ io.height → RoomFor D (row - 1) (row + num)
+coded_room D dat io row num R crop few inside =
+    subst (λ r. (row + num ≤ row - 1 + r) ⊎ (row + num ≤ r)) (sym (R.3 ∙ ap (λ x. window_rows io.width x 25) crop))
+      (window_room io.width io.height row num few inside)
+
+-- `ALPHDecode` does not fail.
+pub coded_ok : (D N : Alph) (dat : List ℕ) (io : VP8Io) (row num : ℕ) (done ok : Bool)
+    → io.crop_bottom ≡ io.height → CodedReady D dat io row → 1 ≤ num → num ≤ 64 → row + num ≤ io.height
+    → CodedDecoded D row num N false done ok → ok ≡ true
+coded_ok D N dat io row num done ok crop R some few inside decoded =
+    (decoded io.width io.height (greens R.4) R.0 R.6 some inside (coded_room D dat io row num R crop few inside)).3
+
+-- A call of `ALPHDecode` on a decoder that is ready. `new` is the state after it.
+pub coded_call : (D N : Alph) (dat : List ℕ) (io : VP8Io) (row num : ℕ) (plane : List ℕ) (done ok : Bool) (new : State) (pos : ℕ)
+    → CodedChunk dat io.width io.height plane → io.crop_bottom ≡ io.height → CodedReady D dat io row → 1 ≤ num → num ≤ 64
+    → row + num ≤ io.height → CodedDecoded D row num N false done ok
+    → plane_of new ≡ N.output → new.is_alpha_decoded ≡ done → (done ≡ false → new.alph_dec ≡ Some N)
+    → pos ≡ (row - N.output_start_row) * io.width
+    → (ok ≡ true) × RowsAt plane io.width row num (plane_of new) pos
+      × (row + num < io.height → CodedState new dat io (row + num)) × (io.height ≤ row + num → new.is_alpha_decoded ≡ true)
+coded_call D N dat io row num plane done ok new pos G crop R some few inside decoded plane_is done_is held pos_is =
+    let w = io.width in
+    let h = io.height in
+    let m = byte dat 0 / 4 % 4 in
+    let C = coded_chunk dat w h plane G in
+    let px = C.1 in
+    let same : R.4 ≡ px = cc (sym R.5 ∙ C.2) in
+    let raw = greens px in
+    let at0 : StreamAt D (row - 1) w h raw row = subst (λ p. StreamAt D (row - 1) w h (greens p) row) same R.6 in
+    let X = decoded w h raw R.0 at0 some inside (coded_room D dat io row num R crop few inside) in
+    let A = X.0 in
+    let F = X.2 in
+    let H = A.9 in
+    let w_is : N.width ≡ w = A.7 in
+    let m_is : method N.filter ≡ m = ap (λ d. method d.filter) F ∙ R.1 in
+    let s = N.output_start_row in
+    let s_low : s ≤ row = omega (H.0) in
+    ( X.3
+    , (λ y x low lt x_lt.
+        let parts : y - s ≡ (row - s) + (y - row) = omega (low, s_low) in
+        let e : (y - s) * w ≡ (row - s) * w + (y - row) * w = ap (λ t. t * w) parts ∙ grind in
+        let at : pos + (y - row) * w + x ≡ (y - s) * w + x = omega (pos_is, e) in
+        let wide : (y - s) * N.width + x ≡ (y - s) * w + x = ap (λ t. (y - s) * t + x) w_is in
+        let turn : (y + 1) * w ≡ y * w + w = grind in
+        let top : (y + 1) * w ≤ h * w = mul-le-mul_right w (let t : y + 1 ≤ h = omega (lt, inside) in t) in
+        let i_lt : y * w + x < w * h = omega (turn, top, x_lt, mul_comm h w) in
+        ap (λ l. get_or l (pos + (y - row) * w + x) 0) plane_is ∙ ap (λ k. get_or N.output k 0) (at ∙ sym wide)
+        ∙ H.4 y x (omega (low, s_low)) lt (subst (λ t. x < t) (sym w_is) x_lt)
+        ∙ ap (λ t. value t N.width raw (y * N.width + x)) m_is
+        ∙ ap (λ t. value m t raw (y * t + x)) w_is
+        ∙ sym (unfilter_at m w h raw (y * w + x) i_lt)
+        ∙ ap (λ l. get_or l (y * w + x) 0) (sym C.3))
+    , (λ more.
+        let off : done ≡ false = X.5 (omega (more, R.2, crop)) in
+        ( done_is ∙ off
+        , inr
+            ( N, held off
+            , ( ap (λ d. d.method) F ∙ R.0, m_is, ap (λ d. d.io.crop_bottom) F ∙ R.2, ap (λ d. d.num_output_rows) F ∙ R.3
+              , px, C.2, stream_need N (row - 1) (row + num - 1) w h raw (row + num) A (omega (some)) (omega) ) ) ))
+    , (λ past. done_is ∙ X.4 (omega (past, R.2, crop))) )

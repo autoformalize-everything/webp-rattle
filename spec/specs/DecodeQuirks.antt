@@ -1,0 +1,106 @@
+-- Semantics of a WebP file under quirks (AnimQuirks.antt): `Decode.antt`'s `spec_components`,
+-- `decode_layout` and `Decodes` with the canvas assembly and the reported `has_alpha` chosen by a
+-- `Quirks` value.
+--
+-- NOTHING IN THIS FILE IS FROM THE WEBP SPECIFICATION TEXT (RFC 9649), and it has no counterpart
+-- in webp-lean. With `no_quirks` everything here is the definition of Decode.antt
+-- (`spec_components_exact`, `decode_layout_exact`, `decodes_exact` of proofs/QuirksFacts.antt).
+-- With `libwebp_quirks` the frames are still demuxed and decoded as the specification says, and
+-- only the canvases are assembled as libwebp's `WebPAnimDecoder` assembles them, and `has_alpha`
+-- is what libwebp's `WebPGetFeatures` reports. So
+-- `Decodes_with libwebp_quirks` is NOT "what libwebp returns for any file": it says nothing of
+-- the files that libwebp refuses or reads differently (../FINDINGS.md 5, 6, 10, 11, 15). One of
+-- them is a frame with an 'ALPH' chunk before its 'VP8L' chunk (15): libwebp's demuxer refuses
+-- the file, and here, as in the Rattle port, the 'ALPH' chunk is ignored.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, true, ℕ, ◌||◌, ◌∷◌, ◌≡◌
+use Rattle.webp_spec.specs.Alpha
+from Rattle.webp_spec.specs.AnimQuirks use AlphaReport, Quirks, compose_with
+from Rattle.webp_spec.specs.Basic use RGBAImage
+from Rattle.webp_spec.specs.Bits use VP8L
+from Rattle.webp_spec.specs.Container use Chunk, Demux, FrameInfo, Layout, VP8XInfo, VP8XInfo-alpha
+from Rattle.webp_spec.specs.Core use if◌then◌else◌
+from Rattle.webp_spec.specs.Decode use Components, Output, decode_layout, payload
+use Rattle.webp_spec.specs.Lossless
+
+-- libwebp's `has_alpha` of a 'VP8L' payload: `VP8LGetInfo`'s `*has_alpha = VP8LReadBits(&br, 1)`,
+-- the header's `alpha_is_used` bit, which §3.4 calls a hint that "SHOULD NOT impact decoding";
+-- false where the header cannot be read. (FINDINGS 12.)
+unfoldable pub lib_alpha_hint : List ℕ → Bool
+lib_alpha_hint bits =
+    elim (Lossless.read_header_only bits) [
+        None ↦ false
+      | Some hdr ↦ hdr.2
+      ]
+
+-- There is an 'ALPH' chunk.
+abbrev pub has_alph : Option Chunk → Bool
+has_alph None = false
+has_alph (Some a) = true
+
+-- libwebp's `has_alpha` of an animation frame, the flag that `IsKeyFrame` reads
+-- (`iter.has_alpha`, from the demuxer's `frame->has_alpha`): set by `StoreFrame` when the frame
+-- has an 'ALPH' chunk (`frame->has_alpha = 1`), and by `SetFrameInfo` from `WebPGetFeatures` on
+-- the bitstream chunk alone (`frame->has_alpha |= features.has_alpha`). So for 'VP8 ' it is
+-- whether there is an 'ALPH' chunk, and for 'VP8L' the hint bit. `d` is the file. It is not
+-- whether a pixel of the frame is translucent: a lossless frame without the hint may have any
+-- alpha (FINDINGS 12).
+-- A frame with 'ALPH' before 'VP8L' has no flag of libwebp, whose `StoreFrame` refuses the file
+-- ("VP8L has its own alpha", demux.c:259; FINDINGS 15). Here the 'ALPH' chunk is ignored, as the
+-- specification ignores it (RFC 9649 §2.7.1.2: such a frame "SHOULD NOT contain this chunk"):
+-- the flag is the hint bit, as if the chunk were not there. The Rattle port does the same.
+unfoldable pub lib_has_alpha : List ℕ → FrameInfo → Bool
+lib_has_alpha d f = cond (eqb f.bits.tag VP8L) (lib_alpha_hint (payload d f.bits)) (has_alph f.alph)
+
+-- `Decode.spec_components` under quirks, for the file `d`: the reference components, with the
+-- canvas assembly `compose_with q` and libwebp's `has_alpha` flags of `d`'s frames. (The flags
+-- are read by the libwebp blending only.)
+abbrev pub spec_components_with : Quirks → (List ℕ → Option RGBAImage) → List ℕ → Components
+spec_components_with q vp8 d =
+    record {
+      vp8 = vp8;
+      vp8l = Lossless.decode;
+      vp8l_stream = Lossless.decode_stream;
+      unfilter = Alpha.unfilter;
+      compose = compose_with q (lib_has_alpha d) }
+
+-- libwebp's `has_alpha` of a file, as `WebPGetFeatures` reports it (`ParseHeadersInternal` in
+-- src/dec/webp_dec.c). NOT from RFC 9649.
+-- * Still image, 'VP8 ': the alpha flag of 'VP8X' (`!!(flags & ALPHA_FLAG)`, 0 without such a
+--   chunk), or there is an 'ALPH' chunk (at the label `ReturnWidthHeight`:
+--   `*has_alpha |= (hdrs.alpha_data != NULL)`). The specification reports the flag alone.
+-- * Still image, 'VP8L': `VP8LGetInfo` overwrites the flag of 'VP8X' by the header's
+--   `alpha_is_used` bit; then again, or there is an 'ALPH' chunk. The specification reports the
+--   flag of 'VP8X' if there is one.
+-- * Animation: the alpha flag of 'VP8X', as in the specification ("Just return features from VP8X
+--   header").
+abbrev pub vp8x_alpha : Option VP8XInfo → Bool
+vp8x_alpha None = false
+vp8x_alpha (Some x) = VP8XInfo-alpha x
+
+unfoldable pub lib_features_alpha : List ℕ → Layout → Bool
+lib_features_alpha d (Layout.still vp8x alph bits) =
+    cond (eqb bits.tag VP8L) (lib_alpha_hint (payload d bits)) (vp8x_alpha vp8x) || has_alph alph
+lib_features_alpha d (Layout.animated x bg loops frames) = VP8XInfo-alpha x
+
+-- The output with the chosen `has_alpha`. Every other field is left alone
+-- (`alpha_flag_only` of proofs/QuirksFacts.antt).
+abbrev pub report_alpha : AlphaReport → List ℕ → Layout → Option Output → Option Output
+report_alpha AlphaReport.exact d L out = out
+report_alpha AlphaReport.libwebp d L None = None
+report_alpha AlphaReport.libwebp d L (Some out) = Some (record out { has_alpha = lib_features_alpha d L })
+
+-- `Decode.decode_layout` of the reference components under quirks.
+abbrev pub decode_layout_with : Quirks → (List ℕ → Option RGBAImage) → List ℕ → Layout → Option Output
+decode_layout_with q vp8 d L = report_alpha q.alpha_flag d L (decode_layout (spec_components_with q vp8 d) d L)
+
+-- `Decode.Decodes` under quirks: the file `d` is well formed (`Demux`, the specification's own
+-- grammar whatever the quirks) and its frames, decoded as in RFC 9649 and assembled as `q`
+-- says, are `out`. `Decodes_with no_quirks` is `Decodes`.
+abbrev pub Decodes_with : Quirks → (List ℕ → Option RGBAImage) → List ℕ → Output → Type 0
+Decodes_with q vp8 d out =
+    (L : Layout) × Demux d L × (decode_layout_with q vp8 d L ≡ Some out)
+
+pub unfolding decode_quirks_defs = (lib_alpha_hint, lib_has_alpha, lib_features_alpha)

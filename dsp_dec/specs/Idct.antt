@@ -1,0 +1,892 @@
+-- `TransformOne_C` and its special cases (`TransformDC_C`, `TransformAC3_C`, `TransformTwo_C`,
+-- `TransformUV_C`, `TransformDCUV_C`) against the specification's `idct_add`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.dsp_dec.specs.Ints use I16, I32, wrapped32, wrapped32_fits
+from Rattle.dsp_dec.specs.Clip use NoOverflow, eqb_ℤ_true, short_product
+from Rattle.dsp_dec.specs.Wht use as_row, at, each_short, grid, short_fits, shorts_fit, turns
+from RattleIntegers.Integer use
+    difference, eqb_ℤ, floor_div, leb_ℤ, ltb_ℤ, modulo, neg_ℤ, negative_part, negsuc, positive_part
+from RattleIntegers.Proofs.Integer use eq_of_parts, integers
+from Rattle.webp_spec_vp8.specs.Basics use asr, for_count, for_range, to_nat, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.IdctAdd use
+    clamp255, cospi8sqrt2minus1, idct_add, idct_columns, px, set_px, sinpi8sqrt2
+from Rattle.webp_spec_vp8.specs.Tokens use to_short
+from native.List use drop-drop, get_or-set_same, set-get_or, set_of_length-le, get_or-eq_default, get_or-set-ne, set_comm
+
+-- ---- What the code computes
+
+-- `WEBP_TRANSFORM_AC3_MUL1(a)`, with the 32-bit product that the x86-64 build computes.
+abbrev pub mul1 : ℤ → ℤ
+mul1 a = asr (wrapped32 (a *ℤ cospi8sqrt2minus1)) 16 +ℤ a
+
+-- `WEBP_TRANSFORM_AC3_MUL2(a)`.
+abbrev pub mul2 : ℤ → ℤ
+mul2 a = asr (wrapped32 (a *ℤ sinpi8sqrt2)) 16
+
+-- The macro `STORE` at the pixel `j`: `dst[j] = clip_8b(dst[j] + (v >> 3))`.
+abbrev pub store : (dst : List ℕ) (j : ℕ) (v : ℤ) → List ℕ
+store dst j v = set_px dst j (clamp255 (px dst j +ℤ asr v 3))
+
+-- The macro `STORE2` on the row at `r`.
+abbrev pub store2 : (dst : List ℕ) (r : ℕ) (dc d c : ℤ) → List ℕ
+store2 dst r dc d c =
+    store (store (store (store dst (r + 0) (dc +ℤ d)) (r + 1) (dc +ℤ c)) (r + 2) (dc -ℤ c)) (r + 3) (dc -ℤ d)
+
+-- One turn of the vertical pass of `TransformOne_C`: column `i` of `in`, written to `C[4 * i ..]`.
+abbrev pub idct_vertical : (input : List ℤ) (i : ℕ) (tmp : List ℤ) → List ℤ
+idct_vertical input i tmp =
+    let a : ℤ = at input i +ℤ at input (i + 8) in
+    let b : ℤ = at input i -ℤ at input (i + 8) in
+    let c : ℤ = mul2 (at input (i + 4)) -ℤ mul1 (at input (i + 12)) in
+    let d : ℤ = mul1 (at input (i + 4)) +ℤ mul2 (at input (i + 12)) in
+    set (set (set (set tmp (4 * i) (a +ℤ d)) (4 * i + 1) (b +ℤ c)) (4 * i + 2) (b -ℤ c)) (4 * i + 3) (a -ℤ d)
+
+-- One turn of its horizontal pass: row `i` of the pixels at `off`.
+abbrev pub idct_horizontal : (tmp : List ℤ) (off : ℕ) (i : ℕ) (dst : List ℕ) → List ℕ
+idct_horizontal tmp off i dst =
+    let dc : ℤ = at tmp i +ℤ pos 4 in
+    let a : ℤ = dc +ℤ at tmp (i + 8) in
+    let b : ℤ = dc -ℤ at tmp (i + 8) in
+    let c : ℤ = mul2 (at tmp (i + 4)) -ℤ mul1 (at tmp (i + 12)) in
+    let d : ℤ = mul1 (at tmp (i + 4)) +ℤ mul2 (at tmp (i + 12)) in
+    let r : ℕ = off + i * 32 in
+    store (store (store (store dst (r + 0) (a +ℤ d)) (r + 1) (b +ℤ c)) (r + 2) (b -ℤ c)) (r + 3) (a -ℤ d)
+
+-- `TransformOne_C(in, dst)`, exactly.
+abbrev pub transform_one : (input : List ℤ) (dst : List ℕ) (off : ℕ) → List ℕ
+transform_one input dst off =
+    turns 4 dst (idct_horizontal (turns 4 (replicate 16 (pos 0)) (idct_vertical input)) off)
+
+-- `store`'s body: the byte that `clip_8b` gives is the one that the specification stores.
+pub store_is : (dst : List ℕ) (j e r : ℕ) (v : ℤ) → get_elem? dst j ≡ Some e
+    → pos r ≡ clamp255 (pos e +ℤ asr v 3) → r < 256 → set dst j r ≡ store dst j v
+store_is dst j e r v here clipped small =
+    let inside : j < length dst = at_bound dst j here in
+    let read : e ≡ get_or dst j 0 = cc (get_elem?-eq-get_or dst 0 inside, here) in
+    let same : pos r ≡ clamp255 (pos (get_or dst j 0) +ℤ asr v 3) =
+        clipped ∙ ap (λ x. clamp255 (pos x +ℤ asr v 3)) read in
+    let value : r ≡ to_nat (clamp255 (pos (get_or dst j 0) +ℤ asr v 3)) % 256 =
+        let whole : r % 256 ≡ r = omega in
+        sym whole ∙ ap (λ x. to_nat x % 256) same in
+    ap (set dst j) value
+
+-- ---- Scalars
+
+-- The elements of an `&[i16]` are `short`s: the form of its `ranges` fact.
+abbrev pub Shorts : List ℤ → Type 0
+Shorts l = (i : ℕ) (x : ℤ) → get_elem? l i ≡ Some x → I16 x
+
+-- The same, of every `at` (beyond the end `at` gives 0).
+abbrev pub ShortsAt : List ℤ → Type 0
+ShortsAt l = (k : ℕ) → I16 (at l k)
+
+pub shorts_at : (l : List ℤ) → Shorts l → ShortsAt l
+shorts_at l shorts k =
+    let cases : (k < length l) ⊎ (length l ≤ k) = omega in
+    elim cases [
+      inl inside ↦ shorts k (at l k) (get_elem?-eq-get_or l (pos 0) inside)
+    | inr outside ↦ subst I16 (sym (get_or-eq_default l (pos 0) outside)) (grind integers, grind integers)
+    ]
+
+-- On a `short` the 32-bit products do not wrap, and the two macros are the specification's
+-- `ip + ((ip * cospi8sqrt2minus1) >> 16)` and `(ip * sinpi8sqrt2) >> 16`.
+pub mul1_short : (a : ℤ) → I16 a → mul1 a ≡ a +ℤ asr (a *ℤ cospi8sqrt2minus1) 16
+mul1_short a short =
+    let exact : wrapped32 (a *ℤ cospi8sqrt2minus1) ≡ a *ℤ cospi8sqrt2minus1 =
+        wrapped32_fits _ (short_product a 20091 short omega) in
+    ap (λ w. asr w 16 +ℤ a) exact ∙ eq_of_parts _ _ (omega integers)
+
+pub mul2_short : (a : ℤ) → I16 a → mul2 a ≡ asr (a *ℤ sinpi8sqrt2) 16
+mul2_short a short = ap (λ w. asr w 16) (wrapped32_fits _ (short_product a 35468 short omega))
+
+-- Two `STORE`s at different pixels can be done in either order.
+pub store_comm : (b : List ℕ) (i j : ℕ) (u v : ℤ) → i ≢ j → store (store b i u) j v ≡ store (store b j v) i u
+store_comm b i j u v differ =
+    let first : ℕ = to_nat (clamp255 (px b i +ℤ asr u 3)) % 256 in
+    let second : ℕ = to_nat (clamp255 (px b j +ℤ asr v 3)) % 256 in
+    let read_j : get_or (set b i first) j 0 ≡ get_or b j 0 = get_or-set-ne b i j first 0 differ in
+    let read_i : get_or (set b j second) i 0 ≡ get_or b i 0 = get_or-set-ne b j i second 0 (λ e. differ (sym e)) in
+    let left : store (set b i first) j v ≡ set (set b i first) j second =
+        ap (λ e. set (set b i first) j (to_nat (clamp255 (pos e +ℤ asr v 3)) % 256)) read_j in
+    let right : store (set b j second) i u ≡ set (set b j second) i first =
+        ap (λ e. set (set b j second) i (to_nat (clamp255 (pos e +ℤ asr u 3)) % 256)) read_i in
+    left ∙ set_comm b i j first second differ ∙ sym right
+
+-- Where libwebp adds the rounding constant first (`dc = tmp[0] + 4`) and the specification last.
+pub round_pp : (a b d : ℤ) → (a +ℤ pos 4 +ℤ b) +ℤ d ≡ (a +ℤ b) +ℤ d +ℤ pos 4
+round_pp a b d = eq_of_parts _ _ (omega integers)
+
+pub round_pm : (a b d : ℤ) → (a +ℤ pos 4 +ℤ b) -ℤ d ≡ (a +ℤ b) -ℤ d +ℤ pos 4
+round_pm a b d = eq_of_parts _ _ (omega integers)
+
+pub round_mp : (a b c : ℤ) → (a +ℤ pos 4 -ℤ b) +ℤ c ≡ (a -ℤ b) +ℤ c +ℤ pos 4
+round_mp a b c = eq_of_parts _ _ (omega integers)
+
+pub round_mm : (a b c : ℤ) → (a +ℤ pos 4 -ℤ b) -ℤ c ≡ (a -ℤ b) -ℤ c +ℤ pos 4
+round_mm a b c = eq_of_parts _ _ (omega integers)
+
+-- ---- Columns and rows
+
+-- libwebp's vertical pass on one column: `C[4 * i]` .. `C[4 * i + 3]`.
+abbrev pub idct_col_w : ℤ → ℤ → ℤ → ℤ → List ℤ
+idct_col_w x0 x4 x8 x12 =
+    [ (x0 +ℤ x8) +ℤ (mul1 x4 +ℤ mul2 x12), (x0 -ℤ x8) +ℤ (mul2 x4 -ℤ mul1 x12),
+      (x0 -ℤ x8) -ℤ (mul2 x4 -ℤ mul1 x12), (x0 +ℤ x8) -ℤ (mul1 x4 +ℤ mul2 x12) ]
+
+-- The specification's, computed exactly: `output[i]`, `output[i + 4]`, `output[i + 8]`,
+-- `output[i + 12]` of `idct_columns` before each is stored in a `short`.
+abbrev pub idct_col : ℤ → ℤ → ℤ → ℤ → List ℤ
+idct_col x0 x4 x8 x12 =
+    [ (x0 +ℤ x8) +ℤ ((x4 +ℤ asr (x4 *ℤ cospi8sqrt2minus1) 16) +ℤ asr (x12 *ℤ sinpi8sqrt2) 16),
+      (x0 -ℤ x8) +ℤ (asr (x4 *ℤ sinpi8sqrt2) 16 -ℤ (x12 +ℤ asr (x12 *ℤ cospi8sqrt2minus1) 16)),
+      (x0 -ℤ x8) -ℤ (asr (x4 *ℤ sinpi8sqrt2) 16 -ℤ (x12 +ℤ asr (x12 *ℤ cospi8sqrt2minus1) 16)),
+      (x0 +ℤ x8) -ℤ ((x4 +ℤ asr (x4 *ℤ cospi8sqrt2minus1) 16) +ℤ asr (x12 *ℤ sinpi8sqrt2) 16) ]
+
+pub idct_col_is : (x0 x4 x8 x12 : ℤ) → I16 x4 → I16 x12 → idct_col_w x0 x4 x8 x12 ≡ idct_col x0 x4 x8 x12
+idct_col_is x0 x4 x8 x12 short4 short12 =
+    let d : mul1 x4 +ℤ mul2 x12 ≡ (x4 +ℤ asr (x4 *ℤ cospi8sqrt2minus1) 16) +ℤ asr (x12 *ℤ sinpi8sqrt2) 16 =
+        λ j. mul1_short x4 short4 j +ℤ mul2_short x12 short12 j in
+    let c : mul2 x4 -ℤ mul1 x12 ≡ asr (x4 *ℤ sinpi8sqrt2) 16 -ℤ (x12 +ℤ asr (x12 *ℤ cospi8sqrt2minus1) 16) =
+        λ j. mul2_short x4 short4 j -ℤ mul1_short x12 short12 j in
+    λ j. [ (x0 +ℤ x8) +ℤ d j, (x0 -ℤ x8) +ℤ c j, (x0 -ℤ x8) -ℤ c j, (x0 +ℤ x8) -ℤ d j ]
+
+-- libwebp's horizontal pass on the row of pixels at `r`, from the row's four values.
+abbrev pub idct_row_w : (dst : List ℕ) (r : ℕ) (t0 t1 t2 t3 : ℤ) → List ℕ
+idct_row_w dst r t0 t1 t2 t3 =
+    let a : ℤ = t0 +ℤ pos 4 +ℤ t2 in
+    let b : ℤ = t0 +ℤ pos 4 -ℤ t2 in
+    let c : ℤ = mul2 t1 -ℤ mul1 t3 in
+    let d : ℤ = mul1 t1 +ℤ mul2 t3 in
+    store (store (store (store dst (r + 0) (a +ℤ d)) (r + 1) (b +ℤ c)) (r + 2) (b -ℤ c)) (r + 3) (a -ℤ d)
+
+-- The specification's: one turn of the second loop of `idct_add`, with `c k` named `c0` .. `c3`.
+abbrev pub idct_row : (b : List ℕ) (r : ℕ) (c0 c1 c2 c3 : ℤ) → List ℕ
+idct_row b r c0 c1 c2 c3 =
+    let a1 : ℤ = c0 +ℤ c2 in
+    let b1 : ℤ = c0 -ℤ c2 in
+    let temp1 : ℤ = asr (c1 *ℤ sinpi8sqrt2) 16 in
+    let temp2 : ℤ = c3 +ℤ asr (c3 *ℤ cospi8sqrt2minus1) 16 in
+    let c1' : ℤ = temp1 -ℤ temp2 in
+    let temp1 : ℤ = c1 +ℤ asr (c1 *ℤ cospi8sqrt2minus1) 16 in
+    let temp2 : ℤ = asr (c3 *ℤ sinpi8sqrt2) 16 in
+    let d1 : ℤ = temp1 +ℤ temp2 in
+    let b : List ℕ = set_px b (r + 0) (clamp255 (px b (r + 0) +ℤ asr (a1 +ℤ d1 +ℤ pos 4) 3)) in
+    let b : List ℕ = set_px b (r + 3) (clamp255 (px b (r + 3) +ℤ asr (a1 -ℤ d1 +ℤ pos 4) 3)) in
+    let b : List ℕ = set_px b (r + 1) (clamp255 (px b (r + 1) +ℤ asr (b1 +ℤ c1' +ℤ pos 4) 3)) in
+    set_px b (r + 2) (clamp255 (px b (r + 2) +ℤ asr (b1 -ℤ c1' +ℤ pos 4) 3))
+
+pub idct_row_is : (s : List ℕ) (r : ℕ) (t0 t1 t2 t3 : ℤ) → I16 t1 → I16 t3
+    → idct_row_w s r t0 t1 t2 t3 ≡ idct_row s r t0 t1 t2 t3
+idct_row_is s r t0 t1 t2 t3 short1 short3 =
+    let d' : ℤ = (t1 +ℤ asr (t1 *ℤ cospi8sqrt2minus1) 16) +ℤ asr (t3 *ℤ sinpi8sqrt2) 16 in
+    let c' : ℤ = asr (t1 *ℤ sinpi8sqrt2) 16 -ℤ (t3 +ℤ asr (t3 *ℤ cospi8sqrt2minus1) 16) in
+    let d : mul1 t1 +ℤ mul2 t3 ≡ d' = λ j. mul1_short t1 short1 j +ℤ mul2_short t3 short3 j in
+    let c : mul2 t1 -ℤ mul1 t3 ≡ c' = λ j. mul2_short t1 short1 j -ℤ mul1_short t3 short3 j in
+    let w0 : ℤ = (t0 +ℤ t2) +ℤ d' +ℤ pos 4 in
+    let w1 : ℤ = (t0 -ℤ t2) +ℤ c' +ℤ pos 4 in
+    let w2 : ℤ = (t0 -ℤ t2) -ℤ c' +ℤ pos 4 in
+    let w3 : ℤ = (t0 +ℤ t2) -ℤ d' +ℤ pos 4 in
+    let q0 : (t0 +ℤ pos 4 +ℤ t2) +ℤ (mul1 t1 +ℤ mul2 t3) ≡ w0 =
+        ap (λ z. (t0 +ℤ pos 4 +ℤ t2) +ℤ z) d ∙ round_pp t0 t2 d' in
+    let q1 : (t0 +ℤ pos 4 -ℤ t2) +ℤ (mul2 t1 -ℤ mul1 t3) ≡ w1 =
+        ap (λ z. (t0 +ℤ pos 4 -ℤ t2) +ℤ z) c ∙ round_mp t0 t2 c' in
+    let q2 : (t0 +ℤ pos 4 -ℤ t2) -ℤ (mul2 t1 -ℤ mul1 t3) ≡ w2 =
+        ap (λ z. (t0 +ℤ pos 4 -ℤ t2) -ℤ z) c ∙ round_mm t0 t2 c' in
+    let q3 : (t0 +ℤ pos 4 +ℤ t2) -ℤ (mul1 t1 +ℤ mul2 t3) ≡ w3 =
+        ap (λ z. (t0 +ℤ pos 4 +ℤ t2) -ℤ z) d ∙ round_pm t0 t2 d' in
+    let first : List ℕ = store s (r + 0) w0 in
+    let values : idct_row_w s r t0 t1 t2 t3
+            ≡ store (store (store first (r + 1) w1) (r + 2) w2) (r + 3) w3 =
+        λ j. store (store (store (store s (r + 0) (q0 j)) (r + 1) (q1 j)) (r + 2) (q2 j)) (r + 3) (q3 j) in
+    let swap_23 : store (store (store first (r + 1) w1) (r + 2) w2) (r + 3) w3
+            ≡ store (store (store first (r + 1) w1) (r + 3) w3) (r + 2) w2 =
+        store_comm (store first (r + 1) w1) (r + 2) (r + 3) w2 w3 (λ e. absurd (omega e)) in
+    let swap_13 : store (store first (r + 1) w1) (r + 3) w3 ≡ store (store first (r + 3) w3) (r + 1) w1 =
+        store_comm first (r + 1) (r + 3) w1 w3 (λ e. absurd (omega e)) in
+    values ∙ swap_23 ∙ ap (λ z. store z (r + 2) w2) swap_13
+
+-- The four rows of a block, from its four columns of values.
+abbrev pub pixel_rows :
+    (row : List ℕ → ℕ → ℤ → ℤ → ℤ → ℤ → List ℕ) (c0 c1 c2 c3 : List ℤ) (b : List ℕ) (p stride : ℕ) → List ℕ
+pixel_rows row c0 c1 c2 c3 b p stride =
+    let b : List ℕ = row b (p + 0 * stride) (at c0 0) (at c1 0) (at c2 0) (at c3 0) in
+    let b : List ℕ = row b (p + 1 * stride) (at c0 1) (at c1 1) (at c2 1) (at c3 1) in
+    let b : List ℕ = row b (p + 2 * stride) (at c0 2) (at c1 2) (at c2 2) (at c3 2) in
+    row b (p + 3 * stride) (at c0 3) (at c1 3) (at c2 3) (at c3 3)
+
+-- Two ways to do the four rows of a block that agree row by row give the same block.
+pub pixel_rows_path :
+    (row row' : List ℕ → ℕ → ℤ → ℤ → ℤ → ℤ → List ℕ) (c0 c1 c2 c3 k0 k1 k2 k3 : List ℤ) (b : List ℕ)
+    (p stride : ℕ)
+    → ((s : List ℕ) (r : ℕ) → row s r (at c0 0) (at c1 0) (at c2 0) (at c3 0) ≡ row' s r (at k0 0) (at k1 0) (at k2 0) (at k3 0))
+    → ((s : List ℕ) (r : ℕ) → row s r (at c0 1) (at c1 1) (at c2 1) (at c3 1) ≡ row' s r (at k0 1) (at k1 1) (at k2 1) (at k3 1))
+    → ((s : List ℕ) (r : ℕ) → row s r (at c0 2) (at c1 2) (at c2 2) (at c3 2) ≡ row' s r (at k0 2) (at k1 2) (at k2 2) (at k3 2))
+    → ((s : List ℕ) (r : ℕ) → row s r (at c0 3) (at c1 3) (at c2 3) (at c3 3) ≡ row' s r (at k0 3) (at k1 3) (at k2 3) (at k3 3))
+    → pixel_rows row c0 c1 c2 c3 b p stride ≡ pixel_rows row' k0 k1 k2 k3 b p stride
+pixel_rows_path row row' c0 c1 c2 c3 k0 k1 k2 k3 b p stride h0 h1 h2 h3 =
+    let s1 : List ℕ = row b (p + 0 * stride) (at c0 0) (at c1 0) (at c2 0) (at c3 0) in
+    let s1' : List ℕ = row' b (p + 0 * stride) (at k0 0) (at k1 0) (at k2 0) (at k3 0) in
+    let e1 : s1 ≡ s1' = h0 b (p + 0 * stride) in
+    let s2 : List ℕ = row s1 (p + 1 * stride) (at c0 1) (at c1 1) (at c2 1) (at c3 1) in
+    let s2' : List ℕ = row' s1' (p + 1 * stride) (at k0 1) (at k1 1) (at k2 1) (at k3 1) in
+    let e2 : s2 ≡ s2' =
+        ap (λ s. row s (p + 1 * stride) (at c0 1) (at c1 1) (at c2 1) (at c3 1)) e1 ∙ h1 s1' (p + 1 * stride) in
+    let s3 : List ℕ = row s2 (p + 2 * stride) (at c0 2) (at c1 2) (at c2 2) (at c3 2) in
+    let s3' : List ℕ = row' s2' (p + 2 * stride) (at k0 2) (at k1 2) (at k2 2) (at k3 2) in
+    let e3 : s3 ≡ s3' =
+        ap (λ s. row s (p + 2 * stride) (at c0 2) (at c1 2) (at c2 2) (at c3 2)) e2 ∙ h2 s2' (p + 2 * stride) in
+    ap (λ s. row s (p + 3 * stride) (at c0 3) (at c1 3) (at c2 3) (at c3 3)) e3 ∙ h3 s3' (p + 3 * stride)
+
+-- ---- The specification's `idct_add`, in two passes
+
+-- `idct_columns`, computed exactly: what `idct_columns` has before it stores each value in a
+-- `short`.
+unfoldable pub idct_columns_exact : (coeffs : List ℤ) (off : ℕ) → List ℤ
+idct_columns_exact coeffs off =
+    let op : List ℤ = replicate 16 (pos 0) in
+    for_range 0 4 op λ i op.
+      let ip : ℕ → ℤ = λ k. get_or coeffs (off + i + k) (pos 0) in
+      let a1 : ℤ = ip 0 +ℤ ip 8 in
+      let b1 : ℤ = ip 0 -ℤ ip 8 in
+      let temp1 : ℤ = asr (ip 4 *ℤ sinpi8sqrt2) 16 in
+      let temp2 : ℤ = ip 12 +ℤ asr (ip 12 *ℤ cospi8sqrt2minus1) 16 in
+      let c1 : ℤ = temp1 -ℤ temp2 in
+      let temp1 : ℤ = ip 4 +ℤ asr (ip 4 *ℤ cospi8sqrt2minus1) 16 in
+      let temp2 : ℤ = asr (ip 12 *ℤ sinpi8sqrt2) 16 in
+      let d1 : ℤ = temp1 +ℤ temp2 in
+      let op : List ℤ = set op (i + 4 * 0) (a1 +ℤ d1) in
+      let op : List ℤ = set op (i + 4 * 3) (a1 -ℤ d1) in
+      let op : List ℤ = set op (i + 4 * 1) (b1 +ℤ c1) in
+      set op (i + 4 * 2) (b1 -ℤ c1)
+
+-- The second loop of `idct_add` (the horizontal pass), on the first pass's `tmp`.
+unfoldable pub idct_rows : (b : List ℕ) (p stride : ℕ) (tmp : List ℤ) → List ℕ
+idct_rows b p stride tmp =
+    for_range 0 4 b λ i b.
+      let c : ℕ → ℤ = λ k. get_or tmp (4 * i + k) (pos 0) in
+      let a1 : ℤ = c 0 +ℤ c 2 in
+      let b1 : ℤ = c 0 -ℤ c 2 in
+      let temp1 : ℤ = asr (c 1 *ℤ sinpi8sqrt2) 16 in
+      let temp2 : ℤ = c 3 +ℤ asr (c 3 *ℤ cospi8sqrt2minus1) 16 in
+      let c1 : ℤ = temp1 -ℤ temp2 in
+      let temp1 : ℤ = c 1 +ℤ asr (c 1 *ℤ cospi8sqrt2minus1) 16 in
+      let temp2 : ℤ = asr (c 3 *ℤ sinpi8sqrt2) 16 in
+      let d1 : ℤ = temp1 +ℤ temp2 in
+      let r : ℕ = p + i * stride in
+      let b : List ℕ = set_px b (r + 0) (clamp255 (px b (r + 0) +ℤ asr (a1 +ℤ d1 +ℤ pos 4) 3)) in
+      let b : List ℕ = set_px b (r + 3) (clamp255 (px b (r + 3) +ℤ asr (a1 -ℤ d1 +ℤ pos 4) 3)) in
+      let b : List ℕ = set_px b (r + 1) (clamp255 (px b (r + 1) +ℤ asr (b1 +ℤ c1 +ℤ pos 4) 3)) in
+      set_px b (r + 2) (clamp255 (px b (r + 2) +ℤ asr (b1 -ℤ c1 +ℤ pos 4) 3))
+
+pub idct_passes : (b : List ℕ) (p stride : ℕ) (coeffs : List ℤ) (off : ℕ)
+    → idct_add b p stride coeffs off ≡ idct_rows b p stride (each_short (idct_columns_exact coeffs off))
+unfolding idct_add idct_columns idct_rows idct_columns_exact for_count replicate
+idct_passes b p stride coeffs off = refl
+
+-- The hypothesis of `TransformOne_C`'s theorem: every value of the first pass fits in a `short`.
+-- libwebp keeps these values in `int`s (`int C[4 * 4]`), the specification (as the reference
+-- decoder, `short tmp[16]`) in `short`s.
+abbrev pub ColumnsFit : (coeffs : List ℤ) (off : ℕ) → Type 0
+ColumnsFit coeffs off = (k : ℕ) → k < 16 → I16 (at (idct_columns_exact coeffs off) k)
+
+-- ---- Both, as four columns then four rows
+
+-- The four columns of a block of coefficients.
+abbrev pub column : (col : ℤ → ℤ → ℤ → ℤ → List ℤ) (x : ℕ → ℤ) (k : ℕ) → List ℤ
+column col x k = col (x k) (x (k + 4)) (x (k + 8)) (x (k + 12))
+
+pub one_stored : (input : List ℤ) (dst : List ℕ) (off : ℕ)
+    → transform_one input dst off
+      ≡ pixel_rows idct_row_w (column idct_col_w (at input) 0) (column idct_col_w (at input) 1)
+          (column idct_col_w (at input) 2) (column idct_col_w (at input) 3) dst off 32
+unfolding for_count replicate
+one_stored input dst off = refl
+
+pub idct_columns_grid : (coeffs : List ℤ) → idct_columns_exact coeffs 0 ≡ grid idct_col as_row (at coeffs)
+unfolding idct_columns_exact for_count replicate
+idct_columns_grid coeffs = refl
+
+pub idct_rows_grid : (b : List ℕ) (p stride : ℕ) (x : ℕ → ℤ)
+    → idct_rows b p stride (grid idct_col as_row x)
+      ≡ pixel_rows idct_row (column idct_col x 0) (column idct_col x 1) (column idct_col x 2)
+          (column idct_col x 3) b p stride
+unfolding idct_rows for_count
+idct_rows_grid b p stride x = refl
+
+-- `TransformOne_C` against `idct_add`: where the first pass fits in `short`s, the code adds the
+-- specification's inverse DCT to the 4x4 block at `off` (the port's stride is `BPS` = 32).
+pub one_is_idct_add : (input : List ℤ) (dst : List ℕ) (off : ℕ) → ShortsAt input → ColumnsFit input 0
+    → transform_one input dst off ≡ idct_add dst off 32 input 0
+one_is_idct_add input dst off shorts fits =
+    let x = at input in
+    let tmp = idct_columns_exact input 0 in
+    let on_grid : (k : ℕ) → k < 16 → I16 (at (grid idct_col as_row x) k) =
+        λ k inside. subst (λ l. I16 (at l k)) (idct_columns_grid input) (fits k inside) in
+    let exact : each_short tmp ≡ tmp =
+        shorts_fit tmp (λ k inside. fits k (omega (inside, ap length (idct_columns_grid input)))) in
+    let spec : idct_add dst off 32 input 0
+            ≡ pixel_rows idct_row (column idct_col x 0) (column idct_col x 1) (column idct_col x 2)
+                (column idct_col x 3) dst off 32 =
+        idct_passes dst off 32 input 0 ∙ ap (idct_rows dst off 32) (exact ∙ idct_columns_grid input)
+        ∙ idct_rows_grid dst off 32 x in
+    let col : (k : ℕ) → column idct_col_w x k ≡ column idct_col x k =
+        λ k. idct_col_is (x k) (x (k + 4)) (x (k + 8)) (x (k + 12)) (shorts (k + 4)) (shorts (k + 12)) in
+    let columns : pixel_rows idct_row_w (column idct_col_w x 0) (column idct_col_w x 1) (column idct_col_w x 2)
+                (column idct_col_w x 3) dst off 32
+            ≡ pixel_rows idct_row_w (column idct_col x 0) (column idct_col x 1) (column idct_col x 2)
+                (column idct_col x 3) dst off 32 =
+        λ j. pixel_rows idct_row_w (col 0 j) (col 1 j) (col 2 j) (col 3 j) dst off 32 in
+    let c0 = column idct_col x 0 in
+    let c1 = column idct_col x 1 in
+    let c2 = column idct_col x 2 in
+    let c3 = column idct_col x 3 in
+    let rows : pixel_rows idct_row_w (column idct_col x 0) (column idct_col x 1) (column idct_col x 2)
+                (column idct_col x 3) dst off 32
+            ≡ pixel_rows idct_row (column idct_col x 0) (column idct_col x 1) (column idct_col x 2)
+                (column idct_col x 3) dst off 32 =
+        pixel_rows_path idct_row_w idct_row c0 c1 c2 c3 c0 c1 c2 c3 dst off 32
+          (λ s r. idct_row_is s r (at c0 0) (at c1 0) (at c2 0) (at c3 0) (on_grid 1 omega) (on_grid 3 omega))
+          (λ s r. idct_row_is s r (at c0 1) (at c1 1) (at c2 1) (at c3 1) (on_grid 5 omega) (on_grid 7 omega))
+          (λ s r. idct_row_is s r (at c0 2) (at c1 2) (at c2 2) (at c3 2) (on_grid 9 omega) (on_grid 11 omega))
+          (λ s r. idct_row_is s r (at c0 3) (at c1 3) (at c2 3) (at c3 3) (on_grid 13 omega) (on_grid 15 omega)) in
+    one_stored input dst off ∙ columns ∙ rows ∙ sym spec
+
+-- ---- The special cases, as the code computes them
+
+-- `TransformAC3_C(in, dst)`, exactly.
+abbrev pub transform_ac3 : (input : List ℤ) (dst : List ℕ) (off : ℕ) → List ℕ
+transform_ac3 input dst off =
+    let a : ℤ = at input 0 +ℤ pos 4 in
+    let c4 : ℤ = mul2 (at input 4) in
+    let d4 : ℤ = mul1 (at input 4) in
+    let c1 : ℤ = mul2 (at input 1) in
+    let d1 : ℤ = mul1 (at input 1) in
+    store2 (store2 (store2 (store2 dst (off + 0 * 32) (a +ℤ d4) d1 c1) (off + 1 * 32) (a +ℤ c4) d1 c1)
+              (off + 2 * 32) (a -ℤ c4) d1 c1) (off + 3 * 32) (a -ℤ d4) d1 c1
+
+-- One `STORE(i, j, DC)` of `TransformDC_C`.
+abbrev pub dc_pixel : (dc : ℤ) (off j i : ℕ) (dst : List ℕ) → List ℕ
+dc_pixel dc off j i dst = store dst (off + j * 32 + i) dc
+
+-- One row of them.
+abbrev pub dc_row : (dc : ℤ) (off j : ℕ) (dst : List ℕ) → List ℕ
+dc_row dc off j dst = turns 4 dst (dc_pixel dc off j)
+
+-- `TransformDC_C(in, dst)`, exactly.
+abbrev pub transform_dc : (input : List ℤ) (dst : List ℕ) (off : ℕ) → List ℕ
+transform_dc input dst off = turns 4 dst (dc_row (at input 0 +ℤ pos 4) off)
+
+-- ---- A block is its first sixteen coefficients
+
+abbrev pub first16 : (ℕ → ℤ) → ℕ → ℤ
+first16 x =
+    at [ x 0, x 1, x 2, x 3, x 4, x 5, x 6, x 7, x 8, x 9, x 10, x 11, x 12, x 13, x 14, x 15 ]
+
+-- Two blocks with the same sixteen coefficients.
+abbrev pub SameBlock : (c c' : List ℤ) → Type 0
+SameBlock c c' = (k : ℕ) → k < 16 → at c k ≡ at c' k
+
+pub first16_path : (c c' : List ℤ) → SameBlock c c' → first16 (at c) ≡ first16 (at c')
+first16_path c c' h =
+    λ j. at [ h 0 omega j, h 1 omega j, h 2 omega j, h 3 omega j, h 4 omega j, h 5 omega j, h 6 omega j,
+              h 7 omega j, h 8 omega j, h 9 omega j, h 10 omega j, h 11 omega j, h 12 omega j, h 13 omega j,
+              h 14 omega j, h 15 omega j ]
+
+pub one_ext : (c c' : List ℤ) (dst : List ℕ) (off : ℕ) → SameBlock c c'
+    → transform_one c dst off ≡ transform_one c' dst off
+one_ext c c' dst off same =
+    let rows : (ℕ → ℤ) → List ℕ =
+        λ x. pixel_rows idct_row_w (column idct_col_w x 0) (column idct_col_w x 1) (column idct_col_w x 2)
+               (column idct_col_w x 3) dst off 32 in
+    one_stored c dst off ∙ ap rows (first16_path c c' same) ∙ sym (one_stored c' dst off)
+
+pub columns_ext : (c c' : List ℤ) → SameBlock c c' → idct_columns_exact c 0 ≡ idct_columns_exact c' 0
+columns_ext c c' same =
+    idct_columns_grid c ∙ ap (grid idct_col as_row) (first16_path c c' same) ∙ sym (idct_columns_grid c')
+
+pub idct_add_ext : (b : List ℕ) (p stride : ℕ) (c c' : List ℤ) → SameBlock c c'
+    → idct_add b p stride c 0 ≡ idct_add b p stride c' 0
+idct_add_ext b p stride c c' same =
+    idct_passes b p stride c 0 ∙ ap (λ t. idct_rows b p stride (each_short t)) (columns_ext c c' same)
+    ∙ sym (idct_passes b p stride c' 0)
+
+-- A property of every element of a list, and so of every `at`.
+abbrev pub Each : (P : ℤ → Type 0) → List ℤ → Type 0
+Each P [] = ⊤
+Each P (x ∷ xs) = P x × Each P xs
+
+pub each_at : (P : ℤ → Type 0) (l : List ℤ) → P (pos 0) → Each P l → (k : ℕ) → P (at l k)
+each_at P [] zero_too all k = zero_too
+each_at P (x ∷ xs) zero_too all zero = all.0
+each_at P (x ∷ xs) zero_too all (suc k) = each_at P xs zero_too all.1 k
+
+-- ---- Sums with zeros
+
+pub flat_pp : (u z w : ℤ) → z ≡ pos 0 → w ≡ pos 0 → (u +ℤ z) +ℤ w ≡ u
+flat_pp u z w p q = (λ j. (u +ℤ p j) +ℤ q j) ∙ eq_of_parts _ _ (omega integers)
+
+pub flat_mp : (u z w : ℤ) → z ≡ pos 0 → w ≡ pos 0 → (u -ℤ z) +ℤ w ≡ u
+flat_mp u z w p q = (λ j. (u -ℤ p j) +ℤ q j) ∙ eq_of_parts _ _ (omega integers)
+
+pub flat_mm : (u z w : ℤ) → z ≡ pos 0 → w ≡ pos 0 → (u -ℤ z) -ℤ w ≡ u
+flat_mm u z w p q = (λ j. (u -ℤ p j) -ℤ q j) ∙ eq_of_parts _ _ (omega integers)
+
+pub flat_pm : (u z w : ℤ) → z ≡ pos 0 → w ≡ pos 0 → (u +ℤ z) -ℤ w ≡ u
+flat_pm u z w p q = (λ j. (u +ℤ p j) -ℤ q j) ∙ eq_of_parts _ _ (omega integers)
+
+-- The two macros at zero.
+pub mul1_zero : mul1 (pos 0) ≡ pos 0
+mul1_zero = refl
+
+pub mul2_zero : mul2 (pos 0) ≡ pos 0
+mul2_zero = refl
+
+-- ---- `TransformDC_C` is `TransformOne_C` on a block with only its DC
+
+-- Only `in[0]` is non-zero.
+abbrev pub OnlyDc : List ℤ → Type 0
+OnlyDc c = (k : ℕ) → 0 < k → k < 16 → at c k ≡ pos 0
+
+pub dc_block : (c : List ℤ) → OnlyDc c → SameBlock c [ at c 0 ]
+dc_block c only zero inside = refl
+dc_block c only (suc k) inside = only (suc k) omega inside
+
+abbrev pub zeros4 : List ℤ
+zeros4 = [ pos 0, pos 0, pos 0, pos 0 ]
+
+-- The code's first pass on a column with one coefficient.
+pub dc_col_w : (v : ℤ) → idct_col_w v (pos 0) (pos 0) (pos 0) ≡ [ v, v, v, v ]
+dc_col_w v =
+    let d : mul1 (pos 0) +ℤ mul2 (pos 0) ≡ pos 0 = refl in
+    let c : mul2 (pos 0) -ℤ mul1 (pos 0) ≡ pos 0 = refl in
+    λ j. [ flat_pp v (pos 0) _ refl d j, flat_mp v (pos 0) _ refl c j, flat_mm v (pos 0) _ refl c j,
+           flat_pm v (pos 0) _ refl d j ]
+
+-- Four `STORE`s of one value on the row at `r`.
+abbrev pub dc_stores : (s : List ℕ) (r : ℕ) (t0 t1 t2 t3 : ℤ) → List ℕ
+dc_stores s r t0 t1 t2 t3 =
+    let dc : ℤ = t0 +ℤ pos 4 in
+    store (store (store (store s (r + 0) dc) (r + 1) dc) (r + 2) dc) (r + 3) dc
+
+-- The code's second pass on a row with one value.
+pub dc_row_w : (s : List ℕ) (r : ℕ) (v : ℤ)
+    → idct_row_w s r v (pos 0) (pos 0) (pos 0) ≡ dc_stores s r v (pos 0) (pos 0) (pos 0)
+dc_row_w s r v =
+    let d : mul1 (pos 0) +ℤ mul2 (pos 0) ≡ pos 0 = refl in
+    let c : mul2 (pos 0) -ℤ mul1 (pos 0) ≡ pos 0 = refl in
+    let u : ℤ = v +ℤ pos 4 in
+    λ j. store (store (store (store s (r + 0) (flat_pp u (pos 0) _ refl d j)) (r + 1) (flat_mp u (pos 0) _ refl c j))
+                  (r + 2) (flat_mm u (pos 0) _ refl c j)) (r + 3) (flat_pm u (pos 0) _ refl d j)
+
+pub dc_is_one_at : (v : ℤ) (dst : List ℕ) (off : ℕ) → transform_dc [ v ] dst off ≡ transform_one [ v ] dst off
+dc_is_one_at v dst off =
+    let vs : List ℤ = [ v, v, v, v ] in
+    let code : transform_dc [ v ] dst off ≡ pixel_rows dc_stores vs zeros4 zeros4 zeros4 dst off 32 = refl in
+    let rows : pixel_rows dc_stores vs zeros4 zeros4 zeros4 dst off 32
+            ≡ pixel_rows idct_row_w vs zeros4 zeros4 zeros4 dst off 32 =
+        pixel_rows_path dc_stores idct_row_w vs zeros4 zeros4 zeros4 vs zeros4 zeros4 zeros4 dst off 32
+          (λ s r. sym (dc_row_w s r v)) (λ s r. sym (dc_row_w s r v)) (λ s r. sym (dc_row_w s r v))
+          (λ s r. sym (dc_row_w s r v)) in
+    let columns : pixel_rows idct_row_w (idct_col_w v (pos 0) (pos 0) (pos 0)) zeros4 zeros4 zeros4 dst off 32
+            ≡ pixel_rows idct_row_w vs zeros4 zeros4 zeros4 dst off 32 =
+        λ j. pixel_rows idct_row_w (dc_col_w v j) zeros4 zeros4 zeros4 dst off 32 in
+    code ∙ rows ∙ sym columns ∙ sym (one_stored [ v ] dst off)
+
+-- `TransformDC_C` against `TransformOne_C`: the same on a block with only its DC.
+pub dc_is_one : (input : List ℤ) (dst : List ℕ) (off : ℕ) → OnlyDc input
+    → transform_dc input dst off ≡ transform_one input dst off
+dc_is_one input dst off only =
+    dc_is_one_at (at input 0) dst off ∙ sym (one_ext input [ at input 0 ] dst off (dc_block input only))
+
+-- The specification's first pass on a column with one coefficient.
+pub dc_col : (v : ℤ) → idct_col v (pos 0) (pos 0) (pos 0) ≡ [ v, v, v, v ]
+dc_col v =
+    λ j. [ flat_pp v (pos 0) (pos 0) refl refl j, flat_mp v (pos 0) (pos 0) refl refl j,
+           flat_mm v (pos 0) (pos 0) refl refl j, flat_pm v (pos 0) (pos 0) refl refl j ]
+
+-- A block with only its DC has a first pass of `short`s: it is the DC, four times.
+pub dc_fits : (input : List ℤ) → I16 (at input 0) → OnlyDc input → ColumnsFit input 0
+dc_fits input short only k inside =
+    let v = at input 0 in
+    let z : I16 (pos 0) = (grind integers, grind integers) in
+    let c0 = dc_col v in
+    let tmp : List ℤ =
+        [ v, pos 0, pos 0, pos 0, v, pos 0, pos 0, pos 0, v, pos 0, pos 0, pos 0, v, pos 0, pos 0, pos 0 ] in
+    let first : idct_columns_exact [ v ] 0 ≡ tmp =
+        idct_columns_grid [ v ]
+        ∙ (λ j. [ at (c0 j) 0, pos 0, pos 0, pos 0, at (c0 j) 1, pos 0, pos 0, pos 0, at (c0 j) 2, pos 0, pos 0,
+                  pos 0, at (c0 j) 3, pos 0, pos 0, pos 0 ]) in
+    let same : idct_columns_exact input 0 ≡ tmp = columns_ext input [ v ] (dc_block input only) ∙ first in
+    subst (λ l. I16 (at l k)) (sym same)
+      (each_at I16 tmp z
+        (short, (z, (z, (z, (short, (z, (z, (z, (short, (z, (z, (z, (short, (z, (z, (z, tt))))))))))))))))
+        k)
+
+-- `TransformDC_C` against `idct_add`, on a block with only its DC.
+pub dc_is_idct_add : (input : List ℤ) (dst : List ℕ) (off : ℕ) → ShortsAt input → OnlyDc input
+    → transform_dc input dst off ≡ idct_add dst off 32 input 0
+dc_is_idct_add input dst off shorts only =
+    dc_is_one input dst off only
+    ∙ one_is_idct_add input dst off shorts (dc_fits input (shorts 0) only)
+
+-- ---- `TransformAC3_C` is `TransformOne_C` on a block with only `in[0]`, `in[1]` and `in[4]`
+
+abbrev pub OnlyAc3 : List ℤ → Type 0
+OnlyAc3 c = (k : ℕ) → k < 16 → k ≢ 0 → k ≢ 1 → k ≢ 4 → at c k ≡ pos 0
+
+pub ac3_block : (c : List ℤ) → OnlyAc3 c → SameBlock c [ at c 0, at c 1, pos 0, pos 0, at c 4 ]
+ac3_block c only zero inside = refl
+ac3_block c only (suc zero) inside = refl
+ac3_block c only (suc (suc zero)) inside = only 2 omega (λ e. absurd (omega e)) (λ e. absurd (omega e)) (λ e. absurd (omega e))
+ac3_block c only (suc (suc (suc zero))) inside = only 3 omega (λ e. absurd (omega e)) (λ e. absurd (omega e)) (λ e. absurd (omega e))
+ac3_block c only (suc (suc (suc (suc zero)))) inside = refl
+ac3_block c only (suc (suc (suc (suc (suc k))))) inside =
+    only (suc (suc (suc (suc (suc k))))) inside (λ e. absurd (omega e)) (λ e. absurd (omega e)) (λ e. absurd (omega e))
+
+-- The code's first pass on the first column, `in[0]` and `in[4]`: the four `DC`s of `STORE2`,
+-- before their rounding constant.
+pub ac3_col_w : (v0 v4 : ℤ)
+    → idct_col_w v0 v4 (pos 0) (pos 0) ≡ [ v0 +ℤ mul1 v4, v0 +ℤ mul2 v4, v0 -ℤ mul2 v4, v0 -ℤ mul1 v4 ]
+ac3_col_w v0 v4 =
+    let d4 : ℤ = mul1 v4 in
+    let c4 : ℤ = mul2 v4 in
+    let e0 : (v0 +ℤ pos 0) +ℤ (d4 +ℤ mul2 (pos 0)) ≡ v0 +ℤ d4 = eq_of_parts _ _ (omega integers) in
+    let e1 : (v0 -ℤ pos 0) +ℤ (c4 -ℤ mul1 (pos 0)) ≡ v0 +ℤ c4 = eq_of_parts _ _ (omega integers) in
+    let e2 : (v0 -ℤ pos 0) -ℤ (c4 -ℤ mul1 (pos 0)) ≡ v0 -ℤ c4 = eq_of_parts _ _ (omega integers) in
+    let e3 : (v0 +ℤ pos 0) -ℤ (d4 +ℤ mul2 (pos 0)) ≡ v0 -ℤ d4 = eq_of_parts _ _ (omega integers) in
+    λ j. [ e0 j, e1 j, e2 j, e3 j ]
+
+-- `STORE2` on the row at `r`, as a row of the second pass.
+abbrev pub ac3_stores : (s : List ℕ) (r : ℕ) (t0 t1 t2 t3 : ℤ) → List ℕ
+ac3_stores s r t0 t1 t2 t3 = store2 s r t0 (mul1 t1) (mul2 t1)
+
+-- The code's second pass on a row with two values.
+pub ac3_row_w : (s : List ℕ) (r : ℕ) (t t1 dc : ℤ) → dc ≡ t +ℤ pos 4
+    → idct_row_w s r t t1 (pos 0) (pos 0) ≡ store2 s r dc (mul1 t1) (mul2 t1)
+ac3_row_w s r t t1 dc rounded =
+    let d1 : ℤ = mul1 t1 in
+    let c1 : ℤ = mul2 t1 in
+    let u : ℤ = t +ℤ pos 4 in
+    let e0 : (u +ℤ pos 0) +ℤ (d1 +ℤ mul2 (pos 0)) ≡ u +ℤ d1 = eq_of_parts _ _ (omega integers) in
+    let e1 : (u -ℤ pos 0) +ℤ (c1 -ℤ mul1 (pos 0)) ≡ u +ℤ c1 = eq_of_parts _ _ (omega integers) in
+    let e2 : (u -ℤ pos 0) -ℤ (c1 -ℤ mul1 (pos 0)) ≡ u -ℤ c1 = eq_of_parts _ _ (omega integers) in
+    let e3 : (u +ℤ pos 0) -ℤ (d1 +ℤ mul2 (pos 0)) ≡ u -ℤ d1 = eq_of_parts _ _ (omega integers) in
+    (λ j. store (store (store (store s (r + 0) (e0 j)) (r + 1) (e1 j)) (r + 2) (e2 j)) (r + 3) (e3 j))
+    ∙ ap (λ z. store2 s r z d1 c1) (sym rounded)
+
+pub ac3_is_one_at : (v0 v1 v4 : ℤ) (dst : List ℕ) (off : ℕ)
+    → transform_ac3 [ v0, v1, pos 0, pos 0, v4 ] dst off ≡ transform_one [ v0, v1, pos 0, pos 0, v4 ] dst off
+ac3_is_one_at v0 v1 v4 dst off =
+    let a : ℤ = v0 +ℤ pos 4 in
+    let d4 : ℤ = mul1 v4 in
+    let c4 : ℤ = mul2 v4 in
+    let dcs : List ℤ = [ a +ℤ d4, a +ℤ c4, a -ℤ c4, a -ℤ d4 ] in
+    let ts : List ℤ = [ v0 +ℤ d4, v0 +ℤ c4, v0 -ℤ c4, v0 -ℤ d4 ] in
+    let vs : List ℤ = [ v1, v1, v1, v1 ] in
+    let code : transform_ac3 [ v0, v1, pos 0, pos 0, v4 ] dst off
+            ≡ pixel_rows ac3_stores dcs vs zeros4 zeros4 dst off 32 = refl in
+    let rows : pixel_rows idct_row_w ts vs zeros4 zeros4 dst off 32
+            ≡ pixel_rows ac3_stores dcs vs zeros4 zeros4 dst off 32 =
+        pixel_rows_path idct_row_w ac3_stores ts vs zeros4 zeros4 dcs vs zeros4 zeros4 dst off 32
+          (λ s r. ac3_row_w s r (v0 +ℤ d4) v1 (a +ℤ d4) (eq_of_parts _ _ (omega integers)))
+          (λ s r. ac3_row_w s r (v0 +ℤ c4) v1 (a +ℤ c4) (eq_of_parts _ _ (omega integers)))
+          (λ s r. ac3_row_w s r (v0 -ℤ c4) v1 (a -ℤ c4) (eq_of_parts _ _ (omega integers)))
+          (λ s r. ac3_row_w s r (v0 -ℤ d4) v1 (a -ℤ d4) (eq_of_parts _ _ (omega integers))) in
+    let columns : pixel_rows idct_row_w (idct_col_w v0 v4 (pos 0) (pos 0)) (idct_col_w v1 (pos 0) (pos 0) (pos 0))
+                zeros4 zeros4 dst off 32
+            ≡ pixel_rows idct_row_w ts vs zeros4 zeros4 dst off 32 =
+        λ j. pixel_rows idct_row_w (ac3_col_w v0 v4 j) (dc_col_w v1 j) zeros4 zeros4 dst off 32 in
+    code ∙ sym rows ∙ sym columns ∙ sym (one_stored [ v0, v1, pos 0, pos 0, v4 ] dst off)
+
+-- `TransformAC3_C` against `TransformOne_C`: the same on a block with only `in[0]`, `in[1]`, `in[4]`.
+pub ac3_is_one : (input : List ℤ) (dst : List ℕ) (off : ℕ) → OnlyAc3 input
+    → transform_ac3 input dst off ≡ transform_one input dst off
+ac3_is_one input dst off only =
+    ac3_is_one_at (at input 0) (at input 1) (at input 4) dst off
+    ∙ sym (one_ext input [ at input 0, at input 1, pos 0, pos 0, at input 4 ] dst off (ac3_block input only))
+
+-- `TransformAC3_C` against `idct_add`, on such a block.
+pub ac3_is_idct_add : (input : List ℤ) (dst : List ℕ) (off : ℕ) → ShortsAt input → OnlyAc3 input
+    → ColumnsFit input 0 → transform_ac3 input dst off ≡ idct_add dst off 32 input 0
+ac3_is_idct_add input dst off shorts only fits =
+    ac3_is_one input dst off only ∙ one_is_idct_add input dst off shorts fits
+
+-- ---- Two, four blocks
+
+-- `TransformTwo_C(in, dst, do_two)`, exactly.
+abbrev pub transform_two : (input : List ℤ) (dst : List ℕ) (off : ℕ) (do_two : Bool) → List ℕ
+transform_two input dst off do_two =
+    let first : List ℕ = transform_one input dst off in
+    if do_two then transform_one (drop 16 input) first (off + 4) else first
+
+-- `TransformUV_C(in, dst)`, exactly.
+abbrev pub transform_uv : (input : List ℤ) (dst : List ℕ) (off : ℕ) → List ℕ
+transform_uv input dst off =
+    transform_two (drop (2 * 16) input) (transform_two (drop (0 * 16) input) dst off true) (off + 4 * 32) true
+
+-- One step of `TransformDCUV_C`: `if (in[k * 16]) TransformDC_C(in + k * 16, dst + at)`.
+abbrev pub dc_if : (input : List ℤ) (k : ℕ) (dst : List ℕ) (off : ℕ) → List ℕ
+dc_if input k dst off =
+    if eqb_ℤ (at input (k * 16)) (pos 0) then dst else transform_dc (drop (k * 16) input) dst off
+
+-- `TransformDCUV_C(in, dst)`, exactly.
+abbrev pub transform_dc_uv : (input : List ℤ) (dst : List ℕ) (off : ℕ) → List ℕ
+transform_dc_uv input dst off =
+    dc_if input 3 (dc_if input 2 (dc_if input 1 (dc_if input 0 dst off) (off + 4)) (off + 4 * 32)) (off + 4 * 32 + 4)
+
+-- ---- A block further in the coefficients: `in + n`
+
+pub at_drop : (n : ℕ) (c : List ℤ) (k : ℕ) → at (drop n c) k ≡ at c (n + k)
+at_drop zero c k =
+    let same : k ≡ 0 + k = omega in
+    ap (at c) same
+at_drop (suc n) [] k = refl
+at_drop (suc n) (x ∷ xs) k =
+    let step : at xs (n + k) ≡ at (x ∷ xs) (suc (n + k)) = refl in
+    let same : suc (n + k) ≡ suc n + k = omega in
+    at_drop n xs k ∙ step ∙ ap (at (x ∷ xs)) same
+
+-- The first pass, from the sixteen coefficients `ip i k` = `in[i + k]`.
+abbrev pub columns_of : (ip : ℕ → ℕ → ℤ) → List ℤ
+columns_of ip =
+    let op : List ℤ = replicate 16 (pos 0) in
+    for_range 0 4 op λ i op.
+      let a1 : ℤ = ip i 0 +ℤ ip i 8 in
+      let b1 : ℤ = ip i 0 -ℤ ip i 8 in
+      let temp1 : ℤ = asr (ip i 4 *ℤ sinpi8sqrt2) 16 in
+      let temp2 : ℤ = ip i 12 +ℤ asr (ip i 12 *ℤ cospi8sqrt2minus1) 16 in
+      let c1 : ℤ = temp1 -ℤ temp2 in
+      let temp1 : ℤ = ip i 4 +ℤ asr (ip i 4 *ℤ cospi8sqrt2minus1) 16 in
+      let temp2 : ℤ = asr (ip i 12 *ℤ sinpi8sqrt2) 16 in
+      let d1 : ℤ = temp1 +ℤ temp2 in
+      let op : List ℤ = set op (i + 4 * 0) (a1 +ℤ d1) in
+      let op : List ℤ = set op (i + 4 * 3) (a1 -ℤ d1) in
+      let op : List ℤ = set op (i + 4 * 1) (b1 +ℤ c1) in
+      set op (i + 4 * 2) (b1 -ℤ c1)
+
+pub columns_are : (c : List ℤ) (n : ℕ) → idct_columns_exact c n ≡ columns_of (λ i k. at c (n + i + k))
+unfolding idct_columns_exact
+columns_are c n = refl
+
+pub columns_drop : (c : List ℤ) (n : ℕ) → idct_columns_exact c n ≡ idct_columns_exact (drop n c) 0
+columns_drop c n =
+    let same : (i k : ℕ) → at c (n + i + k) ≡ at (drop n c) (0 + i + k) =
+        λ i k.
+          let index : n + i + k ≡ n + (0 + i + k) = omega in
+          ap (at c) index ∙ sym (at_drop n c (0 + i + k)) in
+    columns_are c n ∙ (λ j. columns_of (λ i k. same i k j)) ∙ sym (columns_are (drop n c) 0)
+
+pub idct_add_drop : (b : List ℕ) (p stride : ℕ) (c : List ℤ) (n : ℕ)
+    → idct_add b p stride c n ≡ idct_add b p stride (drop n c) 0
+idct_add_drop b p stride c n =
+    idct_passes b p stride c n ∙ ap (λ t. idct_rows b p stride (each_short t)) (columns_drop c n)
+    ∙ sym (idct_passes b p stride (drop n c) 0)
+
+pub fits_drop : (c : List ℤ) (n : ℕ) → ColumnsFit c n → ColumnsFit (drop n c) 0
+fits_drop c n fits k inside = subst (λ l. I16 (at l k)) (columns_drop c n) (fits k inside)
+
+pub shorts_drop : (c : List ℤ) (n : ℕ) → ShortsAt c → ShortsAt (drop n c)
+shorts_drop c n shorts k = subst I16 (sym (at_drop n c k)) (shorts (n + k))
+
+-- `TransformOne_C(in + n, dst)` against `idct_add` on the block at `n`.
+pub one_is_idct_add_at : (input : List ℤ) (dst : List ℕ) (off n : ℕ) → ShortsAt input → ColumnsFit input n
+    → transform_one (drop n input) dst off ≡ idct_add dst off 32 input n
+one_is_idct_add_at input dst off n shorts fits =
+    one_is_idct_add (drop n input) dst off (shorts_drop input n shorts) (fits_drop input n fits)
+    ∙ sym (idct_add_drop dst off 32 input n)
+
+-- The specification's `idct_add` on one block, or on two that are side by side (the second
+-- one's coefficients follow the first one's).
+abbrev pub idct_add_two : (b : List ℕ) (p : ℕ) (coeffs : List ℤ) (n : ℕ) (two : Bool) → List ℕ
+idct_add_two b p coeffs n two =
+    let first : List ℕ = idct_add b p 32 coeffs n in
+    if two then idct_add first (p + 4) 32 coeffs (n + 16) else first
+
+-- `TransformTwo_C(in + n, dst, do_two)` against it.
+pub two_is_idct_add : (input : List ℤ) (dst : List ℕ) (off n : ℕ) (two : Bool) → ShortsAt input
+    → ColumnsFit input n → (two ≡ true → ColumnsFit input (n + 16))
+    → transform_two (drop n input) dst off two ≡ idct_add_two dst off input n two
+two_is_idct_add input dst off n false shorts fits fits' = one_is_idct_add_at input dst off n shorts fits
+two_is_idct_add input dst off n true shorts fits fits' =
+    let first : transform_one (drop n input) dst off ≡ idct_add dst off 32 input n =
+        one_is_idct_add_at input dst off n shorts fits in
+    let again : drop 16 (drop n input) ≡ drop (n + 16) input = drop-drop 16 n input in
+    (λ j. transform_one (again j) (first j) (off + 4))
+    ∙ one_is_idct_add_at input (idct_add dst off 32 input n) (off + 4) (n + 16) shorts (fits' refl)
+
+-- The specification's `idct_add` on the four blocks of an 8x8 block, in the order U or V has them.
+abbrev pub idct_add_four : (b : List ℕ) (p : ℕ) (coeffs : List ℤ) (n : ℕ) → List ℕ
+idct_add_four b p coeffs n = idct_add_two (idct_add_two b p coeffs n true) (p + 4 * 32) coeffs (n + 32) true
+
+-- Each of the four first passes fits in `short`s.
+abbrev pub FourFit : (coeffs : List ℤ) (n : ℕ) → Type 0
+FourFit coeffs n =
+    ColumnsFit coeffs n × ColumnsFit coeffs (n + 16) × ColumnsFit coeffs (n + 32) × ColumnsFit coeffs (n + 32 + 16)
+
+-- `TransformUV_C(in, dst)` against it.
+pub uv_is_idct_add : (input : List ℤ) (dst : List ℕ) (off : ℕ) → ShortsAt input → FourFit input 0
+    → transform_uv input dst off ≡ idct_add_four dst off input 0
+uv_is_idct_add input dst off shorts fits =
+    let first : transform_two (drop 0 input) dst off true ≡ idct_add_two dst off input 0 true =
+        two_is_idct_add input dst off 0 true shorts fits.0 (λ _. fits.1) in
+    (λ j. transform_two (drop 32 input) (first j) (off + 4 * 32) true)
+    ∙ two_is_idct_add input (idct_add_two dst off input 0 true) (off + 4 * 32) 32 true shorts fits.2 (λ _. fits.3)
+
+-- ---- `TransformDCUV_C`: four `TransformDC_C`, each skipped where its DC is zero
+
+-- The elements of a `&mut [u8]` are bytes: the form of its `ranges` fact.
+abbrev pub ByteItems : List ℕ → Type 0
+ByteItems b = (i : ℕ) (x : ℕ) → get_elem? b i ≡ Some x → x < 256
+
+-- The same, of every `get_or`.
+abbrev pub Bytes : List ℕ → Type 0
+Bytes b = (k : ℕ) → get_or b k 0 < 256
+
+pub bytes_at : (b : List ℕ) → ByteItems b → Bytes b
+bytes_at b bytes k =
+    let cases : (k < length b) ⊎ (length b ≤ k) = omega in
+    elim cases [
+      inl inside ↦ bytes k (get_or b k 0) (get_elem?-eq-get_or b 0 inside)
+    | inr outside ↦ omega (get_or-eq_default b 0 outside)
+    ]
+
+-- A `STORE` keeps bytes.
+pub store_bytes : (b : List ℕ) (j : ℕ) (v : ℤ) → Bytes b → Bytes (store b j v)
+store_bytes b j v bytes k =
+    let y : ℕ = to_nat (clamp255 (px b j +ℤ asr v 3)) % 256 in
+    let small : y < 256 = omega in
+    let cases : (length b ≤ j) ⊎ ((j < length b) × (j ≡ k)) ⊎ (j ≢ k) = omega in
+    elim cases [
+      inl outside ↦ subst (λ l. get_or l k 0 < 256) (sym (set_of_length-le b j y outside)) (bytes k)
+    | inr rest ↦ elim rest [
+        inl here ↦
+          subst (λ n. get_or (set b j y) n 0 < 256) here.1
+            (subst (λ z. z < 256) (sym (get_or-set_same b j y 0 here.0)) small)
+      | inr other ↦ subst (λ z. z < 256) (sym (get_or-set-ne b j k y 0 other)) (bytes k)
+      ]
+    ]
+
+-- What every turn keeps, a loop keeps.
+pub turns_keep : {S : Type 0} (P : S → Type 0) (f : ℕ → S → S) → ((i : ℕ) (s : S) → P s → P (f i s))
+    → (n : ℕ) (s : S) → P s → P (turns n s f)
+turns_keep P f keeps zero s start = start
+turns_keep P f keeps (suc n) s start = keeps n (turns n s f) (turns_keep P f keeps n s start)
+
+pub dc_bytes : (input : List ℤ) (b : List ℕ) (off : ℕ) → Bytes b → Bytes (transform_dc input b off)
+dc_bytes input b off bytes =
+    let dc : ℤ = at input 0 +ℤ pos 4 in
+    turns_keep Bytes (dc_row dc off)
+      (λ j s row. turns_keep Bytes (dc_pixel dc off j) (λ i t. store_bytes t (off + j * 32 + i) dc) 4 s row) 4 b
+      bytes
+
+-- A `STORE` of the rounding constant alone changes nothing.
+pub store_nothing : (b : List ℕ) (j : ℕ) → Bytes b → store b j (pos 4) ≡ b
+unfolding clamp255
+store_nothing b j bytes =
+    let x : ℕ = get_or b j 0 in
+    let small : x < 256 = bytes j in
+    let sum : pos x +ℤ asr (pos 4) 3 ≡ pos x = eq_of_parts _ _ (omega integers) in
+    let clamped : clamp255 (pos x) ≡ pos x = grind integers in
+    let whole : x % 256 ≡ x = omega in
+    let value : to_nat (clamp255 (pos x +ℤ asr (pos 4) 3)) % 256 ≡ x =
+        ap (λ z. to_nat (clamp255 z) % 256) sum ∙ ap (λ z. to_nat z % 256) clamped ∙ whole in
+    ap (set b j) value ∙ set-get_or b j 0
+
+pub dc_row_nothing : (b : List ℕ) (off j : ℕ) → Bytes b → dc_row (pos 4) off j b ≡ b
+dc_row_nothing b off j bytes =
+    let r : ℕ = off + j * 32 in
+    let none : (i : ℕ) → store b (r + i) (pos 4) ≡ b = λ i. store_nothing b (r + i) bytes in
+    ap (λ s. store (store (store s (r + 1) (pos 4)) (r + 2) (pos 4)) (r + 3) (pos 4)) (none 0)
+    ∙ ap (λ s. store (store s (r + 2) (pos 4)) (r + 3) (pos 4)) (none 1)
+    ∙ ap (λ s. store s (r + 3) (pos 4)) (none 2)
+    ∙ none 3
+
+-- `TransformDC_C` on a block whose DC is zero changes nothing.
+pub dc_nothing : (input : List ℤ) (b : List ℕ) (off : ℕ) → Bytes b → at input 0 ≡ pos 0
+    → transform_dc input b off ≡ b
+dc_nothing input b off bytes zero_dc =
+    let none : (j : ℕ) → dc_row (pos 4) off j b ≡ b = λ j. dc_row_nothing b off j bytes in
+    ap (λ v. turns 4 b (dc_row (v +ℤ pos 4) off)) zero_dc
+    ∙ ap (λ s. dc_row (pos 4) off 3 (dc_row (pos 4) off 2 (dc_row (pos 4) off 1 s))) (none 0)
+    ∙ ap (λ s. dc_row (pos 4) off 3 (dc_row (pos 4) off 2 s)) (none 1)
+    ∙ ap (λ s. dc_row (pos 4) off 3 s) (none 2)
+    ∙ none 3
+
+pub pick_else : (c : Bool) (b t : List ℕ) → (c ≡ true → t ≡ b) → (if c then b else t) ≡ t
+pick_else true b t same = sym (same refl)
+pick_else false b t same = refl
+
+pub skip_is_nothing : (v : ℤ) (b t : List ℕ) → (v ≡ pos 0 → t ≡ b) → (if eqb_ℤ v (pos 0) then b else t) ≡ t
+skip_is_nothing v b t same = pick_else (eqb_ℤ v (pos 0)) b t (λ yes. same (eqb_ℤ_true v (pos 0) yes))
+
+-- So the test `if (in[k * 16])` can be dropped.
+pub dc_if_is : (input : List ℤ) (k : ℕ) (b : List ℕ) (off : ℕ) → Bytes b
+    → dc_if input k b off ≡ transform_dc (drop (k * 16) input) b off
+dc_if_is input k b off bytes =
+    let index : k * 16 + 0 ≡ k * 16 = omega in
+    skip_is_nothing (at input (k * 16)) b (transform_dc (drop (k * 16) input) b off)
+      (λ zero_dc. dc_nothing (drop (k * 16) input) b off bytes
+                    (at_drop (k * 16) input 0 ∙ ap (at input) index ∙ zero_dc))
+
+-- The two ways of `if (in[k * 16])`, as the code takes them.
+pub dc_if_taken : (input : List ℤ) (k : ℕ) (b : List ℕ) (off : ℕ) (v : ℤ) → v ≡ at input (k * 16)
+    → ¬ (v ≡ pos 0) → transform_dc (drop (k * 16) input) b off ≡ dc_if input k b off
+dc_if_taken input k b off v read non_zero =
+    let t : List ℕ = transform_dc (drop (k * 16) input) b off in
+    let test : (w : ℤ) → ¬ (w ≡ pos 0) → t ≡ (if eqb_ℤ w (pos 0) then b else t) =
+        λ w differs. sym (skip_is_nothing w b t (λ e. absurd (differs e))) in
+    test (at input (k * 16)) (λ e. non_zero (read ∙ e))
+
+pub dc_if_skipped : (input : List ℤ) (k : ℕ) (b : List ℕ) (off : ℕ) (v : ℤ) → v ≡ at input (k * 16)
+    → v ≡ pos 0 → b ≡ dc_if input k b off
+dc_if_skipped input k b off v read zero_dc =
+    let t : List ℕ = transform_dc (drop (k * 16) input) b off in
+    ap (λ w. if eqb_ℤ w (pos 0) then b else t) (sym zero_dc ∙ read)
+
+-- `TransformDC_C(in + n, dst)` against `idct_add` on the block at `n`.
+pub dc_is_idct_add_at : (input : List ℤ) (dst : List ℕ) (off n : ℕ) → ShortsAt input → OnlyDc (drop n input)
+    → transform_dc (drop n input) dst off ≡ idct_add dst off 32 input n
+dc_is_idct_add_at input dst off n shorts only =
+    dc_is_idct_add (drop n input) dst off (shorts_drop input n shorts) only ∙ sym (idct_add_drop dst off 32 input n)
+
+-- Each of the four blocks has only its DC.
+abbrev pub FourDc : List ℤ → Type 0
+FourDc c = OnlyDc (drop 0 c) × OnlyDc (drop 16 c) × OnlyDc (drop 32 c) × OnlyDc (drop 48 c)
+
+-- `TransformDCUV_C(in, dst)` against `idct_add` on the four blocks.
+pub dc_uv_is_idct_add : (input : List ℤ) (dst : List ℕ) (off : ℕ) → ShortsAt input → Bytes dst → FourDc input
+    → transform_dc_uv input dst off ≡ idct_add_four dst off input 0
+dc_uv_is_idct_add input dst off shorts bytes only =
+    let d1 : List ℕ = dc_if input 0 dst off in
+    let t1 : List ℕ = idct_add dst off 32 input 0 in
+    let e1 : d1 ≡ t1 = dc_if_is input 0 dst off bytes ∙ dc_is_idct_add_at input dst off 0 shorts only.0 in
+    let b1 : Bytes d1 = subst Bytes (sym (dc_if_is input 0 dst off bytes)) (dc_bytes (drop 0 input) dst off bytes) in
+    let d2 : List ℕ = dc_if input 1 d1 (off + 4) in
+    let t2 : List ℕ = idct_add t1 (off + 4) 32 input 16 in
+    let e2 : d2 ≡ t2 =
+        dc_if_is input 1 d1 (off + 4) b1 ∙ dc_is_idct_add_at input d1 (off + 4) 16 shorts only.1
+        ∙ ap (λ s. idct_add s (off + 4) 32 input 16) e1 in
+    let b2 : Bytes d2 =
+        subst Bytes (sym (dc_if_is input 1 d1 (off + 4) b1)) (dc_bytes (drop 16 input) d1 (off + 4) b1) in
+    let d3 : List ℕ = dc_if input 2 d2 (off + 4 * 32) in
+    let t3 : List ℕ = idct_add t2 (off + 4 * 32) 32 input 32 in
+    let e3 : d3 ≡ t3 =
+        dc_if_is input 2 d2 (off + 4 * 32) b2 ∙ dc_is_idct_add_at input d2 (off + 4 * 32) 32 shorts only.2
+        ∙ ap (λ s. idct_add s (off + 4 * 32) 32 input 32) e2 in
+    let b3 : Bytes d3 =
+        subst Bytes (sym (dc_if_is input 2 d2 (off + 4 * 32) b2)) (dc_bytes (drop 32 input) d2 (off + 4 * 32) b2) in
+    dc_if_is input 3 d3 (off + 4 * 32 + 4) b3 ∙ dc_is_idct_add_at input d3 (off + 4 * 32 + 4) 48 shorts only.3
+    ∙ ap (λ s. idct_add s (off + 4 * 32 + 4) 32 input 48) e3

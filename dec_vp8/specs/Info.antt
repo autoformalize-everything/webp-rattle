@@ -1,0 +1,224 @@
+-- `VP8GetInfo` against the specification's frame-tag and key-frame-header reader
+-- (`parse_frame_header`, spec_vp8/specs/Header.antt).
+
+from Rattle.webp_spec_vp8.specs.Basics use if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.BoolDecoder use byte_at
+from Rattle.webp_spec_vp8.specs.Header use FrameHdr, parse_frame_header
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from native.Bits use bit_and-two-pow-sub-one, bit_or_comm, mul-two-pow-bit_or
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The three bytes of the frame tag, as libwebp reads them.
+abbrev pub tag_of : (b : ℕ → ℕ) → ℕ
+tag_of b = bit_or (bit_or (b 0) (b 1 * 2 ^ 8 % 2 ^ 32)) (b 2 * 2 ^ 16 % 2 ^ 32)
+
+-- The 14-bit width and height.
+abbrev pub width_of : (b : ℕ → ℕ) → ℕ
+width_of b = bit_and (bit_or (b 7 * 2 ^ 8 % 2 ^ 32) (b 6)) 16383
+
+abbrev pub height_of : (b : ℕ → ℕ) → ℕ
+height_of b = bit_and (bit_or (b 9 * 2 ^ 8 % 2 ^ 32) (b 8)) 16383
+
+-- What `VP8GetInfo` accepts, of the first ten bytes `b` and the chunk size.
+abbrev pub InfoOk : (b : ℕ → ℕ) (chunk_size : ℕ) → Type 0
+InfoOk b chunk_size =
+    (b 3 ≡ 157) × (b 4 ≡ 1) × (b 5 ≡ 42)
+    × (bit_and (tag_of b) 1 ≡ 0) × (bit_and (tag_of b / 2 ^ 1) 7 ≤ 3) × (bit_and (tag_of b / 2 ^ 4) 1 ≢ 0)
+    × (tag_of b / 2 ^ 5 < chunk_size) × (width_of b ≢ 0) × (height_of b ≢ 0)
+
+-- `VP8CheckSignature`.
+abbrev pub IsSignature : (dat : List ℕ) (result : Bool) → Type 0
+IsSignature dat result =
+    (result ≡ true → (3 ≤ length dat) × (byte_at dat 0 ≡ 157) × (byte_at dat 1 ≡ 1) × (byte_at dat 2 ≡ 42))
+    × (result ≡ false → 3 ≤ length dat → byte_at dat 0 ≡ 157 → byte_at dat 1 ≡ 1 → byte_at dat 2 ≢ 42)
+
+-- `VP8GetInfo(data, chunk_size)` exactly: it accepts just the headers that `InfoOk` describes, of
+-- at least ten bytes, and returns their width and height.
+abbrev pub GetsInfoExact : (dat : List ℕ) (chunk_size : ℕ) (result : Option (ℕ × ℕ)) → Type 0
+GetsInfoExact dat chunk_size result =
+    ((w h : ℕ) → result ≡ Some (w, h)
+      → (10 ≤ length dat) × InfoOk (byte_at dat) chunk_size × (w ≡ width_of (byte_at dat))
+        × (h ≡ height_of (byte_at dat)))
+    × (result ≡ None → 10 ≤ length dat → InfoOk (byte_at dat) chunk_size → ⊥)
+
+-- ---- Against the specification
+
+-- A list's element, as the specification reads it.
+pub byte_is : (l : List ℕ) (k v : ℕ) → get_elem? l k ≡ Some v → v ≡ byte_at l k
+byte_is l k v here =
+    let inside : k < length l = at_bound l k here in
+    cc (get_elem?-eq-get_or l 0 inside, here)
+
+if_none : {A : Type 0} (c : Bool) (X : Option A) (h : A) → (if c then None else X) ≡ Some h
+    → (c ≡ false) × (X ≡ Some h)
+if_none true X h e = absurd (grind (e))
+if_none false X h e = (refl, e)
+
+if_pick : {A : Type 0} (c : Bool) (X Y z : A) → (if c then X else Y) ≡ z
+    → ((c ≡ true) × (X ≡ z)) ⊎ ((c ≡ false) × (Y ≡ z))
+if_pick true X Y z e = inl (refl, e)
+if_pick false X Y z e = inr (refl, e)
+
+some_inj : {A : Type 0} (x y : A) → Some x ≡ Some y → x ≡ y
+some_inj x y e = grind
+
+-- What the specification's `parse_frame_header` says of a key frame's header that it accepts.
+abbrev pub SpecHdr : (b : ℕ → ℕ) (sz : ℕ) (hdr : FrameHdr) → Type 0
+SpecHdr b sz hdr =
+    (bit_and (bit_or (bit_or (b 0) (b 1 * 2 ^ 8)) (b 2 * 2 ^ 16)) 1 ≡ 0)
+    × (bit_and (bit_or (bit_or (b 0) (b 1 * 2 ^ 8)) (b 2 * 2 ^ 16) / 2 ^ 5) 0x7ffff + 10 < sz)
+    × (b 3 ≡ 157) × (b 4 ≡ 1) × (b 5 ≡ 42)
+    × (hdr.is_experimental ≡ eqb (bit_and (bit_or (bit_or (b 0) (b 1 * 2 ^ 8)) (b 2 * 2 ^ 16) / 2 ^ 3) 1) 1)
+    × (hdr.is_shown ≡ eqb (bit_and (bit_or (bit_or (b 0) (b 1 * 2 ^ 8)) (b 2 * 2 ^ 16) / 2 ^ 4) 1) 1)
+    × (hdr.w ≡ bit_and (bit_or (bit_or (bit_or (b 6) (b 7 * 2 ^ 8)) (b 8 * 2 ^ 16)) (b 9 * 2 ^ 24)) 0x3fff)
+    × (hdr.h ≡ bit_and (bit_or (bit_or (bit_or (b 6) (b 7 * 2 ^ 8)) (b 8 * 2 ^ 16)) (b 9 * 2 ^ 24) / 2 ^ 16) 0x3fff)
+    × (hdr.w ≢ 0) × (hdr.h ≢ 0)
+
+pub frame_facts : (buf : List ℕ) (sz : ℕ) (hdr : FrameHdr) → parse_frame_header buf sz ≡ Some hdr
+    → hdr.is_keyframe ≡ true → SpecHdr (byte_at buf) sz hdr
+unfolding parse_frame_header
+frame_facts buf sz hdr e kf =
+    let b : ℕ → ℕ = λ i. byte_at buf i in
+    let raw : ℕ = bit_or (bit_or (b 0) (b 1 * 2 ^ 8)) (b 2 * 2 ^ 16) in
+    let kfb : Bool = eqb (bit_and raw 1) 0 in
+    let part0 : ℕ = bit_and (raw / 2 ^ 5) 0x7ffff in
+    let s1 = if_none (ltb sz 10) _ hdr e in
+    let s2 = if_none (leb sz (part0 + (if kfb then 10 else 3))) _ hdr s1.1 in
+    elim (if_pick kfb _ _ (Some hdr) s2.1) [
+      inl k ↦
+        let s4 = if_none _ _ hdr k.1 in
+        let s5 = if_none _ _ hdr s4.1 in
+        let rec = some_inj _ hdr s5.1 in
+        let big : leb sz (part0 + 10) ≡ false =
+            subst (λ c. leb sz (part0 + (if c then 10 else 3)) ≡ false) k.0 s2.0 in
+        let w_is = ap (λ r. r.w) (sym rec) in
+        let h_is = ap (λ r. r.h) (sym rec) in
+        ( grind (k.0), grind (big), grind (s4.0), grind (s4.0), grind (s4.0)
+        , ap (λ r. r.is_experimental) (sym rec), ap (λ r. r.is_shown) (sym rec), w_is, h_is
+        , (λ z. absurd (grind (s5.0, sym w_is ∙ z))), (λ z. absurd (grind (s5.0, sym h_is ∙ z))) )
+    | inr k ↦
+        let rec = some_inj _ hdr k.1 in
+        let x : true ≡ false = sym kf ∙ sym (ap (λ r. r.is_keyframe) rec) ∙ k.0 in
+        absurd (grind (x))
+    ]
+
+-- Bytes joined by `|` and shifts are sums.
+le2 : (x y : ℕ) → x < 256 → bit_or x (y * 2 ^ 8) ≡ x + y * 256
+le2 x y hx = bit_or_comm x (y * 2 ^ 8) ∙ mul-two-pow-bit_or 8 y x (omega (hx)) ∙ omega
+
+le3 : (x y z : ℕ) → x < 256 → y < 256 → bit_or (bit_or x (y * 2 ^ 8)) (z * 2 ^ 16) ≡ x + y * 256 + z * 65536
+le3 x y z hx hy =
+    ap (λ t. bit_or t (z * 2 ^ 16)) (le2 x y hx) ∙ bit_or_comm (x + y * 256) (z * 2 ^ 16)
+    ∙ mul-two-pow-bit_or 16 z (x + y * 256) (omega (hx, hy)) ∙ omega
+
+le4 : (x y z t : ℕ) → x < 256 → y < 256 → z < 256
+    → bit_or (bit_or (bit_or x (y * 2 ^ 8)) (z * 2 ^ 16)) (t * 2 ^ 24) ≡ x + y * 256 + z * 65536 + t * 16777216
+le4 x y z t hx hy hz =
+    ap (λ s. bit_or s (t * 2 ^ 24)) (le3 x y z hx hy) ∙ bit_or_comm (x + y * 256 + z * 65536) (t * 2 ^ 24)
+    ∙ mul-two-pow-bit_or 24 t (x + y * 256 + z * 65536) (omega (hx, hy, hz)) ∙ omega
+
+-- The same of the port's forms (32-bit shifts).
+pub tag_sum : (b : ℕ → ℕ) → b 0 < 256 → b 1 < 256 → b 2 < 256 → tag_of b ≡ b 0 + b 1 * 256 + b 2 * 65536
+tag_sum b h0 h1 h2 =
+    let w1 : b 1 * 2 ^ 8 % 2 ^ 32 ≡ b 1 * 2 ^ 8 = omega (h1) in
+    let w2 : b 2 * 2 ^ 16 % 2 ^ 32 ≡ b 2 * 2 ^ 16 = omega (h2) in
+    ap (λ x. bit_or (bit_or (b 0) x) (b 2 * 2 ^ 16 % 2 ^ 32)) w1
+    ∙ ap (λ x. bit_or (bit_or (b 0) (b 1 * 2 ^ 8)) x) w2 ∙ le3 (b 0) (b 1) (b 2) h0 h1
+
+pair_sum : (hi lo : ℕ) → hi < 256 → lo < 256
+    → bit_and (bit_or (hi * 2 ^ 8 % 2 ^ 32) lo) 16383 ≡ (hi * 256 + lo) % 16384
+pair_sum hi lo hh hl =
+    let w : hi * 2 ^ 8 % 2 ^ 32 ≡ hi * 2 ^ 8 = omega (hh) in
+    let s : bit_or (hi * 2 ^ 8 % 2 ^ 32) lo ≡ hi * 256 + lo =
+        ap (λ x. bit_or x lo) w ∙ mul-two-pow-bit_or 8 hi lo (omega (hl)) ∙ omega in
+    ap (λ x. bit_and x 16383) s ∙ bit_and-two-pow-sub-one 14 (hi * 256 + lo)
+
+-- The port's ten bytes are bytes.
+abbrev pub Bytes : (dat : List ℕ) → Type 0
+Bytes dat = (i : ℕ) → i < length dat → byte_at dat i < 256
+
+-- Where the specification accepts the header of a key frame that is shown and not experimental,
+-- with `buf` its frame and `chunk_size` the frame's size, `VP8GetInfo` on data with the same
+-- first ten bytes returns the specification's width and height.
+abbrev pub GetsInfo : (dat : List ℕ) (chunk_size : ℕ) (result : Option (ℕ × ℕ)) → Type 0
+GetsInfo dat chunk_size result =
+    (buf : List ℕ) (hdr : FrameHdr) → 10 ≤ length dat → ((i : ℕ) → i < 10 → byte_at buf i ≡ byte_at dat i)
+    → parse_frame_header buf chunk_size ≡ Some hdr
+    → hdr.is_keyframe ≡ true → hdr.is_experimental ≡ false → hdr.is_shown ≡ true
+    → result ≡ Some (hdr.w, hdr.h)
+
+-- What the specification's acceptance gives, in the port's terms.
+pub spec_ok : (dat buf : List ℕ) (cs : ℕ) (hdr : FrameHdr) → Bytes dat → 10 ≤ length dat
+    → ((i : ℕ) → i < 10 → byte_at buf i ≡ byte_at dat i)
+    → parse_frame_header buf cs ≡ Some hdr
+    → hdr.is_keyframe ≡ true → hdr.is_experimental ≡ false → hdr.is_shown ≡ true
+    → InfoOk (byte_at dat) cs × (hdr.w ≡ width_of (byte_at dat)) × (hdr.h ≡ height_of (byte_at dat))
+spec_ok dat buf cs hdr bytes len same accepts kf plain shown =
+    let b : ℕ → ℕ = byte_at buf in
+    let d : ℕ → ℕ = byte_at dat in
+    let f = frame_facts buf cs hdr accepts kf in
+    let lt : (i : ℕ) → i < 10 → b i < 256 = λ i h. omega (same i h, bytes i (omega (h, len))) in
+    let T : ℕ = b 0 + b 1 * 256 + b 2 * 65536 in
+    let U : ℕ = b 6 + b 7 * 256 + b 8 * 65536 + b 9 * 16777216 in
+    let raw_is : bit_or (bit_or (b 0) (b 1 * 2 ^ 8)) (b 2 * 2 ^ 16) ≡ T = le3 (b 0) (b 1) (b 2) (lt 0 omega) (lt 1 omega) in
+    let raw2_is : bit_or (bit_or (bit_or (b 6) (b 7 * 2 ^ 8)) (b 8 * 2 ^ 16)) (b 9 * 2 ^ 24) ≡ U =
+        le4 (b 6) (b 7) (b 8) (b 9) (lt 6 omega) (lt 7 omega) (lt 8 omega) in
+    let tag_is : tag_of d ≡ T =
+        tag_sum d (bytes 0 (omega (len))) (bytes 1 (omega (len))) (bytes 2 (omega (len)))
+        ∙ omega (same 0 omega, same 1 omega, same 2 omega) in
+    -- the specification's facts, as arithmetic
+    let key : T % 2 ≡ 0 =
+        sym (bit_and-two-pow-sub-one 1 T) ∙ ap (λ x. bit_and x 1) (sym raw_is) ∙ f.0 in
+    let part : T / 32 % 524288 + 10 < cs =
+        omega (f.1, ap (λ x. bit_and (x / 2 ^ 5) 0x7ffff) raw_is, bit_and-two-pow-sub-one 19 (T / 2 ^ 5)) in
+    let exp_bit : bit_and (T / 2 ^ 3) 1 ≡ T / 8 % 2 = bit_and-two-pow-sub-one 1 (T / 2 ^ 3) ∙ omega in
+    let exp_f : eqb (bit_and (T / 2 ^ 3) 1) 1 ≡ false =
+        ap (λ x. eqb (bit_and (x / 2 ^ 3) 1) 1) (sym raw_is) ∙ sym f.5 ∙ plain in
+    let not_exp : T / 8 % 2 ≢ 1 = λ one. absurd (grind (exp_f, exp_bit ∙ one)) in
+    let shown_bit : bit_and (T / 2 ^ 4) 1 ≡ T / 16 % 2 = bit_and-two-pow-sub-one 1 (T / 2 ^ 4) ∙ omega in
+    let shown_t : eqb (bit_and (T / 2 ^ 4) 1) 1 ≡ true =
+        ap (λ x. eqb (bit_and (x / 2 ^ 4) 1) 1) (sym raw_is) ∙ sym f.6 ∙ shown in
+    let is_shown : T / 16 % 2 ≡ 1 = sym shown_bit ∙ grind (shown_t) in
+    let w_spec : hdr.w ≡ U % 16384 =
+        f.7 ∙ ap (λ x. bit_and x 0x3fff) raw2_is ∙ bit_and-two-pow-sub-one 14 U in
+    let h_spec : hdr.h ≡ U / 65536 % 16384 =
+        f.8 ∙ ap (λ x. bit_and (x / 2 ^ 16) 0x3fff) raw2_is ∙ bit_and-two-pow-sub-one 14 (U / 2 ^ 16) ∙ omega in
+    -- the port's
+    let w_port : width_of d ≡ (d 7 * 256 + d 6) % 16384 =
+        pair_sum (d 7) (d 6) (bytes 7 (omega (len))) (bytes 6 (omega (len))) in
+    let h_port : height_of d ≡ (d 9 * 256 + d 8) % 16384 =
+        pair_sum (d 9) (d 8) (bytes 9 (omega (len))) (bytes 8 (omega (len))) in
+    let w_same : hdr.w ≡ width_of d =
+        omega (w_spec, w_port, same 6 omega, same 7 omega, lt 6 omega, lt 7 omega, lt 8 omega) in
+    let h_same : hdr.h ≡ height_of d =
+        omega (h_spec, h_port, same 8 omega, same 9 omega, lt 6 omega, lt 7 omega, lt 8 omega, lt 9 omega) in
+    let small : T < 16777216 = omega (lt 0 omega, lt 1 omega, lt 2 omega) in
+    let k1 : bit_and (tag_of d) 1 ≡ 0 = ap (λ x. bit_and x 1) tag_is ∙ bit_and-two-pow-sub-one 1 T ∙ key in
+    let k2 : bit_and (tag_of d / 2 ^ 1) 7 ≤ 3 =
+        omega (ap (λ x. bit_and (x / 2 ^ 1) 7) tag_is, bit_and-two-pow-sub-one 3 (T / 2 ^ 1), not_exp) in
+    let k3 : bit_and (tag_of d / 2 ^ 4) 1 ≢ 0 =
+        λ z. absurd (omega (sym (ap (λ x. bit_and (x / 2 ^ 4) 1) tag_is) ∙ z, shown_bit, is_shown)) in
+    let k4 : tag_of d / 2 ^ 5 < cs = omega (ap (λ x. x / 2 ^ 5) tag_is, part, small) in
+    ( ( sym (same 3 omega) ∙ f.2, sym (same 4 omega) ∙ f.3, sym (same 5 omega) ∙ f.4, k1, k2, k3, k4
+      , (λ z. f.9 (w_same ∙ z)), (λ z. f.10 (h_same ∙ z)) )
+    , w_same, h_same )
+
+-- `GetsInfo` from the exact description.
+pub gets_info : (dat : List ℕ) (cs : ℕ) (result : Option (ℕ × ℕ)) → Bytes dat → GetsInfoExact dat cs result
+    → GetsInfo dat cs result
+gets_info dat cs None bytes ex =
+    λ buf hdr len same accepts kf plain shown.
+      let ok = spec_ok dat buf cs hdr bytes len same accepts kf plain shown in
+      absurd (ex.1 refl len ok.0)
+gets_info dat cs (Some wh) bytes ex =
+    λ buf hdr len same accepts kf plain shown.
+      let ok = spec_ok dat buf cs hdr bytes len same accepts kf plain shown in
+      let got = ex.0 wh.0 wh.1 refl in
+      ap (λ x. Some (x, wh.1)) (got.2 ∙ sym ok.1) ∙ ap (λ y. Some (hdr.w, y)) (got.3 ∙ sym ok.2)

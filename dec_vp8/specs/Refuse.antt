@@ -1,0 +1,465 @@
+-- A frame in which `io->put` gives false: the calls before it and that call itself hand over the rows of
+-- the specification's frame, cut as `custom_put` needs them. With it the client of the hooks can show that
+-- this does not happen (`PutsRows` of dec_webp).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use get_elem?, get_or
+from native.Nat use add-mul-div_right, add-mul-mod_self_right, div-eq_of_lt, mod-eq_of_lt
+from std.Path use ap, subst, sym, transport, ◌∙◌
+from Rattle.dec_common.types use VP8Io
+from Rattle.dec_vp8.types use vp8i_dec-VP8Decoder as VP8Decoder
+from Rattle.dec_vp8l.specs use CodedRows, RawRows
+from Rattle.dec_vp8l.types use alpha_dec-AlphaState as AlphaState
+from RattleOwnership.References use RefValue
+from Rattle.dec_vp8.specs.WorkBuffer use KeptRow, TypedRow, row_begun
+from Rattle.dec_vp8.specs.Frame use FrameRun, RowBuilt, RowClosed, RowParsed, RowRun, WholeFrame, shape_of
+from Rattle.dec_vp8.specs.FrameDone use
+    Constant, Given, Handing, Ran, Runs, at_early, at_last, frame_run, handing_same, next_row, parse_keeps, process_keeps, put_last, runs_of
+from Rattle.dec_vp8.specs.FrameRows use ModesRead, ParsesOnly, RanRows, RowRead, RowRefused, RowTurn, refused_read, turn_read
+from Rattle.dec_vp8.specs.FrameStep use Layout, cache_filter
+from Rattle.dec_vp8.specs.Headers use SameHeaders
+from Rattle.dec_vp8.specs.Info use Bytes
+from Rattle.dec_vp8.specs.LoopRow use GivesRow, PutsRel, extra_rows, rows_from, rows_to, without_rows
+from Rattle.dec_vp8.specs.ParseRows use Head, Sync, head_of, row_is_parsed, rows_sync
+from Rattle.dec_vp8.specs.Picture use
+    CallFor, Cut, Handed, Numbers, call_of, cropped, due_after, end_of, first_of, given_to, gives_of, numbers_of
+from Rattle.dec_vp8.specs.RowPlanes use times_up
+from Rattle.dec_vp8.specs.Setup use Entered, Inited
+from Rattle.dec_vp8.specs.ModeRange use modes_range
+from Rattle.dec_vp8.specs.SpecFrames use coeffs_at_row, geom_facts, mbi_at, seen_at, state_at
+from Rattle.dec_vp8.specs.Start use
+    PlainIo, StreamFits, kind_is, long_is, some_h, some_n, start_sync, whole_is, wide_is
+from Rattle.dec_vp8.specs.TokenLaws use bool_cases
+from Rattle.dec_vp8.specs.TokenRow use tokens_count
+from Rattle.webp_spec_vp8.specs.Basics use and_then, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.BoolDecoder use init_bool_decoder, spec_prims
+from Rattle.webp_spec_vp8.specs.Header use dequant_init
+from Rattle.webp_spec_vp8.specs.Dixie use Headers, crop_plane, decode_headers
+from Rattle.webp_spec_vp8.specs.Frame use Frame
+from Rattle.webp_spec_vp8.specs.ModeMV use modemv_process_row
+from Rattle.webp_spec_vp8.specs.Predict use Geom, Img, geom_of_mbs
+from Rattle.webp_spec_vp8.specs.Quirks use decode_quirks, decode_rows_with, decode_with_quirks, libwebp_quirks
+
+-- ---- What no row changes
+
+pub ran_head : {S : Type 0} (Puts : PutsRel S) (k : ℕ) (d0 d : VP8Decoder) (io0 io : VP8Io) (h0 h : S) → RanRows Puts k d0 d io0 io h0 h
+    → (head_of d ≡ head_of d0) × (d.alpha_data ≡ d0.alpha_data)
+ran_head Puts zero d0 d io0 io h0 h is = (ap head_of is.0, ap (λ d. d.alpha_data) is.0)
+ran_head Puts (suc k) d0 d io0 io h0 h (p, ip, hp, before, t) =
+    let ih = ran_head Puts k d0 p io0 ip h0 hp before in
+    let kept = t.process.4 (inr refl) in
+    ( ap head_of t.next ∙ ap head_of kept ∙ ap head_of t.process.2 ∙ ap head_of t.parses ∙ ih.0
+    , ap (λ d. d.alpha_data) t.next ∙ ap (λ d. d.alpha_data) kept ∙ ap (λ d. d.alpha_data) t.process.2 ∙ ap (λ d. d.alpha_data) t.parses ∙ ih.1 )
+
+open_before : (x y : Bool) → (x ≡ true → y ≡ true) → true ≡ not y → x ≡ false
+open_before false y mono on = refl
+open_before true y mono on = absurd (grind (mono refl, on))
+
+-- If a row was parsed, the first partition's reader was not at `eof` before the rows.
+pub was_open : {S : Type 0} (Puts : PutsRel S) (k : ℕ) (d0 d : VP8Decoder) (io0 io : VP8Io) (h0 h : S) → RanRows Puts (suc k) d0 d io0 io h0 h
+    → d0.br.eof ≡ false
+was_open Puts zero d0 d io0 io h0 h (p, ip, hp, before, t) =
+    sym (ap (λ d. d.br.eof) before.0) ∙ open_before p.br.eof t.b.br.eof t.modes.1 t.modes.2
+was_open Puts (suc k) d0 d io0 io h0 h (p, ip, hp, before, t) = was_open Puts k d0 p io0 ip h0 hp before
+
+-- The same if row `k` got its modes.
+pub was_open_at : {S : Type 0} (Puts : PutsRel S) (k : ℕ) (d0 p b : VP8Decoder) (io0 io : VP8Io) (h0 h : S) → RanRows Puts k d0 p io0 io h0 h
+    → ModesRead p b true → d0.br.eof ≡ false
+was_open_at Puts zero d0 p b io0 io h0 h before modes =
+    sym (ap (λ d. d.br.eof) before.0) ∙ open_before p.br.eof b.br.eof modes.0.1 modes.0.2
+was_open_at Puts (suc k) d0 p b io0 io h0 h before modes = was_open Puts k d0 p io0 io h0 h before
+
+-- ---- The calls
+
+-- One call: the rows of `f` from line `n` on, and its result. `al` is the decoder's alpha chunk: the call has
+-- alpha rows just if there is one (what they hold is for `Puts` to say: specs/Alpha.antt).
+pub record OneCall {S X : Type 0} (Puts : PutsRel S) (al : Option X) (f : Frame) (io0 : VP8Io) (n : ℕ) (r : Bool) (h0 h : S) : Type 0 where
+  pub io : VP8Io
+  pub y : List ℕ
+  pub u : List ℕ
+  pub v : List ℕ
+  pub a : Option (List ℕ)
+  pub io_is : io ≡ record io0 { mb_y = n; mb_w = f.width; mb_h = io.mb_h }
+  pub cut : Cut f.height io
+  pub handed : Handed f io y u v
+  pub none : al ≡ None → a ≡ None
+  pub some : al ≢ None → a ≢ None
+  pub put : Puts h0 io y u v a r h
+
+-- The alpha rows `first .. first + num` of the row that begins with `p` cannot be decoded: the decoder has an alpha
+-- chunk, `VP8DecompressAlphaRows` is called for these lines and gives nothing (`RawRows` and `CodedRows` are its
+-- clauses), and `put` is not called.
+abbrev pub AlphaFails : {S : Type 0} (al : Option (RefValue (List ℕ))) (first num : ℕ) (p : VP8Decoder) (ip : VP8Io) (hp h9 : S) → Type 0
+AlphaFails al first num p ip hp h9 =
+    (adat : RefValue (List ℕ)) × (al ≡ Some adat) × (h9 ≡ hp)
+    × ((st : AlphaState) × RawRows p.alpha adat.now ip first num st None × CodedRows p.alpha adat.now ip first num st None)
+
+-- `k` calls that gave true, and then one that gave false: no other follows.
+abbrev pub CallsRefused : {S X : Type 0} (Puts : PutsRel S) (al : Option X) (f : Frame) (io0 : VP8Io) (k n : ℕ) (h0 h9 : S) → Type 0
+CallsRefused Puts al f io0 zero n h0 h9 = OneCall Puts al f io0 n false h0 h9
+CallsRefused {S} Puts al f io0 (suc k) n h0 h9 =
+    (hp : S) × (c : OneCall Puts al f io0 n true h0 hp) × CallsRefused Puts al f io0 k (n + c.io.mb_h) hp h9
+
+-- For the client: where each call for the next rows of `f` gives true and keeps `Inv`, no call is refused.
+pub not_refused : {S X : Type 0} (Puts : PutsRel S) (al : Option X) (f : Frame) (io0 : VP8Io) (Inv : ℕ → S → Type 0)
+    → ((n : ℕ) (r : Bool) (h h' : S) → Inv n h → (c : OneCall Puts al f io0 n r h h') → (r ≡ true) × Inv (n + c.io.mb_h) h')
+    → (k n : ℕ) (h0 h9 : S) → Inv n h0 → CallsRefused Puts al f io0 k n h0 h9 → false ≡ true
+not_refused Puts al f io0 Inv step zero n h0 h9 now c = (step n false h0 h9 now c).0
+not_refused Puts al f io0 Inv step (suc k) n h0 h9 now (hp, c, rest) =
+    not_refused Puts al f io0 Inv step k (n + c.io.mb_h) hp h9 (step n true h0 hp now c).1 rest
+
+-- ---- The rows of one frame
+
+mod _ {S : Type 0} (dat : List ℕ) (H : Headers) (i2 : VP8Io) (d1 d2 d3 : VP8Decoder) (bytes : Bytes dat)
+      (accepts : decode_headers spec_prims dat ≡ Some H) (same : SameHeaders dat H d1) (E : Entered d1 i2 d2) (I : Inited d2 d3)
+      (plain : PlainIo H.hdr.w H.hdr.h i2) (n h : ℕ) (n_is : n ≡ (H.hdr.w + 15) / 16) (h_is : h ≡ (H.hdr.h + 15) / 16)
+      (fits : StreamFits dat H n h) (h2 : S) where
+
+  abbrev al : Option (RefValue (List ℕ))
+  al = d3.alpha_data
+
+  abbrev w : ℕ
+  w = H.hdr.w
+  abbrev ht : ℕ
+  ht = H.hdr.h
+  abbrev T : ℕ
+  T = extra_rows d3.filter_type
+  abbrev i3 : VP8Io
+  i3 = record i2 { mb_y = 0; y_stride = d3.cache_y_stride; uv_stride = d3.cache_uv_stride }
+
+  high : d3.mb_h ≡ h
+  high = (wide_is dat H i2 d1 d2 d3 bytes accepts same E I plain n h n_is h_is fits).1
+
+  numbers : (r : ℕ) → r < h → Numbers T h ht r
+  numbers r lt =
+      numbers_of T h ht
+        (elim (kind_is dat H i2 d1 d2 d3 bytes accepts same E I plain n h n_is h_is fits) [
+            inl k ↦ inl (ap extra_rows k.0)
+          | inr k ↦ (elim k [ inl k ↦ inr (inl (ap extra_rows k.0)) | inr k ↦ inr (inr (ap extra_rows k.0)) ]) ])
+        h_is r lt
+
+  constant : (Puts : PutsRel S) (k : ℕ) (p : VP8Decoder) (ip : VP8Io) (hp : S) → RanRows Puts k d3 p i3 ip h2 hp → Constant (shape_of d3) k p
+  constant Puts zero p ip hp is =
+      let w3 : WholeFrame d3 = whole_is dat H i2 d1 d2 d3 bytes accepts same E I plain n h n_is h_is fits in
+      subst (Constant (shape_of d3) 0) (sym is.0)
+        (record { shape = refl; at = refl; whole = record { left = w3.left; top = w3.top; right = w3.right; bottom = w3.bottom; slots = w3.slots; } })
+  constant Puts (suc k) p ip hp (q, iq, hq, before, t) =
+      subst (Constant (shape_of d3) (suc k)) (sym t.next)
+        (process_keeps (shape_of d3) k t.a t.process.0 t.e (t.process.1, t.process.2, t.process.3, t.process.4)
+          (parse_keeps (shape_of d3) k q t.a t.parses (constant Puts k q iq hq before)))
+
+  -- `io` keeps all but the three fields that each call sets.
+  abbrev SameIo : VP8Io → Type 0
+  SameIo io = io ≡ record i3 { mb_y = io.mb_y; mb_w = io.mb_w; mb_h = io.mb_h }
+
+  -- ---- What the frame theorem asks
+
+  -- `RowParsed` for a row, from the parser's contracts.
+  pub parsed_at : (Puts : PutsRel S) (r : ℕ) (lt : r < h) (p : VP8Decoder) (ip : VP8Io) (hp : S) → RanRows Puts r d3 p i3 ip h2 hp → (t : RowRead p)
+      → RowParsed H.seg H.lf t.a r (mbi_at spec_prims dat H n h r) (coeffs_at_row spec_prims dat H n h r) (seen_at spec_prims dat H n h r)
+  parsed_at Puts r lt p ip hp before t =
+      let sync : Sync dat H n r p (state_at spec_prims dat H n h r).st =
+          rows_sync dat H n Puts h d3 (start_sync dat H i2 d1 d2 d3 bytes accepts same E I plain n h n_is h_is fits) r p i3 ip h2 hp before in
+      let ft : p.filter_type ≡ d3.filter_type = ap (λ g. g.filter_type) (ran_head Puts r d3 p i3 ip h2 hp before).0 in
+      let level : p.filter_type ≢ 0 → H.lf.level ≢ 0 =
+          λ on none. (elim (kind_is dat H i2 d1 d2 d3 bytes accepts same E I plain n h n_is h_is fits) [
+              inl k ↦ on (ft ∙ k.0)
+            | inr k ↦ (elim k [ inl k ↦ k.1 none | inr k ↦ k.1 none ]) ]) in
+      row_is_parsed dat H n r p t (state_at spec_prims dat H n h r) sync (fits.rows r lt) (λ on. fits.levels (level on))
+
+  -- The specification reads `n` macroblocks in every row.
+  counts : (r : ℕ) → length (mbi_at spec_prims dat H n h r) ≡ n
+  counts r =
+      let st = (state_at spec_prims dat H n h r).st in
+      tokens_count H.ent.coeff_probs (dequant_init H.seg H.quant) (modemv_process_row spec_prims H.seg H.ent st.above n st.bool).0 st.above_ctx
+        (get_or st.token_bools st.partition (init_bool_decoder dat 0 0))
+      ∙ (modes_range H.seg H.ent st.above n st.bool).0
+
+  pub given_of : (got : ℕ) → 0 < got → got ≤ h → (D : ℕ → VP8Decoder)
+      → ((r : ℕ) → r < got → RowParsed H.seg H.lf (D r) r (mbi_at spec_prims dat H n h r) (coeffs_at_row spec_prims dat H n h r) (seen_at spec_prims dat H n h r))
+      → Given spec_prims dat H n h got d3.thread_ctx.id d3.cache_y_stride d3.cache_uv_stride d3.cache_y_off d3.cache_u_off d3.cache_v_off d3.filter_type d3 D
+  given_of got some le D parsed =
+      let wide = wide_is dat H i2 d1 d2 d3 bytes accepts same E I plain n h n_is h_is fits in
+      let gf = geom_facts n in
+      let t_is : extra_rows d2.filter_type ≡ T = ap (λ d. extra_rows d.filter_type) (sym I.only) in
+      let w2 : d2.mb_w ≡ n = sym (ap (λ d. d.mb_w) I.only) ∙ wide.0 in
+      let oy : d3.cache_y_off ≡ T * d3.cache_y_stride = I.y_off ∙ ap (λ t. t * d3.cache_y_stride) t_is in
+      let ou : d3.cache_u_off ≡ (T / 2) * d3.cache_uv_stride = I.u_off ∙ ap (λ t. (t / 2) * d3.cache_uv_stride) t_is in
+      let ov : d3.cache_v_off ≡ (T / 2) * d3.cache_uv_stride = I.v_off ∙ ap (λ t. (t / 2) * d3.cache_uv_stride) t_is in
+      let zy : d3.thread_ctx.id * 16 * d3.cache_y_stride ≡ 0 = ap (λ k. k * 16 * d3.cache_y_stride) I.slot ∙ omega in
+      let zu : d3.thread_ctx.id * 8 * d3.cache_uv_stride ≡ 0 = ap (λ k. k * 8 * d3.cache_uv_stride) I.slot ∙ omega in
+      record {
+        some = some; le = le; counts = λ r lt. counts r;
+        shape = λ i. record {
+            n = wide.0 i; h = wide.1 i; id = d3.thread_ctx.id; s = d3.cache_y_stride; us = d3.cache_uv_stride; oy = d3.cache_y_off; ou = d3.cache_u_off;
+            ov = d3.cache_v_off; filter_type = d3.filter_type };
+        whole = whole_is dat H i2 d1 d2 d3 bytes accepts same E I plain n h n_is h_is fits;
+        layout = record {
+          slot = I.slot;
+          t_is = elim (kind_is dat H i2 d1 d2 d3 bytes accepts same E I plain n h n_is h_is fits) [
+              inl k ↦ inl (ap extra_rows k.0)
+            | inr k ↦ (elim k [ inl k ↦ inr (inl (ap extra_rows k.0)) | inr k ↦ inr (inr (ap extra_rows k.0)) ]) ];
+          some = some_n dat H i2 d1 d2 d3 bytes accepts same E I plain n h n_is h_is fits;
+          wy1 = omega (I.y_stride, w2); wu1 = omega (I.uv_stride, w2);
+          wy2 = omega (gf.0); wu2 = omega (gf.1);
+          ly = omega (oy); lu = omega (ou); lv = omega (ov);
+          gy = omega (gf.2); gu = omega (gf.3);
+        };
+        cache_y = omega (I.y_len, zy); cache_u = omega (I.u_len, zu); cache_v = omega (I.v_len, zu);
+        kind = kind_is dat H i2 d1 d2 d3 bytes accepts same E I plain n h n_is h_is fits;
+        long = long_is dat H i2 d1 d2 d3 bytes accepts same E I plain n h n_is h_is fits;
+        parsed = parsed;
+      }
+
+  -- The specification's frame of `dat` in libwebp mode.
+  abbrev pub spec_picture : Frame
+  spec_picture =
+      let F : Img = decode_rows_with libwebp_quirks spec_prims dat H n h in
+      let G : Geom = geom_of_mbs n in
+      record {
+        width = w; height = ht;
+        y = crop_plane F.y G.y_origin G.stride w ht;
+        u = crop_plane F.u G.uv_origin G.uv_stride ((w + 1) / 2) ((ht + 1) / 2);
+        v = crop_plane F.v G.uv_origin G.uv_stride ((w + 1) / 2) ((ht + 1) / 2);
+      }
+
+  picture_is : decode_quirks libwebp_quirks dat ≡ Some spec_picture
+  unfolding decode_quirks decode_with_quirks
+  picture_is =
+      transport (λ i. decode_quirks libwebp_quirks dat ≡ Some (shaped (sym n_is i) (sym h_is i))) (then_some _ _ H accepts)
+    where
+      then_some : {A B : Type 0} (X : Option A) (f : A → Option B) (x : A) → X ≡ Some x → and_then X f ≡ f x
+      then_some X f x is = ap (λ o. and_then o f) is
+      shaped : (n h : ℕ) → Frame
+      shaped n h =
+          let F : Img = decode_rows_with libwebp_quirks spec_prims dat H n h in
+          let G : Geom = geom_of_mbs n in
+          record {
+            width = w; height = ht;
+            y = crop_plane F.y G.y_origin G.stride w ht;
+            u = crop_plane F.u G.uv_origin G.uv_stride ((w + 1) / 2) ((ht + 1) / 2);
+            v = crop_plane F.v G.uv_origin G.uv_stride ((w + 1) / 2) ((ht + 1) / 2);
+          }
+
+  mod _ (Puts : PutsRel S) (r : ℕ) (lt : r < h) (p : VP8Decoder) (ip iq : VP8Io) (hp hq : S) (before : RanRows Puts r d3 p i3 ip h2 hp)
+        (t : RowRead p) (m : VP8Decoder) (kept : KeptRow (row_begun t.a) m) (keeps : SameIo ip) where
+
+    const_at : Constant (shape_of d3) r t.a
+    const_at = parse_keeps (shape_of d3) r p t.a t.parses (constant Puts r p ip hp before)
+    ft_a : t.a.filter_type ≡ d3.filter_type
+    ft_a = ap (λ z. z.filter_type) const_at.shape
+    h_a : t.a.mb_h ≡ h
+    h_a = ap (λ z. z.h) const_at.shape ∙ high
+    bottom : ip.crop_bottom ≡ ht
+    bottom = ap (λ i. i.crop_bottom) keeps ∙ plain.bottom
+
+    pub left_is : ip.crop_left ≡ 0
+    left_is = ap (λ i. i.crop_left) keeps ∙ plain.left
+    pub top_is : ip.crop_top ≡ 0
+    top_is = ap (λ i. i.crop_top) keeps ∙ plain.top
+
+    pub turn_due : rows_from (extra_rows m.filter_type) m.thread_ctx.mb_y < rows_to (extra_rows m.filter_type) m.thread_ctx.mb_y m.br_mb_y ip.crop_bottom
+    turn_due =
+        due_after r t.a m ip.crop_bottom kept const_at.at const_at.whole.bottom
+          (transport (λ i. rows_from (extra_rows (sym ft_a i)) r < rows_to (extra_rows (sym ft_a i)) r (sym h_a i) (sym bottom i)) (numbers r lt).due)
+
+  -- ---- The calls up to the refused one
+
+  given_at : (r : ℕ) → r < h → given_to T h ht r ≡ first_of T h ht r
+  given_at r lt = let off : eqb r h ≡ false = grind (lt) in ap (λ b. if b then ht else rows_from T r) off
+
+  -- `k` rows went through, and in row `k` the call of `put` gave false.
+  mod _ (Puts : PutsRel S) (k : ℕ) (lt : k < h) (p : VP8Decoder) (ip : VP8Io) (hp h9 : S) (before : RanRows Puts k d3 p i3 ip h2 hp)
+        (x : RowRefused Puts p ip hp h9) where
+
+    b0 : (D : ℕ → VP8Decoder) × (M : ℕ → VP8Decoder) × (E' : ℕ → VP8Decoder) × Runs Puts k d3 p i3 ip h2 hp D M E'
+    b0 = runs_of Puts k d3 p i3 ip h2 hp before
+    R : Runs Puts k d3 p i3 ip h2 hp b0.0 b0.1 b0.2
+    R = b0.3
+    abbrev m : VP8Decoder
+    m = x.process.0
+    -- the rows, with row `k`
+    abbrev DD : ℕ → VP8Decoder
+    DD = put_last k b0.0 x.a
+    abbrev MM : ℕ → VP8Decoder
+    MM = put_last k b0.1 m
+    abbrev EE : ℕ → VP8Decoder
+    EE = b0.2
+
+    ways : (r : ℕ) → r < suc k → (r ≡ k) ⊎ (r < k)
+    ways r lt = omega (lt)
+
+    ran : Ran (suc k) d3 DD MM EE
+    ran =
+        record {
+          first =
+            (let w : (0 ≡ k) ⊎ (0 < k) = omega in
+             elim w [
+               inl none ↦
+                 subst (ParsesOnly (record d3 { mb_y = 0 })) (sym (at_last k b0.0 x.a 0 none))
+                   (subst (λ p. ParsesOnly p x.a) (subst (λ k. RanRows Puts k d3 p i3 ip h2 hp) (sym none) before).0 x.parses)
+             | inr some ↦ subst (ParsesOnly (record d3 { mb_y = 0 })) (sym (at_early k b0.0 x.a 0 some)) (R.first some) ]);
+          run = λ r lt.
+            (elim (ways r lt) [
+               inl e ↦
+                 transport (λ i. RowBuilt (sym (at_last k b0.0 x.a r e) i) (sym (at_last k b0.1 m r e) i)) (x.process.1, x.process.2)
+             | inr early ↦
+                 (let w = R.run r early in
+                  transport (λ i. RowBuilt (sym (at_early k b0.0 x.a r early) i) (sym (at_early k b0.1 m r early) i)) (w.0, w.1)) ]);
+          ends = λ r lt.
+            (let early : r < k = omega (lt) in
+             let w = R.run r early in
+             subst (λ m. RowClosed m (EE r)) (sym (at_early k b0.1 m r early)) (w.2, w.3));
+          next = λ r lt.
+            (elim (ways (suc r) lt) [
+               inl e ↦ subst (ParsesOnly (next_row (EE r))) (sym (at_last k b0.0 x.a (suc r) e)) (subst (λ p. ParsesOnly p x.a) (R.last r e) x.parses)
+             | inr lt' ↦ subst (ParsesOnly (next_row (EE r))) (sym (at_early k b0.0 x.a (suc r) lt')) (R.next r lt') ]);
+          typed = λ r lt.
+            (elim (ways r lt) [
+               inl e ↦ subst TypedRow (sym (at_last k b0.0 x.a r e)) x.typed
+             | inr early ↦ (let w = R.turn r early in subst TypedRow (sym (at_early k b0.0 x.a r early ∙ w.8)) w.7.typed) ]);
+        }
+
+    parsed : (r : ℕ) → r < suc k
+        → RowParsed H.seg H.lf (DD r) r (mbi_at spec_prims dat H n h r) (coeffs_at_row spec_prims dat H n h r) (seen_at spec_prims dat H n h r)
+    parsed r lr =
+        elim (ways r lr) [
+          inl e ↦
+            transport (λ i. RowParsed H.seg H.lf (sym (at_last k b0.0 x.a r e) i) (sym e i) (mbi_at spec_prims dat H n h (sym e i))
+                              (coeffs_at_row spec_prims dat H n h (sym e i)) (seen_at spec_prims dat H n h (sym e i)))
+              (parsed_at Puts k lt p ip hp before (refused_read Puts p ip hp h9 x))
+        | inr early ↦
+            (let w = R.turn r early in
+             subst (λ d. RowParsed H.seg H.lf d r (mbi_at spec_prims dat H n h r) (coeffs_at_row spec_prims dat H n h r) (seen_at spec_prims dat H n h r))
+               (sym (at_early k b0.0 x.a r early ∙ w.8))
+               (parsed_at Puts r (omega (early, lt)) w.0 w.2 w.4 w.6 (turn_read Puts w.0 w.1 w.2 w.3 w.4 w.5 w.7))) ]
+
+    same_alpha : (r : ℕ) → r < suc k → (DD r).alpha_data ≡ al
+    same_alpha r lr =
+        elim (ways r lr) [
+          inl e ↦
+            ap (λ d. d.alpha_data) (at_last k b0.0 x.a r e) ∙ ap (λ d. d.alpha_data) x.parses ∙ (ran_head Puts k d3 p i3 ip h2 hp before).1
+        | inr early ↦
+            (let w = R.turn r early in
+             ap (λ d. d.alpha_data) (at_early k b0.0 x.a r early ∙ w.8) ∙ ap (λ d. d.alpha_data) w.7.parses ∙ (ran_head Puts r d3 w.0 i3 w.2 h2 w.4 w.6).1) ]
+
+    F : FrameRun spec_prims dat H n h (suc k) d3.thread_ctx.id d3.cache_y_stride d3.cache_uv_stride d3.cache_y_off d3.cache_u_off d3.cache_v_off
+          d3.filter_type DD MM EE
+    F = frame_run spec_prims dat H n h (suc k) d3.thread_ctx.id d3.cache_y_stride d3.cache_uv_stride d3.cache_y_off d3.cache_u_off d3.cache_v_off
+          d3.filter_type d3 DD MM EE ran (given_of (suc k) omega (omega (lt)) DD parsed)
+
+    some : 0 < h
+    some = omega (lt)
+
+    -- One call, for a row of these: it hands over the lines of the specification's frame.
+    one : (r : ℕ) (lr : r < suc k) (iq io : VP8Io) (hq h' : S) (b : Bool) → SameIo iq → GivesRow Puts (MM r) iq io hq h' b
+        → SameIo io × ((c : OneCall Puts al spec_picture i3 (first_of T h ht r) b hq h') × (first_of T h ht r + c.io.mb_h ≡ given_to T h ht (suc r)))
+    one r lr iq io hq h' b keeps gives =
+        let c = call_of spec_prims dat H n h (suc k) d3.thread_ctx.id d3.cache_y_stride d3.cache_uv_stride d3.cache_y_off d3.cache_u_off d3.cache_v_off
+                  d3.filter_type DD MM EE F w ht n_is h_is some Puts i3 h2 plain.left plain.top plain.right plain.bottom refl refl al same_alpha
+                  r lr iq io hq h' b keeps gives in
+        let z = c.2 in
+        (c.0, (record { io = io; y = z.0; u = z.1; v = z.2; a = z.3; io_is = z.4; cut = z.5; handed = z.6; none = z.7; some = z.8; put = z.9 }, c.1))
+
+    -- The calls for the rows before `j`, put before those that follow.
+    chain : (j : ℕ) → j ≤ k → (io : VP8Io) (h' : S) → Handing Puts MM j i3 io h2 h'
+        → SameIo io × ((rest : ℕ) → CallsRefused Puts al spec_picture i3 rest (given_to T h ht j) h' h9 → CallsRefused Puts al spec_picture i3 (j + rest) 0 h2 h9)
+    chain zero le io h' is =
+        let none_yet : given_to T h ht 0 ≡ 0 =
+            (let off : eqb 0 h ≡ false = grind (some) in ap (λ b. if b then ht else rows_from T 0) off) in
+        ( is.0 ∙ (λ i. record i3 { mb_y = (sym is.0 i).mb_y; mb_w = (sym is.0 i).mb_w; mb_h = (sym is.0 i).mb_h })
+        , (λ rest calls.
+            (let e : rest ≡ 0 + rest = omega in transport (λ i. CallsRefused Puts al spec_picture i3 (e i) (none_yet i) (is.1 i) h9) calls)) )
+    chain (suc j) le io h' (iq, hq, earlier, hands) =
+        let lr : j < suc k = omega (le) in
+        let ih = chain j (omega (le)) iq hq earlier in
+        let gives = gives_of spec_prims dat H n h (suc k) d3.thread_ctx.id d3.cache_y_stride d3.cache_uv_stride d3.cache_y_off d3.cache_u_off d3.cache_v_off
+                      d3.filter_type DD MM EE F w ht n_is h_is some Puts i3 h2 plain.left plain.top plain.right plain.bottom refl refl
+                      j lr iq io hq h' ih.0 hands in
+        let c = one j lr iq io hq h' true ih.0 gives in
+        let e : (rest : ℕ) → j + suc rest ≡ suc j + rest = λ rest. omega in
+        ( c.0
+        , (λ rest calls.
+            subst (λ m. CallsRefused Puts al spec_picture i3 m 0 h2 h9) (e rest)
+              (ih.1 (suc rest)
+                (subst (λ m. CallsRefused Puts al spec_picture i3 (suc rest) m hq h9) (sym (given_at j (omega (le, lt))))
+                  (h', c.1.0, subst (λ m. CallsRefused Puts al spec_picture i3 rest m h' h9) (sym c.1.1) calls)))) )
+
+    hands_all : Handing Puts MM k i3 ip h2 hp
+    hands_all = handing_same Puts b0.1 MM k i3 ip h2 hp (λ r lr. at_early k b0.1 m r lr) R.hands
+
+    pub same_io : SameIo ip
+    same_io = (chain k omega ip hp hands_all).0
+
+    -- `put` gives false for the next rows.
+    pub refused_put : GivesRow Puts m ip x.iq hp h9 false
+        → (f : Frame) × (f.width ≡ w) × (f.height ≡ ht) × (decode_quirks libwebp_quirks dat ≡ Some f) × CallsRefused Puts al f i3 k 0 h2 h9
+    refused_put gives =
+        let c = one k omega ip x.iq hp h9 false same_io (subst (λ m. GivesRow Puts m ip x.iq hp h9 false) (sym (at_last k b0.1 m k refl)) gives) in
+        let e : k + 0 ≡ k = omega in
+        ( spec_picture, refl, refl, picture_is
+        , subst (λ m. CallsRefused Puts al spec_picture i3 m 0 h2 h9) e
+            ((chain k omega ip hp hands_all).1 0
+              (subst (λ m. OneCall Puts al spec_picture i3 m false hp h9) (sym (given_at k lt)) c.1.0)) )
+
+  mod _ (Puts : PutsRel S) where
+
+    -- The numbers of the clauses of `VP8DecompressAlphaRows`, in those of the frame.
+    fails : (k : ℕ) (lt : k < h) (p : VP8Decoder) (ip : VP8Io) (hp h9 : S) (before : RanRows Puts k d3 p i3 ip h2 hp) (x : RowRefused Puts p ip hp h9)
+        (adat : RefValue (List ℕ)) (place : Option ℕ) → place ≡ None
+        → (let m : VP8Decoder = x.process.0 in
+           let first : ℕ = rows_from (extra_rows m.filter_type) m.thread_ctx.mb_y in
+           let num : ℕ = rows_to (extra_rows m.filter_type) m.thread_ctx.mb_y m.br_mb_y ip.crop_bottom - first in
+           RawRows m.alpha adat.now ip first num x.e.alpha place → CodedRows m.alpha adat.now ip first num x.e.alpha place
+           → RawRows p.alpha adat.now ip (first_of T h ht k) (end_of T h ht k - first_of T h ht k) x.e.alpha None
+             × CodedRows p.alpha adat.now ip (first_of T h ht k) (end_of T h ht k - first_of T h ht k) x.e.alpha None)
+    fails k lt p ip hp h9 before x adat place none raw coded =
+        let keeps : SameIo ip = same_io Puts k lt p ip hp h9 before x in
+        let rd = refused_read Puts p ip hp h9 x in
+        let m = x.process.0 in
+        let kept = x.process.2 in
+        let c = const_at Puts k lt p ip x.iq hp h9 before rd m kept keeps in
+        let al_is : m.alpha ≡ p.alpha = ap (λ d. d.alpha) kept ∙ ap (λ d. d.alpha) x.parses in
+        let f : m.filter_type ≡ d3.filter_type = ap (λ m. m.filter_type) kept ∙ ap (λ z. z.filter_type) c.shape in
+        let y : m.thread_ctx.mb_y ≡ k = ap (λ m. m.thread_ctx.mb_y) kept ∙ c.at in
+        let b : m.br_mb_y ≡ h = ap (λ m. m.br_mb_y) kept ∙ c.whole.bottom ∙ ap (λ z. z.h) c.shape ∙ high in
+        let bot : ip.crop_bottom ≡ ht = ap (λ i. i.crop_bottom) keeps ∙ plain.bottom in
+        let first : first_of T h ht k ≡ rows_from (extra_rows m.filter_type) m.thread_ctx.mb_y = λ i. rows_from (extra_rows (sym f i)) (sym y i) in
+        let num : end_of T h ht k - first_of T h ht k
+                  ≡ rows_to (extra_rows m.filter_type) m.thread_ctx.mb_y m.br_mb_y ip.crop_bottom - rows_from (extra_rows m.filter_type) m.thread_ctx.mb_y =
+            λ i. rows_to (extra_rows (sym f i)) (sym y i) (sym b i) (sym bot i) - rows_from (extra_rows (sym f i)) (sym y i) in
+        ( transport (λ i. RawRows (al_is i) adat.now ip (sym first i) (sym num i) x.e.alpha (none i)) raw
+        , transport (λ i. CodedRows (al_is i) adat.now ip (sym first i) (sym num i) x.e.alpha (none i)) coded )
+
+    -- **The refused call**, after `k` calls that gave true: `put` gives false for the next rows of the specification's
+    -- frame, or there are no alpha rows to give.
+    pub refused_calls : (k : ℕ) → k < h → (p : VP8Decoder) (ip : VP8Io) (hp h9 : S) → RanRows Puts k d3 p i3 ip h2 hp → RowRefused Puts p ip hp h9
+        → AlphaFails al (first_of T h ht k) (end_of T h ht k - first_of T h ht k) p ip hp h9 ⊎ ((f : Frame) × (f.width ≡ w) × (f.height ≡ ht) × (decode_quirks libwebp_quirks dat ≡ Some f) × CallsRefused Puts al f i3 k 0 h2 h9)
+    refused_calls k lt p ip hp h9 before x =
+        let keeps : SameIo ip = same_io Puts k lt p ip hp h9 before x in
+        let rd = refused_read Puts p ip hp h9 x in
+        let m = x.process.0 in
+        let left = left_is Puts k lt p ip x.iq hp h9 before rd m x.process.2 keeps in
+        let top = top_is Puts k lt p ip x.iq hp h9 before rd m x.process.2 keeps in
+        let due = turn_due Puts k lt p ip x.iq hp h9 before rd m x.process.2 keeps in
+        let m_al : m.alpha_data ≡ al =
+            ap (λ d. d.alpha_data) x.process.2 ∙ ap (λ d. d.alpha_data) x.parses ∙ (ran_head Puts k d3 p i3 ip h2 hp before).1 in
+        elim (some_or_none al) [
+          inl none ↦
+            (elim ((x.process.5 left top).1 due) [
+               inl bad ↦ absurd (bad.1 (m_al ∙ none))
+             | inr g ↦ inr (refused_put Puts k lt p ip hp h9 before x g) ])
+        | inr some ↦
+            (let z = x.process.6 left top due some.0 (m_al ∙ some.1) in
+             elim z.3 [
+               inl bad ↦ (let f = fails k lt p ip hp h9 before x some.0 z.0 bad.0 z.1 z.2 in inl (some.0, some.1, bad.2, (x.e.alpha, f.0, f.1)))
+             | inr g ↦ inr (refused_put Puts k lt p ip hp h9 before x (without_rows Puts m ip x.iq hp h9 false _ g.2)) ])
+        ]
+      where
+        some_or_none : {X : Type 0} (o : Option X) → (o ≡ None) ⊎ ((x : X) × (o ≡ Some x))
+        some_or_none None = inl refl
+        some_or_none (Some x) = inr (x, refl)

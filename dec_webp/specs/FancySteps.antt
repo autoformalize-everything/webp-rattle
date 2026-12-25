@@ -1,0 +1,468 @@
+-- The steps of `emit_fancy_rgb`: how the finished rows grow by one call of the upsampler, the
+-- invariant of its loop, and what its two ends leave. Pure AnTT; `proofs/Output.antt` cites it.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.dec_common.types use VP8Io
+from Rattle.dec_webp.specs.Emit use
+    Band, Cut, Handed, Holds, LeftOver, OffRows, RestKept, RowsAre, WholePicture, finished
+from Rattle.dec_webp.specs.FrameRows use at_row, first_rows, last_rows, pair_rows, uv_width
+from Rattle.dec_webp.specs.PixelRows use Agree, Off, rows_length, rows_off
+from Rattle.dsp_yuv.specs.Frames use RowOf
+from Rattle.dsp_yuv.specs.Upsample use upsample_rows
+from Rattle.webp_spec_vp8.specs.Frame use Frame
+from Rattle.webp_spec_vp8.specs.ToRGBA use frame_to_rgba, rd_plane
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, get_or-drop, get_or-set-ne,
+    get_or-set_same, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Numbers
+
+pub finished_before : (h n : ℕ) → n < h → finished h n ≡ n - 1
+finished_before h n lt = let t : ltb n h ≡ true = grind in ap (λ b. cond b (n - 1) h) t
+
+pub finished_end : (h n : ℕ) → n ≡ h → finished h n ≡ h
+finished_end h n e = let t : ltb n h ≡ false = grind in ap (λ b. cond b (n - 1) h) t
+
+pub rows_apart : (a b s : ℕ) → a < b → a * s + s ≤ b * s
+rows_apart a b s lt =
+    let h : (a + 1) * s ≤ b * s = grind (lt) in
+    let e : (a + 1) * s ≡ a * s + s = grind in
+    omega only (h, e)
+
+pub row_after : (a s : ℕ) → (a + 1) * s ≡ a * s + s
+row_after a s = grind
+
+-- A row `j` of a buffer that holds `h` rows ends inside it.
+pub row_inside : (w h s j : ℕ) (out : List ℕ) → Holds w h s out → j < h → j * s + 4 * w ≤ length out
+row_inside w h s j out holds lt =
+    let le : j * s ≤ s * (h - 1) = grind (lt) in
+    omega only (le, holds.1)
+
+-- ---- The finished rows
+
+-- The rows `d0 .. d1 - 1` of `out` are the picture's, and nothing else of `old` has changed.
+abbrev pub Progress : (f : Frame) (stride : ℕ) (old out : List ℕ) (d0 d1 : ℕ) → Type 0
+Progress f stride old out d0 d1 =
+    RowsAre out (frame_to_rgba f) stride f.width d0 d1 × RestKept old out stride f.width d0 d1
+
+pub progress_start : (f : Frame) (stride : ℕ) (old : List ℕ) (d : ℕ) → Progress f stride old old d d
+progress_start f stride old d = ((λ j i lo hi lt. absurd (omega only (lo, hi))), (refl, (λ k off. refl)))
+
+other_row : (w s j d i : ℕ) → 4 * w ≤ s → j < d → i < 4 * w → Off (d * s) (4 * w) (j * s + i)
+other_row w s j d i wide lt small = inl (omega only (rows_apart j d s lt, wide, small))
+
+-- One more row: a call without a bottom row.
+pub progress_one : (f : Frame) (s : ℕ) (old out new : List ℕ) (d0 d1 td bd len : ℕ) (ys tu tv cu cv : List ℕ)
+    → Progress f s old out d0 d1 → d0 ≤ d1 → len ≡ f.width → td ≡ d1 * s → 1 ≤ f.width → 4 * f.width ≤ s
+    → new ≡ upsample_rows ys None tu tv cu cv out td bd len
+    → Agree (upsample_rows ys None tu tv cu cv out td bd f.width) (frame_to_rgba f) td (at_row f d1) (4 * f.width)
+    → Progress f s old new d0 (d1 + 1)
+progress_one f s old out new d0 d1 td bd len ys tu tv cu cv h le elen etd wide fits made agree =
+    let w = f.width in
+    let all = upsample_rows ys None tu tv cu cv out td bd w in
+    let is : new ≡ all = made ∙ ap (λ l. upsample_rows ys None tu tv cu cv out td bd l) elen in
+    let away : (k : ℕ) → Off (d1 * s) (4 * w) k → get_or new k 0 ≡ get_or out k 0 =
+        λ k off.
+          ap (λ l. get_or l k 0) is
+          ∙ rows_off ys None tu tv cu cv out td bd w k wide (subst (λ t. Off t (4 * w) k) (sym etd) off) in
+    ( (λ j i lo hi lt.
+        let cases : (j < d1) ⊎ (j ≡ d1) = omega only (hi) in
+        elim cases [
+          inl less ↦ away (j * s + i) (other_row w s j d1 i fits less lt) ∙ h.0 j i lo less lt
+        | inr same ↦
+            let at : j * s + i ≡ td + i = ap (λ j. j * s + i) same ∙ ap (λ t. t + i) (sym etd) in
+            ap (λ l. get_or l (j * s + i) 0) is
+            ∙ ap (λ p. get_or all p 0) at
+            ∙ agree i lt
+            ∙ ap (λ j. get_or (frame_to_rgba f) (4 * (j * w) + i) 0) (sym same)
+        ])
+    , ( ap (λ l. length l) is ∙ rows_length ys None tu tv cu cv out td bd w ∙ h.1.0
+      , λ k off.
+        away k (off d1 le omega) ∙ h.1.1 k (λ j lo hi. off j lo (omega only (hi)))) )
+
+-- Two more rows: a call with a bottom row.
+pub progress_two : (f : Frame) (s : ℕ) (old out new : List ℕ) (d0 d1 td bd len : ℕ) (ys yb tu tv cu cv : List ℕ)
+    → Progress f s old out d0 d1 → d0 ≤ d1 → len ≡ f.width → td ≡ d1 * s → bd ≡ (d1 + 1) * s → 1 ≤ f.width
+    → 4 * f.width ≤ s
+    → new ≡ upsample_rows ys (Some yb) tu tv cu cv out td bd len
+    → Agree (upsample_rows ys (Some yb) tu tv cu cv out td bd f.width) (frame_to_rgba f) td (at_row f d1) (4 * f.width)
+      × Agree (upsample_rows ys (Some yb) tu tv cu cv out td bd f.width) (frame_to_rgba f) bd (at_row f (d1 + 1))
+          (4 * f.width)
+    → Progress f s old new d0 (d1 + 2)
+progress_two f s old out new d0 d1 td bd len ys yb tu tv cu cv h le elen etd ebd wide fits made agree =
+    let w = f.width in
+    let all = upsample_rows ys (Some yb) tu tv cu cv out td bd w in
+    let is : new ≡ all = made ∙ ap (λ l. upsample_rows ys (Some yb) tu tv cu cv out td bd l) elen in
+    let away : (k : ℕ) → Off (d1 * s) (4 * w) k → Off ((d1 + 1) * s) (4 * w) k → get_or new k 0 ≡ get_or out k 0 =
+        λ k a b.
+          ap (λ l. get_or l k 0) is
+          ∙ rows_off ys (Some yb) tu tv cu cv out td bd w k wide
+              (subst (λ t. Off t (4 * w) k) (sym etd) a, subst (λ t. Off t (4 * w) k) (sym ebd) b) in
+    ( (λ j i lo hi lt.
+        let cases : (j < d1) ⊎ ((j ≡ d1) ⊎ (j ≡ d1 + 1)) = omega only (hi) in
+        elim cases [
+          inl less ↦
+            away (j * s + i) (other_row w s j d1 i fits less lt) (other_row w s j (d1 + 1) i fits (omega only (less)) lt)
+            ∙ h.0 j i lo less lt
+        | inr rest ↦
+            elim rest [
+              inl same ↦
+                let at : j * s + i ≡ td + i = ap (λ j. j * s + i) same ∙ ap (λ t. t + i) (sym etd) in
+                ap (λ l. get_or l (j * s + i) 0) is
+                ∙ ap (λ p. get_or all p 0) at
+                ∙ agree.0 i lt
+                ∙ ap (λ j. get_or (frame_to_rgba f) (4 * (j * w) + i) 0) (sym same)
+            | inr same ↦
+                let at : j * s + i ≡ bd + i = ap (λ j. j * s + i) same ∙ ap (λ t. t + i) (sym ebd) in
+                ap (λ l. get_or l (j * s + i) 0) is
+                ∙ ap (λ p. get_or all p 0) at
+                ∙ agree.1 i lt
+                ∙ ap (λ j. get_or (frame_to_rgba f) (4 * (j * w) + i) 0) (sym same)
+            ]
+        ])
+    , ( ap (λ l. length l) is ∙ rows_length ys (Some yb) tu tv cu cv out td bd w ∙ h.1.0
+      , λ k off.
+        away k (off d1 le omega) (off (d1 + 1) (omega only (le)) omega)
+        ∙ h.1.1 k (λ j lo hi. off j lo (omega only (hi)))) )
+
+-- ---- Rows of the slices of a call
+
+-- The row `r` of a band, as the part of the slice from there on.
+pub band_row : (rows plane part : List ℕ) (stride w first n r off row : ℕ) → Band rows plane stride w first n → r < n
+    → off ≡ r * stride → first + r ≡ row → part ≡ drop off rows → RowOf plane (row * w) w part
+band_row rows plane part stride w first n r off row band lt at is cut x small =
+    ap (λ l. rd_plane l x) cut
+    ∙ get_or-drop off rows x 0
+    ∙ ap (λ o. rd_plane rows (o + x)) at
+    ∙ band r x lt small
+    ∙ ap (λ m. rd_plane plane (m * w + x)) is
+
+pub row_cast : (plane row part : List ℕ) (start w : ℕ) → part ≡ row → RowOf plane start w row
+    → RowOf plane start w part
+row_cast plane row part start w e h x lt = ap (λ l. rd_plane l x) e ∙ h x lt
+
+-- ---- The loop
+
+-- The invariant of `emit_fancy_rgb`'s loop: `t` pairs of rows after the first call, the rows of the
+-- picture up to `yy` are done.
+abbrev pub FancyLoop : (io : VP8Io) (stride : ℕ) (old tmp_y tmp_u tmp_v y u v rgba : List ℕ)
+    (dst cur_y cur_u cur_v yy : ℕ) → Type 0
+FancyLoop io stride old tmp_y tmp_u tmp_v y u v rgba dst cur_y cur_u cur_v yy =
+    (f : Frame) → WholePicture f.width f.height io → Cut f.height io → Holds f.width f.height stride old
+    → LeftOver f io.mb_y tmp_y tmp_u tmp_v → Handed f io y u v
+    → (t : ℕ) × (yy ≡ io.mb_y + 2 * t) × (yy + 1 ≤ io.mb_y + io.mb_h) × (dst ≡ yy * stride)
+      × (cur_y ≡ 2 * t * io.y_stride) × (cur_u ≡ t * io.uv_stride) × (cur_v ≡ t * io.uv_stride)
+      × Progress f stride old rgba (finished f.height io.mb_y) (yy + 1)
+
+pub cut_below : (h : ℕ) (io : VP8Io) → Cut h io → io.mb_y < h
+cut_below h io cut = elim cut.2 [ inl e ↦ omega only (e, cut.1) | inr lt ↦ omega only (lt.0, cut.1) ]
+
+pub cut_end : (h : ℕ) (io : VP8Io) → Cut h io → io.mb_y + io.mb_h ≤ h
+cut_end h io cut = elim cut.2 [ inl e ↦ omega only (e) | inr lt ↦ omega only (lt.0) ]
+
+-- The first call of `emit_fancy_rgb`, at the top of the picture.
+pub fancy_top : (io : VP8Io) (stride : ℕ) (old tmp_y tmp_u tmp_v y u v new ys us vs uc vc : List ℕ) (dst : ℕ)
+    → io.mb_y ≡ 0 → dst ≡ io.mb_y * stride → ys ≡ drop 0 y → us ≡ drop 0 u → vs ≡ drop 0 v → uc ≡ drop 0 u
+    → vc ≡ drop 0 v → new ≡ upsample_rows ys None us vs uc vc old dst 0 io.mb_w
+    → FancyLoop io stride old tmp_y tmp_u tmp_v y u v new dst 0 0 0 io.mb_y
+fancy_top io stride old tmp_y tmp_u tmp_v y u v new ys us vs uc vc dst top edst ey eu ev euc evc made f whole cut holds
+    left handed =
+    let w = f.width in
+    let high = cut_below f.height io cut in
+    let d0 : finished f.height io.mb_y ≡ 0 = finished_before f.height io.mb_y high ∙ omega only (top) in
+    let half : io.mb_y / 2 + 0 ≡ 0 = omega only (top) in
+    let some : 0 < (io.mb_h + 1) / 2 = omega only (cut.1) in
+    let zero_at : dst ≡ 0 * stride = edst ∙ ap (λ m. m * stride) top in
+    let made' : new ≡ upsample_rows ys None us vs us vs old dst 0 io.mb_w =
+        made
+        ∙ ap (λ a. upsample_rows ys None us vs a vc old dst 0 io.mb_w) (euc ∙ sym eu)
+        ∙ ap (λ a. upsample_rows ys None us vs us a old dst 0 io.mb_w) (evc ∙ sym ev) in
+    let room : dst + 4 * w ≤ length old =
+        let r = row_inside w f.height stride 0 old holds (omega only (high)) in omega only (r, zero_at) in
+    let agree =
+        first_rows f ys us vs old dst 0 whole.4 (omega only (high))
+          (band_row y f.y ys io.y_stride w io.mb_y io.mb_h 0 0 0 handed.0 (omega only (cut.1)) omega (omega only (top)) ey)
+          (band_row u f.u us io.uv_stride (uv_width f) (io.mb_y / 2) ((io.mb_h + 1) / 2) 0 0 0 handed.1 some omega half eu)
+          (band_row v f.v vs io.uv_stride (uv_width f) (io.mb_y / 2) ((io.mb_h + 1) / 2) 0 0 0 handed.2 some omega half ev)
+          room in
+    let one =
+        progress_one f stride old old new 0 0 dst 0 io.mb_w ys us vs us vs (progress_start f stride old 0) omega whole.0
+          zero_at whole.4 holds.0 made' agree in
+    let count : 0 + 1 ≡ io.mb_y + 1 = omega only (top) in
+    ( 0, omega, omega only (cut.1), edst, omega, omega, omega
+    , subst (λ d. Progress f stride old new d (io.mb_y + 1)) (sym d0)
+        (subst (λ d. Progress f stride old new 0 d) count one) )
+
+-- The first call of `emit_fancy_rgb` further down: it finishes the row left over from the call before.
+pub fancy_resume : (io : VP8Io) (stride : ℕ) (old tmp_y tmp_u tmp_v y u v new ys yb us vs uc vc : List ℕ) (dst : ℕ)
+    → io.mb_y ≢ 0 → dst ≡ io.mb_y * stride → ys ≡ tmp_y → yb ≡ drop 0 y → us ≡ tmp_u → vs ≡ tmp_v → uc ≡ drop 0 u
+    → vc ≡ drop 0 v → new ≡ upsample_rows ys (Some yb) us vs uc vc old (dst - stride) dst io.mb_w
+    → FancyLoop io stride old tmp_y tmp_u tmp_v y u v new dst 0 0 0 io.mb_y
+fancy_resume io stride old tmp_y tmp_u tmp_v y u v new ys yb us vs uc vc dst low edst ey eb eu ev euc evc made f whole
+    cut holds left handed =
+    let w = f.width in
+    let high = cut_below f.height io cut in
+    let n = io.mb_y / 2 - 1 in
+    let two : 2 * n + 2 ≡ io.mb_y = omega only (low, cut.0) in
+    let above : 2 * n + 1 ≡ io.mb_y - 1 = omega only (two) in
+    let half : io.mb_y / 2 + 0 ≡ n + 1 = omega only (two) in
+    let some : 0 < (io.mb_h + 1) / 2 = omega only (cut.1) in
+    let d0 = finished_before f.height io.mb_y high in
+    let next : (io.mb_y - 1 + 1) * stride ≡ (io.mb_y - 1) * stride + stride = row_after (io.mb_y - 1) stride in
+    let same : io.mb_y - 1 + 1 ≡ io.mb_y = omega only (low) in
+    let next' : io.mb_y * stride ≡ (io.mb_y - 1) * stride + stride = ap (λ m. m * stride) (sym same) ∙ next in
+    let td : dst - stride ≡ (io.mb_y - 1) * stride = omega only (edst, next') in
+    let bd : dst ≡ (io.mb_y - 1 + 1) * stride = omega only (edst, next', next) in
+    let kept = left low in
+    let pair =
+        pair_rows f n ys yb us vs uc vc old (dst - stride) dst whole.4 (omega only (two, high))
+          (subst (λ r. RowOf f.y (r * w) w ys) (sym above) (row_cast f.y tmp_y ys ((io.mb_y - 1) * w) w ey kept.0))
+          (band_row y f.y yb io.y_stride w io.mb_y io.mb_h 0 0 (2 * n + 2) handed.0 (omega only (cut.1)) omega
+            (omega only (two)) eb)
+          (row_cast f.u tmp_u us (n * uv_width f) (uv_width f) eu kept.1)
+          (row_cast f.v tmp_v vs (n * uv_width f) (uv_width f) ev kept.2)
+          (band_row u f.u uc io.uv_stride (uv_width f) (io.mb_y / 2) ((io.mb_h + 1) / 2) 0 0 (n + 1) handed.1 some omega
+            half euc)
+          (band_row v f.v vc io.uv_stride (uv_width f) (io.mb_y / 2) ((io.mb_h + 1) / 2) 0 0 (n + 1) handed.2 some omega
+            half evc)
+          (omega only (holds.0, edst, next'))
+          (let r = row_inside w f.height stride io.mb_y old holds high in omega only (r, edst)) in
+    let all = upsample_rows ys (Some yb) us vs uc vc old (dst - stride) dst w in
+    let two' : 2 * n + 2 ≡ io.mb_y - 1 + 1 = omega only (two, same) in
+    let more =
+        progress_two f stride old old new (io.mb_y - 1) (io.mb_y - 1) (dst - stride) dst io.mb_w ys yb us vs uc vc
+          (progress_start f stride old (io.mb_y - 1)) omega whole.0 td bd whole.4 holds.0 made
+          ( subst (λ r. Agree all (frame_to_rgba f) (dst - stride) (at_row f r) (4 * w)) above pair.0
+          , subst (λ r. Agree all (frame_to_rgba f) dst (at_row f r) (4 * w)) two' pair.1 ) in
+    let count : io.mb_y - 1 + 2 ≡ io.mb_y + 1 = omega only (low) in
+    ( 0, omega, omega only (cut.1), edst, omega, omega, omega
+    , subst (λ d. Progress f stride old new d (io.mb_y + 1)) (sym d0)
+        (subst (λ d. Progress f stride old new (io.mb_y - 1) d) count more) )
+
+-- ---- The later calls
+
+pub double : (t s : ℕ) → 2 * t * s + 2 * s ≡ 2 * (t + 1) * s
+double t s = grind
+
+-- One round of the loop: the two rows after `yy`.
+pub fancy_round : (io : VP8Io) (stride : ℕ) (old tmp_y tmp_u tmp_v y u v rgba new ys yb us vs uc vc : List ℕ)
+    (dst cur_y cur_u cur_v yy dst' cur_y' cur_u' cur_v' yy' : ℕ)
+    → FancyLoop io stride old tmp_y tmp_u tmp_v y u v rgba dst cur_y cur_u cur_v yy → yy + 2 < io.mb_y + io.mb_h
+    → dst' ≡ dst + 2 * stride → cur_y' ≡ cur_y + 2 * io.y_stride → cur_u' ≡ cur_u + io.uv_stride
+    → cur_v' ≡ cur_v + io.uv_stride → yy' ≡ yy + 2
+    → ys ≡ drop (cur_y' - io.y_stride) y → yb ≡ drop cur_y' y → us ≡ drop cur_u u → vs ≡ drop cur_v v
+    → uc ≡ drop cur_u' u → vc ≡ drop cur_v' v
+    → new ≡ upsample_rows ys (Some yb) us vs uc vc rgba (dst' - stride) dst' io.mb_w
+    → FancyLoop io stride old tmp_y tmp_u tmp_v y u v new dst' cur_y' cur_u' cur_v' yy'
+fancy_round io stride old tmp_y tmp_u tmp_v y u v rgba new ys yb us vs uc vc dst cur_y cur_u cur_v yy dst' cur_y' cur_u'
+    cur_v' yy' inv more edst ecy ecu ecv eyy ey eb eu ev euc evc made f whole cut holds left handed =
+    let w = f.width in
+    let state = inv f whole cut holds left handed in
+    let t : ℕ = state.0 in
+    let is_yy : yy ≡ io.mb_y + 2 * t = state.1 in
+    let progress = state.7 in
+    let high = cut_below f.height io cut in
+    let end = cut_end f.height io cut in
+    let n = io.mb_y / 2 + t in
+    let two : 2 * n ≡ yy = omega only (is_yy, cut.0) in
+    let r1 : (yy + 1) * stride ≡ yy * stride + stride = row_after yy stride in
+    let r2 : (yy + 1 + 1) * stride ≡ (yy + 1) * stride + stride = row_after (yy + 1) stride in
+    let td : dst' - stride ≡ (yy + 1) * stride = omega only (edst, state.3, r1) in
+    let bd : dst' ≡ (yy + 1 + 1) * stride = omega only (edst, state.3, r1, r2) in
+    let ny : cur_y' ≡ (2 * t + 2) * io.y_stride =
+        let a : (2 * t + 2) * io.y_stride ≡ 2 * t * io.y_stride + 2 * io.y_stride = grind in
+        omega only (ecy, state.4, a) in
+    let oy : cur_y' - io.y_stride ≡ (2 * t + 1) * io.y_stride =
+        let a : (2 * t + 2) * io.y_stride ≡ (2 * t + 1) * io.y_stride + io.y_stride = grind in
+        omega only (ny, a) in
+    let nu : cur_u' ≡ (t + 1) * io.uv_stride = let a = row_after t io.uv_stride in omega only (ecu, state.5, a) in
+    let nv : cur_v' ≡ (t + 1) * io.uv_stride = let a = row_after t io.uv_stride in omega only (ecv, state.6, a) in
+    let c0 : t < (io.mb_h + 1) / 2 = omega only (is_yy, more) in
+    let c1 : t + 1 < (io.mb_h + 1) / 2 = omega only (is_yy, more) in
+    let h0 : io.mb_y / 2 + t ≡ n = refl in
+    let h1 : io.mb_y / 2 + (t + 1) ≡ n + 1 = omega in
+    let len : length rgba ≡ length old = progress.1.0 in
+    let pair =
+        pair_rows f n ys yb us vs uc vc rgba (dst' - stride) dst' whole.4 (omega only (two, more, end))
+          (band_row y f.y ys io.y_stride w io.mb_y io.mb_h (2 * t + 1) (cur_y' - io.y_stride) (2 * n + 1) handed.0
+            (omega only (is_yy, more)) oy (omega only (two, is_yy)) ey)
+          (band_row y f.y yb io.y_stride w io.mb_y io.mb_h (2 * t + 2) cur_y' (2 * n + 2) handed.0
+            (omega only (is_yy, more)) ny (omega only (two, is_yy)) eb)
+          (band_row u f.u us io.uv_stride (uv_width f) (io.mb_y / 2) ((io.mb_h + 1) / 2) t cur_u n handed.1 c0 state.5 h0 eu)
+          (band_row v f.v vs io.uv_stride (uv_width f) (io.mb_y / 2) ((io.mb_h + 1) / 2) t cur_v n handed.2 c0 state.6 h0 ev)
+          (band_row u f.u uc io.uv_stride (uv_width f) (io.mb_y / 2) ((io.mb_h + 1) / 2) (t + 1) cur_u' (n + 1) handed.1
+            c1 nu h1 euc)
+          (band_row v f.v vc io.uv_stride (uv_width f) (io.mb_y / 2) ((io.mb_h + 1) / 2) (t + 1) cur_v' (n + 1) handed.2
+            c1 nv h1 evc)
+          (omega only (holds.0, td, bd, r2))
+          (let r = row_inside w f.height stride (yy + 1 + 1) old holds (omega only (more, end)) in
+            omega only (r, bd, len)) in
+    let all = upsample_rows ys (Some yb) us vs uc vc rgba (dst' - stride) dst' w in
+    let e1 : 2 * n + 1 ≡ yy + 1 = omega only (two) in
+    let e2 : 2 * n + 2 ≡ yy + 1 + 1 = omega only (two) in
+    let d0 = finished f.height io.mb_y in
+    let low : d0 ≤ yy + 1 = let e = finished_before f.height io.mb_y high in omega only (e, is_yy) in
+    let done =
+        progress_two f stride old rgba new d0 (yy + 1) (dst' - stride) dst' io.mb_w ys yb us vs uc vc progress low
+          whole.0 td bd whole.4 holds.0 made
+          ( subst (λ r. Agree all (frame_to_rgba f) (dst' - stride) (at_row f r) (4 * w)) e1 pair.0
+          , subst (λ r. Agree all (frame_to_rgba f) dst' (at_row f r) (4 * w)) e2 pair.1 ) in
+    let count : yy + 1 + 2 ≡ yy' + 1 = omega only (eyy) in
+    let at : yy + 1 + 1 ≡ yy' = omega only (eyy) in
+    let dy : cur_y' ≡ 2 * (t + 1) * io.y_stride = let a = double t io.y_stride in omega only (ecy, state.4, a) in
+    ( t + 1, omega only (eyy, is_yy), omega only (eyy, more), bd ∙ ap (λ m. m * stride) at, dy, nu, nv
+    , subst (λ d. Progress f stride old new d0 d) count done )
+
+-- ---- The end
+
+-- `tmp` starts with the `n` samples of `rows` from `off` on.
+abbrev pub Copying : (rows tmp : List ℕ) (off n : ℕ) → Type 0
+Copying rows tmp off n = (k : ℕ) → k < n → rd_plane tmp k ≡ rd_plane rows (off + k)
+
+pub copy_next : (rows tmp : List ℕ) (off n v : ℕ) → Copying rows tmp off n → n < length tmp
+    → v ≡ get_or rows (off + n) 0 → Copying rows (set tmp n v) off (n + 1)
+copy_next rows tmp off n v h room is k lt =
+    let cases : (k < n) ⊎ (k ≡ n) = omega only (lt) in
+    elim cases [
+      inl old ↦ get_or-set-ne tmp n k v 0 (λ e. absurd (omega only (e, old))) ∙ h k old
+    | inr new ↦
+        ap (λ k. get_or (set tmp n v) k 0) new
+        ∙ get_or-set_same tmp n v 0 room
+        ∙ is
+        ∙ ap (λ k. get_or rows (off + k) 0) (sym new)
+    ]
+
+-- The kept row `r` of a band.
+pub copy_row : (rows plane tmp : List ℕ) (stride w first n r off row i : ℕ) → Band rows plane stride w first n → r < n
+    → off ≡ r * stride → first + r ≡ row → w ≤ i → Copying rows tmp off i → RowOf plane (row * w) w tmp
+copy_row rows plane tmp stride w first n r off row i band lt at is all copied x small =
+    copied x (omega only (small, all))
+    ∙ ap (λ o. rd_plane rows (o + x)) at
+    ∙ band r x lt small
+    ∙ ap (λ m. rd_plane plane (m * w + x)) is
+
+-- What `FancyEmitted` says of the buffer, the count and the kept rows, for one frame.
+abbrev pub FancyDone : (f : Frame) (io : VP8Io) (stride : ℕ) (old new ty tu tv : List ℕ) (result : ℕ) → Type 0
+FancyDone f io stride old new ty tu tv result =
+    (result + finished f.height io.mb_y ≡ finished f.height (io.mb_y + io.mb_h))
+    × RowsAre new (frame_to_rgba f) stride f.width (finished f.height io.mb_y) (finished f.height (io.mb_y + io.mb_h))
+    × RestKept old new stride f.width (finished f.height io.mb_y) (finished f.height (io.mb_y + io.mb_h))
+    × (io.mb_y + io.mb_h < f.height → LeftOver f (io.mb_y + io.mb_h) ty tu tv)
+
+-- The count that the two first calls leave in `num_lines_out`.
+abbrev pub Lines : VP8Io → ℕ → Type 0
+Lines io n = ((io.mb_y ≡ 0) × (n ≡ io.mb_h)) ⊎ ((io.mb_y ≢ 0) × (n ≡ io.mb_h + 1))
+
+-- More rows will come: the last row of the call is kept.
+pub fancy_keep : (io : VP8Io) (stride : ℕ) (old tmp_y tmp_u tmp_v y u v rgba ty tu tv : List ℕ)
+    (dst cur_y cur_u cur_v yy cur_y' uv_w lines result iy iu iv : ℕ)
+    → FancyLoop io stride old tmp_y tmp_u tmp_v y u v rgba dst cur_y cur_u cur_v yy
+    → io.mb_y + io.mb_h ≤ yy + 2 → io.crop_top + (io.mb_y + io.mb_h) < io.crop_bottom → cur_y' ≡ cur_y + io.y_stride
+    → uv_w ≡ (io.mb_w + 1) / 2 → Lines io lines → result ≡ lines - 1
+    → io.mb_w ≤ iy → uv_w ≤ iu → uv_w ≤ iv
+    → Copying y ty cur_y' iy → Copying u tu cur_u iu → Copying v tv cur_v iv
+    → (f : Frame) → WholePicture f.width f.height io → Cut f.height io → Holds f.width f.height stride old
+    → LeftOver f io.mb_y tmp_y tmp_u tmp_v → Handed f io y u v → FancyDone f io stride old rgba ty tu tv result
+fancy_keep io stride old tmp_y tmp_u tmp_v y u v rgba ty tu tv dst cur_y cur_u cur_v yy cur_y' uv_w lines result iy iu iv
+    inv stop below ecy euw count eres hy hu hv cy cu cv f whole cut holds left handed =
+    let w = f.width in
+    let state = inv f whole cut holds left handed in
+    let t : ℕ = state.0 in
+    let is_yy : yy ≡ io.mb_y + 2 * t = state.1 in
+    let high = cut_below f.height io cut in
+    let lt : io.mb_y + io.mb_h < f.height = omega only (below, whole.1, whole.2) in
+    let even : (io.mb_y + io.mb_h) % 2 ≡ 0 =
+        elim cut.2 [ inl e ↦ absurd (omega only (e, lt)) | inr h ↦ h.1 ] in
+    let end : io.mb_y + io.mb_h ≡ yy + 2 = omega only (stop, state.2, even, is_yy, cut.0) in
+    let d0 = finished_before f.height io.mb_y high in
+    let d1 = finished_before f.height (io.mb_y + io.mb_h) lt in
+    let last : yy + 1 ≡ finished f.height (io.mb_y + io.mb_h) = omega only (d1, end) in
+    let done = subst (λ d. Progress f stride old rgba (finished f.height io.mb_y) d) last state.7 in
+    let uw : uv_w ≡ uv_width f = euw ∙ ap (λ w. (w + 1) / 2) whole.0 in
+    let oy : cur_y' ≡ (2 * t + 1) * io.y_stride =
+        let a = row_after (2 * t) io.y_stride in omega only (ecy, state.4, a) in
+    let c : t < (io.mb_h + 1) / 2 = omega only (is_yy, end) in
+    let half : io.mb_y / 2 + t ≡ (io.mb_y + io.mb_h) / 2 - 1 = omega only (is_yy, end, cut.0) in
+    ( elim count [
+        inl top ↦ omega only (top, eres, d0, d1, cut.1)
+      | inr low ↦ omega only (low, eres, d0, d1, cut.1)
+      ]
+    , done.0
+    , done.1
+    , (λ _ _.
+        ( copy_row y f.y ty io.y_stride w io.mb_y io.mb_h (2 * t + 1) cur_y' (io.mb_y + io.mb_h - 1) iy handed.0
+            (omega only (is_yy, end)) oy (omega only (is_yy, end)) (omega only (hy, whole.0)) cy
+        , copy_row u f.u tu io.uv_stride (uv_width f) (io.mb_y / 2) ((io.mb_h + 1) / 2) t cur_u
+            ((io.mb_y + io.mb_h) / 2 - 1) iu handed.1 c state.5 half (omega only (hu, uw)) cu
+        , copy_row v f.v tv io.uv_stride (uv_width f) (io.mb_y / 2) ((io.mb_h + 1) / 2) t cur_v
+            ((io.mb_y + io.mb_h) / 2 - 1) iv handed.2 c state.6 half (omega only (hv, uw)) cv )) )
+
+-- The end of a picture: for an even height the last row is still to do.
+pub fancy_finish : (io : VP8Io) (stride : ℕ) (old tmp_y tmp_u tmp_v y u v rgba new ty tu tv : List ℕ)
+    (dst cur_y cur_u cur_v yy cur_y' lines : ℕ)
+    → FancyLoop io stride old tmp_y tmp_u tmp_v y u v rgba dst cur_y cur_u cur_v yy
+    → io.mb_y + io.mb_h ≤ yy + 2 → io.crop_bottom ≤ io.crop_top + (io.mb_y + io.mb_h) → cur_y' ≡ cur_y + io.y_stride
+    → Lines io lines
+    → ((io.mb_y + io.mb_h) % 2 ≡ 0
+        × new ≡ upsample_rows (drop cur_y' y) None (drop cur_u u) (drop cur_v v) (drop cur_u u) (drop cur_v v) rgba
+                  (dst + stride) 0 io.mb_w)
+      ⊎ ((io.mb_y + io.mb_h) % 2 ≢ 0 × new ≡ rgba)
+    → (f : Frame) → WholePicture f.width f.height io → Cut f.height io → Holds f.width f.height stride old
+    → LeftOver f io.mb_y tmp_y tmp_u tmp_v → Handed f io y u v → FancyDone f io stride old new ty tu tv lines
+fancy_finish io stride old tmp_y tmp_u tmp_v y u v rgba new ty tu tv dst cur_y cur_u cur_v yy cur_y' lines inv stop
+    bottom ecy count made f whole cut holds left handed =
+    let w = f.width in
+    let state = inv f whole cut holds left handed in
+    let t : ℕ = state.0 in
+    let is_yy : yy ≡ io.mb_y + 2 * t = state.1 in
+    let high = cut_below f.height io cut in
+    let end : io.mb_y + io.mb_h ≡ f.height =
+        let e = cut_end f.height io cut in omega only (e, bottom, whole.1, whole.2) in
+    let d0 = finished_before f.height io.mb_y high in
+    let d1 = finished_end f.height (io.mb_y + io.mb_h) end in
+    let sum : lines + finished f.height io.mb_y ≡ finished f.height (io.mb_y + io.mb_h) =
+        elim count [ inl top ↦ omega only (top, d0, d1, end) | inr low ↦ omega only (low, d0, d1, end) ] in
+    let done : Progress f stride old new (finished f.height io.mb_y) (finished f.height (io.mb_y + io.mb_h)) =
+        elim made [
+          inl even ↦
+            let last : yy + 1 ≡ f.height - 1 = omega only (stop, state.2, even.0, is_yy, cut.0, end) in
+            let oy : cur_y' ≡ (2 * t + 1) * io.y_stride =
+                let a = row_after (2 * t) io.y_stride in omega only (ecy, state.4, a) in
+            let c : t < (io.mb_h + 1) / 2 = omega only (is_yy, state.2) in
+            let half : io.mb_y / 2 + t ≡ f.height / 2 - 1 = omega only (is_yy, last, cut.0, end, even.0) in
+            let td : dst + stride ≡ (yy + 1) * stride =
+                let a = row_after yy stride in omega only (state.3, a) in
+            let len : length rgba ≡ length old = state.7.1.0 in
+            let ys = drop cur_y' y in
+            let us = drop cur_u u in
+            let vs = drop cur_v v in
+            let agree =
+                last_rows f ys us vs rgba (dst + stride) 0 whole.4 (omega only (high)) (subst (λ n. n % 2 ≡ 0) end even.0)
+                  (band_row y f.y ys io.y_stride w io.mb_y io.mb_h (2 * t + 1) cur_y' (f.height - 1) handed.0
+                    (omega only (is_yy, last, end)) oy (omega only (is_yy, last)) refl)
+                  (band_row u f.u us io.uv_stride (uv_width f) (io.mb_y / 2) ((io.mb_h + 1) / 2) t cur_u
+                    (f.height / 2 - 1) handed.1 c state.5 half refl)
+                  (band_row v f.v vs io.uv_stride (uv_width f) (io.mb_y / 2) ((io.mb_h + 1) / 2) t cur_v
+                    (f.height / 2 - 1) handed.2 c state.6 half refl)
+                  (let r = row_inside w f.height stride (yy + 1) old holds (omega only (last, high)) in
+                    omega only (r, td, len)) in
+            let all = upsample_rows ys None us vs us vs rgba (dst + stride) 0 w in
+            let low : finished f.height io.mb_y ≤ yy + 1 = omega only (d0, is_yy) in
+            let one =
+                progress_one f stride old rgba new (finished f.height io.mb_y) (yy + 1) (dst + stride) 0 io.mb_w ys us vs
+                  us vs state.7 low whole.0 td whole.4 holds.0 even.1
+                  (subst (λ r. Agree all (frame_to_rgba f) (dst + stride) (at_row f r) (4 * w)) (sym last) agree) in
+            let all_rows : yy + 1 + 1 ≡ finished f.height (io.mb_y + io.mb_h) = omega only (last, d1, high) in
+            subst (λ d. Progress f stride old new (finished f.height io.mb_y) d) all_rows one
+        | inr odd ↦
+            let last : yy + 1 ≡ finished f.height (io.mb_y + io.mb_h) =
+                omega only (stop, state.2, odd.0, is_yy, cut.0, end, d1) in
+            subst (λ l. Progress f stride old l (finished f.height io.mb_y) (finished f.height (io.mb_y + io.mb_h)))
+              (sym odd.1) (subst (λ d. Progress f stride old rgba (finished f.height io.mb_y) d) last state.7)
+        ] in
+    ( sum, done.0, done.1, (λ lt. absurd (omega only (lt, end))) )

@@ -1,0 +1,424 @@
+-- `VP8GetHeaders` against the specification's `decode_headers` (spec_vp8/specs/Dixie.antt), as the
+-- composition of the parsers of the first partition.
+
+from Rattle.webp_spec_vp8.specs.Basics use and_then, bool_to_nat, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.BoolDecoder use
+    BoolDecoder, BoolM, bool_get, for_count_m, get_bit, get_uint, init_bool_decoder, pure, spec_prims, ◌>>=◌
+from Rattle.webp_spec_vp8.specs.BoolDecoder use byte_at as spec_byte
+from Rattle.webp_spec_vp8.specs.Dixie use Headers, decode_headers
+from Rattle.webp_spec_vp8.specs.Header use
+    EntropyHdr, FrameHdr, Partitions, SegmentHdr, decode_entropy_header, decode_loopfilter_header, decode_quantizer_header,
+    decode_reference_header, decode_segmentation_header, parse_frame_header, token_partitions
+from Rattle.utils_vp8.specs use GetsOne, Inits, Part, Rel, init_refused
+from Rattle.dec_vp8.specs.TokenLaws use bool_cases
+from Rattle.dec_vp8.specs.Info use Bytes, InfoOk, IsSignature, frame_facts, height_of, spec_ok, tag_of, tag_sum, width_of
+from native.Bits use bit_and-two-pow-sub-one
+from Rattle.dec_vp8.specs.Quant use Dequants, ParsesQuant, Reads, SameSegQ, still_open
+from Rattle.dec_vp8.specs.Reading use reads_bit
+from Rattle.dec_vp8.specs.Dry use Dry, Goes, dry_get, dry_one, goes_then, stays_uint
+from Rattle.dec_vp8.specs.Steady use st_entropy, st_filter, st_quant, st_segment
+from Rattle.dec_vp8.specs.Proba use ParsesProba
+from Rattle.dec_vp8.specs.Residuals use AllProbs
+from Rattle.dec_vp8.specs.Segment use FreshSegment, HasData, ParsesSegment, SegVals, same_seg_q
+from Rattle.dec_vp8.specs.Filter use FilterVals, FreshDeltas, ParsesFilter
+from Rattle.dec_vp8.specs.Partitions use LastNotEmpty, NoFirstFF, ParsesPartitions, SameParts
+from Rattle.dec_vp8.specs.Modes use SameModeHdr
+from Rattle.dec_vp8.types use
+    vp8i_dec-VP8Decoder as VP8Decoder, vp8i_dec-VP8BandProbas as VP8BandProbas, vp8i_dec-VP8FilterHeader as VP8FilterHeader,
+    vp8i_dec-VP8QuantMatrix as VP8QuantMatrix, vp8i_dec-VP8SegmentHeader as VP8SegmentHeader
+from Rattle.utils_vp8.types use bit_reader_utils-VP8BitReader as VP8BitReader
+from Rattle.dec_common.types use VP8StatusCode
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from native.List use get_or-drop, get_or-take, length-drop, length-take_of_le
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- What `decode_headers` accepts, taken apart
+
+abbrev pub d_first : (dat : List ℕ) (h : FrameHdr) → BoolDecoder
+d_first dat h = init_bool_decoder dat (3 + 7) h.part0_sz
+
+abbrev pub d_seg : (dat : List ℕ) (h : FrameHdr) → BoolDecoder
+d_seg dat h = (get_uint spec_prims 2 (d_first dat h)).1
+
+abbrev pub d_filter : (dat : List ℕ) (h : FrameHdr) → BoolDecoder
+d_filter dat h = (decode_segmentation_header spec_prims (d_seg dat h)).1
+
+abbrev pub d_parts : (dat : List ℕ) (h : FrameHdr) → BoolDecoder
+d_parts dat h = (decode_loopfilter_header spec_prims (d_filter dat h)).1
+
+abbrev pub d_quant : (dat : List ℕ) (h : FrameHdr) → BoolDecoder
+d_quant dat h = (get_uint spec_prims 2 (d_parts dat h)).1
+
+abbrev pub d_ref : (dat : List ℕ) (h : FrameHdr) → BoolDecoder
+d_ref dat h = (decode_quantizer_header spec_prims (d_quant dat h)).1
+
+abbrev pub d_ent : (dat : List ℕ) (h : FrameHdr) → BoolDecoder
+d_ent dat h = (decode_reference_header spec_prims (d_ref dat h)).1
+
+abbrev pub built : (dat : List ℕ) (h : FrameHdr) (ps : Partitions) → Headers
+built dat h ps =
+    record {
+      hdr = h;
+      seg = (decode_segmentation_header spec_prims (d_seg dat h)).0;
+      lf = (decode_loopfilter_header spec_prims (d_filter dat h)).0;
+      parts = ps;
+      quant = (decode_quantizer_header spec_prims (d_quant dat h)).0;
+      ent = (decode_entropy_header spec_prims (d_ent dat h)).0;
+      bool = (decode_entropy_header spec_prims (d_ent dat h)).1;
+    }
+
+abbrev pub find_parts : (dat : List ℕ) (h : FrameHdr) → Option Partitions
+find_parts dat h =
+    token_partitions dat (1 * 2 ^ (get_uint spec_prims 2 (d_parts dat h)).0) (3 + 7 + h.part0_sz)
+      (length dat - 10 - h.part0_sz)
+
+abbrev pub Accepted : (dat : List ℕ) (H : Headers) → Type 0
+Accepted dat H =
+    (h : FrameHdr) × (ps : Partitions) × (parse_frame_header dat (length dat) ≡ Some h) × (h.is_experimental ≡ false)
+    × (h.is_keyframe ≡ true) × (h.is_shown ≡ true) × (find_parts dat h ≡ Some ps) × (built dat h ps ≡ H)
+
+none_if : {A : Type 0} (c : Bool) (X : Option A) (H : A) → (if c then None else X) ≡ Some H → (c ≡ false) × (X ≡ Some H)
+none_if true X H e = absurd (grind (e))
+none_if false X H e = (refl, e)
+
+some_then : {A B : Type 0} (X : Option A) (f : A → Option B) (H : B) → and_then X f ≡ Some H
+    → (x : A) × (X ≡ Some x) × (f x ≡ Some H)
+some_then None f H e = absurd (grind (e))
+some_then (Some x) f H e = (x, refl, e)
+
+not_false : (b : Bool) → not b ≡ false → b ≡ true
+not_false true e = refl
+not_false false e = absurd (grind (e))
+
+pub accepted : (dat : List ℕ) (H : Headers) → decode_headers spec_prims dat ≡ Some H → Accepted dat H
+unfolding decode_headers
+accepted dat H e =
+    let a = some_then (parse_frame_header dat (length dat)) _ H e in
+    let h = a.0 in
+    let b = none_if h.is_experimental _ H a.2 in
+    let c = none_if (not h.is_keyframe) _ H b.1 in
+    let k = none_if (not h.is_shown) _ H c.1 in
+    let r = none_if (not (eqb (get_uint spec_prims 2 (d_first dat h)).0 0)) _ H k.1 in
+    let p = some_then (find_parts dat h) _ H r.1 in
+    (h, p.0, a.1, b.0, not_false h.is_keyframe c.0, not_false h.is_shown k.0, p.1, inj p.2)
+  where
+    inj : {x y : Headers} → Some x ≡ Some y → x ≡ y
+    inj s = grind (s)
+
+-- The size of the first partition.
+part0_is : (dat : List ℕ) (sz : ℕ) (h : FrameHdr) → parse_frame_header dat sz ≡ Some h
+    → h.part0_sz
+      ≡ bit_and (bit_or (bit_or (spec_byte dat 0) (spec_byte dat 1 * 2 ^ 8)) (spec_byte dat 2 * 2 ^ 16) / 2 ^ 5) 0x7ffff
+unfolding parse_frame_header
+part0_is dat sz h e =
+    let raw : ℕ = bit_or (bit_or (spec_byte dat 0) (spec_byte dat 1 * 2 ^ 8)) (spec_byte dat 2 * 2 ^ 16) in
+    let kfb : Bool = eqb (bit_and raw 1) 0 in
+    let a = none_if (ltb sz 10) _ h e in
+    let b = none_if (leb sz (bit_and (raw / 2 ^ 5) 0x7ffff + (if kfb then 10 else 3))) _ h a.1 in
+    elim (pick kfb _ _ b.1) [
+      inl k ↦
+        let c = none_if _ _ h k in
+        let z = none_if _ _ h c.1 in
+        ap (λ r. r.part0_sz) (sym (inj z.1))
+    | inr k ↦ ap (λ r. r.part0_sz) (sym (inj k))
+    ]
+  where
+    inj : {x y : FrameHdr} → Some x ≡ Some y → x ≡ y
+    inj s = grind (s)
+    pick : (c : Bool) (X Y : Option FrameHdr) → (if c then X else Y) ≡ Some h → (X ≡ Some h) ⊎ (Y ≡ Some h)
+    pick true X Y q = inl q
+    pick false X Y q = inr q
+
+-- The ten bytes of the frame header, as libwebp reads them.
+abbrev pub HeadFacts : (dat : List ℕ) (h : FrameHdr) → Type 0
+HeadFacts dat h =
+    InfoOk (spec_byte dat) (length dat) × (h.w ≡ width_of (spec_byte dat)) × (h.h ≡ height_of (spec_byte dat))
+    × (h.part0_sz ≡ tag_of (spec_byte dat) / 2 ^ 5) × (h.part0_sz + 10 < length dat)
+
+pub head_facts : (dat : List ℕ) (H : Headers) → Bytes dat → Accepted dat H → HeadFacts dat H.hdr
+head_facts dat H bytes acc =
+    let h = acc.0 in
+    let b = spec_byte dat in
+    let f = frame_facts dat (length dat) h acc.2 acc.4 in
+    let len : 10 ≤ length dat = omega (f.1) in
+    let ok = spec_ok dat dat (length dat) h bytes len (λ i lt. refl) acc.2 acc.4 acc.3 acc.5 in
+    let h0 = bytes 0 (omega (len)) in
+    let h1 = bytes 1 (omega (len)) in
+    let h2 = bytes 2 (omega (len)) in
+    let w1 : b 1 * 2 ^ 8 % 2 ^ 32 ≡ b 1 * 2 ^ 8 = omega (h1) in
+    let w2 : b 2 * 2 ^ 16 % 2 ^ 32 ≡ b 2 * 2 ^ 16 = omega (h2) in
+    let same : tag_of b ≡ bit_or (bit_or (b 0) (b 1 * 2 ^ 8)) (b 2 * 2 ^ 16) =
+        ap (λ x. bit_or (bit_or (b 0) x) (b 2 * 2 ^ 16 % 2 ^ 32)) w1 ∙ ap (λ x. bit_or (bit_or (b 0) (b 1 * 2 ^ 8)) x) w2 in
+    let raw = bit_or (bit_or (b 0) (b 1 * 2 ^ 8)) (b 2 * 2 ^ 16) in
+    let size : h.part0_sz ≡ tag_of b / 2 ^ 5 =
+        omega (part0_is dat (length dat) h acc.2, bit_and-two-pow-sub-one 19 (raw / 2 ^ 5), same, tag_sum b h0 h1 h2, h0, h1, h2) in
+    subst (λ x. HeadFacts dat x) (ap (λ x. x.hdr) acc.7)
+      (ok.0, ok.1, ok.2, size, omega (f.1, part0_is dat (length dat) h acc.2))
+
+-- ---- The chain of readers
+
+two_bits : (d : BoolDecoder) → (get_uint spec_prims 2 d).1 ≡ (bool_get (bool_get d 128).1 128).1
+unfolding get_uint for_count_m spec_prims
+two_bits d = refl
+
+-- `part` is the `n` bytes of `dat` at 10, the first partition.
+abbrev pub FirstPart : (dat part : List ℕ) (n : ℕ) → Type 0
+FirstPart dat part n = (length part ≡ n) × Part dat 10 part
+
+-- Up to the loop filter header: `b0` initialized, `b1`, `b2` after the color space and the clamping type.
+pub to_filter : (dat part : List ℕ) (H : Headers) (b0 b1 b2 b3 b4 : VP8BitReader) (c1 c2 : ℕ) (sh0 sh : VP8SegmentHeader)
+    (segs0 segs : List ℕ) (fh0 fh : VP8FilterHeader) (ft : ℕ) (r3 r4 : Bool) → (acc : Accepted dat H)
+    → FirstPart dat part acc.0.part0_sz → Inits part b0 true → GetsOne b0 b1 c1 → GetsOne b1 b2 c2
+    → ParsesSegment b2 sh0 segs0 b3 sh segs r3 → ParsesFilter b3 fh0 b4 fh ft r4 → FreshDeltas fh0 → b4.eof ≡ false
+    → Rel b4 (d_parts dat acc.0) × SegVals (built dat acc.0 acc.1).seg sh0 segs0 sh segs
+      × FilterVals (built dat acc.0 acc.1).lf fh ft
+to_filter dat part H b0 b1 b2 b3 b4 c1 c2 sh0 sh segs0 segs fh0 fh ft r3 r4 acc first init g1 g2 sg fl fresh open4 =
+    let h = acc.0 in
+    let open3 = still_open b3 b4 fl.1 open4 in
+    let open2 = still_open b2 b3 sg.1 open3 in
+    let open1 = still_open b1 b2 g2.1 open2 in
+    let some = init.2.0 (still_open b0 b1 g1.1 open1) in
+    let rel0 : Rel b0 (d_first dat h) =
+        subst (λ n. Rel b0 (init_bool_decoder dat 10 n)) first.0 (init.3 some refl dat 10 first.1) in
+    let rel1 = (g1.3 (d_first dat h) rel0 (inl open1)).1 in
+    let rel2 = (g2.3 (bool_get (d_first dat h) 128).1 rel1 (inl open2)).1 in
+    let s = sg.3 (d_seg dat h) (subst (λ d. Rel b2 d) (sym (two_bits (d_first dat h))) rel2) open3 in
+    let f = fl.3 fresh (d_filter dat h) s.0 open4 in
+    (f.0, s.1, f.1)
+
+-- The partitions.
+pub to_parts : (dat buf : List ℕ) (H : Headers) (b4 b5 : VP8BitReader) (last : ℕ) (parts : List VP8BitReader)
+    (st : VP8StatusCode) → (acc : Accepted dat H) → Rel b4 (d_parts dat acc.0) → Part dat (10 + acc.0.part0_sz) buf
+    → length buf ≡ length dat - 10 - acc.0.part0_sz → ParsesPartitions b4 buf b5 last parts st → b5.eof ≡ false
+    → Rel b5 (d_quant dat acc.0) × (length acc.1 ≡ last + 1)
+      × (NoFirstFF dat acc.1 → LastNotEmpty acc.1 → st ≡ VP8StatusCode.Ok)
+      × (st ≡ VP8StatusCode.Ok → SameParts dat acc.1 parts)
+to_parts dat buf H b4 b5 last parts st acc rel part len pt open5 =
+    let h = acc.0 in
+    let p = pt.2 (d_parts dat h) rel open5 in
+    let found : token_partitions dat (1 * 2 ^ (get_uint spec_prims 2 (d_parts dat h)).0) (10 + h.part0_sz) (length buf)
+        ≡ Some acc.1 =
+        ap (λ n. token_partitions dat (1 * 2 ^ (get_uint spec_prims 2 (d_parts dat h)).0) (10 + h.part0_sz) n) len ∙ acc.6 in
+    let q = p.2 dat (10 + h.part0_sz) acc.1 part found in
+    (p.0, q.0, q.1, q.2)
+
+-- Quantizers, `update_proba`, probabilities.
+pub to_end : (dat : List ℕ) (H : Headers) (b5 b6 b7 b8 : VP8BitReader) (c : ℕ) (sh : VP8SegmentHeader)
+    (dqm : List VP8QuantMatrix) (bands : List (List VP8BandProbas)) (ptr : List (List ℕ)) (us : Bool) (sp : ℕ)
+    → (acc : Accepted dat H) → Rel b5 (d_quant dat acc.0) → ParsesQuant b5 sh b6 dqm → GetsOne b6 b7 c
+    → ParsesProba b7 b8 bands ptr us sp → b8.eof ≡ false
+    → Rel b8 (built dat acc.0 acc.1).bool × Dequants (built dat acc.0 acc.1).seg (built dat acc.0 acc.1).quant sh dqm
+      × AllProbs (built dat acc.0 acc.1).ent.coeff_probs bands ptr
+      × (us ≡ (built dat acc.0 acc.1).ent.coeff_skip_enabled)
+      × (us ≡ true → sp ≡ (built dat acc.0 acc.1).ent.coeff_skip_prob)
+to_end dat H b5 b6 b7 b8 c sh dqm bands ptr us sp acc rel5 qt g pb open8 =
+    let h = acc.0 in
+    let open7 = still_open b7 b8 pb.1 open8 in
+    let open6 = still_open b6 b7 g.1 open7 in
+    let q = qt.2 (d_quant dat h) rel5 open6 in
+    let r = (reads_bit b6 b7 c g).2 (d_ref dat h) q.0 open7 in
+    let e = pb.2 (d_ent dat h) r.1 open8 in
+    (e.0, q.1 (built dat acc.0 acc.1).seg, e.1, e.2, e.3)
+
+-- ---- Where `eof` is set on the way
+
+one_goes : (a b : VP8BitReader) (c : ℕ) → GetsOne a b c → (d : BoolDecoder) → Goes a b d (bool_get d 128).1
+one_goes a b c g d =
+    (g.1, λ rel. ((λ open_. (g.3 d rel (inl open_)).1), (λ open_ shut. dry_get 128 d (dry_one a b c g d rel open_ shut))))
+
+-- From the start of the first partition to each of the stages.
+pub goes_segment : (dat part : List ℕ) (b0 b1 b2 b3 : VP8BitReader) (c1 c2 : ℕ) (sh0 sh : VP8SegmentHeader)
+    (segs0 segs : List ℕ) (r3 : Bool) (h : FrameHdr) → GetsOne b0 b1 c1 → GetsOne b1 b2 c2
+    → ParsesSegment b2 sh0 segs0 b3 sh segs r3 → Goes b0 b3 (d_first dat h) (d_filter dat h)
+goes_segment dat part b0 b1 b2 b3 c1 c2 sh0 sh segs0 segs r3 h g1 g2 sg =
+    let d = d_first dat h in
+    let e = (bool_get d 128).1 in
+    let two : Goes b0 b2 d (d_seg dat h) =
+        subst (Goes b0 b2 d) (sym (two_bits d))
+          (goes_then b0 b1 b2 d e (bool_get e 128).1 (dry_get 128 e) (one_goes b0 b1 c1 g1 d) (one_goes b1 b2 c2 g2 e)) in
+    goes_then b0 b2 b3 d (d_seg dat h) (d_filter dat h) (st_segment Dry dry_get (d_seg dat h)) two (sg.4 (d_seg dat h))
+
+pub goes_filter : (dat : List ℕ) (b0 b3 b4 : VP8BitReader) (fh0 fh : VP8FilterHeader) (ft : ℕ) (r4 : Bool) (h : FrameHdr)
+    → Goes b0 b3 (d_first dat h) (d_filter dat h) → ParsesFilter b3 fh0 b4 fh ft r4 → FreshDeltas fh0
+    → Goes b0 b4 (d_first dat h) (d_parts dat h)
+goes_filter dat b0 b3 b4 fh0 fh ft r4 h before fl fresh =
+    goes_then b0 b3 b4 (d_first dat h) (d_filter dat h) (d_parts dat h) (st_filter Dry dry_get (d_filter dat h)) before
+      (fl.4 fresh (d_filter dat h))
+
+pub goes_parts : (dat buf : List ℕ) (b0 b4 b5 : VP8BitReader) (last : ℕ) (parts : List VP8BitReader) (st : VP8StatusCode) (h : FrameHdr)
+    → Goes b0 b4 (d_first dat h) (d_parts dat h) → ParsesPartitions b4 buf b5 last parts st
+    → Goes b0 b5 (d_first dat h) (d_quant dat h)
+goes_parts dat buf b0 b4 b5 last parts st h before pt =
+    goes_then b0 b4 b5 (d_first dat h) (d_parts dat h) (d_quant dat h) (stays_uint 2 (d_parts dat h)) before (pt.3 (d_parts dat h))
+
+to_ref : (dat : List ℕ) (h : FrameHdr) → Dry (d_ref dat h) → Dry (d_ent dat h)
+unfolding decode_reference_header spec_prims
+to_ref dat h q = dry_get 128 (d_ref dat h) q
+
+pub goes_end : (dat : List ℕ) (b0 b5 b6 b7 b8 : VP8BitReader) (c : ℕ) (sh : VP8SegmentHeader) (dqm : List VP8QuantMatrix)
+    (bands : List (List VP8BandProbas)) (ptr : List (List ℕ)) (us : Bool) (sp : ℕ) (h : FrameHdr)
+    → Goes b0 b5 (d_first dat h) (d_quant dat h) → ParsesQuant b5 sh b6 dqm → GetsOne b6 b7 c → ParsesProba b7 b8 bands ptr us sp
+    → Goes b0 b8 (d_first dat h) (decode_entropy_header spec_prims (d_ent dat h)).1
+unfolding decode_reference_header spec_prims
+goes_end dat b0 b5 b6 b7 b8 c sh dqm bands ptr us sp h before qt g pb =
+    goes_then b0 b7 b8 (d_first dat h) (d_ent dat h) (decode_entropy_header spec_prims (d_ent dat h)).1 (st_entropy Dry dry_get (d_ent dat h))
+      (goes_then b0 b6 b7 (d_first dat h) (d_ref dat h) (d_ent dat h) (to_ref dat h)
+        (goes_then b0 b5 b6 (d_first dat h) (d_quant dat h) (d_ref dat h) (st_quant Dry dry_get (d_quant dat h)) before (qt.3 (d_quant dat h)))
+        (one_goes b6 b7 c g (d_ref dat h)))
+      (pb.3 (d_ent dat h))
+
+-- What is used up at a stage is so at the end of the headers.
+pub last_quant : (dat : List ℕ) (H : Headers) (acc : Accepted dat H) → Dry (d_quant dat acc.0) → Dry H.bool
+last_quant dat H acc q =
+    subst (λ (x : Headers). Dry x.bool) acc.7
+      (st_entropy Dry dry_get (d_ent dat acc.0) (to_ref dat acc.0 (st_quant Dry dry_get (d_quant dat acc.0) q)))
+
+pub last_parts : (dat : List ℕ) (H : Headers) (acc : Accepted dat H) → Dry (d_parts dat acc.0) → Dry H.bool
+last_parts dat H acc q = last_quant dat H acc (stays_uint 2 (d_parts dat acc.0) q)
+
+pub last_filter : (dat : List ℕ) (H : Headers) (acc : Accepted dat H) → Dry (d_filter dat acc.0) → Dry H.bool
+last_filter dat H acc q = last_parts dat H acc (st_filter Dry dry_get (d_filter dat acc.0) q)
+
+-- The reader as `VP8InitBitReader` leaves it, on a partition that is not empty.
+pub at_start : (dat part : List ℕ) (h : FrameHdr) (b0 : VP8BitReader) → FirstPart dat part h.part0_sz → Inits part b0 true
+    → 1 ≤ h.part0_sz → (b0.eof ≡ false) × Rel b0 (d_first dat h)
+at_start dat part h b0 first init some =
+    let in_ : 1 ≤ length part = omega (first.0, some) in
+    (init.2.1 in_, subst (λ n. Rel b0 (init_bool_decoder dat 10 n)) first.0 (init.3 in_ refl dat 10 first.1))
+
+-- ---- The contract
+
+-- What `ResetSegmentHeader` and `VP8ResetProba` leave.
+abbrev pub reset_segment : VP8SegmentHeader
+reset_segment =
+    record {
+      use_segment = false;
+      update_map = false;
+      absolute_delta = true;
+      quantizer = [ pos 0, pos 0, pos 0, pos 0 ];
+      filter_strength = [ pos 0, pos 0, pos 0, pos 0 ];
+    }
+
+abbrev pub reset_segments : List ℕ
+reset_segments = [ 255, 255, 255 ]
+
+-- The decoder `dec` holds the specification's headers `H` of the frame `dat`.
+abbrev pub SameHeaders : (dat : List ℕ) (H : Headers) (dec : VP8Decoder) → Type 0
+SameHeaders dat H dec =
+    (dec.pic_hdr.width ≡ H.hdr.w) × (dec.pic_hdr.height ≡ H.hdr.h)
+    × (dec.mb_w ≡ (H.hdr.w + 15) / 16) × (dec.mb_h ≡ (H.hdr.h + 15) / 16)
+    × Rel dec.br H.bool
+    × SegVals H.seg reset_segment reset_segments dec.segment_hdr dec.proba.segments
+    × FilterVals H.lf dec.filter_hdr dec.filter_type
+    × (length H.parts ≡ dec.num_parts_minus_one + 1) × SameParts dat H.parts dec.parts
+    × Dequants H.seg H.quant dec.segment_hdr dec.dqm
+    × AllProbs H.ent.coeff_probs dec.proba.bands dec.proba.bands_ptr
+    × (dec.use_skip_proba ≡ H.ent.coeff_skip_enabled)
+    × (dec.use_skip_proba ≡ true → dec.skip_p ≡ H.ent.coeff_skip_prob)
+    × (dec.ready ≡ true)
+
+-- `VP8GetHeaders(dec, io, dat)`, for a frame whose headers the specification accepts. Hypotheses:
+-- `FreshDeltas` (the decoder is new), and a reader not at `eof` afterwards (FINDINGS.md 2). Then the
+-- port returns true if neither the first partition (3) nor a token partition (3) of two bytes or
+-- more starts with 0xff and the last one is not empty (4); and whenever it returns true, it holds
+-- the specification's headers. Where the reader is at `eof` afterwards and the first partition is not empty, the
+-- specification's decoder has no byte of it left after the headers (`Dry H.bool`).
+abbrev pub GetsHeaders : (dec0 : VP8Decoder) (dat : List ℕ) (dec : VP8Decoder) (result : Bool) → Type 0
+GetsHeaders dec0 dat dec result =
+    (H : Headers) → decode_headers spec_prims dat ≡ Some H → FreshDeltas dec0.filter_hdr
+    → (dec.br.eof ≡ false
+        → ((2 ≤ H.hdr.part0_sz → spec_byte dat 10 ≢ 255) → NoFirstFF dat H.parts → LastNotEmpty H.parts → result ≡ true)
+          × (result ≡ true → SameHeaders dat H dec))
+      × (1 ≤ H.hdr.part0_sz → (2 ≤ H.hdr.part0_sz → spec_byte dat 10 ≢ 255) → NoFirstFF dat H.parts → LastNotEmpty H.parts
+          → dec.br.eof ≡ true → Dry H.bool)
+
+-- The sizes are those of the ten bytes of the frame header, wherever the reader stands afterwards.
+abbrev pub SizesRead : (dat : List ℕ) (d : VP8Decoder) → Type 0
+SizesRead dat d =
+    (d.pic_hdr.width ≡ width_of (spec_byte dat)) × (d.pic_hdr.height ≡ height_of (spec_byte dat))
+    × (d.mb_h ≡ (height_of (spec_byte dat) + 15) / 16)
+
+-- The quantizers and the modes take their hypotheses from here.
+pub headers_seg_q : (dat : List ℕ) (H : Headers) (dec : VP8Decoder) → SameHeaders dat H dec → HasData H.seg
+    → SameSegQ H.seg dec.segment_hdr
+headers_seg_q dat H dec h has =
+    same_seg_q H.seg reset_segment dec.segment_hdr reset_segments dec.proba.segments h.5 (refl, refl, refl) has
+
+pub headers_modes : (dat : List ℕ) (H : Headers) (dec : VP8Decoder) → SameHeaders dat H dec
+    → SameModeHdr dec.segment_hdr.update_map dec.proba.segments dec.use_skip_proba dec.skip_p H.seg H.ent
+headers_modes dat H dec h = (h.5.1, h.5.4, h.11, (λ on. h.12 (h.11 ∙ on)))
+
+-- An early return with false: some hypothesis fails.
+pub refused : (dec0 dec : VP8Decoder) (dat : List ℕ) → Bytes dat
+    → ((H : Headers) → (acc : Accepted dat H) → HeadFacts dat H.hdr → FreshDeltas dec0.filter_hdr
+        → (2 ≤ H.hdr.part0_sz → spec_byte dat 10 ≢ 255) → NoFirstFF dat H.parts → LastNotEmpty H.parts → ⊥)
+    → GetsHeaders dec0 dat dec false
+refused dec0 dec dat bytes why H e fresh =
+    let acc = accepted dat H e in
+    let hf = head_facts dat H bytes acc in
+    ( (λ open_. ((λ no_ff parts_ff last. absurd (why H acc hf fresh no_ff parts_ff last)), (λ t. absurd (grind (t)))))
+    , (λ some no_ff parts_ff last shut. absurd (why H acc hf fresh no_ff parts_ff last)) )
+
+-- The same where a hypothesis fails only if the reader is not at `eof`.
+pub refused_open : (dec0 dec : VP8Decoder) (dat : List ℕ) → Bytes dat
+    → ((H : Headers) → (acc : Accepted dat H) → HeadFacts dat H.hdr → FreshDeltas dec0.filter_hdr
+        → (dec.br.eof ≡ false → NoFirstFF dat H.parts → LastNotEmpty H.parts → ⊥)
+          × (1 ≤ H.hdr.part0_sz → dec.br.eof ≡ true → Dry H.bool))
+    → GetsHeaders dec0 dat dec false
+refused_open dec0 dec dat bytes why H e fresh =
+    let acc = accepted dat H e in
+    let w = why H acc (head_facts dat H bytes acc) fresh in
+    ( (λ open_. ((λ no_ff parts_ff last. absurd (w.0 open_ parts_ff last)), (λ t. absurd (grind (t)))))
+    , (λ some no_ff parts_ff last shut. w.1 some shut) )
+
+-- ---- The two buffers
+
+-- `buf` is the data after the ten bytes of the frame header, `n` the size of the first partition.
+pub after_head : (dat buf : List ℕ) → buf ≡ drop 7 (drop 3 dat) → 10 ≤ length dat
+    → (length buf ≡ length dat - 10) × ((i : ℕ) → spec_byte dat (10 + i) ≡ spec_byte buf i)
+after_head dat buf is len =
+    ( ap length is ∙ length-drop 7 (drop 3 dat) ∙ omega (length-drop 3 dat)
+    , λ i.
+        let a : 3 + (7 + i) ≡ 10 + i = omega in
+        sym (ap (λ l. get_or l i 0) is ∙ get_or-drop 7 (drop 3 dat) i 0 ∙ get_or-drop 3 dat (7 + i) 0
+             ∙ ap (spec_byte dat) a) )
+
+pub first_part : (dat buf part : List ℕ) (n : ℕ) → buf ≡ drop 7 (drop 3 dat) → part ≡ take n buf → n + 10 < length dat
+    → FirstPart dat part n
+first_part dat buf part n is cut fits =
+    let a = after_head dat buf is (omega (fits)) in
+    let len : length part ≡ n = ap length cut ∙ length-take_of_le n buf (omega (a.0, fits)) in
+    ( len
+    , λ i lt. a.1 i ∙ sym (ap (λ l. get_or l i 0) cut ∙ get_or-take n buf i 0 (omega (lt, len))) )
+
+pub rest_part : (dat buf rest : List ℕ) (n : ℕ) → buf ≡ drop 7 (drop 3 dat) → rest ≡ drop n buf → n + 10 < length dat
+    → Part dat (10 + n) rest × (length rest ≡ length dat - 10 - n)
+rest_part dat buf rest n is cut fits =
+    let a = after_head dat buf is (omega (fits)) in
+    ( (λ i lt.
+        let e : 10 + n + i ≡ 10 + (n + i) = omega in
+        ap (spec_byte dat) e ∙ a.1 (n + i) ∙ sym (ap (λ l. get_or l i 0) cut ∙ get_or-drop n buf i 0))
+    , ap length cut ∙ length-drop n buf ∙ ap (λ k. k - n) a.0 )
+
+-- The first partition opens unless it has two bytes or more and starts with 0xff.
+pub opens : (dat part : List ℕ) (n : ℕ) (br : VP8BitReader) → Bytes dat → FirstPart dat part n
+    → n + 10 < length dat → Inits part br false → (2 ≤ n → spec_byte dat 10 ≢ 255) → ⊥
+opens dat part n br bytes first fits init no_ff =
+    let ff = init_refused part br init in
+    let two : 2 ≤ n = omega (ff.0, first.0) in
+    let same : spec_byte dat 10 ≡ get_or part 0 0 = first.1 0 (omega (first.0, two)) in
+    let lt = bytes 10 (omega (fits, two)) in
+    no_ff two (omega (same, lt, ff.1))
+
+-- The signature.
+pub signed : (dat buf : List ℕ) → buf ≡ drop 3 dat → 10 ≤ length dat → InfoOk (spec_byte dat) (length dat)
+    → IsSignature buf false → ⊥
+signed dat buf is len ok sg =
+    let at : (i : ℕ) → spec_byte buf i ≡ spec_byte dat (3 + i) = λ i. ap (λ l. get_or l i 0) is ∙ get_or-drop 3 dat i 0 in
+    sg.1 refl (omega (ap length is ∙ length-drop 3 dat, len)) (at 0 ∙ ok.0) (at 1 ∙ ok.1) (at 2 ∙ ok.2)

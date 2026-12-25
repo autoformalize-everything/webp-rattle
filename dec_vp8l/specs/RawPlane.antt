@@ -1,0 +1,191 @@
+-- `VP8DecompressAlphaRows` for an ALPH chunk without compression, against the specification's `decode_with`
+-- (P18; notes/P18.md, C).
+
+from Rattle.dec_common.types use VP8Io, VP8StatusCode
+from Rattle.dec_vp8l.specs.Plane use AlphHeld, PrevHeld, RawDecoded, RowsHeld, rows_need
+from Rattle.dec_vp8l.specs.Window use window_rows, window_rows_all
+from Rattle.dec_vp8l.types use alpha_dec-ALPHDecoder as Alph
+from Rattle.dec_vp8l.types use alpha_dec-AlphaState as State
+from Rattle.dsp_lossless.specs.AlphaLaws use unfilter_at
+from Rattle.dsp_lossless.specs.Unfilter use method
+from Rattle.webp_spec.specs.Alpha use decode_with, unfilter, value, value_fuel
+from Rattle.webp_spec.specs.Bits use byte
+from Rattle.webp_spec.specs.Core use extract, if◌then◌else◌, ◌>>=◌
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, bit_and, drop, eqb, false, inl, inr, length, ltb, min, refl, take, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌,
+    ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.dsp_lossless.specs.Rows use at_get_or
+from native.Bits use bit_and-two-pow-sub-one
+from native.List use get_elem?, get_or, length-drop, length-take, take_of_length-le
+from native.Nat use mul-le-mul, mul-le-mul_right, mul_comm
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- NAMED HYPOTHESES on the chunk `dat` of a `w × h` frame. The specification decodes it to `plane`, with whatever decoder
+-- of lossless streams; it is not compressed (`C = 0`); and what libwebp asks beyond the specification: the reserved
+-- bits are 0, and the preprocessing value is 0 or 1 (FINDINGS.md, row 10). Sizes are below 2^31 (a frame's: 2^14).
+abbrev pub RawChunk : (dat : List ℕ) → (w h : ℕ) → (plane : List ℕ) → Type 0
+RawChunk dat w h plane =
+    (lossless : List ℕ → ℕ → ℕ → Option (List ℕ)) × (decode_with unfilter lossless dat w h ≡ Some plane)
+    × (byte dat 0 % 4 ≡ 0) × (byte dat 0 / 64 ≡ 0) × (byte dat 0 / 16 % 4 ≤ 1)
+    × (1 ≤ w) × (1 ≤ h) × (w < 2 ^ 31) × (h < 2 ^ 31)
+
+-- What the specification says of such a chunk.
+pub raw_chunk : (dat : List ℕ) (w h : ℕ) (plane : List ℕ) → RawChunk dat w h plane
+    → (length dat ≡ 1 + w * h) × (plane ≡ unfilter (byte dat 0 / 4 % 4) w h (extract dat 1 (length dat)))
+unfolding decode_with
+raw_chunk dat w h plane G =
+    let body : length (extract dat 1 (length dat)) ≡ length dat - 1 =
+        length-take (length dat - 1) (drop 1 dat) ∙ ap (λ x. min (length dat - 1) x) (length-drop 1 dat) ∙ omega in
+    grind (G.1, G.2, body)
+
+-- ---- `ALPHInit`
+
+abbrev pub RawStarted : Alph → (dat : List ℕ) → VP8Io → (out : List ℕ) → Alph → VP8StatusCode → Type 0
+RawStarted old dat io out new result =
+    (byte dat 0 % 4 ≡ 0) → (byte dat 0 / 64 ≡ 0) → (byte dat 0 / 16 % 4 ≤ 1) → 1 ≤ io.width * io.height
+    → length dat ≡ 1 + io.width * io.height
+    → (result ≡ VP8StatusCode.Ok) × (new.width ≡ io.width) × (new.method ≡ 0) × (method new.filter ≡ byte dat 0 / 4 % 4)
+      × (new.io.crop_bottom ≡ io.crop_bottom) × (new.output ≡ out) × (new.prev_line ≡ old.prev_line)
+      × (new.num_output_rows ≡ old.num_output_rows) × (new.output_start_row ≡ old.output_start_row)
+
+-- ---- `VP8DecompressAlphaRows`
+
+-- `dec->alpha_plane` as the caller sees it (`AlphaState::alpha_plane`).
+abbrev pub plane_of : State → List ℕ
+plane_of st = elim st.alph_dec [ None ↦ st.alpha_plane | Some D ↦ D.output ]
+
+-- A decoder that holds the rows below `row`, as `ALPHInit` and `ALPHDecode` leave it.
+abbrev pub Ready : Alph → (dat : List ℕ) → VP8Io → (row : ℕ) → Type 0
+Ready D dat io row =
+    (D.method ≡ 0) × (D.width ≡ io.width) × (method D.filter ≡ byte dat 0 / 4 % 4) × (D.io.crop_bottom ≡ io.crop_bottom)
+    × (D.num_output_rows ≡ window_rows io.width io.crop_bottom 25) × AlphHeld D (drop 1 dat) row (row - 1) false
+
+-- Between two calls, with the rows below `row` decoded: a new state, or a decoder that holds them.
+abbrev pub RawState : State → (dat : List ℕ) → VP8Io → (row : ℕ) → Type 0
+RawState st dat io row =
+    (st.is_alpha_decoded ≡ false)
+    × (((st.alph_dec ≡ None) × (st.is_allocated ≡ false) × (row ≡ 0))
+       ⊎ ((D : Alph) × (st.alph_dec ≡ Some D) × Ready D dat io row))
+
+-- The rows `row .. row + num` of `plane` stand at `pos` in `buf`.
+abbrev pub RowsAt : (plane : List ℕ) → (w row num : ℕ) → (buf : List ℕ) → (pos : ℕ) → Type 0
+RowsAt plane w row num buf pos =
+    (y x : ℕ) → row ≤ y → y < row + num → x < w
+    → get_or buf (pos + (y - row) * w + x) 0 ≡ get_or plane (y * w + x) 0
+
+-- THE THEOREM for one call: `row` is where the last call stopped, the frame is not cropped, and at most 64 rows are
+-- asked for at once (the lossy decoder asks for at most 24; the window has room for more). The call gives the rows of
+-- the specification's plane, and the state for the next call unless the plane is done.
+abbrev pub RawRows : State → (dat : List ℕ) → VP8Io → (row num : ℕ) → State → Option ℕ → Type 0
+RawRows old dat io row num new result =
+    (plane : List ℕ) → RawChunk dat io.width io.height plane → io.crop_bottom ≡ io.height
+    → RawState old dat io row → 1 ≤ num → num ≤ 64 → row + num ≤ io.height
+    → (pos : ℕ) × (result ≡ Some pos) × RowsAt plane io.width row num (plane_of new) pos
+      × (row + num < io.height → RawState new dat io (row + num))
+      × (io.height ≤ row + num → new.is_alpha_decoded ≡ true)
+
+-- The bits of the header byte.
+pub header_bits : (dat : List ℕ) (v m p r : ℕ) → get_elem? dat 0 ≡ Some v → m ≡ bit_and (v / 2 ^ 0) 3
+    → p ≡ bit_and (v / 2 ^ 4) 3 → r ≡ bit_and (v / 2 ^ 6) 3
+    → (byte dat 0 ≡ v) × (m ≡ byte dat 0 % 4) × (p ≡ byte dat 0 / 16 % 4) × (r ≡ byte dat 0 / 64 % 4)
+      × (bit_and (v / 2 ^ 2) 3 ≡ byte dat 0 / 4 % 4)
+header_bits dat v m p r read m_is p_is r_is =
+    let v_is : byte dat 0 ≡ v = at_get_or dat 0 v read in
+    ( v_is
+    , m_is ∙ bit_and-two-pow-sub-one 2 (v / 2 ^ 0) ∙ omega (v_is)
+    , p_is ∙ bit_and-two-pow-sub-one 2 (v / 2 ^ 4) ∙ omega (v_is)
+    , r_is ∙ bit_and-two-pow-sub-one 2 (v / 2 ^ 6) ∙ omega (v_is)
+    , bit_and-two-pow-sub-one 2 (v / 2 ^ 2) ∙ omega (v_is) )
+
+-- The window has room for 64 rows behind the one that must stay.
+pub window_room : (w h row num : ℕ) → num ≤ 64 → row + num ≤ h
+    → (row + num ≤ row - 1 + window_rows w h 25) ⊎ (row + num ≤ window_rows w h 25)
+window_room w h row num few in_ =
+    let cases : (h ≤ 2 * (25 + 16 + ((4095 + w - 1) / w + 1) + 2)) ⊎ (2 * (25 + 16 + ((4095 + w - 1) / w + 1) + 2) < h) = omega in
+    elim cases [
+      inl all ↦ inr (subst (λ r. row + num ≤ r) (sym (window_rows_all w h 25 all)) in_)
+    | inr less ↦
+        let r_is : window_rows w h 25 ≡ 2 * (25 + 16 + ((4095 + w - 1) / w + 1) + 2) = omega (less) in
+        let start : (row ≡ 0) ⊎ (1 ≤ row) = omega in
+        elim start [ inl first ↦ inr (omega (first, few, r_is)) | inr some ↦ inl (omega (some, few, r_is)) ]
+    ]
+
+-- A new decoder, with its plane of `rows` rows.
+pub ready_new : (D0 D : Alph) (dat : List ℕ) (io : VP8Io) (out : List ℕ) (w h : ℕ) (plane : List ℕ) (result : VP8StatusCode)
+    → io.width ≡ w → io.height ≡ h → RawChunk dat w h plane → RawStarted D0 dat io out D result
+    → D0.prev_line ≡ None → D0.output_start_row ≡ 0 → D0.num_output_rows ≡ window_rows io.width io.crop_bottom 25
+    → length out ≡ io.width * window_rows io.width io.crop_bottom 25
+    → (result ≡ VP8StatusCode.Ok) × Ready D dat io 0
+ready_new D0 D dat io out w h plane result w_is h_is G started prev start rows room =
+    let size = (raw_chunk dat w h plane G).0 in
+    let area : io.width * io.height ≡ w * h = ap (λ x. x * io.height) w_is ∙ ap (λ x. w * x) h_is in
+    let some : 1 * 1 ≤ w * h = mul-le-mul G.5 G.6 in
+    let S = started G.2 G.3 G.4 (omega (area, some)) (omega (area, size)) in
+    let W = window_rows io.width io.crop_bottom 25 in
+    let s_is : D.output_start_row ≡ 0 = S.8 ∙ start in
+    let r_is : D.num_output_rows ≡ W = S.7 ∙ rows in
+    let len : D.num_output_rows * D.width ≤ length D.output =
+        let a : D.num_output_rows * D.width ≡ W * io.width = ap (λ x. x * D.width) r_is ∙ ap (λ x. W * x) S.1 in
+        omega (a, mul_comm W io.width, room, ap (λ l. length l) S.5) in
+    ( S.0
+    , ( S.2, S.1, S.3, S.4, r_is
+      , ( omega (s_is), omega, omega, len, (λ y x low lt x_lt. absurd (omega (lt)))
+        , subst (λ p. PrevHeld (method D.filter) 0 D.output_start_row D.width false p) (sym (S.6 ∙ prev)) (inl refl) ) ) )
+
+-- A call of `ALPHDecode` on a decoder that is ready. `new` is the state after it.
+pub raw_call : (D N : Alph) (dat : List ℕ) (io : VP8Io) (row num : ℕ) (plane : List ℕ) (done ok : Bool) (new : State) (pos : ℕ)
+    → RawChunk dat io.width io.height plane → io.crop_bottom ≡ io.height → Ready D dat io row → 1 ≤ num → num ≤ 64
+    → row + num ≤ io.height → RawDecoded D dat row num N false done ok
+    → plane_of new ≡ N.output → new.is_alpha_decoded ≡ done → (done ≡ false → new.alph_dec ≡ Some N)
+    → pos ≡ (row - N.output_start_row) * io.width
+    → (ok ≡ true) × RowsAt plane io.width row num (plane_of new) pos
+      × (row + num < io.height → RawState new dat io (row + num)) × (io.height ≤ row + num → new.is_alpha_decoded ≡ true)
+raw_call D N dat io row num plane done ok new pos G crop R some few inside decoded plane_is done_is held pos_is =
+    let w = io.width in
+    let h = io.height in
+    let m = byte dat 0 / 4 % 4 in
+    let room = subst (λ r. (row + num ≤ row - 1 + r) ⊎ (row + num ≤ r)) (sym (R.4 ∙ ap (λ x. window_rows w x 25) crop))
+        (window_room w h row num few inside) in
+    let X = decoded (R.0, subst (λ x. 1 ≤ x) (sym R.1) G.5, subst (λ x. x < 2 ^ 31) (sym R.1) G.7, omega (inside, G.8), room, R.5) in
+    let H = X.0 in
+    let F = X.2 in
+    let w_is : N.width ≡ w = ap (λ d. d.width) F ∙ R.1 in
+    let m_is : method N.filter ≡ m = ap (λ d. method d.filter) F ∙ R.2 in
+    let body : extract dat 1 (length dat) ≡ drop 1 dat =
+        take_of_length-le (drop 1 dat) (omega (length-drop 1 dat)) in
+    let s = N.output_start_row in
+    let s_low : s ≤ row = omega (H.0) in
+    ( X.3
+    , (λ y x low lt x_lt.
+        let parts : y - s ≡ (row - s) + (y - row) = omega (low, s_low) in
+        let e : (y - s) * w ≡ (row - s) * w + (y - row) * w = ap (λ t. t * w) parts ∙ grind in
+        let at : pos + (y - row) * w + x ≡ (y - s) * w + x = omega (pos_is, e) in
+        let wide : (y - s) * N.width + x ≡ (y - s) * w + x = ap (λ t. (y - s) * t + x) w_is in
+        let turn : (y + 1) * w ≡ y * w + w = grind in
+        let top : (y + 1) * w ≤ h * w = mul-le-mul_right w (let t : y + 1 ≤ h = omega (lt, inside) in t) in
+        let i_lt : y * w + x < w * h = omega (turn, top, x_lt, mul_comm h w) in
+        ap (λ l. get_or l (pos + (y - row) * w + x) 0) plane_is ∙ ap (λ k. get_or N.output k 0) (at ∙ sym wide)
+        ∙ H.4 y x (omega (low, s_low)) lt (subst (λ t. x < t) (sym w_is) x_lt)
+        ∙ ap (λ t. value t N.width (drop 1 dat) (y * N.width + x)) m_is
+        ∙ ap (λ t. value m t (drop 1 dat) (y * t + x)) w_is
+        ∙ ap (λ l. value m w l (y * w + x)) (sym body)
+        ∙ sym (unfilter_at m w h (extract dat 1 (length dat)) (y * w + x) i_lt)
+        ∙ ap (λ l. get_or l (y * w + x) 0) (sym (raw_chunk dat w h plane G).1))
+    , (λ more.
+        let off : done ≡ false = X.5 (omega (more, R.3, crop)) in
+        ( done_is ∙ off
+        , inr
+            ( N, held off, ( ap (λ d. d.method) F ∙ R.0, w_is, m_is, ap (λ d. d.io.crop_bottom) F ∙ R.3
+            , ap (λ d. d.num_output_rows) F ∙ R.4
+            , rows_need (method N.filter) N.width (drop 1 dat) s (row + num) N.num_output_rows (row - 1) (row + num - 1) false
+                N.output N.prev_line (omega (some)) (omega) H ) ) ))
+    , (λ past. done_is ∙ X.4 (omega (past, R.3, crop))) )
+
+-- `ALPHDecode` does not fail.
+pub raw_ok : (D N : Alph) (dat : List ℕ) (io : VP8Io) (row num : ℕ) (plane : List ℕ) (done ok : Bool)
+    → RawChunk dat io.width io.height plane → io.crop_bottom ≡ io.height → Ready D dat io row → 1 ≤ num → num ≤ 64
+    → row + num ≤ io.height → RawDecoded D dat row num N false done ok → ok ≡ true
+raw_ok D N dat io row num plane done ok G crop R some few inside decoded =
+    let room = subst (λ r. (row + num ≤ row - 1 + r) ⊎ (row + num ≤ r)) (sym (R.4 ∙ ap (λ x. window_rows io.width x 25) crop))
+        (window_room io.width io.height row num few inside) in
+    (decoded (R.0, subst (λ x. 1 ≤ x) (sym R.1) G.5, subst (λ x. x < 2 ^ 31) (sym R.1) G.7, omega (inside, G.8), room, R.5)).3

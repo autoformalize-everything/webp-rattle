@@ -1,0 +1,181 @@
+-- libwebp's VP8LBitReader against the specification's `read_bits`.
+
+from Rattle.utils_vp8l.types use bit_reader_utils-VP8LBitReader as BitReader
+from Rattle.utils_vp8l.types use bit_reader_utils-K_BIT_MASK as K_BIT_MASK
+from Rattle.webp_lemmas.specs.BitLaws use Bytes
+from Rattle.webp_lemmas.specs.WindowLaws use le_fill, prefetch_bits
+from Rattle.webp_spec.specs.Bits use le, read_bits, read_bits_val
+from native.Bits use bit_and-two-pow-sub-one
+from native.Bool use eq_of_all_below
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The bit position of the stream that the reader stands at.
+abbrev pub position : BitReader → ℕ
+position br = 8 * (br.pos - 8) + br.bit_pos
+
+-- The window holds the eight bytes that end at `pos` (bytes outside the buffer count as zero).
+abbrev pub Windowed : BitReader → Type 0
+Windowed br =
+    (br.eos ≡ false) × (br.pos ≤ length br.buf.now) × (8 ≤ length br.buf.now → 8 ≤ br.pos)
+    × (length br.buf.now < 8 → br.pos ≡ length br.buf.now) × (br.val ≡ le br.buf.now (br.pos - 8) 8)
+
+-- Between two fills: the window is in place and the position is inside it.
+abbrev pub Loaded : BitReader → Type 0
+Loaded br = Windowed br × (br.bit_pos ≤ 64)
+
+-- After `VP8LReadBits` or `ShiftBytes`: the window is as full as the buffer lets it be.
+abbrev pub Ready : BitReader → Type 0
+Ready br = Windowed br × (br.bit_pos ≤ 64) × (br.pos < length br.buf.now → br.bit_pos < 8)
+
+-- `VP8LIsEndOfStream`.
+abbrev pub is_end_of_stream : BitReader → Bool
+is_end_of_stream br = br.eos || (eqb br.pos (length br.buf.now) && ltb 64 br.bit_pos)
+
+-- `VP8LSetEndOfStream`.
+abbrev pub Ended : BitReader → BitReader → Type 0
+Ended old new =
+    (new.eos ≡ true) × (new.bit_pos ≡ 0) × (new.val ≡ old.val) × (new.pos ≡ old.pos) × (new.buf.now ≡ old.buf.now)
+
+-- `VP8LSetBitPos`.
+abbrev pub Moved : BitReader → ℕ → BitReader → Type 0
+Moved old val new =
+    (new.bit_pos ≡ val) × (new.eos ≡ old.eos) × (new.val ≡ old.val) × (new.pos ≡ old.pos) × (new.buf.now ≡ old.buf.now)
+
+-- What `ShiftBytes` asks for: a window, and a position that is not past the buffer's end.
+abbrev pub Shifting : BitReader → Type 0
+Shifting br = Windowed br × (8 * br.pos + br.bit_pos ≤ 8 * length br.buf.now + 64)
+
+abbrev pub Shifted : BitReader → BitReader → Type 0
+Shifted old new = Ready new × (position new ≡ position old) × (new.buf.now ≡ old.buf.now)
+
+-- The invariant of the loop of `ShiftBytes`: `cur` is the reader after some turns.
+abbrev pub Shifts : BitReader → BitReader → Type 0
+Shifts old cur = Shifting old → Shifting cur × (position cur ≡ position old) × (cur.buf.now ≡ old.buf.now)
+
+-- `n` more bits can be taken from the window before the next fill, as far as the stream has them:
+-- either the window holds them, or the window is at the buffer's end.
+abbrev pub Room : BitReader → ℕ → Type 0
+Room br n = (br.bit_pos + n ≤ 64) ⊎ (br.pos ≡ length br.buf.now)
+
+-- After `VP8LFillBitWindow`: the specification's position and the buffer are kept, and there is
+-- room for 32 bits.
+abbrev pub Filled : BitReader → BitReader → Type 0
+Filled old new =
+    Loaded new × (position new ≡ position old) × (new.buf.now ≡ old.buf.now) × Room new 32
+
+-- `VP8LReadBits` gives what the specification's `ReadBits(n)` gives.
+abbrev pub Reads : BitReader → ℕ → BitReader → ℕ → Type 0
+Reads old n new result =
+    Loaded old → n ≤ 24 → old.bit_pos + n ≤ 64 →
+    (result ≡ read_bits_val old.buf.now (position old) n) × Ready new × (position new ≡ position old + n)
+    × (new.buf.now ≡ old.buf.now)
+
+-- `VP8LInitBitReader`.
+abbrev pub Started : List ℕ → BitReader → Type 0
+Started start new = Ready new × (position new ≡ 0) × (new.buf.now ≡ start)
+
+-- ---- Laws, for the proofs of this crate and of the decoder.
+
+-- `kBitMask[n]` is `(1 << n) - 1`.
+pub mask_is : (n v : ℕ) → n ≤ 24 → get_elem? K_BIT_MASK n ≡ Some v → v ≡ 2 ^ n - 1
+mask_is n v small at =
+    let inside : n < length K_BIT_MASK = omega in
+    let read : get_elem? K_BIT_MASK n ≡ Some (get_or K_BIT_MASK n 0) = get_elem?-eq-get_or K_BIT_MASK 0 inside in
+    let same : v ≡ get_or K_BIT_MASK n 0 = cc (at, read) in
+    same ∙ eq_of_all_below 25 (λ i. get_or K_BIT_MASK i 0) (λ i. 2 ^ i - 1) refl n omega
+
+pub ready_loaded : (br : BitReader) → Ready br → Loaded br
+ready_loaded br ready = (ready.0, ready.1)
+
+-- A reader in place has not met the end of the stream: neither the flag nor `VP8LIsEndOfStream`.
+pub loaded_not_eos : (br : BitReader) → Loaded br → (br.eos ≡ false) × (is_end_of_stream br ≡ false)
+loaded_not_eos br loaded = (loaded.0.0, grind)
+
+-- Where there is room for `n` bits and the stream has `m ≤ n` more bits, the window has them.
+pub room_fits : (br : BitReader) (n m : ℕ) → Loaded br → Room br n → m ≤ n
+    → position br + m ≤ 8 * length br.buf.now → br.bit_pos + m ≤ 64
+room_fits br n m loaded room le inside =
+    elim room [
+      inl fits ↦ omega
+    | inr at_end ↦ grind only (loaded.0.1, loaded.0.2, loaded.0.3, loaded.1, at_end, inside, le)
+    ]
+
+-- After `VP8LReadBits` there is room for 56 bits.
+pub ready_room : (br : BitReader) → Ready br → Room br 56
+ready_room br ready =
+    let cases : (br.pos < length br.buf.now) ⊎ (br.pos ≡ length br.buf.now) = omega (ready.0.1) in
+    elim cases [
+      inl more ↦ inl (omega (ready.2 more))
+    | inr at_end ↦ inr at_end
+    ]
+
+-- `VP8LPrefetchBits`: the low `n` bits of the prefetched value are the stream's next `n` bits
+-- (zeros past the end of the stream), for as many bits as the window still holds.
+pub loaded_prefetch : (br : BitReader) → Bytes br.buf.now → Loaded br → (n : ℕ) → n ≤ 32 → br.bit_pos + n ≤ 64
+    → (br.val / 2 ^ bit_and br.bit_pos 63 % 2 ^ 32) % 2 ^ n ≡ read_bits_val br.buf.now (position br) n
+loaded_prefetch br bytes loaded n small fits =
+    ap (λ v. v / 2 ^ bit_and br.bit_pos 63 % 2 ^ 32 % 2 ^ n) loaded.0.4
+    ∙ prefetch_bits br.buf.now bytes (br.pos - 8) br.bit_pos n small fits
+
+-- `VP8LSetBitPos(br, br->bit_pos + n)` inside the window: the position moves by `n` bits.
+pub loaded_moved : (old new : BitReader) (n : ℕ) → Loaded old → Moved old (old.bit_pos + n) new
+    → old.bit_pos + n ≤ 64
+    → Loaded new × (position new ≡ position old + n) × (new.buf.now ≡ old.buf.now)
+loaded_moved old new n loaded moved fits =
+    let w = loaded.0 in
+    let same : length new.buf.now ≡ length old.buf.now = ap length moved.4 in
+    let val : new.val ≡ le new.buf.now (new.pos - 8) 8 =
+        moved.2 ∙ w.4 ∙ ap (λ p. le old.buf.now (p - 8) 8) (sym moved.3) ∙ ap (λ b. le b (new.pos - 8) 8) (sym moved.4) in
+    ( ((moved.1 ∙ w.0, omega (w.1, moved.3, same), (λ ge. omega (w.2 (omega (ge, same)), moved.3)),
+        (λ lt. omega (w.3 (omega (lt, same)), moved.3, same)), val), omega (moved.0, fits))
+    , omega (moved.0, moved.3)
+    , moved.4
+    )
+
+-- Room is used up bit by bit.
+pub room_moved : (old new : BitReader) (n m : ℕ) → Moved old (old.bit_pos + m) new → Room old n → m ≤ n
+    → Room new (n - m)
+room_moved old new n m moved room le =
+    elim room [
+      inl fits ↦ inl (omega (moved.0))
+    | inr at_end ↦ inr (moved.3 ∙ at_end ∙ ap length (sym moved.4))
+    ]
+
+-- The fast path of `VP8LFillBitWindow` and of `VP8LDoFillBitWindow`: `w` is the four bytes at `pos`.
+pub fast_fill : (old new : BitReader) → Bytes old.buf.now → (w : ℕ) → w ≡ le old.buf.now old.pos 4
+    → old.pos + 8 < length old.buf.now → 32 ≤ old.bit_pos
+    → new.val ≡ bit_or (old.val / 2 ^ 32) (w * 2 ^ 32 % 2 ^ 64) → new.buf.now ≡ old.buf.now
+    → new.pos ≡ old.pos + 4 → new.bit_pos ≡ old.bit_pos - 32 → new.eos ≡ old.eos
+    → Loaded old → Filled old new
+fast_fill old new bytes w loaded4 more used e_val e_buf e_pos e_bit e_eos loaded =
+    let win = loaded.0 in
+    let buf = old.buf.now in
+    let same : length new.buf.now ≡ length buf = ap length e_buf in
+    let far : 8 ≤ old.pos = win.2 omega in
+    let back : old.pos - 8 + 8 ≡ old.pos = omega in
+    let next : old.pos - 8 + 4 ≡ new.pos - 8 = omega in
+    let val : new.val ≡ le new.buf.now (new.pos - 8) 8 =
+        e_val
+        ∙ ap (λ x. bit_or (old.val / 2 ^ 32) (x * 2 ^ 32 % 2 ^ 64)) loaded4
+        ∙ ap (λ v. bit_or (v / 2 ^ 32) (le buf old.pos 4 * 2 ^ 32 % 2 ^ 64)) win.4
+        ∙ ap (λ i. bit_or (le buf (old.pos - 8) 8 / 2 ^ 32) (le buf i 4 * 2 ^ 32 % 2 ^ 64)) (sym back)
+        ∙ sym (le_fill buf bytes (old.pos - 8))
+        ∙ ap (λ i. le buf i 8) next
+        ∙ ap (λ b. le b (new.pos - 8) 8) (sym e_buf) in
+    ( ((e_eos ∙ win.0, omega, (λ ge. omega), (λ lt. absurd omega), val), omega (loaded.1))
+    , omega
+    , e_buf
+    , inl (omega (loaded.1))
+    )

@@ -1,0 +1,421 @@
+-- `ParseHeadersInternal` past the container: the status, the size and the alpha flag where the
+-- specification reads the header of the bitstream chunk (Bitstream.antt, `Head`); an animation
+-- with `headers` given (`WebPParseHeaders`); and a bare chunk, as the demuxer passes it.
+--
+-- `Opens` and `RawFound` are the claims. As in Headers.antt there is one lemma for each way out of
+-- the function; the stages of Headers.antt are used again.
+
+from Rattle.dec_common.types use VP8StatusCode
+from Rattle.dec_vp8.specs.Info use GetsInfo
+from Rattle.dec_vp8l.specs.Header use InfoGot
+from Rattle.dec_webp.specs.Bitstream use Head, LosslessHead, LossyHead, front_length, head_long, lossless_same, lossy_long, lossy_same
+from Rattle.dec_webp.specs.Chunks use alpha_len, alpha_off, chunk_at, next_at, seq_head, seq_le
+from Rattle.dec_webp.specs.Headers use
+    AfterX, CanvasOf, FrameAt, HeadersSet, RawAt, RawB, RawC, Returned, StageA, StageB, StageC, StillC, Vp8xTen, anim_runs_out,
+    bool_clash, has_chunk, is_null, is_some, nonzero_test, some_off, still_header, still_room, still_walk
+from Rattle.dec_webp.specs.Optional use
+    AlphFirst, ParsesAlph, ParsesOptional, ParsesRawHeader, ParsesVp8Header, RunsOut, runs_cases
+from Rattle.dec_webp.specs.Riff use SkipsRiff, SkipsVp8x
+from Rattle.dec_webp.types use
+    webp_dec-WebPBitstreamFeatures as Features, webp_dec-WebPHeaderStructure as Headers
+from Rattle.webp_spec.specs.Bits use ALPH, RIFF, VP8, VP8L, VP8X, u32
+from Rattle.webp_spec.specs.Container use Chunk, ChunkSeq, Demux, FrameInfo, Layout, VP8XInfo, is_bitstream
+from Rattle.webp_spec.specs.Decode use payload
+from RattleOwnership.References use MutValue
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use lengths
+from std.Bool use false≢true
+from std.Option use none-ne-some, some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- The claims
+
+-- The size in the bitstream header is the canvas size, for an extended file. (RFC 9649 §2.5 assumes
+-- it and the specification's `decode_layout` requires it; libwebp refuses the file otherwise.)
+abbrev pub FitsCanvas : Option VP8XInfo → ℕ → ℕ → Type 0
+FitsCanvas vp8x w h = (x : VP8XInfo) → vp8x ≡ Some x → (w ≡ x.canvas_width) × (h ≡ x.canvas_height)
+
+-- A still image whose bitstream header the specification reads, of the canvas size if there is a
+-- canvas: the status is OK, and the size is the header's. `has_alpha` of a lossless image is
+-- libwebp's value: the header's `alpha_is_used` bit, or whether there is an 'ALPH' chunk. (The
+-- specification reports the alpha flag of 'VP8X' for an extended file: `HintIsFlag` in
+-- Features.antt.)
+abbrev pub StillOpens : List ℕ → Option VP8XInfo → Option Chunk → Chunk → Features → VP8StatusCode → Type 0
+StillOpens d vp8x alph bits f r =
+    (w h : ℕ) (a : Bool) → Head bits.tag (payload d bits) w h a → FitsCanvas vp8x w h
+    → (r ≡ VP8StatusCode.Ok) × (f.width ≡ w) × (f.height ≡ h)
+      × (eqb bits.tag VP8L ≡ true → f.has_alpha ≡ (a || has_chunk alph))
+
+-- An animation when `headers` is given (`WebPParseHeaders`): `has_animation` is set, and the
+-- search for a bitstream chunk fails at the end of the RIFF payload: NOT_ENOUGH_DATA, or
+-- BITSTREAM_ERROR if at least eight bytes follow it in the file.
+abbrev pub AnimOpens : List ℕ → Option (MutValue Headers) → Features → VP8StatusCode → Type 0
+AnimOpens d headers f r =
+    headers ≢ None
+    → (f.has_animation ≡ true) × (length d < 16 + u32 d 4 → r ≡ VP8StatusCode.NotEnoughData)
+      × (16 + u32 d 4 ≤ length d → r ≡ VP8StatusCode.BitstreamError)
+
+abbrev pub OpensLayout : List ℕ → Layout → Option (MutValue Headers) → Features → VP8StatusCode → Type 0
+OpensLayout d (Layout.still vp8x alph bits) headers f r = StillOpens d vp8x alph bits f r
+OpensLayout d (Layout.animated x bg loops frames) headers f r = AnimOpens d headers f r
+
+abbrev pub Opens : List ℕ → Option (MutValue Headers) → Features → VP8StatusCode → Type 0
+Opens d headers f r = (L : Layout) → Demux d L → Vp8xTen d → OpensLayout d L headers f r
+
+-- What a header structure then says: the bitstream chunk at `q`, and the 'ALPH' chunk.
+abbrev pub DescribesFrame : List ℕ → Headers → (q : ℕ) → Option Chunk → Type 0
+DescribesFrame d h q alph =
+    (h.offset ≡ q + 8) × (h.compressed_size ≡ u32 d (q + 4)) × (h.is_lossless ≡ eqb (u32 d q) VP8L)
+    × (h.alpha_data ≡ alpha_off alph) × (h.alpha_data_size ≡ alpha_len alph)
+
+-- The data of one frame without a RIFF header (`FrameAt`: an optional 'ALPH' chunk, a bitstream chunk and
+-- anything after it), where the specification reads the header of the bitstream chunk: status OK, the
+-- header's size, no animation; without an 'ALPH' chunk the header's alpha bit (false for 'VP8 '); and the
+-- header structure, if one is given, describes the two chunks. With `q ≡ 0` this is the demuxer's call
+-- `WebPGetFeatures(chunk)`; with both it is the animation decoder's call `WebPDecode(frame)`.
+abbrev pub RawFound : List ℕ → Option (MutValue Headers) → Features → VP8StatusCode → Type 0
+RawFound d headers f r =
+    (q : ℕ) (alph : Option Chunk) (w h : ℕ) (a : Bool) → FrameAt d q alph
+    → Head (u32 d q) (take (u32 d (q + 4)) (drop (q + 8) d)) w h a
+    → (r ≡ VP8StatusCode.Ok) × (f.width ≡ w) × (f.height ≡ h) × (alph ≡ None → f.has_alpha ≡ a)
+      × (f.has_animation ≡ false) × ((hh : MutValue Headers) → headers ≡ Some hh → DescribesFrame d hh.new q alph)
+
+-- ---- Headers and tags
+
+head_tag : {tag : ℕ} {pay : List ℕ} {w h : ℕ} {a : Bool} → Head tag pay w h a → is_bitstream tag ≡ true
+head_tag hd = elim hd [ inl l ↦ ap is_bitstream l.0 | inr y ↦ ap is_bitstream y.0 ]
+
+pub head_size : {tag : ℕ} {pay : List ℕ} {w h : ℕ} {a : Bool} → Head tag pay w h a
+    → (5 ≤ length pay) × (eqb tag VP8L ≡ false → 10 ≤ length pay)
+head_size {tag} {pay} {w} {h} {a} hd =
+    elim hd [
+      inl l ↦
+        ( head_long pay (w, h, a) l.1
+        , (λ n. absurd (false≢true (sym n ∙ ap (λ t. eqb t VP8L) l.0))) )
+    | inr y ↦ let ten = lossy_long pay w h y.1 in (omega (ten), (λ n. ten))
+    ]
+
+pub raw_at : (d : List ℕ) (q : ℕ) (alph : Option Chunk) (w h : ℕ) (a : Bool) → FrameAt d q alph
+    → Head (u32 d q) (take (u32 d (q + 4)) (drop (q + 8) d)) w h a → RawAt d q alph
+raw_at d q alph w h a at hd =
+    let room : length (drop (q + 8) d) ≡ length d - (q + 8) = grind (lengths) in
+    let ln = front_length (u32 d (q + 4)) (drop (q + 8) d) (omega (room, at.0)) in
+    (at, head_tag hd, omega ((head_size hd).0, ln))
+
+-- The payload, as the start of `data[p..]`.
+payload_is : (d : List ℕ) (bits : Chunk) (p : ℕ) → p ≡ bits.off → payload d bits ≡ take bits.size (drop p d)
+payload_is d bits p e =
+    let n : bits.off + bits.size - bits.off ≡ bits.size = omega in
+    λ j. take (n j) (drop (sym e j) d)
+
+drop_room : (d : List ℕ) (p n : ℕ) → p + n ≤ length d → n ≤ length (drop p d)
+drop_room d p n h =
+    let room : length (drop p d) ≡ length d - p = grind (lengths) in
+    omega (room, h)
+
+-- ---- The two calls at the third stage
+
+-- The header structure describes a bitstream chunk with tag `tag` and payload `data[p..p + n]`,
+-- whose header the specification reads: a still image's, or the bare chunk.
+abbrev pub At : List ℕ → ℕ → ℕ → ℕ → ℕ → Bool → ℕ → ℕ → Bool → Type 0
+At d p n tag csize lossless w h a =
+    (p + n ≤ length d) × (csize ≡ n) × (lossless ≡ eqb tag VP8L)
+    × Head tag (take n (drop p d)) w h a
+
+pub still_at : {d : List ℕ} {vp8x : Option VP8XInfo} {alph : Option Chunk} {bits : Chunk} {p cw ch : ℕ}
+    {found : Bool} {f : Features} {w h : ℕ} {a : Bool} (hs : Headers) → StillC d vp8x alph bits p found cw ch hs f
+    → Head bits.tag (payload d bits) w h a → At d p bits.size bits.tag hs.compressed_size hs.is_lossless w h a
+still_at {d} {vp8x} {alph} {bits} {p} {cw} {ch} {found} {f} {w} {h} {a} hs c hd =
+    (c.5, c.6, c.7, subst (λ l. Head bits.tag l w h a) (payload_is d bits p c.4) hd)
+
+pub raw_spot : {d : List ℕ} {p csize asize : ℕ} {found lossless anim al : Bool} {alpha : Option ℕ} {w h : ℕ} {a : Bool}
+    (q : ℕ) (alph : Option Chunk)
+    → RawC d p found csize lossless alpha asize anim al → (at : RawAt d q alph)
+    → Head (u32 d q) (take (u32 d (q + 4)) (drop (q + 8) d)) w h a
+    → At d p (u32 d (q + 4)) (u32 d q) csize lossless w h a
+raw_spot {d} {p} {csize} {asize} {found} {lossless} {anim} {al} {alpha} {w} {h} {a} q alph rc at hd =
+    let c = rc q alph at in
+    ( omega (c.0, at.0.0), c.2, c.3
+    , subst (λ x. Head (u32 d q) (take (u32 d (q + 4)) (drop x d)) w h a) (sym c.0) hd )
+
+-- The bytes that libwebp wants before it calls `VP8GetInfo` or `VP8LGetInfo` are there.
+pub at_long : {d : List ℕ} {p n tag csize w h : ℕ} {lossless a : Bool} → At d p n tag csize lossless w h a
+    → (k : ℕ) → k ≡ cond lossless 5 10 → length d - p < k → ⊥
+at_long {d} {p} {n} {tag} {csize} {w} {h} {lossless} {a} s k ke short =
+    let ln : length (take n (drop p d)) ≡ n = front_length n (drop p d) (drop_room d p n s.0) in
+    let sz = head_size s.3 in
+    by_tag (eqb tag VP8L) refl ln sz.0 sz.1 (ke ∙ ap (λ t. cond t 5 10) s.2)
+  where
+    by_tag : (t : Bool) → eqb tag VP8L ≡ t → length (take n (drop p d)) ≡ n → 5 ≤ length (take n (drop p d))
+        → (eqb tag VP8L ≡ false → 10 ≤ length (take n (drop p d))) → k ≡ cond t 5 10 → ⊥
+    by_tag true e ln l5 l10 ek = omega (ln, l5, short, ek, s.0)
+    by_tag false e ln l5 l10 ek = omega (ln, l10 e, short, ek, s.0)
+
+-- `VP8GetInfo` gives the specification's size; and the alpha bit is false.
+pub at_lossy : {d : List ℕ} {p n tag csize w h : ℕ} {lossless a : Bool} → At d p n tag csize lossless w h a
+    → lossless ≡ false → (e : List ℕ) → e ≡ drop p d → (got : Option (ℕ × ℕ))
+    → GetsInfo e csize got → (got ≡ Some (w, h)) × (a ≡ false)
+at_lossy {d} {p} {n} {tag} {csize} {w} {h} {lossless} {a} s nl e ee got gi =
+    elim s.3 [
+      inl l ↦ absurd (bool_clash lossless (s.2 ∙ ap (λ t. eqb t VP8L) l.0) nl)
+    | inr y ↦
+        ( lossy_same (drop p d) n w h got (drop_room d p n s.0) y.1
+            (subst (λ l. GetsInfo l n got) ee (subst (λ m. GetsInfo e m got) s.1 gi))
+        , y.2 )
+    ]
+
+-- `VP8LGetInfo` gives the specification's size and alpha bit.
+pub at_lossless : {d : List ℕ} {p n tag csize w h : ℕ} {lossless a : Bool} → At d p n tag csize lossless w h a
+    → lossless ≡ true → (e : List ℕ) → e ≡ drop p d → (got : Option (ℕ × ℕ × Bool)) → InfoGot e got
+    → got ≡ Some (w, h, a)
+at_lossless {d} {p} {n} {tag} {csize} {w} {h} {lossless} {a} s il e ee got gi =
+    elim s.3 [
+      inl l ↦
+        lossless_same (drop p d) n w h a got (drop_room d p n s.0) l.1 (subst (λ x. InfoGot x got) ee gi)
+    | inr y ↦ absurd (bool_clash lossless il (s.2 ∙ ap (λ t. eqb t VP8L) y.0))
+    ]
+
+-- What the function holds after the calls: the size `iw` x `ih`, and `has_alpha` of the features.
+-- `al` is `has_alpha` before: of the lossy branch the value stands.
+abbrev pub Got : Bool → Bool → ℕ → ℕ → Bool → ℕ → ℕ → Bool → Type 0
+Got lossless al w h a iw ih ga =
+    (iw ≡ w) × (ih ≡ h) × (lossless ≡ true → ga ≡ a) × (lossless ≡ false → (ga ≡ al) × (a ≡ false))
+
+pub got_lossy : {d : List ℕ} {p csize iw ih : ℕ} {lossless ga al : Bool} → lossless ≡ false → (e : List ℕ)
+    → e ≡ drop p d → (got : Option (ℕ × ℕ)) → GetsInfo e csize got → (wh : ℕ × ℕ) → got ≡ Some wh
+    → iw ≡ wh.0 → ih ≡ wh.1 → ga ≡ al
+    → (n tag w h : ℕ) (a : Bool) → At d p n tag csize lossless w h a → Got lossless al w h a iw ih ga
+got_lossy {lossless = lossless} nl e ee got gi wh gw ew eh ea n tag w h a s =
+    let g = at_lossy s nl e ee got gi in
+    let same : wh ≡ (w, h) = some-injective wh (w, h) (sym gw ∙ g.0) in
+    ( ew ∙ ap (λ x. x.0) same, eh ∙ ap (λ x. x.1) same
+    , (λ il. absurd (bool_clash lossless il nl))
+    , (λ z. (ea, g.1)) )
+
+pub got_lossless : {d : List ℕ} {p csize iw ih : ℕ} {lossless ga al : Bool} → lossless ≡ true → (e : List ℕ)
+    → e ≡ drop p d → (got : Option (ℕ × ℕ × Bool)) → InfoGot e got → (wh : ℕ × ℕ × Bool) → got ≡ Some wh
+    → iw ≡ wh.0 → ih ≡ wh.1 → ga ≡ wh.2
+    → (n tag w h : ℕ) (a : Bool) → At d p n tag csize lossless w h a → Got lossless al w h a iw ih ga
+got_lossless {lossless = lossless} il e ee got gi wh gw ew eh ea n tag w h a s =
+    let g = at_lossless s il e ee got gi in
+    let same : wh ≡ (w, h, a) = some-injective wh (w, h, a) (sym gw ∙ g) in
+    ( ew ∙ ap (λ x. x.0) same, eh ∙ ap (λ x. x.1) same
+    , (λ z. ea ∙ ap (λ x. x.2) same)
+    , (λ nl. absurd (bool_clash lossless il nl)) )
+
+-- ---- The ways out, for `Opens`
+
+-- The return for an animation with `headers` NULL: `Opens` says nothing of it, and a still image
+-- does not take it.
+pub opens_null : {d : List ℕ} {p S cw ch flags : ℕ} {found : Bool} {headers : Option (MutValue Headers)}
+    {f : Features} {r : VP8StatusCode} (L : Layout) → AfterX d L p S found cw ch flags
+    → is_null headers ≡ true → bit_and flags 2 ≢ 0 → OpensLayout d L headers f r
+opens_null (Layout.still vp8x alph bits) a hn an = absurd (an a.5)
+opens_null {headers = None} (Layout.animated x bg loops frames) a hn an = λ given. absurd (given refl)
+opens_null {headers = Some hh} (Layout.animated x bg loops frames) a hn an = absurd (false≢true hn)
+
+-- Fewer than four bytes at the cursor: not taken (there is a chunk after the 'VP8X' chunk).
+pub opens_room : {d : List ℕ} {p S cw ch flags : ℕ} {found : Bool} {headers : Option (MutValue Headers)}
+    {f : Features} {r : VP8StatusCode} (L : Layout) → StageA d L p S found cw ch flags headers
+    → length d - p < 4 → OpensLayout d L headers f r
+opens_room (Layout.still vp8x alph bits) a h = absurd (omega (still_room a, h))
+opens_room {d} {p} {S} (Layout.animated x bg loops frames) a h =
+    let w = a.1.10 in
+    absurd
+      (elim (runs_cases d (8 + S) 30 w.0 w.1 w.2) [
+        inl e ↦ omega (e, h, a.1.5, a.1.7, seq_room w.0 w.1 w.3)
+      | inr r ↦ omega (r.1, h, a.1.5, a.1.7)
+      ])
+  where
+    seq_room : (cs : List Chunk) → ChunkSeq d 30 (8 + S) cs → cs ≢ [] → 38 ≤ 8 + S
+    seq_room [] q ne = absurd (ne refl)
+    seq_room (c ∷ cs) q ne = let s = seq_head q in omega (seq_le s.1)
+
+-- `ParseOptionalChunks` fails: for an animation, always.
+pub opens_optional : {d : List ℕ} {p S cw ch flags asize p' iw ih : ℕ} {found null asome : Bool} {alpha : Option ℕ}
+    {headers : Option (MutValue Headers)} {fo f : Features} {st r : VP8StatusCode} (L : Layout)
+    → StageA d L p S found cw ch flags headers → (found ≡ true) ⊎ (ltb 0 S ≡ false)
+    → ParsesOptional d p S alpha asize p' st → RunsOut d p S st → st ≢ VP8StatusCode.Ok
+    → null ≡ is_null headers → Returned st found null asome iw ih fo f r
+    → fo.has_animation ≡ not (eqb (bit_and flags 2) 0) → OpensLayout d L headers f r
+opens_optional (Layout.still vp8x alph bits) a took po out bad nu ret ea =
+    absurd (bad (po alph bits a.1 a.2 (still_walk a took)).0)
+opens_optional {d} {p} {S} {cw} {ch} {flags} {found = found} {null} {headers = headers} {st = st}
+    (Layout.animated x bg loops frames) a took po out bad nu ret ea = λ given.
+    let o = anim_runs_out a.1 out in
+    let rr =
+        ret.1
+          (λ rep.
+            elim rep [
+              inl ok ↦ bad ok
+            | inr t ↦ null_clash headers given (sym nu ∙ t.2)
+            ]) in
+    let s4 : S ≡ u32 d 4 = a.1.6 in
+    ( ap (λ g. g.has_animation) rr.1 ∙ ea ∙ nonzero_test (bit_and flags 2) a.1.3
+    , (λ short. rr.0 ∙ o.0 (omega (short, s4)))
+    , (λ long. rr.0 ∙ o.1 (omega (long, s4))) )
+  where
+    null_clash : (hh : Option (MutValue Headers)) → hh ≢ None → is_null hh ≡ true → ⊥
+    null_clash None g e = g refl
+    null_clash (Some m) g e = false≢true e
+
+-- `ParseVP8Header` fails: not taken.
+pub opens_header : {d : List ℕ} {p S cw ch asize p' csize : ℕ} {found lossless : Bool} {alpha : Option ℕ}
+    {headers : Option (MutValue Headers)} {fb f : Features} {r rr : VP8StatusCode} (L : Layout)
+    → StageB d L p S found cw ch alpha asize fb headers → ParsesVp8Header d p S p' csize lossless r
+    → r ≢ VP8StatusCode.Ok → OpensLayout d L headers f rr
+opens_header {fb = fb} (Layout.still vp8x alph bits) b ph bad = absurd (bad (still_header fb b ph).0)
+opens_header (Layout.animated x bg loops frames) b ph bad = absurd b
+
+pub opens_size : {d : List ℕ} {p S cw ch asize p' csize : ℕ} {found lossless : Bool} {alpha : Option ℕ}
+    {headers : Option (MutValue Headers)} {fb f : Features} {r rr : VP8StatusCode} (L : Layout)
+    → StageB d L p S found cw ch alpha asize fb headers → ParsesVp8Header d p S p' csize lossless r
+    → 4294967286 < csize → OpensLayout d L headers f rr
+opens_size {fb = fb} (Layout.still vp8x alph bits) b ph big =
+    let o = still_header fb b ph in
+    absurd (omega (o.2, b.9, b.2, b.7, big))
+opens_size (Layout.animated x bg loops frames) b ph big = absurd b
+
+-- A way out past the third stage that is not taken where the header is read.
+pub opens_not : {d : List ℕ} {p cw ch : ℕ} {found : Bool} {hs : Headers} {fc f : Features}
+    {headers : Option (MutValue Headers)} {r : VP8StatusCode} (L : Layout)
+    → StageC d L p found cw ch hs fc headers
+    → ((n tag w h : ℕ) (a : Bool) → At d p n tag hs.compressed_size hs.is_lossless w h a → ⊥) → OpensLayout d L headers f r
+opens_not {hs = hs} {fc = fc} (Layout.still vp8x alph bits) c never = λ w h a hd fit.
+    absurd (never bits.size bits.tag w h a (still_at {f = fc} hs c hd))
+opens_not (Layout.animated x bg loops frames) c never = absurd c
+
+canvas_is : {cw ch w h : ℕ} {found : Bool} (vp8x : Option VP8XInfo) → CanvasOf vp8x found cw ch
+    → (vp8x ≡ None → found ≡ false) → FitsCanvas vp8x w h → found ≡ true → (cw ≡ w) × (ch ≡ h)
+canvas_is {found = found} None cv sm fit ft = absurd (bool_clash found ft (sm refl))
+canvas_is (Some x) cv sm fit ft =
+    let c = cv x refl in
+    let z = fit x refl in
+    (c.1 ∙ sym z.0, c.2 ∙ sym z.1)
+
+-- The bitstream's size is not the canvas size: not taken.
+pub opens_canvas : {d : List ℕ} {p cw ch iw ih : ℕ} {found : Bool} {hs : Headers} {fc f : Features}
+    {headers : Option (MutValue Headers)} {r : VP8StatusCode} (L : Layout)
+    → StageC d L p found cw ch hs fc headers
+    → ((n tag w h : ℕ) (a : Bool) → At d p n tag hs.compressed_size hs.is_lossless w h a → (iw ≡ w) × (ih ≡ h)) → found ≡ true
+    → ((cw ≡ iw) × (ch ≡ ih) → ⊥) → OpensLayout d L headers f r
+opens_canvas {hs = hs} {fc = fc} (Layout.still vp8x alph bits) c size ft bad = λ w h a hd fit.
+    let g = size bits.size bits.tag w h a (still_at {f = fc} hs c hd) in
+    let z = canvas_is vp8x c.0 c.11 fit ft in
+    absurd (bad (z.0 ∙ sym g.0, z.1 ∙ sym g.1))
+opens_canvas (Layout.animated x bg loops frames) c size ft bad = absurd c
+
+-- The last return.
+pub opens_final : {d : List ℕ} {p cw ch iw ih : ℕ} {found null asome : Bool} {hs : Headers} {fc fe f : Features}
+    {headers : Option (MutValue Headers)} {st r : VP8StatusCode} (L : Layout)
+    → StageC d L p found cw ch hs fc headers → st ≡ VP8StatusCode.Ok → asome ≡ is_some hs.alpha_data
+    → Returned st found null asome iw ih fe f r
+    → ((n tag w h : ℕ) (a : Bool) → At d p n tag hs.compressed_size hs.is_lossless w h a → Got hs.is_lossless fc.has_alpha w h a iw ih fe.has_alpha)
+    → OpensLayout d L headers f r
+opens_final {asome = asome} {hs = hs} {fc = fc} {fe = fe} (Layout.still vp8x alph bits) c es ea ret got = λ w h a hd fit.
+    let g = got bits.size bits.tag w h a (still_at {f = fc} hs c hd) in
+    let rr = ret.0 (inl es) in
+    ( rr.0
+    , ap (λ x. x.width) rr.1 ∙ g.0
+    , ap (λ x. x.height) rr.1 ∙ g.1
+    , (λ il.
+        ap (λ x. x.has_alpha) rr.1 ∙ ap (λ t. t || asome) (g.2 (c.7 ∙ il))
+          ∙ ap (λ t. a || t) (ea ∙ ap is_some c.8 ∙ some_off alph)) )
+opens_final (Layout.animated x bg loops frames) c es ea ret got = absurd c
+
+-- ---- The ways out, for the data of a frame
+
+-- The first chunk is the 'ALPH' chunk or the bitstream chunk.
+raw_first : {d : List ℕ} {q : ℕ} {alph : Option Chunk} → RawAt d q alph
+    → (u32 d 0 ≡ ALPH) ⊎ (is_bitstream (u32 d 0) ≡ true)
+raw_first {d} at =
+    elim at.0.2 [ inl z ↦ inr (subst (λ x. is_bitstream (u32 d x) ≡ true) z.0 at.1) | inr y ↦ inl y.0 ]
+
+pub raw_not_riff : {d : List ℕ} {q : ℕ} {alph : Option Chunk} → RawAt d q alph → u32 d 0 ≢ RIFF
+raw_not_riff at e =
+    elim (raw_first at) [
+      inl z ↦ absurd (let c : ALPH ≡ RIFF = sym z ∙ e in grind only (c))
+    | inr z ↦ bool_clash (is_bitstream RIFF) (sym (ap is_bitstream e) ∙ z) refl
+    ]
+
+raw_not_vp8x : {d : List ℕ} {q : ℕ} {alph : Option Chunk} → RawAt d q alph → u32 d 0 ≢ VP8X
+raw_not_vp8x at e =
+    elim (raw_first at) [
+      inl z ↦ absurd (let c : ALPH ≡ VP8X = sym z ∙ e in grind only (c))
+    | inr z ↦ bool_clash (is_bitstream VP8X) (sym (ap is_bitstream e) ∙ z) refl
+    ]
+
+raw_long : {d : List ℕ} {q : ℕ} {alph : Option Chunk} → RawAt d q alph → 13 ≤ length d
+raw_long at = omega (at.0.0, at.2)
+
+-- `ParseRIFF` and `ParseVP8X` succeed and change nothing.
+pub raw_x : {d : List ℕ} {q : ℕ} {alph : Option Chunk} {p1 S p2 cw ch flags : ℕ} {found : Bool} {r1 r2 : VP8StatusCode}
+    → RawAt d q alph → SkipsRiff d 0 p1 S r1 → SkipsVp8x d p1 p2 found 0 0 0 cw ch flags r2
+    → (r1 ≡ VP8StatusCode.Ok) × (r2 ≡ VP8StatusCode.Ok) × (p2 ≡ 0) × (S ≡ 0) × (found ≡ false) × (flags ≡ 0)
+raw_x {d} {q} {alph} {p1} {S} {p2} {cw} {ch} {flags} {found} {r1} {r2} at sr sx =
+    let a = sr (raw_not_riff at) in
+    let sx' : SkipsVp8x d 0 p2 found 0 0 0 cw ch flags r2 = subst (λ q. SkipsVp8x d q p2 found 0 0 0 cw ch flags r2) a.1 sx in
+    let b = sx' (omega (raw_long at)) (raw_not_vp8x at) in
+    (a.0, b.0, b.1, a.2, b.2, b.5)
+
+-- The call of `ParseOptionalChunks` is made exactly if the 'ALPH' chunk is there, and then finds it.
+pub raw_alph : {d : List ℕ} {q : ℕ} {alph : Option Chunk} → RawAt d q alph → u32 d 0 ≡ ALPH
+    → AlphFirst d 0 0 × (q ≡ next_at d 0) × (alph ≡ Some (chunk_at d 0))
+raw_alph {d} {q} at e =
+    elim at.0.2 [
+      inl z ↦
+        absurd (bool_clash (is_bitstream ALPH)
+          (sym (ap is_bitstream e) ∙ subst (λ x. is_bitstream (u32 d x) ≡ true) z.0 at.1) refl)
+    | inr y ↦
+        ( ( refl, y.0, y.1, subst (λ x. is_bitstream (u32 d x) ≡ true) y.2 at.1
+          , omega (at.0.0, y.2), subst (λ x. u32 d (x + 4) ≤ 4294967286) y.2 at.0.1 )
+        , y.2, y.3 )
+    ]
+
+pub raw_no_alph : {d : List ℕ} {q : ℕ} {alph : Option Chunk} → RawAt d q alph → u32 d 0 ≢ ALPH → (q ≡ 0) × (alph ≡ None)
+raw_no_alph at ne = elim at.0.2 [ inl z ↦ z | inr y ↦ absurd (ne y.0) ]
+
+pub alph_moved : {d : List ℕ} {p S asize p' : ℕ} {alpha : Option ℕ} {r : VP8StatusCode} → ParsesAlph d p S alpha asize p' r
+    → p ≡ 0 → S ≡ 0 → ParsesAlph d 0 0 alpha asize p' r
+alph_moved {d} {p} {S} {asize} {p'} {alpha} {r} h ep es =
+    subst (λ x. ParsesAlph d x 0 alpha asize p' r) ep (subst (λ x. ParsesAlph d p x alpha asize p' r) es h)
+
+pub raw_header : {d : List ℕ} {p S p' csize asize : ℕ} {found lossless anim al : Bool} {alpha : Option ℕ}
+    {r : VP8StatusCode} (q : ℕ) (alph : Option Chunk) → RawB d p S found alpha asize anim al → RawAt d q alph
+    → ParsesRawHeader d p S p' csize lossless r
+    → (r ≡ VP8StatusCode.Ok) × (p' ≡ q + 8) × (csize ≡ u32 d (q + 4)) × (lossless ≡ eqb (u32 d q) VP8L)
+raw_header {d} {p} {S} {p'} {csize} {asize} {found} {lossless} {anim} {al} {alpha} {r} q alph rb at ph =
+    let b = rb q alph at in
+    let ph' : ParsesRawHeader d q S p' csize lossless r = subst (λ q. ParsesRawHeader d q S p' csize lossless r) b.0 ph in
+    ph' b.1 at.1 at.0.0
+
+pub raw_final : {d : List ℕ} {p csize asize iw ih w h S : ℕ} {found lossless null asome a anim al : Bool} {alpha : Option ℕ}
+    {fe f : Features} {st r : VP8StatusCode} {headers : Option (MutValue Headers)} (q : ℕ) (alph : Option Chunk)
+    → RawC d p found csize lossless alpha asize anim al → RawAt d q alph
+    → st ≡ VP8StatusCode.Ok → asome ≡ is_some alpha
+    → Returned st found null asome iw ih fe f r → fe.has_animation ≡ anim
+    → HeadersSet headers p csize lossless alpha asize S
+    → Got lossless al w h a iw ih fe.has_alpha
+    → (r ≡ VP8StatusCode.Ok) × (f.width ≡ w) × (f.height ≡ h) × (alph ≡ None → f.has_alpha ≡ a) × (f.has_animation ≡ false)
+      × ((hh : MutValue Headers) → headers ≡ Some hh → DescribesFrame d hh.new q alph)
+raw_final {d} {p} {csize} {asize} {iw} {ih} {w} {h} {S} {found} {lossless} {null} {asome} {a} {anim} {al} {alpha} {fe} {f} {st} {r}
+    q alph rc at es ea ret en set g =
+    let c = rc q alph at in
+    let rr = ret.0 (inl es) in
+    let same : fe.has_alpha ≡ a = by_kind lossless refl c.7 in
+    ( rr.0, ap (λ x. x.width) rr.1 ∙ g.0, ap (λ x. x.height) rr.1 ∙ g.1
+    , (λ none.
+        let no_chunk : asome ≡ false = ea ∙ ap is_some (c.4 ∙ ap alpha_off none) in
+        ap (λ x. x.has_alpha) rr.1 ∙ ap (λ t. fe.has_alpha || t) no_chunk ∙ grind (same))
+    , ap (λ x. x.has_animation) rr.1 ∙ en ∙ c.6
+    , (λ hh e.
+        let s = set hh e in
+        (s.0 ∙ c.0, s.1 ∙ c.2, s.2 ∙ c.3, s.3 ∙ c.4, s.4 ∙ c.5)) )
+  where
+    by_kind : (t : Bool) → lossless ≡ t → al ≡ false → fe.has_alpha ≡ a
+    by_kind true e z = g.2 e
+    by_kind false e z = let q = g.3 e in q.0 ∙ z ∙ sym q.1

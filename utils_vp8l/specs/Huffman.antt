@@ -1,0 +1,1252 @@
+-- libwebp's Huffman table builder against the specification's canonical prefix code.
+
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from Rattle.utils_vp8l.specs.Ints use
+    pos_add, pos_double_less, pos_mul, pos_sub_fit, pos_sub_le, pos_sub_pos, shl_one, wrap_pos
+from RattleOwnership.References use MutValue
+from Rattle.webp_lemmas.specs.HuffmanFill use
+    short_start, Complete, Counts, FillAt, Kept, KeyAt, SecondAt, ShortDone, Wrote, count_le_length, counts_dec, counts_small,
+    counts_start, counts_up, cw_lt, div_is, fill_end, fill_open, fill_put, fill_start, fill_up, key_same, low_reach,
+    second_as, second_new, second_same, second_start, second_test, second_up, short_fill, short_up, sub_len_is,
+    sub_len_range, table_fits
+from Rattle.webp_lemmas.specs.HuffmanSort use SortedTo, num_coded_at, slot
+from Rattle.webp_lemmas.specs.PrefixKeys use rev_bits
+from native.Bits use two-pow-pos
+from Rattle.webp_lemmas.specs.HuffmanSize use sub_len
+from Rattle.webp_lemmas.specs.HuffmanSort use sorting_end
+from Rattle.webp_lemmas.specs.PrefixKraft use
+    coded_count, num_coded_is, num_coded_zero, num_nodes, num_nodes_suc, num_nodes_zero, num_open, num_open_suc, num_open_zero,
+    open_used, used
+from Rattle.webp_spec.specs.Prefix use first_code
+from native.Bits use bit_and-two-pow-sub-one
+from Rattle.utils_vp8l.types use huffman_utils-HuffmanCode as HuffmanCode
+from Rattle.utils_vp8l.types use huffman_utils-HuffmanTables as HuffmanTables
+from Rattle.utils_vp8l.types use huffman_utils-HuffmanTablesSegment as HuffmanTablesSegment
+from Rattle.webp_lemmas.specs.BitLaws use byte_at
+from Rattle.webp_lemmas.specs.HuffmanSize use table_size
+from Rattle.webp_lemmas.specs.HuffmanSort use Accepts, Counted, Offsets, SortedTo, Sorting, counted_end
+from Rattle.webp_lemmas.specs.PrefixKraft use num_coded
+from Rattle.webp_spec.specs.Prefix use count
+from native.List use get_or-take, length-take_of_le
+from Rattle.webp_lemmas.specs.HuffmanTable use
+    Decodes, ntbs, ntbs_go, ntbs_go_end, ntbs_go_full, ntbs_go_next, pstep
+from Rattle.webp_lemmas.specs.PrefixKeys use next_key
+from RattleLanguage.Operators use wrap
+from RattleLanguage.Syntax use i32
+from native.Bits use two-pow-le-two-pow, two-pow-lt-two-pow
+from native.Nat use pow-suc
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use length-append, length-drop, length-set
+from Rattle.webp_lemmas.specs.HuffmanTable use lookup, lookup_decode
+from Rattle.webp_lemmas.specs.HuffmanSort use build_accepts
+from Rattle.webp_lemmas.specs.HuffmanAccept use accepts_build
+from Rattle.webp_lemmas.specs.PrefixKraft use Fits, complete_iff
+from Rattle.utils_vp8l.specs.Ints use pos_double_back, pos_sub_ge
+from Rattle.webp_spec.specs.Prefix use kraft
+from Rattle.webp_spec.specs.Prefix use Code, build
+from Rattle.webp_spec.specs.Bits use read_bits_val
+from Rattle.core.specs.Sequences.Slice use IsRange, LendsBetween
+from Rattle.webp_lemmas.specs.HuffmanTable use decodes_at
+from Rattle.webp_lemmas.specs.HuffmanSize use table_size_root
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_drop
+from native.List use drop-drop
+
+-- `ReplicateValue`: `code` is stored at `pos`, `pos + step`, .. below `pos + end`, and nowhere else.
+abbrev pub Replicated : {A : Type 0} → List A → ℕ → ℕ → ℕ → A → List A → Type 0
+Replicated old at step end code new =
+    (t : ℕ) × (end ≡ t * step) × (length new ≡ length old)
+    × ((k : ℕ) → k < t → get_elem? new (at + k * step) ≡ Some code)
+    × ((i : ℕ) → ((k : ℕ) → k < t → i ≢ at + k * step) → get_elem? new i ≡ get_elem? old i)
+
+-- No count is so large that `(int)count[len]` is negative.
+abbrev pub SmallCounts : List ℕ → Type 0
+SmallCounts cnt = (k : ℕ) → get_or cnt k 0 < 2 ^ 31
+
+-- The invariant of the loop of `NextTableBitSize`.
+abbrev pub NextSize : List ℕ → ℕ → ℕ → ℕ → ℤ → Type 0
+NextSize cnt len0 root len left =
+    ((15 ≤ len0) × (len ≡ len0))
+    ⊎ ((len0 < 15) × (len ≤ 15) × (root ≤ len)
+       × ((free : ℕ) × (left ≡ pos free) × (free ≤ 2 ^ (len - root))
+          × (ntbs_go cnt (15 - len) len free ≡ ntbs cnt len0 root)))
+
+pub next_size_start : (cnt : List ℕ) (len0 root : ℕ) (left : ℤ) → root ≤ len0
+    → left ≡ wrap i32 (pos 1 *ℤ pos (2 ^ (len0 - root))) → NextSize cnt len0 root len0 left
+next_size_start cnt len0 root left le is =
+    let cases : (15 ≤ len0) ⊎ (len0 < 15) = omega in
+    elim cases [
+      inl ge ↦ inl (ge, refl)
+    | inr lt ↦
+        let p = 2 ^ (len0 - root) in
+        let small : p < 2 ^ 31 = two-pow-lt-two-pow (len0 - root) 31 omega in
+        let once : 1 * p ≡ p = omega in
+        let value : left ≡ pos p =
+            is ∙ ap (wrap i32) (pos_mul 1 p) ∙ ap (λ x. wrap i32 (pos x)) once ∙ wrap_pos p small in
+        inr (lt, omega, le, (p, value, omega, refl))
+    ]
+
+pub next_size_turn : (cnt : List ℕ) (len0 root len : ℕ) (left : ℤ) (c len' : ℕ) (left2 left3 : ℤ)
+    → SmallCounts cnt → NextSize cnt len0 root len left → len < 15 → get_elem? cnt len ≡ Some c
+    → left2 ≡ left -ℤ wrap i32 (pos c) → pos 0 <ℤ left2 → left3 ≡ wrap i32 (left2 *ℤ pos (2 ^ 1))
+    → len' ≡ len + 1 → NextSize cnt len0 root len' left3
+next_size_turn cnt len0 root len left c len' left2 left3 counts inv more at is2 positive is3 next =
+    elim inv [
+      inl done ↦ absurd (omega (done.0, done.1, more))
+    | inr going ↦
+        let free = going.3.0 in
+        let here : get_or cnt len 0 ≡ c = byte_at cnt len c at in
+        let c_small : c < 2 ^ 31 = omega (counts len, here) in
+        let diff : left2 ≡ pos free -ℤ pos c =
+            is2 ∙ ap (λ x. x -ℤ wrap i32 (pos c)) going.3.1 ∙ ap (λ y. pos free -ℤ y) (wrap_pos c c_small) in
+        let rest = pos_sub_pos free c (subst (λ z. pos 0 <ℤ z) diff positive) in
+        let top : 2 ^ (len - root) ≤ 2 ^ 15 = two-pow-le-two-pow (len - root) 15 omega in
+        let twice : (free - c) * 2 ^ 1 ≡ 2 * (free - c) = omega in
+        let value : left3 ≡ pos (2 * (free - c)) =
+            is3
+            ∙ ap (λ z. wrap i32 (z *ℤ pos (2 ^ 1))) (diff ∙ rest.1)
+            ∙ ap (wrap i32) (pos_mul (free - c) (2 ^ 1))
+            ∙ ap (λ x. wrap i32 (pos x)) twice
+            ∙ wrap_pos (2 * (free - c)) (omega (going.3.2, top)) in
+        let deeper : len' - root ≡ suc (len - root) = omega (going.2) in
+        let grown : 2 ^ (len' - root) ≡ 2 ^ (len - root) * 2 = ap (λ e. 2 ^ e) deeper ∙ pow-suc 2 (len - root) in
+        let fuel : 15 - len - 1 ≡ 15 - len' = omega in
+        let model : ntbs_go cnt (15 - len') len' (2 * (free - c)) ≡ ntbs cnt len0 root =
+            ap (λ x. ntbs_go cnt (15 - len') x (2 * (free - c))) next
+            ∙ ap (λ f. ntbs_go cnt f (len + 1) (2 * (free - c))) (sym fuel)
+            ∙ ap (λ x. ntbs_go cnt (15 - len - 1) (len + 1) (2 * (free - x))) (sym here)
+            ∙ sym (ntbs_go_next cnt (15 - len) len free omega (omega (rest.0, here)))
+            ∙ going.3.3 in
+        inr (going.0, omega, omega (going.2), (2 * (free - c), value, omega (going.3.2, grown), model))
+    ]
+
+pub next_size_full : (cnt : List ℕ) (len0 root len : ℕ) (left : ℤ) (c : ℕ) (left2 : ℤ)
+    → SmallCounts cnt → NextSize cnt len0 root len left → len < 15 → get_elem? cnt len ≡ Some c
+    → left2 ≡ left -ℤ wrap i32 (pos c) → left2 ≤ℤ pos 0 → len ≡ ntbs cnt len0 root
+next_size_full cnt len0 root len left c left2 counts inv more at is2 full =
+    elim inv [
+      inl done ↦ absurd (omega (done.0, done.1, more))
+    | inr going ↦
+        let free = going.3.0 in
+        let here : get_or cnt len 0 ≡ c = byte_at cnt len c at in
+        let c_small : c < 2 ^ 31 = omega (counts len, here) in
+        let diff : left2 ≡ pos free -ℤ pos c =
+            is2 ∙ ap (λ x. x -ℤ wrap i32 (pos c)) going.3.1 ∙ ap (λ y. pos free -ℤ y) (wrap_pos c c_small) in
+        let le : free ≤ c = pos_sub_le free c (subst (λ z. z ≤ℤ pos 0) diff full) in
+        sym (ntbs_go_full cnt (15 - len) len free (omega (le, here))) ∙ going.3.3
+    ]
+
+pub next_size_end : (cnt : List ℕ) (len0 root len : ℕ) (left : ℤ) → NextSize cnt len0 root len left → 15 ≤ len
+    → len ≡ ntbs cnt len0 root
+next_size_end cnt len0 root len left inv ge =
+    elim inv [
+      inl done ↦ done.1 ∙ sym (ntbs_go_end cnt (15 - len0) len0 (2 ^ (len0 - root)) (omega (done.0)))
+    | inr going ↦ sym (ntbs_go_end cnt (15 - len) len going.3.0 omega) ∙ going.3.3
+    ]
+
+-- ---- `GetNextKey`
+
+-- The invariant of its loop: `step` is `2 ^ i` or 0, and the answer from here is the answer.
+abbrev pub KeySteps : ℕ → ℕ → ℕ → Type 0
+KeySteps key len step = (e : ℕ) × (step ≡ pstep e) × (next_key key e ≡ next_key key len)
+
+-- ---- `ReplicateValue`
+
+-- The invariant of its loop: `cur` is the table when `current_end` is `ce`.
+abbrev pub Replicating : {A : Type 0} → List A → ℕ → ℕ → ℕ → A → List A → ℕ → Type 0
+Replicating old at step end code cur ce =
+    (t : ℕ) × (ce + t * step ≡ end)
+    × ((k : ℕ) → k < t → get_elem? cur (at + ce + k * step) ≡ Some code)
+    × ((i : ℕ) → ((k : ℕ) → k < t → i ≢ at + ce + k * step) → get_elem? cur i ≡ get_elem? old i)
+
+pub replicate_start : {A : Type 0} (old : List A) (at step end : ℕ) (code : A)
+    → Replicating old at step end code old end
+replicate_start old at step end code = (0, omega, (λ k lt. absurd omega), (λ i apart. refl))
+
+pub replicate_turn : {A : Type 0} (old cur : List A) (at step end ce : ℕ) (code : A)
+    → Replicating old at step end code cur ce → step ≤ ce → at + (ce - step) < length cur
+    → Replicating old at step end code (set cur (at + (ce - step)) code) (ce - step)
+replicate_turn {A} old cur at step end ce code inv le inside =
+    let t = inv.0 in
+    let here = at + (ce - step) in
+    let next = set cur here code in
+    ( suc t
+    , omega (inv.1, le)
+    , written
+    , (λ i apart.
+        let other : i ≢ here = λ same. apart 0 omega (same ∙ omega) in
+        at_set_other cur here i code other
+        ∙ inv.3 i (λ k lt same. apart (suc k) omega (same ∙ omega (le))))
+    )
+  where
+    written : (k : ℕ) → k < suc inv.0
+        → get_elem? (set cur (at + (ce - step)) code) (at + (ce - step) + k * step) ≡ Some code
+    written zero lt =
+        let same : at + (ce - step) + 0 * step ≡ at + (ce - step) = omega in
+        ap (get_elem? (set cur (at + (ce - step)) code)) same ∙ at_set_same cur (at + (ce - step)) code inside
+    written (suc k) lt =
+        let j = at + (ce - step) + suc k * step in
+        let before : j ≡ at + ce + k * step = omega (le) in
+        elim (same_or_not j (at + (ce - step))) [
+          inl same ↦ ap (get_elem? (set cur (at + (ce - step)) code)) same ∙ at_set_same cur (at + (ce - step)) code inside
+        | inr other ↦
+            at_set_other cur (at + (ce - step)) j code other ∙ ap (get_elem? cur) before ∙ inv.2 k omega
+        ]
+
+pub replicate_done : {A : Type 0} (old new : List A) (at step end : ℕ) (code : A)
+    → Replicating old at step end code new 0 → length new ≡ length old → Replicated old at step end code new
+replicate_done old new at step end code inv same =
+    ( inv.0
+    , omega (inv.1)
+    , same
+    , (λ k lt.
+        let index : at + k * step ≡ at + 0 + k * step = omega in
+        ap (get_elem? new) index ∙ inv.2 k lt)
+    , (λ i apart. inv.3 i (λ k lt same. apart k lt (same ∙ omega)))
+    )
+
+-- ---- `BuildHuffmanTable`
+
+-- The two columns of a table.
+abbrev pub opt_bits : Option HuffmanCode → ℕ
+opt_bits (Some c) = c.bits
+opt_bits None = 0
+
+abbrev pub opt_value : Option HuffmanCode → ℕ
+opt_value (Some c) = c.value
+opt_value None = 0
+
+abbrev pub bits_at : List HuffmanCode → ℕ → ℕ
+bits_at table i = opt_bits (get_elem? table i)
+
+abbrev pub value_at : List HuffmanCode → ℕ → ℕ
+value_at table i = opt_value (get_elem? table i)
+
+pub entry_of : (table : List HuffmanCode) (i : ℕ) (c : HuffmanCode) → get_elem? table i ≡ Some c
+    → (bits_at table i ≡ c.bits) × (value_at table i ≡ c.value)
+entry_of table i c at = (ap opt_bits at, ap opt_value at)
+
+-- What is asked of the arguments: the specification accepts the code lengths (the first `size`
+-- of `cl`), the symbols fit `sorted[]`'s 16 bits, and the root table has from 1 to 15 bits.
+abbrev pub Asked : ℕ → List ℕ → ℕ → Type 0
+Asked root cl size = Accepts (take size cl) × (size ≤ 2 ^ 16) × (1 ≤ root) × (root ≤ 15)
+
+-- The table decodes the code.
+abbrev pub Tabled : ℕ → List ℕ → ℕ → List HuffmanCode → Type 0
+Tabled root cl size table = Decodes (bits_at table) (value_at table) root (take size cl)
+
+-- The code length of symbol `i`, as the code reads it.
+pub length_here : (cl : List ℕ) (size i c : ℕ) → i < size → get_elem? cl i ≡ Some c → get_or (take size cl) i 0 ≡ c
+length_here cl size i c inside at = get_or-take size cl i 0 inside ∙ byte_at cl i c at
+
+-- After the histogram's loop.
+pub after_hist : (cl cnt : List ℕ) (size i : ℕ) → i ≤ size → size ≤ i → i ≤ length cl
+    → Counted (take size cl) cnt i
+    → (length (take size cl) ≡ size) × ((s : ℕ) → get_or (take size cl) s 0 ≤ 15)
+      × ((l : ℕ) → l ≤ 15 → get_or cnt l 0 ≡ count (take size cl) l)
+after_hist cl cnt size i le ge inside inv =
+    let all : i ≡ size = omega in
+    let len_is : length (take size cl) ≡ size = length-take_of_le size cl omega in
+    let ended = counted_end (take size cl) cnt (subst (λ n. Counted (take size cl) cnt n) (all ∙ sym len_is) inv) in
+    (len_is, ended.0, ended.1)
+
+-- After the sort: more than one symbol is coded, and `offset[15]` is their number.
+pub many_coded : (lens offset : List ℕ) (i e : ℕ) → Sorting lens offset i → i ≡ length lens
+    → get_elem? offset 15 ≡ Some e → e ≢ 1 → (num_coded lens 15 ≢ 1) × (e ≡ num_coded lens 15)
+many_coded lens offset i e inv all at ne =
+    let offsets = sorting_end lens offset (subst (λ n. Sorting lens offset n) all inv) in
+    let is : e ≡ num_coded lens 15 = omega (offsets 15 omega omega, byte_at offset 15 e at) in
+    ((λ one. ne (omega (is, one))), is)
+
+-- ---- The table as the code holds it: an optional mutable slice
+
+abbrev pub Slice : Type 0
+Slice = MutValue (List HuffmanCode)
+
+pub option_cases : {A : Type 0} → (o : Option A) → (o ≡ None) ⊎ ((a : A) × (o ≡ Some a))
+option_cases None = inl refl
+option_cases (Some a) = inr (a, refl)
+
+-- `n` is `o` borrowed again: absent together, or the same final contents.
+abbrev pub Reborrow : Option Slice → Option Slice → Type 0
+Reborrow o n = ((o ≡ None) × (n ≡ None)) ⊎ ((y x : Slice) × (o ≡ Some y) × (n ≡ Some x) × (x.new ≡ y.new))
+
+pub rb_same : (o : Option Slice) → Reborrow o o
+rb_same o = elim (option_cases o) [ inl gone ↦ inl (gone, gone) | inr here ↦ inr (here.0, here.0, here.1, here.1, refl) ]
+
+pub rb_eq : (o n : Option Slice) → n ≡ o → Reborrow o n
+rb_eq o n e = subst (λ z. Reborrow o z) (sym e) (rb_same o)
+
+pub rb_some : (o n : Option Slice) (f x : Slice) → o ≡ Some f → n ≡ Some x → x.new ≡ f.new → Reborrow o n
+rb_some o n f x oe ne same = inr (f, x, oe, ne, same)
+
+pub rb_none : (o n : Option Slice) → o ≡ None → n ≡ o → Reborrow o n
+rb_none o n oe ne = inl (oe, ne ∙ oe)
+
+pub rb_then : (o m n : Option Slice) → Reborrow o m → Reborrow m n → Reborrow o n
+rb_then o m n first second =
+    elim first [
+      inl gone ↦
+        elim second [
+          inl gone2 ↦ inl (gone.0, gone2.1)
+        | inr here2 ↦ absurd (cc (sym gone.1 ∙ here2.2))
+        ]
+    | inr here ↦
+        elim second [
+          inl gone2 ↦ absurd (cc (sym gone2.0 ∙ here.3))
+        | inr here2 ↦
+            let same : here.1 ≡ here2.0 = cc (sym here.3 ∙ here2.2) in
+            inr (here.0, here2.1, here.2, here2.3, here2.4 ∙ sym (ap (λ m. m.new) same) ∙ here.4)
+        ]
+    ]
+
+-- The contents at the end are those of the last borrow.
+pub rb_final : (o n : Option Slice) (t x : Slice) → Reborrow o n → o ≡ Some t → n ≡ Some x → x.new ≡ t.new
+rb_final o n t x rb oe ne =
+    elim rb [
+      inl gone ↦ absurd (cc (sym gone.0 ∙ oe))
+    | inr here ↦
+        let same_t : here.0 ≡ t = cc (sym here.2 ∙ oe) in
+        let same_x : here.1 ≡ x = cc (sym here.3 ∙ ne) in
+        sym (ap (λ m. m.new) same_x) ∙ here.4 ∙ ap (λ m. m.new) same_t
+    ]
+
+pub rb_back : (o n : Option Slice) (x : Slice) → Reborrow o n → n ≡ Some x → (y : Slice) × (o ≡ Some y)
+rb_back o n x rb ne =
+    elim rb [
+      inl gone ↦ absurd (cc (sym gone.1 ∙ ne))
+    | inr here ↦ (here.0, here.2)
+    ]
+
+pub rb_forth : (o n : Option Slice) (t : Slice) → Reborrow o n → o ≡ Some t → (x : Slice) × (n ≡ Some x)
+rb_forth o n t rb oe =
+    elim rb [
+      inl gone ↦ absurd (cc (sym gone.0 ∙ oe))
+    | inr here ↦ (here.1, here.3)
+    ]
+
+-- ---- The tree counters `num_open` and `num_nodes`
+
+abbrev pub Opens : List ℕ → ℤ → ℤ → ℕ → Type 0
+Opens lens op nn l = (op ≡ pos (num_open lens l)) × (nn ≡ pos (num_nodes lens l))
+
+pub opens_step : (lens : List ℕ) (l c : ℕ) (op nn op1 nn1 op2 : ℤ) → Complete lens → length lens ≤ 2 ^ 16
+    → Opens lens op nn l → l < 15 → c ≡ count lens (suc l)
+    → op1 ≡ wrap i32 (op *ℤ pos (2 ^ 1)) → nn1 ≡ nn +ℤ op1 → op2 ≡ op1 -ℤ wrap i32 (pos c)
+    → Opens lens op2 nn1 (suc l) × (pos 0 ≤ℤ op2)
+opens_step lens l c op nn op1 nn1 op2 full small inv lt is e1 e2 e3 =
+    let o = num_open lens l in
+    let n = num_nodes lens l in
+    let fits : c ≤ 2 * o = omega (is, full.3 l lt) in
+    let room : o ≤ 2 ^ l = omega (open_used lens l (λ k below. full.3 k omega)) in
+    let top : 2 ^ l ≤ 2 ^ 15 = two-pow-le-two-pow l 15 omega in
+    let few : c ≤ 2 ^ 16 = omega (is, count_le_length lens (suc l), small) in
+    let twice : o * 2 ^ 1 ≡ 2 * o = omega in
+    let w1 : op1 ≡ pos (2 * o) =
+        e1 ∙ ap (λ x. wrap i32 (x *ℤ pos (2 ^ 1))) inv.0 ∙ ap (wrap i32) (pos_mul o (2 ^ 1))
+        ∙ wrap_pos (o * 2 ^ 1) (omega (room, top)) ∙ ap pos twice in
+    let wc : wrap i32 (pos c) ≡ pos c = wrap_pos c (omega (few)) in
+    let fit = pos_sub_fit (2 * o) c fits in
+    let w2 : op2 ≡ pos (2 * o) -ℤ pos c =
+        e3 ∙ ap (λ x. x -ℤ wrap i32 (pos c)) w1 ∙ ap (λ x. pos (2 * o) -ℤ x) wc in
+    let open_next : 2 * o - c ≡ num_open lens (suc l) = omega (num_open_suc lens l, is) in
+    let nodes_next : n + 2 * o ≡ num_nodes lens (suc l) = omega (num_nodes_suc lens l) in
+    ( ( w2 ∙ fit.0 ∙ ap pos open_next
+      , e2 ∙ ap (λ x. x +ℤ op1) inv.1 ∙ ap (λ x. pos n +ℤ x) w1 ∙ pos_add n (2 * o) ∙ ap pos nodes_next
+      )
+    , subst (λ z. pos 0 ≤ℤ z) (sym w2) fit.1
+    )
+
+-- What the two loops over the lengths share, at the head of the turn for `len`.
+abbrev pub Level : List ℕ → ℕ → ℤ → ℤ → List ℕ → Type 0
+Level lens len op nn cnt = (1 ≤ len) × Opens lens op nn (len - 1) × Counts lens cnt len 0
+
+pub level_start : (lens cnt : List ℕ) → length cnt ≡ 16 → ((l : ℕ) → l ≤ 15 → get_or cnt l 0 ≡ count lens l)
+    → Level lens 1 (pos 1) (pos 1) cnt
+level_start lens cnt len all =
+    ( omega
+    , (ap pos (sym (num_open_zero lens)), ap pos (sym (num_nodes_zero lens)))
+    , counts_start lens cnt len all 1
+    )
+
+-- `num_open <<= 1; num_nodes += num_open; num_open -= count[len]`: the specification's code never
+-- makes `num_open` negative; and the next turn.
+pub level_turn : (lens : List ℕ) (len c : ℕ) (op nn op1 nn1 op2 : ℤ) (cnt : List ℕ) → Complete lens
+    → length lens ≤ 2 ^ 16 → Level lens len op nn cnt → len ≤ 15 → get_elem? cnt len ≡ Some c
+    → op1 ≡ wrap i32 (op *ℤ pos (2 ^ 1)) → nn1 ≡ nn +ℤ op1 → op2 ≡ op1 -ℤ wrap i32 (pos c)
+    → (pos 0 ≤ℤ op2)
+      × ((len' j : ℕ) (cnt' : List ℕ) → len' ≡ len + 1 → Counts lens cnt' len j → Level lens len' op2 nn1 cnt')
+level_turn lens len c op nn op1 nn1 op2 cnt full small inv short at e1 e2 e3 =
+    let l = len - 1 in
+    let up : suc l ≡ len = omega (inv.0) in
+    let is : c ≡ count lens (suc l) = omega (byte_at cnt len c at, inv.2.2 short, ap (count lens) up) in
+    let step = opens_step lens l c op nn op1 nn1 op2 full small inv.1 (omega (inv.0, short)) is e1 e2 e3 in
+    ( step.1
+    , (λ len' j cnt' next counts.
+        let back : suc l ≡ len' - 1 = omega (up, next) in
+        let on : suc len ≡ len' = omega (next) in
+        ( omega (next)
+        , subst (λ x. Opens lens op2 nn1 x) back step.0
+        , subst (λ x. Counts lens cnt' x 0) on (counts_up lens cnt' len j counts)
+        ))
+    )
+
+-- `num_nodes != 2 * offset[15] - 1` does not fire.
+pub nodes_full : (lens : List ℕ) (len e : ℕ) (op nn : ℤ) → Complete lens → length lens ≤ 2 ^ 16
+    → Opens lens op nn (len - 1) → len ≡ 16 → e ≡ num_coded lens 15
+    → nn ≡ pos 2 *ℤ wrap i32 (pos e) -ℤ pos 1
+nodes_full lens len e op nn full small inv last is =
+    let at : len - 1 ≡ 15 = omega (last) in
+    let few : e ≤ 2 ^ 16 = omega (is, num_coded_is lens full.0, coded_count lens, small) in
+    inv.1 ∙ ap (λ x. pos (num_nodes lens x)) at ∙ ap pos (full.4 ∙ ap (λ x. 2 * x - 1) (sym is))
+    ∙ sym (pos_double_less e (omega (is, full.1)))
+    ∙ ap (λ z. pos 2 *ℤ z -ℤ pos 1) (sym (wrap_pos e (omega (few))))
+
+-- `key & mask`.
+pub masked : (key mask ts root a : ℕ) → a ≡ 2 ^ 64 → ts ≡ 1 * 2 ^ root % a → root ≤ 15 → mask ≡ (ts - 1) % 2 ^ 32
+    → bit_and key mask ≡ key % 2 ^ root
+masked key mask ts root a wide whole small is =
+    let size : ts ≡ 2 ^ root = whole ∙ shl_one root a wide omega in
+    let top : 2 ^ root ≤ 2 ^ 15 = two-pow-le-two-pow root 15 small in
+    let m : mask ≡ 2 ^ root - 1 = omega (is, size, top) in
+    ap (bit_and key) m ∙ bit_and-two-pow-sub-one root key
+
+-- ---- The table's contents
+
+abbrev pub Srt : Type 0
+Srt = MutValue (List ℕ)
+
+-- `sorted[p]`.
+abbrev pub sorted_at : List ℕ → ℕ → ℕ
+sorted_at srt p = get_or srt p 0
+
+-- The sorted symbols, complete, and still there when the caller gave them.
+abbrev pub Sorted : List ℕ → Option Srt → Option Srt → Type 0
+Sorted lens given srt =
+    ((v : Srt) → srt ≡ Some v → SortedTo lens v.old (length lens))
+    × ((s : Srt) → given ≡ Some s → (v : Srt) × (srt ≡ Some v))
+
+-- `code.value = sorted[symbol]`, which leaves `sorted` as it was.
+pub sorted_read : (srt srt' : Option Srt) (symbol cv : ℕ) → srt' ≡ srt
+    → ((f : Srt) × (srt ≡ Some f) × (get_elem? f.old symbol ≡ Some cv)) ⊎ (srt ≡ None)
+    → (v : Srt) → srt' ≡ Some v → (srt ≡ Some v) × (get_elem? v.old symbol ≡ Some cv)
+sorted_read srt srt' symbol cv same read v is =
+    let was : srt ≡ Some v = sym same ∙ is in
+    elim read [
+      inl some ↦
+        let here : v ≡ some.0 = cc (sym was ∙ some.1) in
+        (was, ap (λ m. get_elem? m.old symbol) here ∙ some.2)
+    | inr none ↦ absurd (cc (sym was ∙ none))
+    ]
+
+-- `ReplicateValue` in terms of the two columns.
+pub replicated_wrote : (old new : List HuffmanCode) (at step end : ℕ) (code : HuffmanCode)
+    → Replicated old at step end code new
+    → (t : ℕ) × (end ≡ t * step)
+      × Wrote (bits_at old) (value_at old) (bits_at new) (value_at new) at step t code.bits code.value
+replicated_wrote old new at step end code rep =
+    ( rep.0, rep.1
+    , ( (λ k lt. entry_of new (at + k * step) code (rep.3 k lt))
+      , (λ i free. (ap opt_bits (rep.4 i free), ap opt_value (rep.4 i free)))
+      )
+    )
+
+-- `root_table[lw].bits = b; root_table[lw].value = v`.
+pub linked : (table : List HuffmanCode) (lw b v : ℕ) (e e2 : HuffmanCode) → get_elem? table lw ≡ Some e
+    → get_elem? (set table lw (record { bits = b; value = e.value })) lw ≡ Some e2
+    → Kept (bits_at table) (value_at table)
+        (bits_at (set (set table lw (record { bits = b; value = e.value })) lw (record { bits = e2.bits; value = v })))
+        (value_at (set (set table lw (record { bits = b; value = e.value })) lw (record { bits = e2.bits; value = v })))
+        (λ i. i ≢ lw)
+      × (bits_at (set (set table lw (record { bits = b; value = e.value })) lw (record { bits = e2.bits; value = v })) lw ≡ b)
+      × (value_at (set (set table lw (record { bits = b; value = e.value })) lw (record { bits = e2.bits; value = v })) lw ≡ v)
+linked table lw b v e e2 at1 at2 =
+    let c1 : HuffmanCode = record { bits = b; value = e.value } in
+    let c2 : HuffmanCode = record { bits = e2.bits; value = v } in
+    let t1 = set table lw c1 in
+    let inside : lw < length table = at_bound table lw at1 in
+    let first : e2 ≡ c1 = cc (sym at2 ∙ at_set_same table lw c1 inside) in
+    let inside1 : lw < length t1 = omega (length-set table lw c1, inside) in
+    let got = entry_of (set t1 lw c2) lw c2 (at_set_same t1 lw c2 inside1) in
+    ( (λ i other.
+        let same : get_elem? (set t1 lw c2) i ≡ get_elem? table i =
+            at_set_other t1 lw i c2 other ∙ at_set_other table lw i c1 other in
+        (ap opt_bits same, ap opt_value same))
+    , got.0 ∙ ap (λ c. c.bits) first
+    , got.1
+    )
+
+-- The root table when `j` symbols of length `l ≤ root` are done (filling pass).
+abbrev pub RootFill : List ℕ → ℕ → ℕ → ℕ → ℕ → List HuffmanCode → Option Srt → Type 0
+RootFill lens root l j symbol table srt =
+    (symbol ≡ num_coded lens (l - 1) + j)
+    × ((v : Srt) → srt ≡ Some v → ShortDone (bits_at table) (value_at table) (sorted_at v.old) root lens l j)
+
+pub root_fill_start : (lens : List ℕ) (root : ℕ) (table : List HuffmanCode) (srt : Option Srt)
+    → RootFill lens root 1 0 0 table srt
+root_fill_start lens root table srt =
+    ( omega (num_coded_zero lens)
+    , (λ v is. short_start (bits_at table) (value_at table) (sorted_at v.old) root lens)
+    )
+
+pub root_fill_up : (lens : List ℕ) (root l l' j symbol : ℕ) (table : List HuffmanCode) (srt : Option Srt) → 1 ≤ l
+    → l' ≡ l + 1 → j ≡ count lens l → RootFill lens root l j symbol table srt → RootFill lens root l' 0 symbol table srt
+root_fill_up lens root l l' j symbol table srt some next done inv =
+    let on : suc l ≡ l' = omega (next) in
+    let back : l' - 1 ≡ l = omega (next) in
+    ( omega (inv.0, done, num_coded_at lens l some, ap (num_coded lens) back)
+    , (λ v is.
+        subst (λ n. ShortDone (bits_at table) (value_at table) (sorted_at v.old) root lens n 0) on
+          (short_up (bits_at table) (value_at table) (sorted_at v.old) root lens l
+            (subst (λ n. ShortDone (bits_at table) (value_at table) (sorted_at v.old) root lens l n) done (inv.1 v is))))
+    )
+
+-- One turn of the loop that fills the root table.
+pub root_put : (lens : List ℕ) (root l j key step tsz symbol cv : ℕ) (old new : List HuffmanCode) (v : Srt)
+    → Complete lens → 1 ≤ l → l ≤ root → root ≤ 15 → j < count lens l → step ≡ 2 ^ l → tsz ≡ 2 ^ root
+    → KeyAt l (first_code lens l + j) key → symbol ≡ num_coded lens (l - 1) + j
+    → ShortDone (bits_at old) (value_at old) (sorted_at v.old) root lens l j
+    → get_elem? v.old symbol ≡ Some cv
+    → Replicated old (0 + key) step tsz (record { bits = l % 2 ^ 8; value = cv }) new
+    → ShortDone (bits_at new) (value_at new) (sorted_at v.old) root lens l (suc j)
+root_put lens root l j key step tsz symbol cv old new v full some le small more stepis whole keyat symis inv at rep =
+    let w = replicated_wrote old new (0 + key) step tsz (record { bits = l % 2 ^ 8; value = cv }) rep in
+    let t = w.0 in
+    let all : t * 2 ^ l ≡ 2 ^ root = ap (λ s. t * s) (sym stepis) ∙ sym w.1 ∙ whole in
+    let e_at : 0 + key ≡ key = omega in
+    let e_bits : l % 2 ^ 8 ≡ l = omega (le, small) in
+    let wr : Wrote (bits_at old) (value_at old) (bits_at new) (value_at new) key (2 ^ l) t l cv =
+        subst (λ a. Wrote (bits_at old) (value_at old) (bits_at new) (value_at new) a (2 ^ l) t l cv) e_at
+          (subst (λ s. Wrote (bits_at old) (value_at old) (bits_at new) (value_at new) (0 + key) s t l cv) stepis
+            (subst (λ b. Wrote (bits_at old) (value_at old) (bits_at new) (value_at new) (0 + key) step t b cv) e_bits w.2)) in
+    short_fill (bits_at old) (value_at old) (bits_at new) (value_at new) (sorted_at v.old) root lens l j t key cv full
+      some le small more inv all wr (keyat (cw_lt lens full l j some (omega (le, small)) more))
+      (sym (byte_at v.old symbol cv at) ∙ ap (sorted_at v.old) symis)
+
+-- ---- The second loop
+
+-- The table when `j` symbols of length `l > root` are done (filling pass).
+abbrev pub SecondFill : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List HuffmanCode → Option Srt → Type 0
+SecondFill lens root l j nxt symbol tbl tbits tsz ts table srt =
+    (symbol ≡ num_coded lens (l - 1) + j) × (tsz ≡ 2 ^ tbits)
+    × ((v : Srt) → srt ≡ Some v
+        → FillAt (bits_at table) (value_at table) (sorted_at v.old) lens root l j nxt tbl tbits ts)
+
+-- Its state when `j` symbols of length `l` are done, in either pass.
+abbrev pub SecondPass : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Option Slice → Option Srt → Type 0
+SecondPass lens root l j key low ts symbol tbl tbits tsz rt srt =
+    (b nxt : ℕ) × SecondAt lens root l j b nxt key low ts
+    × ((x : Slice) → rt ≡ Some x → (b ≡ 0) × SecondFill lens root l j nxt symbol tbl tbits tsz ts x.old srt)
+
+abbrev pub LongPass : List ℕ → ℕ → ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Option Slice → Option Srt → Type 0
+LongPass lens root l cnt key low ts symbol tbl tbits tsz rt srt =
+    (j : ℕ) × Counts lens cnt l j × SecondPass lens root l j key low ts symbol tbl tbits tsz rt srt
+
+pub second_pass_start : (lens : List ℕ) (root len key ts symbol tsz : ℕ) (rt : Option Slice) (srt : Option Srt)
+    → len ≡ root + 1 → ts ≡ 2 ^ root → tsz ≡ 2 ^ root → (rt ≡ None → key ≡ 0)
+    → ((x : Slice) → rt ≡ Some x → KeyAt len (first_code lens len) key × RootFill lens root len 0 symbol x.old srt)
+    → SecondPass lens root (root + 1) 0 key (2 ^ 32 - 1) ts symbol 0 root tsz rt srt
+second_pass_start lens root len key ts symbol tsz rt srt at whole size none some =
+    let u = used lens root in
+    elim (option_cases rt) [
+      inl gone ↦
+        ( u, u
+        , subst (λ t. SecondAt lens root (root + 1) 0 u u key (2 ^ 32 - 1) t) (sym whole)
+            (second_start lens root u key (inr (refl, none gone)))
+        , (λ x is. absurd (cc (sym is ∙ gone)))
+        )
+    | inr here ↦
+        ( 0, u
+        , subst (λ t. SecondAt lens root (root + 1) 0 0 u key (2 ^ 32 - 1) t) (sym whole)
+            (second_start lens root 0 key
+              (inl (refl, subst (λ n. KeyAt n (first_code lens n) key) at (some here.0 here.1).0)))
+        , (λ x is.
+            let was = (some x is).1 in
+            let back : len - 1 ≡ root + 1 - 1 = omega (at) in
+            ( refl
+            , ( omega (was.0, ap (num_coded lens) back)
+              , size
+              , (λ v isv.
+                  subst (λ t. FillAt (bits_at x.old) (value_at x.old) (sorted_at v.old) lens root (root + 1) 0 u 0 root t)
+                    (sym whole)
+                    (fill_start (bits_at x.old) (value_at x.old) (sorted_at v.old) lens root
+                      (subst (λ n. ShortDone (bits_at x.old) (value_at x.old) (sorted_at v.old) root lens n 0) at
+                        (was.1 v isv))))
+              )
+            ))
+        )
+    ]
+
+pub second_pass_up : (lens : List ℕ) (root l l' j key low ts symbol tbl tbits tsz : ℕ) (rt : Option Slice)
+      (srt : Option Srt)
+    → root < l → l' ≡ l + 1 → j ≡ count lens l → SecondPass lens root l j key low ts symbol tbl tbits tsz rt srt
+    → SecondPass lens root l' 0 key low ts symbol tbl tbits tsz rt srt
+second_pass_up lens root l l' j key low ts symbol tbl tbits tsz rt srt deep next done pass =
+    let b = pass.0 in
+    let nxt = pass.1 in
+    let on : suc l ≡ l' = omega (next) in
+    let back : l' - 1 ≡ l = omega (next) in
+    let whole = subst (λ n. SecondAt lens root l n b nxt key low ts) done pass.2 in
+    ( b, nxt
+    , subst (λ n. SecondAt lens root n 0 b nxt key low ts) on (second_up lens root l b nxt key low ts deep whole)
+    , (λ x is.
+        let was = pass.3 x is in
+        ( was.0
+        , ( omega (was.1.0, done, num_coded_at lens l (omega (deep)), ap (num_coded lens) back)
+          , was.1.1
+          , (λ v isv.
+              subst (λ n. FillAt (bits_at x.old) (value_at x.old) (sorted_at v.old) lens root n 0 nxt tbl tbits ts) on
+                (fill_up (bits_at x.old) (value_at x.old) (sorted_at v.old) lens root l nxt tbl tbits ts
+                  (subst (λ n. FillAt (bits_at x.old) (value_at x.old) (sorted_at v.old) lens root l n nxt tbl tbits ts)
+                    done (was.1.2 v isv))))
+          )
+        ))
+    )
+
+-- A codeword that opens a second-level table (filling pass).
+pub fill_new_step : (lens : List ℕ)
+      (root l j nxt key lw tb a step symbol symbol' tbl tbl' tblx tbits tbits' tsz tsz' ts ts' cv : ℕ)
+      (e e2 : HuffmanCode) (old midl newl : List HuffmanCode) (srt srt' : Option Srt)
+    → Complete lens → root < l → l ≤ 15 → root ≤ 15 → j < count lens l → a ≡ 2 ^ 64 → step ≡ 2 ^ (l - root)
+    → SecondFill lens root l j nxt symbol tbl tbits tsz ts old srt
+    → used lens root ≤ nxt → first_code lens l + j ≡ nxt * 2 ^ (l - root) → nxt < 2 ^ root
+    → key ≡ rev_bits l (first_code lens l + j) → lw ≡ key % 2 ^ root → lw ≡ rev_bits root nxt
+    → root + tb ≡ sub_len lens root l j → ts' ≡ ts + 2 ^ tb
+    → (tbl' ≡ tblx) × (tblx ≡ tbl + tsz) × (tbits' ≡ tb) × (tsz' ≡ 1 * 2 ^ tb % a) × (symbol' ≡ symbol + 1)
+    → (lw ≤ tblx) × (get_elem? old lw ≡ Some e)
+      × (get_elem? (set old lw (record { bits = (tb + root) % 2 ^ 8; value = e.value })) lw ≡ Some e2)
+      × (midl ≡ set (set old lw (record { bits = (tb + root) % 2 ^ 8; value = e.value })) lw
+                  (record { bits = e2.bits; value = (tblx - lw) % 2 ^ 16 }))
+    → Replicated midl (tbl' + key / 2 ^ root) step tsz' (record { bits = (l - root) % 2 ^ 8; value = cv }) newl
+    → ((v : Srt) → srt' ≡ Some v → (srt ≡ Some v) × (get_elem? v.old symbol ≡ Some cv))
+    → SecondFill lens root l (suc j) (nxt + 1) symbol' tbl' tbits' tsz' ts' newl srt'
+fill_new_step lens root l j nxt key lw tb a step symbol symbol' tbl tbl' tblx tbits tbits' tsz tsz' ts ts' cv e e2 old
+        midl newl srt srt' full deep short small more wide stepis sf reach first lt ke lwk lwn tbe tse g1 g2 rep sfn =
+    let range = sub_len_range lens root l j short in
+    let size : tsz' ≡ 2 ^ tb = g1.3 ∙ shl_one tb a wide (omega (tbe, range.1)) in
+    let m = 2 ^ (l - root) in
+    ( omega (sf.0, g1.4)
+    , size ∙ ap (λ x. 2 ^ x) (sym g1.2)
+    , (λ v isv.
+        let sv = sfn v isv in
+        let inv = sf.2 v sv.0 in
+        let c1 : HuffmanCode = record { bits = (tb + root) % 2 ^ 8; value = e.value } in
+        let c2 : HuffmanCode = record { bits = e2.bits; value = (tblx - lw) % 2 ^ 16 } in
+        let mid2 = set (set old lw c1) lw c2 in
+        let lk = linked old lw ((tb + root) % 2 ^ 8) ((tblx - lw) % 2 ^ 16) e e2 g2.1 g2.2 in
+        let tab : tblx ≡ ts = omega (g1.1, inv.2, sf.1) in
+        let fits = table_fits root nxt (used lens root) ts small lt inv.4 in
+        let rep2 = subst (λ T. Replicated T (tbl' + key / 2 ^ root) step tsz'
+                              (record { bits = (l - root) % 2 ^ 8; value = cv }) newl) g2.3 rep in
+        let b1 : bits_at mid2 lw ≡ root + tb = lk.1 ∙ omega (tbe, range.1) in
+        let v1 : lw + value_at mid2 lw ≡ ts = omega (lk.2, tab, g2.0, fits) in
+        let opened = fill_open (bits_at old) (value_at old) (bits_at mid2) (value_at mid2) (sorted_at v.old) lens root l
+            j nxt tbl tbits ts lw tb full deep short more inv reach first lt (lwk ∙ ap (λ x. x % 2 ^ root) ke) lwn lk.0
+            b1 v1 tbe in
+        let w = replicated_wrote mid2 newl (tbl' + key / 2 ^ root) step tsz'
+            (record { bits = (l - root) % 2 ^ 8; value = cv }) rep2 in
+        let t = w.0 in
+        let whole : t * 2 ^ (l - root) ≡ 2 ^ tb = ap (λ s. t * s) (sym stepis) ∙ sym w.1 ∙ size in
+        let own = div_is (first_code lens l + j) m nxt (omega (first)) (omega (first, two-pow-pos (l - root))) in
+        let e_bits : (l - root) % 2 ^ 8 ≡ l - root = omega (short) in
+        let wr : Wrote (bits_at mid2) (value_at mid2) (bits_at newl) (value_at newl) (ts + key / 2 ^ root) m t (l - root) cv =
+            subst (λ p. Wrote (bits_at mid2) (value_at mid2) (bits_at newl) (value_at newl) (p + key / 2 ^ root) m t (l - root) cv)
+              (g1.0 ∙ tab)
+              (subst (λ s. Wrote (bits_at mid2) (value_at mid2) (bits_at newl) (value_at newl) (tbl' + key / 2 ^ root) s t (l - root) cv)
+                stepis
+                (subst (λ bb. Wrote (bits_at mid2) (value_at mid2) (bits_at newl) (value_at newl) (tbl' + key / 2 ^ root) step t bb cv)
+                  e_bits w.2)) in
+        let ve : cv ≡ sorted_at v.old (num_coded lens (l - 1) + j) =
+            sym (byte_at v.old symbol cv sv.1) ∙ ap (sorted_at v.old) sf.0 in
+        let put = fill_put (bits_at mid2) (value_at mid2) (bits_at newl) (value_at newl) (sorted_at v.old) lens root l j
+            (nxt + 1) ts tb (ts + 2 ^ tb) t key cv full deep short more opened (omega (reach)) (omega (own.0)) ke wr
+            whole ve in
+        subst (λ p. FillAt (bits_at newl) (value_at newl) (sorted_at v.old) lens root l (suc j) (nxt + 1) p tbits' ts')
+          (sym (g1.0 ∙ tab))
+          (subst (λ q. FillAt (bits_at newl) (value_at newl) (sorted_at v.old) lens root l (suc j) (nxt + 1) ts q ts')
+            (sym g1.2)
+            (subst (λ r. FillAt (bits_at newl) (value_at newl) (sorted_at v.old) lens root l (suc j) (nxt + 1) ts tb r)
+              (sym tse) put)))
+    )
+
+-- A codeword that goes into the open second-level table (filling pass).
+pub fill_same_step : (lens : List ℕ) (root l j nxt key step symbol symbol' tbl tbl' tbits tbits' tsz tsz' ts cv : ℕ)
+      (old newl : List HuffmanCode) (srt srt' : Option Srt)
+    → Complete lens → root < l → l ≤ 15 → j < count lens l → step ≡ 2 ^ (l - root)
+    → SecondFill lens root l j nxt symbol tbl tbits tsz ts old srt
+    → used lens root < nxt → (first_code lens l + j) / 2 ^ (l - root) ≡ nxt - 1
+    → key ≡ rev_bits l (first_code lens l + j)
+    → tbl' ≡ tbl → tbits' ≡ tbits → tsz' ≡ tsz → symbol' ≡ symbol + 1
+    → Replicated old (tbl' + key / 2 ^ root) step tsz' (record { bits = (l - root) % 2 ^ 8; value = cv }) newl
+    → ((v : Srt) → srt' ≡ Some v → (srt ≡ Some v) × (get_elem? v.old symbol ≡ Some cv))
+    → SecondFill lens root l (suc j) nxt symbol' tbl' tbits' tsz' ts newl srt'
+fill_same_step lens root l j nxt key step symbol symbol' tbl tbl' tbits tbits' tsz tsz' ts cv old newl srt srt' full deep
+        short more stepis sf going pre ke te tbe tsze se rep sfn =
+    let m = 2 ^ (l - root) in
+    ( omega (sf.0, se)
+    , tsze ∙ sf.1 ∙ ap (λ x. 2 ^ x) (sym tbe)
+    , (λ v isv.
+        let sv = sfn v isv in
+        let inv = sf.2 v sv.0 in
+        let w = replicated_wrote old newl (tbl' + key / 2 ^ root) step tsz'
+            (record { bits = (l - root) % 2 ^ 8; value = cv }) rep in
+        let t = w.0 in
+        let whole : t * 2 ^ (l - root) ≡ 2 ^ tbits = ap (λ s. t * s) (sym stepis) ∙ sym w.1 ∙ tsze ∙ sf.1 in
+        let e_bits : (l - root) % 2 ^ 8 ≡ l - root = omega (short) in
+        let wr : Wrote (bits_at old) (value_at old) (bits_at newl) (value_at newl) (tbl + key / 2 ^ root) m t (l - root) cv =
+            subst (λ p. Wrote (bits_at old) (value_at old) (bits_at newl) (value_at newl) (p + key / 2 ^ root) m t (l - root) cv)
+              te
+              (subst (λ s. Wrote (bits_at old) (value_at old) (bits_at newl) (value_at newl) (tbl' + key / 2 ^ root) s t (l - root) cv)
+                stepis
+                (subst (λ bb. Wrote (bits_at old) (value_at old) (bits_at newl) (value_at newl) (tbl' + key / 2 ^ root) step t bb cv)
+                  e_bits w.2)) in
+        let ve : cv ≡ sorted_at v.old (num_coded lens (l - 1) + j) =
+            sym (byte_at v.old symbol cv sv.1) ∙ ap (sorted_at v.old) sf.0 in
+        let put = fill_put (bits_at old) (value_at old) (bits_at newl) (value_at newl) (sorted_at v.old) lens root l j nxt
+            tbl tbits ts t key cv full deep short more inv going (omega (pre, going)) ke wr whole ve in
+        subst (λ p. FillAt (bits_at newl) (value_at newl) (sorted_at v.old) lens root l (suc j) nxt p tbits' ts) (sym te)
+          (subst (λ q. FillAt (bits_at newl) (value_at newl) (sorted_at v.old) lens root l (suc j) nxt tbl q ts)
+            (sym tbe) put))
+    )
+
+-- One turn of the inner loop: a codeword of length `l > root`.
+pub long_step : (lens cnt : List ℕ) (root l j c key key' low low' ts ts' mask a step : ℕ)
+      (symbol symbol' tbl tbl' tbits tbits' tsz tsz' : ℕ) (rt rt' : Option Slice) (srt srt' : Option Srt)
+    → Complete lens → length lens ≤ 2 ^ 16 → root < l → l ≤ 15 → root ≤ 15 → a ≡ 2 ^ 64 → step ≡ 2 ^ (l - root)
+    → Counts lens cnt l j → get_elem? cnt l ≡ Some c → 1 ≤ c
+    → SecondPass lens root l j key low ts symbol tbl tbits tsz rt srt
+    → bit_and key mask ≡ key % 2 ^ root → key' ≡ next_key key l
+    → ((bit_and key mask ≢ low) × (low' ≡ bit_and key mask)
+          × ((tb : ℕ) × (SmallCounts cnt → tb ≡ ntbs cnt l root - root) × (ts' ≡ ts + 1 * 2 ^ tb % a)
+              × ((x' : Slice) → rt' ≡ Some x'
+                  → (f3 : Slice) × (rt ≡ Some f3) × (cv tblx : ℕ) × (e e2 : HuffmanCode)
+                    × (midl newl : List HuffmanCode) × (x'.old ≡ newl)
+                    × ( ((tbl' ≡ tblx) × (tblx ≡ tbl + tsz) × (tbits' ≡ tb) × (tsz' ≡ 1 * 2 ^ tb % a)
+                          × (symbol' ≡ symbol + 1))
+                      × ((bit_and key mask ≤ tblx) × (get_elem? f3.old (bit_and key mask) ≡ Some e)
+                          × (get_elem? (set f3.old (bit_and key mask)
+                                          (record { bits = (tb + root) % 2 ^ 8; value = e.value }))
+                                       (bit_and key mask) ≡ Some e2)
+                          × (midl ≡ set (set f3.old (bit_and key mask)
+                                              (record { bits = (tb + root) % 2 ^ 8; value = e.value }))
+                                        (bit_and key mask)
+                                        (record { bits = e2.bits; value = (tblx - bit_and key mask) % 2 ^ 16 })))
+                      × Replicated midl (tbl' + key / 2 ^ root) step tsz'
+                          (record { bits = (l - root) % 2 ^ 8; value = cv }) newl
+                      × ((v : Srt) → srt' ≡ Some v → (srt ≡ Some v) × (get_elem? v.old symbol ≡ Some cv)) ))))
+      ⊎ ((bit_and key mask ≡ low) × (low' ≡ low) × (ts' ≡ ts)
+          × ((x' : Slice) → rt' ≡ Some x'
+              → (f3 : Slice) × (rt ≡ Some f3) × (cv : ℕ) × (newl : List HuffmanCode) × (x'.old ≡ newl)
+                × (tbl' ≡ tbl) × (tbits' ≡ tbits) × (tsz' ≡ tsz) × (symbol' ≡ symbol + 1)
+                × ( Replicated f3.old (tbl' + key / 2 ^ root) step tsz'
+                      (record { bits = (l - root) % 2 ^ 8; value = cv }) newl
+                  × ((v : Srt) → srt' ≡ Some v → (srt ≡ Some v) × (get_elem? v.old symbol ≡ Some cv)) )))
+    → LongPass lens root l (set cnt l (c - 1)) key' low' ts' symbol' tbl' tbits' tsz' rt' srt'
+long_step lens cnt root l j c key key' low low' ts ts' mask a step symbol symbol' tbl tbl' tbits tbits' tsz tsz' rt rt'
+        srt srt' full small deep short narrow wide stepis counts at some pass mk ke branch =
+    let b = pass.0 in
+    let nxt = pass.1 in
+    let sat = pass.2 in
+    let m = 2 ^ (l - root) in
+    let dec = counts_dec lens cnt l j c counts short at some in
+    let test = second_test lens root l j b nxt key low ts full deep short dec.1 sat in
+    let reach = low_reach root b (used lens root) nxt low sat.3 in
+    let keyis : b ≡ 0 → key ≡ rev_bits l (first_code lens l + j) = λ zero.
+        key_same l (first_code lens l + j - b * m) (first_code lens l + j) key (omega (ap (λ x. x * m) zero)) sat.1
+          (cw_lt lens full l j (omega (deep)) short dec.1) in
+    elim branch [
+      inl new ↦
+        elim test [
+          inl first ↦
+            let tb = new.2.0 in
+            let tbv : tb ≡ sub_len lens root l j - root =
+                new.2.1 (counts_small lens cnt l j counts small) ∙ ap (λ x. x - root) (sub_len_is lens cnt root l j counts) in
+            let range = sub_len_range lens root l j short in
+            let size : 1 * 2 ^ tb % a ≡ 2 ^ (sub_len lens root l j - root) =
+                shl_one tb a wide (omega (tbv, range.1)) ∙ ap (λ x. 2 ^ x) tbv in
+            let size2 : 1 * 2 ^ tb % a ≡ 2 ^ tb = shl_one tb a wide (omega (tbv, range.1)) in
+            ( suc j, dec.0
+            , ( b, nxt + 1
+              , second_as lens root l (suc j) b (nxt + 1) (next_key key l) key' (key % 2 ^ root) low'
+                  (ts + 2 ^ (sub_len lens root l j - root)) ts' ke (new.1 ∙ mk) (new.2.2 ∙ ap (λ x. ts + x) size)
+                  (second_new lens root l j b nxt key low ts deep sat first.0 first.2 first.3)
+              , (λ x' is'.
+                  let p = new.2.3 x' is' in
+                  let was = pass.3 p.0 p.1 in
+                  let back : nxt - b ≡ nxt = omega (was.0) in
+                  ( was.0
+                  , subst (λ T. SecondFill lens root l (suc j) (nxt + 1) symbol' tbl' tbits' tsz' ts' T srt') (sym p.8)
+                      (fill_new_step lens root l j nxt key (bit_and key mask) tb a step symbol symbol' tbl tbl' p.3 tbits
+                        tbits' tsz tsz' ts ts' p.2 p.4 p.5 p.0.old p.6 p.7 srt srt' full deep short narrow dec.1 wide
+                        stepis was.1 reach first.3 first.4 (keyis was.0) mk (mk ∙ first.2 ∙ ap (rev_bits root) back)
+                        (omega (tbv, range.0, deep)) (new.2.2 ∙ ap (λ x. ts + x) size2) p.9.0 p.9.1 p.9.2 p.9.3)
+                  ))
+              ) )
+        | inr inside ↦ absurd (new.0 (mk ∙ inside.1))
+        ]
+    | inr same ↦
+        elim test [
+          inl first ↦ absurd (first.1 (sym mk ∙ same.0))
+        | inr inside ↦
+            ( suc j, dec.0
+            , ( b, nxt
+              , second_as lens root l (suc j) b nxt (next_key key l) key' low low' ts ts' ke same.1 same.2
+                  (second_same lens root l j b nxt key low ts deep sat inside.0 inside.1 inside.2)
+              , (λ x' is'.
+                  let p = same.3 x' is' in
+                  let was = pass.3 p.0 p.1 in
+                  ( was.0
+                  , subst (λ T. SecondFill lens root l (suc j) nxt symbol' tbl' tbits' tsz' ts' T srt') (sym p.4)
+                      (subst (λ t. SecondFill lens root l (suc j) nxt symbol' tbl' tbits' tsz' t p.3 srt') (sym same.2)
+                        (fill_same_step lens root l j nxt key step symbol symbol' tbl tbl' tbits tbits' tsz tsz' ts p.2
+                          p.0.old p.3 srt srt' full deep short dec.1 stepis was.1 inside.2 inside.3 (keyis was.0) p.5
+                          p.6 p.7 p.8 p.9.0 p.9.1))
+                  ))
+              ) )
+        ]
+    ]
+
+-- At the end: the table decodes as the specification does.
+pub tabled : (lens : List ℕ) (root len nxt symbol tbl tbits tsz ts : ℕ) (table final : List HuffmanCode)
+      (srt : Option Srt) (v : Srt)
+    → Complete lens → len ≡ 16 → SecondFill lens root len 0 nxt symbol tbl tbits tsz ts table srt → srt ≡ Some v
+    → ((s : ℕ) → s < length lens → 1 ≤ get_or lens s 0 → get_elem? v.old (slot lens s) ≡ Some s)
+    → final ≡ table
+    → Decodes (bits_at final) (value_at final) root lens
+tabled lens root len nxt symbol tbl tbits tsz ts table final srt v full last sf is sorted same =
+    subst (λ T. Decodes (bits_at T) (value_at T) root lens) (sym same)
+      (fill_end (bits_at table) (value_at table) (sorted_at v.old) lens root nxt tbl tbits ts full
+        (subst (λ n. FillAt (bits_at table) (value_at table) (sorted_at v.old) lens root n 0 nxt tbl tbits ts) last
+          (sf.2 v is))
+        (λ s inside some. byte_at v.old (slot lens s) s (sorted s inside some)))
+
+-- ---- The table as stored: at `curr_table` in the current segment
+
+abbrev pub Stored : ℕ → List ℕ → ℕ → HuffmanTables → Type 0
+Stored root cl size tables =
+    (seg : HuffmanTablesSegment) × (get_elem? tables.segments tables.curr_segment ≡ Some seg)
+    × Decodes (λ i. bits_at seg.start (seg.curr_table + i)) (λ i. value_at seg.start (seg.curr_table + i)) root
+        (take size cl)
+
+-- An entry with nonzero `bits` is inside the table.
+pub bits_inside : (table : List HuffmanCode) (i : ℕ) → bits_at table i ≢ 0 → i < length table
+bits_inside table i some =
+    let cases : (i < length table) ⊎ (length table ≤ i) = omega in
+    elim cases [
+      inl a ↦ a
+    | inr b ↦ absurd (some (ap opt_bits (get_elem?-eq-none table {n = i} b)))
+    ]
+
+-- The whole, after a part `start .. end` was lent and given back.
+pub at_lent : {A : Type 0} → (old part : List A) (start end i : ℕ) → start ≤ end → end ≤ length old
+    → i < length part
+    → get_elem? ((take start (take end old) ++ part) ++ drop end old) (start + i) ≡ get_elem? part i
+at_lent old part start end i le fits lt =
+    let front = take start (take end old) in
+    let len1 : length (take end old) ≡ end = length-take_of_le end old fits in
+    let len2 : length front ≡ start = length-take_of_le start (take end old) (omega (len1, le)) in
+    at_front (front ++ part) (drop end old) (start + i) (omega (length-append front part, len2, lt))
+    ∙ at_back front part (start + i) i (omega (len2))
+
+-- The table built in the subslice `curr_table .. curr_table + total` of the current segment
+-- is the table stored there.
+pub stored : (root : ℕ) (cl : List ℕ) (size cs total : ℕ) (tnew : HuffmanTables)
+      (segs segs1 segs' : List HuffmanTablesSegment) (ev ev2 : HuffmanTablesSegment)
+      (S R : MutValue (List HuffmanCode)) (start' part : List HuffmanCode)
+    → tnew ≡ record { segments = segs'; curr_segment = cs }
+    → segs' ≡ set segs1 cs (record { start = start'; curr_table = ev2.curr_table; size = ev2.size })
+    → get_elem? segs cs ≡ Some ev → get_elem? segs1 cs ≡ Some ev2 → segs1 ≡ segs
+    → IsRange S.old ev.curr_table (ev.curr_table + total)
+    → LendsBetween S ev.curr_table (ev.curr_table + total) R
+    → S.new ≡ start' → R.new ≡ part → length part ≡ length R.old
+    → 2 ^ root ≤ total → Tabled root cl size part
+    → Stored root cl size tnew
+stored root cl size cs total tnew segs segs1 segs' ev ev2 S R start' part tn sg at at2 same fits picks after rn len
+        big tabled =
+    let start = ev.curr_table in
+    let seg : HuffmanTablesSegment = record { start = start'; curr_table = ev2.curr_table; size = ev2.size } in
+    let ev_is : ev2 ≡ ev = cc (sym at2 ∙ ap (λ l. get_elem? l cs) same ∙ at) in
+    let inside : cs < length segs1 = at_bound segs1 cs at2 in
+    let here : get_elem? tnew.segments tnew.curr_segment ≡ Some seg =
+        subst (λ T. get_elem? T.segments T.curr_segment ≡ Some seg) (sym tn)
+          (subst (λ l. get_elem? l cs ≡ Some seg) (sym sg) (at_set_same segs1 cs seg inside)) in
+    let whole : start' ≡ (take start (take (start + total) S.old) ++ part) ++ drop (start + total) S.old =
+        sym after ∙ picks.1
+        ∙ ap (λ p. (take start (take (start + total) S.old) ++ p) ++ drop (start + total) S.old) rn in
+    let l1 : length (take (start + total) S.old) ≡ start + total = length-take_of_le (start + total) S.old fits.1 in
+    let e0 : length R.old ≡ length (drop start (take (start + total) S.old)) = ap length picks.0 in
+    let plen : length part ≡ total = omega (len, e0, length-drop start (take (start + total) S.old), l1) in
+    ( seg, here
+    , decodes_at (bits_at part) (value_at part) (λ i. bits_at start' (ev2.curr_table + i))
+        (λ i. value_at start' (ev2.curr_table + i)) root total (take size cl)
+        (λ i lt.
+          let e : get_elem? start' (ev2.curr_table + i) ≡ get_elem? part i =
+              ap (λ c. get_elem? start' (c.curr_table + i)) ev_is
+              ∙ ap (λ s. get_elem? s (start + i)) whole
+              ∙ at_lent S.old part start (start + total) i omega fits.1 (omega (lt, plen)) in
+          (ap opt_bits e, ap opt_value e))
+        big (λ i some. omega (bits_inside part i some, plen)) tabled
+    )
+
+-- ---- The theorem, end to end
+
+-- The contracts' hypothesis is what the specification's `build` accepting gives.
+pub asked : (root : ℕ) (d cl : List ℕ) (size : ℕ) (code : Code) → build d (take size cl) ≡ Some code
+    → size ≤ 2 ^ 16 → 1 ≤ root → root ≤ 15 → Asked root cl size
+asked root d cl size code built few some small = (build_accepts d (take size cl) code built, few, some, small)
+
+-- libwebp's `ReadSymbol` on the table that `build_huffman_table` filled is the specification's
+-- `decode`: the symbol, and the number of bits consumed.
+pub table_decodes : (root : ℕ) (d cl : List ℕ) (size : ℕ) (code : Code) (table : List HuffmanCode)
+    → build d (take size cl) ≡ Some code → Tabled root cl size table
+    → (pos s q w : ℕ) → code.decode pos ≡ Some (s, q) → w % 2 ^ (q - pos) ≡ read_bits_val d pos (q - pos)
+    → lookup (bits_at table) (value_at table) root w ≡ (s, q - pos)
+table_decodes root d cl size code table built tabled =
+    lookup_decode (bits_at table) (value_at table) root d (take size cl) code built tabled
+
+-- The same for the table where `vp8l_build_huffman_table` stored it: at `curr_table` in the
+-- current segment.
+pub stored_decodes : (root : ℕ) (d cl : List ℕ) (size : ℕ) (code : Code) (tables : HuffmanTables)
+    → build d (take size cl) ≡ Some code → (st : Stored root cl size tables)
+    → (pos s q w : ℕ) → code.decode pos ≡ Some (s, q) → w % 2 ^ (q - pos) ≡ read_bits_val d pos (q - pos)
+    → lookup (λ i. bits_at st.0.start (st.0.curr_table + i)) (λ i. value_at st.0.start (st.0.curr_table + i)) root w
+      ≡ (s, q - pos)
+stored_decodes root d cl size code tables built st =
+    lookup_decode (λ i. bits_at st.0.start (st.0.curr_table + i)) (λ i. value_at st.0.start (st.0.curr_table + i))
+      root d (take size cl) code built st.2
+
+-- ---- The converse on acceptance: a nonzero result means the specification accepts
+
+abbrev pub Accepted : List ℕ → ℕ → Type 0
+Accepted cl size = Accepts (take size cl)
+
+pub accepted_build : (d cl : List ℕ) (size : ℕ) → Accepted cl size
+    → (code : Code) × (build d (take size cl) ≡ Some code)
+accepted_build d cl size ok = accepts_build d (take size cl) ok
+
+-- The tree counters without any hypothesis on the code: as long as no `return 0` was taken,
+-- they are the specification's, and no level is over-subscribed.
+abbrev pub FreeAt : List ℕ → ℕ → ℤ → ℤ → List ℕ → Type 0
+FreeAt lens len op nn cnt =
+    (1 ≤ len) × Opens lens op nn (len - 1) × Fits lens (len - 1) × Counts lens cnt len 0
+
+abbrev pub RootFree : List ℕ → ℕ → ℕ → ℕ → ℤ → ℤ → List ℕ → Type 0
+RootFree lens size root len op nn cnt = size < 2 ^ 31 → FreeAt lens len op nn cnt × (len ≤ root + 1) × (len ≤ 16)
+
+abbrev pub SecondFree : List ℕ → ℕ → ℕ → ℤ → ℤ → List ℕ → Type 0
+SecondFree lens size len op nn cnt = size < 2 ^ 31 → FreeAt lens len op nn cnt × (len ≤ 16)
+
+abbrev pub FreeCounts : List ℕ → ℕ → List ℕ → ℕ → Type 0
+FreeCounts lens size cnt len = size < 2 ^ 31 → (j : ℕ) × Counts lens cnt len j
+
+pub free_start : (lens cnt : List ℕ) → length cnt ≡ 16 → ((l : ℕ) → l ≤ 15 → get_or cnt l 0 ≡ count lens l)
+    → FreeAt lens 1 (pos 1) (pos 1) cnt
+free_start lens cnt len all =
+    ( omega
+    , (ap pos (sym (num_open_zero lens)), ap pos (sym (num_nodes_zero lens)))
+    , (λ k lt. absurd (omega (lt)))
+    , counts_start lens cnt len all 1
+    )
+
+-- `num_open <<= 1; num_nodes += num_open; num_open -= count[len]` when `num_open < 0` did not
+-- return: the level fits, and the next turn.
+pub free_turn : (lens : List ℕ) (len c : ℕ) (op nn op1 nn1 op2 : ℤ) (cnt : List ℕ) → length lens < 2 ^ 31
+    → FreeAt lens len op nn cnt → len ≤ 15 → get_elem? cnt len ≡ Some c
+    → op1 ≡ wrap i32 (op *ℤ pos (2 ^ 1)) → nn1 ≡ nn +ℤ op1 → op2 ≡ op1 -ℤ wrap i32 (pos c)
+    → pos 0 ≤ℤ op2
+    → (len' j : ℕ) (cnt' : List ℕ) → len' ≡ len + 1 → Counts lens cnt' len j → FreeAt lens len' op2 nn1 cnt'
+free_turn lens len c op nn op1 nn1 op2 cnt few inv short at e1 e2 e3 ge len' j cnt' next counts =
+    let l = len - 1 in
+    let up : suc l ≡ len = omega (inv.0) in
+    let is : c ≡ count lens (suc l) = omega (byte_at cnt len c at, inv.3.2 short, ap (count lens) up) in
+    let o = num_open lens l in
+    let n = num_nodes lens l in
+    let room : o ≤ 2 ^ l = omega (open_used lens l inv.2) in
+    let top : 2 ^ l ≤ 2 ^ 15 = two-pow-le-two-pow l 15 (omega (up, short)) in
+    let cfew : c < 2 ^ 31 = omega (is, count_le_length lens (suc l), few) in
+    let twice : o * 2 ^ 1 ≡ 2 * o = omega in
+    let w1 : op1 ≡ pos (2 * o) =
+        e1 ∙ ap (λ x. wrap i32 (x *ℤ pos (2 ^ 1))) inv.1.0 ∙ ap (wrap i32) (pos_mul o (2 ^ 1))
+        ∙ wrap_pos (o * 2 ^ 1) (omega (room, top)) ∙ ap pos twice in
+    let wc : wrap i32 (pos c) ≡ pos c = wrap_pos c cfew in
+    let w2 : op2 ≡ pos (2 * o) -ℤ pos c =
+        e3 ∙ ap (λ x. x -ℤ wrap i32 (pos c)) w1 ∙ ap (λ x. pos (2 * o) -ℤ x) wc in
+    let fit = pos_sub_ge (2 * o) c (subst (λ z. pos 0 ≤ℤ z) w2 ge) in
+    let open_next : 2 * o - c ≡ num_open lens (suc l) = omega (num_open_suc lens l, is) in
+    let nodes_next : n + 2 * o ≡ num_nodes lens (suc l) = omega (num_nodes_suc lens l) in
+    let back : suc l ≡ len' - 1 = omega (up, next) in
+    let on : suc len ≡ len' = omega (next) in
+    let fits' : Fits lens (suc l) = λ k lt.
+        let cases : (k < l) ⊎ (k ≡ l) = omega (lt) in
+        elim cases [
+          inl a ↦ inv.2 k a
+        | inr b ↦ subst (λ x. count lens (suc x) ≤ 2 * num_open lens x) (sym b) (omega (fit.0, is))
+        ] in
+    ( omega (next)
+    , subst (λ x. Opens lens op2 nn1 x) back
+        ( w2 ∙ fit.1 ∙ ap pos open_next
+        , e2 ∙ ap (λ x. x +ℤ op1) inv.1.1 ∙ ap (λ x. pos n +ℤ x) w1 ∙ pos_add n (2 * o) ∙ ap pos nodes_next
+        )
+    , subst (λ x. Fits lens x) back fits'
+    , subst (λ x. Counts lens cnt' x 0) on (counts_up lens cnt' len j counts)
+    )
+
+-- At the end `num_nodes == 2 * offset[15] - 1`: the code is complete.
+pub free_accepts : (lens : List ℕ) (len e : ℕ) (nn : ℤ) → length lens < 2 ^ 31 → ((s : ℕ) → get_or lens s 0 ≤ 15)
+    → nn ≡ pos (num_nodes lens (len - 1)) → Fits lens (len - 1) → len ≡ 16 → e ≡ num_coded lens 15 → e ≢ 1
+    → nn ≡ pos 2 *ℤ wrap i32 (pos e) -ℤ pos 1
+    → Accepts lens
+free_accepts lens len e nn few short nodes fits last is many full =
+    let at : len - 1 ≡ 15 = omega (last) in
+    let efew : e < 2 ^ 31 = omega (is, num_coded_is lens short, coded_count lens, few) in
+    let eq : pos (num_nodes lens 15) ≡ pos 2 *ℤ pos e -ℤ pos 1 =
+        sym (ap (λ x. pos (num_nodes lens x)) at) ∙ sym nodes ∙ full
+        ∙ ap (λ z. pos 2 *ℤ z -ℤ pos 1) (wrap_pos e efew) in
+    let got = pos_double_back (num_nodes lens 15) e eq in
+    let fits15 : Fits lens 15 = subst (λ x. Fits lens x) at fits in
+    let kr : kraft lens ≡ 2 ^ 15 =
+        (complete_iff lens short (omega (got.0, is))).1 (fits15, got.1 ∙ ap (λ x. 2 * x - 1) is) in
+    (short, inr (omega (num_coded_is lens short, is, got.0, many), kr))
+
+-- ---- Where the tables are: allocation, capacity, and what a build leaves alone (P10b)
+
+-- A segment as `new_segment` makes it: `size` codes, nothing written yet.
+abbrev pub FreshSegment : ℕ → HuffmanTablesSegment → Type 0
+FreshSegment size seg = (seg.curr_table ≡ 0) × (seg.size ≡ size) × (length seg.start ≡ size)
+
+-- `VP8LHuffmanTablesAllocate`: always succeeds, and leaves exactly one fresh segment of the asked
+-- size, which is the current one.
+abbrev pub Allocated : ℕ → HuffmanTables → Bool → Type 0
+Allocated size new result =
+    (result ≡ true) × (new.curr_segment ≡ 0)
+    × (seg : HuffmanTablesSegment) × (new.segments ≡ [ seg ]) × FreshSegment size seg
+
+-- `VP8LHuffmanTablesEnsureCapacity`: nothing changes if the current segment has `size` codes
+-- left; otherwise a fresh segment (of `size` codes, or as many as the current one if that is
+-- more) is put at the end of the chain and the next index becomes the current one.
+abbrev pub Ensured : ℕ → HuffmanTables → HuffmanTables → Type 0
+Ensured size old new =
+    (seg : HuffmanTablesSegment) → get_elem? old.segments old.curr_segment ≡ Some seg
+    → ((seg.curr_table + size ≤ seg.size) × (new ≡ old))
+      ⊎ ((seg.size < seg.curr_table + size)
+         × (fresh : HuffmanTablesSegment) × FreshSegment (max size seg.size) fresh
+         × (new.segments ≡ old.segments ++ [ fresh ]) × (new.curr_segment ≡ old.curr_segment + 1))
+
+-- What the write of a table of `total` codes at `curr_table` of the current segment of `mid`
+-- changes: only those codes. The other segments, the current segment's `curr_table` and `size`,
+-- and its codes below `curr_table` and from `curr_table + total` on are the same.
+abbrev pub Written : ℕ → HuffmanTables → HuffmanTables → Type 0
+Written total mid new =
+    (new.curr_segment ≡ mid.curr_segment) × (length new.segments ≡ length mid.segments)
+    × ((k : ℕ) → k ≢ mid.curr_segment → get_elem? new.segments k ≡ get_elem? mid.segments k)
+    × ((sm : HuffmanTablesSegment) → get_elem? mid.segments mid.curr_segment ≡ Some sm
+       → (sn : HuffmanTablesSegment) × (get_elem? new.segments mid.curr_segment ≡ Some sn)
+         × (sn.curr_table ≡ sm.curr_table) × (sn.size ≡ sm.size) × (length sn.start ≡ length sm.start)
+         × ((i : ℕ) → (i < sm.curr_table) ⊎ (sm.curr_table + total ≤ i)
+            → get_elem? sn.start i ≡ get_elem? sm.start i))
+
+-- `VP8LBuildHuffmanTable` on tables, for its result `total`: nothing if it is 0; otherwise room
+-- is made for `total` codes (`Ensured`) and the table is written there (`Written`).
+abbrev pub Built : ℕ → HuffmanTables → HuffmanTables → Type 0
+Built total old new =
+    ((total ≡ 0) × (new ≡ old))
+    ⊎ ((total ≢ 0) × (mid : HuffmanTables) × Ensured total old mid × Written total mid new)
+
+-- An element of a list without its first `n`.
+pub at_dropped : {A : Type 0} → (l : List A) (n j : ℕ) → get_elem? (drop n l) j ≡ get_elem? l (n + j)
+at_dropped l n j =
+    sym (at_drop (drop n l) j) ∙ ap (λ x. get_elem? x 0) (drop-drop j n l) ∙ at_drop l (n + j)
+
+-- The whole, after a part `start .. end` was lent and given back: outside the part nothing changed.
+pub at_kept : {A : Type 0} → (old part : List A) (start end i : ℕ) → start ≤ end → end ≤ length old
+    → length part ≡ end - start → (i < start) ⊎ (end ≤ i)
+    → get_elem? ((take start (take end old) ++ part) ++ drop end old) i ≡ get_elem? old i
+at_kept old part start end i le fits plen out =
+    let front = take start (take end old) in
+    let len1 : length (take end old) ≡ end = length-take_of_le end old fits in
+    let len2 : length front ≡ start = length-take_of_le start (take end old) (omega (len1, le)) in
+    let len3 : length (front ++ part) ≡ end = omega (length-append front part, len2, plen, le) in
+    elim out [
+      inl below ↦
+        at_front (front ++ part) (drop end old) i (omega (len3, below, le))
+        ∙ at_front front part i (omega (len2, below))
+        ∙ at_take (take end old) start i below
+        ∙ at_take old end i (omega (below, le))
+    | inr above ↦
+        let back : end + (i - end) ≡ i = omega in
+        at_back (front ++ part) (drop end old) i (i - end) (omega (len3, above))
+        ∙ at_dropped old end (i - end)
+        ∙ ap (λ x. get_elem? old x) back
+    ]
+
+pub len_kept : {A : Type 0} → (old part : List A) (start end : ℕ) → start ≤ end → end ≤ length old
+    → length part ≡ end - start
+    → length ((take start (take end old) ++ part) ++ drop end old) ≡ length old
+len_kept old part start end le fits plen =
+    let front = take start (take end old) in
+    let len1 : length (take end old) ≡ end = length-take_of_le end old fits in
+    let len2 : length front ≡ start = length-take_of_le start (take end old) (omega (len1, le)) in
+    omega (length-append (front ++ part) (drop end old), length-append front part, len2, plen, le, fits,
+      length-drop end old)
+
+-- The table built in the subslice `curr_table .. curr_table + total` of the current segment:
+-- what the write leaves alone (the facts are those of `stored`).
+pub written : (cs total : ℕ) (mid tnew : HuffmanTables)
+      (segs1 segs' : List HuffmanTablesSegment) (ev ev2 : HuffmanTablesSegment)
+      (S R : MutValue (List HuffmanCode)) (start' part : List HuffmanCode)
+    → mid.curr_segment ≡ cs → tnew ≡ record { segments = segs'; curr_segment = cs }
+    → segs' ≡ set segs1 cs (record { start = start'; curr_table = ev2.curr_table; size = ev2.size })
+    → get_elem? mid.segments cs ≡ Some ev → get_elem? segs1 cs ≡ Some ev2 → segs1 ≡ mid.segments
+    → S.old ≡ ev2.start
+    → IsRange S.old ev.curr_table (ev.curr_table + total)
+    → LendsBetween S ev.curr_table (ev.curr_table + total) R
+    → S.new ≡ start' → R.new ≡ part → length part ≡ length R.old
+    → Written total mid tnew
+written cs total mid tnew segs1 segs' ev ev2 S R start' part cur tn sg at at2 same derefs fits picks after rn len =
+    let start = ev.curr_table in
+    let seg : HuffmanTablesSegment = record { start = start'; curr_table = ev2.curr_table; size = ev2.size } in
+    let ev_is : ev2 ≡ ev = cc (sym at2 ∙ ap (λ l. get_elem? l cs) same ∙ at) in
+    let inside : cs < length segs1 = at_bound segs1 cs at2 in
+    let segs_is : tnew.segments ≡ set segs1 cs seg = ap (λ T. T.segments) tn ∙ sg in
+    let whole : start' ≡ (take start (take (start + total) S.old) ++ part) ++ drop (start + total) S.old =
+        sym after ∙ picks.1
+        ∙ ap (λ p. (take start (take (start + total) S.old) ++ p) ++ drop (start + total) S.old) rn in
+    let l1 : length (take (start + total) S.old) ≡ start + total = length-take_of_le (start + total) S.old fits.1 in
+    let e0 : length R.old ≡ length (drop start (take (start + total) S.old)) = ap length picks.0 in
+    let plen : length part ≡ start + total - start =
+        omega (len, e0, length-drop start (take (start + total) S.old), l1) in
+    let old_is : S.old ≡ ev.start = derefs ∙ ap (λ c. c.start) ev_is in
+    ( ap (λ T. T.curr_segment) tn ∙ sym cur
+    , ap length segs_is ∙ length-set segs1 cs seg ∙ ap length same
+    , (λ k other.
+        ap (λ l. get_elem? l k) segs_is
+        ∙ at_set_other segs1 cs k seg (λ e. other (e ∙ sym cur))
+        ∙ ap (λ l. get_elem? l k) same)
+    , (λ sm at_sm.
+        let sm_is : sm ≡ ev = cc (sym (subst (λ c. get_elem? mid.segments c ≡ Some sm) cur at_sm) ∙ at) in
+        ( seg
+        , subst (λ c. get_elem? tnew.segments c ≡ Some seg) (sym cur)
+            (ap (λ l. get_elem? l cs) segs_is ∙ at_set_same segs1 cs seg inside)
+        , ap (λ c. c.curr_table) ev_is ∙ ap (λ c. c.curr_table) (sym sm_is)
+        , ap (λ c. c.size) ev_is ∙ ap (λ c. c.size) (sym sm_is)
+        , ap length whole ∙ len_kept S.old part start (start + total) omega fits.1 plen
+          ∙ ap length old_is ∙ ap (λ c. length c.start) (sym sm_is)
+        , (λ i out.
+            let out' : (i < start) ⊎ (start + total ≤ i) =
+                subst (λ c. (i < c.curr_table) ⊎ (c.curr_table + total ≤ i)) sm_is out in
+            ap (λ l. get_elem? l i) whole
+            ∙ at_kept S.old part start (start + total) i omega fits.1 plen out'
+            ∙ ap (λ l. get_elem? l i) old_is ∙ ap (λ c. get_elem? c.start i) (sym sm_is))
+        ))
+    )
+
+-- A table built right after an allocation starts its segment: the current segment's `curr_table`
+-- is 0, whether the first segment had room or `EnsureCapacity` put a second one behind it.
+pub built_fresh : (size total : ℕ) (t0 t1 : HuffmanTables) (ok : Bool) → Allocated size t0 ok → Built total t0 t1
+    → (seg : HuffmanTablesSegment) → get_elem? t1.segments t1.curr_segment ≡ Some seg → seg.curr_table ≡ 0
+built_fresh size total t0 t1 ok alloc built seg at =
+    let s0 = alloc.2 in
+    let at0 : get_elem? t0.segments t0.curr_segment ≡ Some s0 =
+        ap (λ c. get_elem? t0.segments c) alloc.1 ∙ ap (λ l. get_elem? l 0) alloc.3 in
+    elim built [
+      inl none ↦
+        let same : Some seg ≡ Some s0 = sym at ∙ ap (λ T. get_elem? T.segments T.curr_segment) none.1 ∙ at0 in
+        let seg_is : seg ≡ s0 = cc same in
+        ap (λ c. c.curr_table) seg_is ∙ alloc.4.0
+    | inr some ↦
+        let mid = some.1 in
+        let wr = some.3 in
+        let found : (sm : HuffmanTablesSegment) × (get_elem? mid.segments mid.curr_segment ≡ Some sm)
+                    × (sm.curr_table ≡ 0) =
+            elim (some.2 s0 at0) [
+              inl fits ↦ (s0, ap (λ T. get_elem? T.segments T.curr_segment) fits.1 ∙ at0, alloc.4.0)
+            | inr grew ↦
+                let fresh = grew.1 in
+                ( fresh
+                , ap (λ c. get_elem? mid.segments c) (grew.4 ∙ ap (λ c. c + 1) alloc.1)
+                  ∙ ap (λ l. get_elem? l (0 + 1)) (grew.3 ∙ ap (λ l. l ++ [ fresh ]) alloc.3)
+                , grew.2.0 )
+            ] in
+        let sn = wr.3 found.0 found.1 in
+        let same : Some seg ≡ Some sn.0 = sym at ∙ ap (λ c. get_elem? t1.segments c) wr.0 ∙ sn.1 in
+        let seg_is : seg ≡ sn.0 = cc same in
+        ap (λ c. c.curr_table) seg_is ∙ sn.2 ∙ found.2
+    ]
+
+-- ---- The table as held: a list of its own, copied into a store
+
+-- The `n` entries of `store` from `at` are those of a table `part` that decodes the code of
+-- `lens`. (Unlike `Stored`, this survives writes to the rest of the store: `held_same`.)
+abbrev pub Held : ℕ → List ℕ → List HuffmanCode → List HuffmanCode → ℕ → Type 0
+Held root lens part store at =
+    (2 ^ root ≤ length part) × Decodes (bits_at part) (value_at part) root lens
+    × ((i : ℕ) → i < length part → get_elem? store (at + i) ≡ get_elem? part i)
+
+-- The table built at `curr_table` of the current segment, of `n` entries.
+abbrev pub HeldNow : ℕ → List ℕ → ℕ → HuffmanTables → Type 0
+HeldNow root lens n tables =
+    (seg : HuffmanTablesSegment) × (get_elem? tables.segments tables.curr_segment ≡ Some seg)
+    × (part : List HuffmanCode) × (length part ≡ n) × Held root lens part seg.start seg.curr_table
+
+-- A held table decodes where it is.
+pub held_decodes : (root : ℕ) (lens : List ℕ) (part store : List HuffmanCode) (at : ℕ)
+    → Held root lens part store at
+    → Decodes (λ i. bits_at store (at + i)) (λ i. value_at store (at + i)) root lens
+held_decodes root lens part store at held =
+    decodes_at (bits_at part) (value_at part) (λ i. bits_at store (at + i)) (λ i. value_at store (at + i)) root
+      (length part) lens (λ i lt. (ap opt_bits (held.2 i lt), ap opt_value (held.2 i lt))) held.0
+      (λ i some. bits_inside part i some) held.1
+
+-- A held table is held in any store that has its entries.
+pub held_same : (root : ℕ) (lens : List ℕ) (part store store' : List HuffmanCode) (at at' : ℕ)
+    → Held root lens part store at
+    → ((i : ℕ) → i < length part → get_elem? store' (at' + i) ≡ get_elem? store (at + i))
+    → Held root lens part store' at'
+held_same root lens part store store' at at' held same = (held.0, held.1, λ i lt. same i lt ∙ held.2 i lt)
+
+-- `stored`, keeping the built table (the facts are those of `stored`).
+pub held_now : (root : ℕ) (cl : List ℕ) (size cs total : ℕ) (tnew : HuffmanTables)
+      (segs segs1 segs' : List HuffmanTablesSegment) (ev ev2 : HuffmanTablesSegment)
+      (S R : MutValue (List HuffmanCode)) (start' part : List HuffmanCode)
+    → tnew ≡ record { segments = segs'; curr_segment = cs }
+    → segs' ≡ set segs1 cs (record { start = start'; curr_table = ev2.curr_table; size = ev2.size })
+    → get_elem? segs cs ≡ Some ev → get_elem? segs1 cs ≡ Some ev2 → segs1 ≡ segs
+    → IsRange S.old ev.curr_table (ev.curr_table + total)
+    → LendsBetween S ev.curr_table (ev.curr_table + total) R
+    → S.new ≡ start' → R.new ≡ part → length part ≡ length R.old
+    → 2 ^ root ≤ total → Tabled root cl size part
+    → HeldNow root (take size cl) total tnew
+held_now root cl size cs total tnew segs segs1 segs' ev ev2 S R start' part tn sg at at2 same fits picks after rn len
+        big tabled =
+    let start = ev.curr_table in
+    let seg : HuffmanTablesSegment = record { start = start'; curr_table = ev2.curr_table; size = ev2.size } in
+    let ev_is : ev2 ≡ ev = cc (sym at2 ∙ ap (λ l. get_elem? l cs) same ∙ at) in
+    let inside : cs < length segs1 = at_bound segs1 cs at2 in
+    let here : get_elem? tnew.segments tnew.curr_segment ≡ Some seg =
+        subst (λ T. get_elem? T.segments T.curr_segment ≡ Some seg) (sym tn)
+          (subst (λ l. get_elem? l cs ≡ Some seg) (sym sg) (at_set_same segs1 cs seg inside)) in
+    let whole : start' ≡ (take start (take (start + total) S.old) ++ part) ++ drop (start + total) S.old =
+        sym after ∙ picks.1
+        ∙ ap (λ p. (take start (take (start + total) S.old) ++ p) ++ drop (start + total) S.old) rn in
+    let l1 : length (take (start + total) S.old) ≡ start + total = length-take_of_le (start + total) S.old fits.1 in
+    let e0 : length R.old ≡ length (drop start (take (start + total) S.old)) = ap length picks.0 in
+    let plen : length part ≡ total = omega (len, e0, length-drop start (take (start + total) S.old), l1) in
+    ( seg, here, part, plen
+    , ( subst (λ n. 2 ^ root ≤ n) (sym plen) big
+      , tabled
+      , (λ i lt.
+          ap (λ c. get_elem? start' (c.curr_table + i)) ev_is
+          ∙ ap (λ s. get_elem? s (start + i)) whole
+          ∙ at_lent S.old part start (start + total) i omega fits.1 (omega (lt, plen))) )
+    )

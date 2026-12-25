@@ -1,0 +1,499 @@
+//! Utilities for building and looking-up Huffman trees: libwebp's
+//! `src/utils/huffman_utils.{c,h}`.
+//!
+//! What differs from the C:
+//! - `HuffmanTables` is a chain of segments linked by `next`, with the first one (`root`) inside
+//!   the struct. Here the segments are a `Vec` in chain order, `segments[0]` is the root, and
+//!   `curr_segment` is an index. No segment means the C's zeroed struct (`root.start == NULL`).
+//! - `HTreeGroup.htrees[i]` is a pointer into a segment. Here it is an `HTreeRef`: the segment's
+//!   index and the offset in it.
+//! - `HTreeGroup.packed_table` points at `HuffmanCode32`s laid over 128 `HuffmanCode`s of a
+//!   segment. Here it is a `Vec` of its own, empty for NULL. The decoder still reserves the 128
+//!   entries of the segment, so that every table is at the offset that the C has.
+//! - `BuildHuffmanTable` takes `root_table` and `sorted` that are both NULL (to only compute the
+//!   size) or both not. Here they are an `Option` each.
+//! - Memory errors can't be told (a failed allocation aborts), so `VP8LBuildHuffmanTable` gives
+//!   no negative value: its result is a `usize`, 0 for an invalid tree.
+//! - Code lengths are `usize` (`int` in the C, never negative), since they index `count[]`.
+
+use crate::format_constants::HUFFMAN_CODES_PER_META_CODE;
+use crate::format_constants::MAX_ALLOWED_CODE_LENGTH;
+
+pub const HUFFMAN_TABLE_BITS: u32 = 8;
+/// `(1 << HUFFMAN_TABLE_BITS) - 1`
+pub const HUFFMAN_TABLE_MASK: u32 = 255;
+
+pub const LENGTHS_TABLE_BITS: u32 = 7;
+/// `(1 << LENGTHS_TABLE_BITS) - 1`
+pub const LENGTHS_TABLE_MASK: u32 = 127;
+
+/// `HuffmanCode`: Huffman lookup table entry
+#[derive(Clone, Copy)]
+pub struct HuffmanCode {
+    /// number of bits used for this symbol
+    pub bits: u8,
+    /// symbol value or table offset
+    pub value: u16,
+}
+
+/// `HuffmanCode32`: long version for holding 32b values
+#[derive(Clone, Copy)]
+pub struct HuffmanCode32 {
+    /// number of bits used for this symbol, or an impossible value if not a literal code.
+    pub bits: u32,
+    /// 32b packed ARGB value if literal, or non-literal symbol otherwise
+    pub value: u32,
+}
+
+/// `HuffmanTablesSegment`: Contiguous memory segment of HuffmanCodes.
+pub struct HuffmanTablesSegment {
+    /// The `size` codes of the segment.
+    pub start: Vec<HuffmanCode>,
+    /// Where we are writing into the segment (an offset in `start`). Starts at 0 and cannot go
+    /// beyond `size`.
+    pub curr_table: usize,
+    pub size: usize,
+}
+
+/// `HuffmanTables`: Chained memory segments of HuffmanCodes.
+pub struct HuffmanTables {
+    /// The chain: the C's `root`, then `root.next`, and so on.
+    pub segments: Vec<HuffmanTablesSegment>,
+    /// Currently processed segment. At first, this is 'root' (0).
+    pub curr_segment: usize,
+}
+
+impl HuffmanTables {
+    /// The zeroed struct that `InitMetadata` leaves: nothing allocated.
+    pub fn new() -> HuffmanTables {
+        HuffmanTables { segments: Vec::new(), curr_segment: 0 }
+    }
+}
+
+pub const HUFFMAN_PACKED_BITS: u32 = 6;
+/// `1u << HUFFMAN_PACKED_BITS`
+pub const HUFFMAN_PACKED_TABLE_SIZE: usize = 64;
+
+/// What the C has as a `HuffmanCode*` into the tables: the table that starts at
+/// `tables.segments[segment].start[offset]`.
+#[derive(Clone, Copy)]
+pub struct HTreeRef {
+    pub segment: usize,
+    pub offset: usize,
+}
+
+/// `HTreeGroup`: Huffman table group.
+/// Includes special handling for the following cases:
+///  - is_trivial_literal: one common literal base for RED/BLUE/ALPHA (not GREEN)
+///  - is_trivial_code: only 1 code (no bit is read from bitstream)
+///  - packed_table != NULL: few enough literal symbols, so all the bit codes
+///    can fit into a small look-up table packed_table[]
+/// The common literal base, if applicable, is stored in 'literal_arb'.
+pub struct HTreeGroup {
+    pub htrees: [HTreeRef; HUFFMAN_CODES_PER_META_CODE],
+    /// True, if huffman trees for Red, Blue & Alpha Symbols are trivial (have a single code).
+    pub is_trivial_literal: bool,
+    /// If is_trivial_literal is true, this is the ARGB value of the pixel, with Green channel
+    /// being set to zero.
+    pub literal_arb: u32,
+    /// true if is_trivial_literal with only one code
+    pub is_trivial_code: bool,
+    /// table mapping input bits to a packed values, or escape case to literal code.
+    /// Empty for the C's NULL, else `HUFFMAN_PACKED_TABLE_SIZE` entries.
+    pub packed_table: Vec<HuffmanCode32>,
+}
+
+/// Huffman data read via DecodeImageStream is represented in two (red and green) bytes.
+pub const MAX_HTREE_GROUPS: usize = 0x10000;
+
+/// `VP8LHtreeGroupsNew`: Creates the instance of HTreeGroup with specified number of
+/// tree-groups. (The C leaves them uninitialized; here each is zero.)
+pub fn vp8l_htree_groups_new(num_htree_groups: usize) -> Vec<HTreeGroup>
+    ensures { length result ≡ num_htree_groups }
+{
+    let mut htree_groups: Vec<HTreeGroup> = Vec::new();
+    'groups: for _i in 0..num_htree_groups {
+        htree_groups.push(HTreeGroup {
+            htrees: [HTreeRef { segment: 0, offset: 0 }; HUFFMAN_CODES_PER_META_CODE],
+            is_trivial_literal: false,
+            literal_arb: 0,
+            is_trivial_code: false,
+            packed_table: Vec::new(),
+        });
+    }
+    htree_groups
+}
+
+/// `VP8LHtreeGroupsFree`: Releases the memory allocated for HTreeGroup.
+pub fn vp8l_htree_groups_free(htree_groups: &mut Vec<HTreeGroup>) {
+    *htree_groups = Vec::new();
+}
+
+/// `GetNextKey`: Returns reverse(reverse(key, len) + 1, len), where reverse(key, len) is the
+/// bit-wise reversal of the len least significant bits of key.
+fn get_next_key(key: u32, len: usize) -> u32
+    ensures { result ≡ specs.next_key key len }
+{
+    let mut step: u32 = 1 << (len - 1);
+    'step: while (key & step) != 0 {
+        step >>= 1;
+    }
+    if step != 0 { (key & (step - 1)) + step } else { key }
+}
+
+/// `ReplicateValue`: Stores code in table[0], table[step], table[2*step], ..., table[end-step].
+/// Assumes that end is an integer multiple of step.
+/// The C's `table` pointer is `table` and `pos`.
+fn replicate_value(table: &mut [HuffmanCode], pos: usize, step: usize, end: usize, code: HuffmanCode)
+    ensures { specs.Replicated table.old pos step end code table.new }
+{
+    let mut current_end = end;
+    // do { .. } while (current_end > 0);
+    'rep: loop {
+        current_end -= step;
+        table[pos + current_end] = code;
+        if !(current_end > 0) {
+            break;
+        }
+    }
+}
+
+/// `NextTableBitSize`: Returns the table width of the next 2nd level table. count is the
+/// histogram of bit lengths for the remaining symbols, len is the code length of the next
+/// processed symbol
+fn next_table_bit_size(count: &[usize; MAX_ALLOWED_CODE_LENGTH + 1], len: usize, root_bits: usize) -> usize
+    ensures { specs.SmallCounts count.now → result ≡ specs.ntbs count.now len root_bits - root_bits }
+{
+    let mut len = len;
+    let mut left: i32 = 1 << (len - root_bits);
+    'next: while len < MAX_ALLOWED_CODE_LENGTH {
+        left -= count[len] as i32;
+        if left <= 0 {
+            break;
+        }
+        len += 1;
+        left <<= 1;
+    }
+    len - root_bits
+}
+
+/// `BuildHuffmanTable`. sorted[code_lengths_size] is a pre-allocated array for sorting symbols
+/// by code length.
+/// `root_table` is the table to fill, with the root table at its start (the C's `table` pointer,
+/// which walks from there over the 2nd level tables, is the offset `table`).
+fn build_huffman_table(
+    root_table: Option<&mut [HuffmanCode]>,
+    root_bits: usize,
+    code_lengths: &[usize],
+    code_lengths_size: usize,
+    sorted: Option<&mut [u16]>,
+) -> usize
+    ensures {
+        (specs.Asked root_bits code_lengths.now code_lengths_size →
+            (result ≡ specs.table_size (take code_lengths_size code_lengths.now) root_bits)
+            × ((t : _) → root_table ≡ Some t → (s : _) → sorted ≡ Some s →
+                specs.Tabled root_bits code_lengths.now code_lengths_size t.new))
+        × (result ≢ 0 → code_lengths_size < 2 ^ 31 → specs.Accepted code_lengths.now code_lengths_size)
+    }
+{
+    let mut root_table = root_table;
+    let mut sorted = sorted;
+    // next available space in table
+    let mut table: usize = 0;
+    let mut total_size: usize = 1 << root_bits; // total size root table + 2nd level table
+    let mut len: usize; // current code length
+    let mut symbol: usize; // symbol index in original or sorted table
+    // number of codes of each length:
+    let mut count = [0usize; MAX_ALLOWED_CODE_LENGTH + 1];
+    // offsets in sorted table for each length:
+    let mut offset = [0usize; MAX_ALLOWED_CODE_LENGTH + 1];
+
+    // Build histogram of code lengths.
+    'hist: for symbol in 0..code_lengths_size {
+        if code_lengths[symbol] > MAX_ALLOWED_CODE_LENGTH {
+            return 0;
+        }
+        count[code_lengths[symbol]] += 1;
+    }
+
+    // Error, all code lengths are zeros.
+    if count[0] == code_lengths_size {
+        return 0;
+    }
+
+    // Generate offsets into sorted symbol table by code length.
+    offset[1] = 0;
+    len = 1;
+    'offs: while len < MAX_ALLOWED_CODE_LENGTH {
+        if count[len] > (1 << len) {
+            return 0;
+        }
+        offset[len + 1] = offset[len] + count[len];
+        len += 1;
+    }
+
+    // Sort symbols by length, by symbol order within each length.
+    'sort: for symbol in 0..code_lengths_size {
+        let symbol_code_length = code_lengths[symbol];
+        if code_lengths[symbol] > 0 {
+            match &mut sorted {
+                Some(sorted) => {
+                    // The following check is not redundant with the assert. It prevents a
+                    // potential buffer overflow that the optimizer might not be able to
+                    // rule out on its own.
+                    if offset[symbol_code_length] >= code_lengths_size {
+                        return 0;
+                    }
+                    sorted[offset[symbol_code_length]] = symbol as u16;
+                    offset[symbol_code_length] += 1;
+                }
+                None => {
+                    offset[symbol_code_length] += 1;
+                }
+            }
+        }
+    }
+
+    // Special case code with only one value.
+    if offset[MAX_ALLOWED_CODE_LENGTH] == 1 {
+        match &mut sorted {
+            Some(sorted) => {
+                let code = HuffmanCode { bits: 0, value: sorted[0] };
+                match &mut root_table {
+                    Some(root_table) => {
+                        replicate_value(root_table, table, 1, total_size, code);
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        return total_size;
+    }
+
+    {
+        let mut step: usize; // step size to replicate values in current table
+        let mut low: u32 = 0xffffffff; // low bits for current root entry
+        let mask: u32 = (total_size - 1) as u32; // mask for low bits
+        let mut key: u32 = 0; // reversed prefix code
+        let mut num_nodes: i32 = 1; // number of Huffman tree nodes
+        let mut num_open: i32 = 1; // number of open branches in current tree level
+        let mut table_bits = root_bits; // key length of current table
+        let mut table_size: usize = 1 << table_bits; // size of current table
+        symbol = 0;
+        // Fill in root table.
+        len = 1;
+        step = 2;
+        'root: while len <= root_bits {
+            num_open <<= 1;
+            num_nodes += num_open;
+            num_open -= count[len] as i32;
+            if num_open < 0 {
+                return 0;
+            }
+            // if (root_table == NULL) continue;
+            match &mut root_table {
+                Some(root_table) => {
+                    'fill: while count[len] > 0 {
+                        let mut code = HuffmanCode { bits: len as u8, value: 0 };
+                        match &mut sorted {
+                            Some(sorted) => {
+                                code.value = sorted[symbol];
+                            }
+                            None => {}
+                        }
+                        symbol += 1;
+                        replicate_value(root_table, table + key as usize, step, table_size, code);
+                        key = get_next_key(key, len);
+                        count[len] -= 1;
+                    }
+                }
+                None => {}
+            }
+            len += 1;
+            step <<= 1;
+        }
+
+        // Fill in 2nd level tables and add pointers to root table.
+        len = root_bits + 1;
+        step = 2;
+        'second: while len <= MAX_ALLOWED_CODE_LENGTH {
+            num_open <<= 1;
+            num_nodes += num_open;
+            num_open -= count[len] as i32;
+            if num_open < 0 {
+                return 0;
+            }
+            'long: while count[len] > 0 {
+                if (key & mask) != low {
+                    if root_table.is_some() {
+                        table += table_size;
+                    }
+                    table_bits = next_table_bit_size(&count, len, root_bits);
+                    table_size = 1 << table_bits;
+                    total_size += table_size;
+                    low = key & mask;
+                    match &mut root_table {
+                        Some(root_table) => {
+                            root_table[low as usize].bits = (table_bits + root_bits) as u8;
+                            // (table - root_table) - low
+                            root_table[low as usize].value = (table - low as usize) as u16;
+                        }
+                        None => {}
+                    }
+                }
+                match &mut root_table {
+                    Some(root_table) => {
+                        let mut code = HuffmanCode { bits: (len - root_bits) as u8, value: 0 };
+                        match &mut sorted {
+                            Some(sorted) => {
+                                code.value = sorted[symbol];
+                            }
+                            None => {}
+                        }
+                        symbol += 1;
+                        replicate_value(root_table, table + (key >> root_bits) as usize, step, table_size, code);
+                    }
+                    None => {}
+                }
+                key = get_next_key(key, len);
+                count[len] -= 1;
+            }
+            len += 1;
+            step <<= 1;
+        }
+
+        // Check if tree is full.
+        if num_nodes != 2 * (offset[MAX_ALLOWED_CODE_LENGTH] as i32) - 1 {
+            return 0;
+        }
+    }
+
+    total_size
+}
+
+// Maximum code_lengths_size is 2328 (reached for 11-bit color_cache_bits).
+// More commonly, the value is around ~280.
+/// `(1 << MAX_CACHE_BITS) + NUM_LITERAL_CODES + NUM_LENGTH_CODES`
+pub const MAX_CODE_LENGTHS_SIZE: usize = 2328;
+/// Cut-off value for switching between heap and stack allocation.
+const SORTED_SIZE_CUTOFF: usize = 512;
+
+/// The codes of a fresh segment. (The C leaves them uninitialized.)
+fn new_segment(size: usize) -> HuffmanTablesSegment
+    ensures { specs.FreshSegment size result }
+{
+    let mut start: Vec<HuffmanCode> = Vec::new();
+    start.resize(size, HuffmanCode { bits: 0, value: 0 });
+    HuffmanTablesSegment { start: start, curr_table: 0, size: size }
+}
+
+/// `VP8LHuffmanTablesEnsureCapacity`: Ensures 'huffman_tables->curr_segment' has at least 'size'
+/// contiguous HuffmanCodes available, allocating a new segment if needed. Returns 0 on
+/// memory allocation error (never here), 1 otherwise.
+pub fn vp8l_huffman_tables_ensure_capacity(size: usize, huffman_tables: &mut HuffmanTables) -> bool
+    ensures { result ≡ true }
+    ensures effect { specs.Ensured size huffman_tables.old huffman_tables.new }
+{
+    let curr = huffman_tables.curr_segment;
+    if huffman_tables.segments[curr].curr_table + size > huffman_tables.segments[curr].size {
+        // If 'huffman_tables' does not have enough memory, allocate a new segment.
+        // The available part of huffman_tables->curr_segment is left unused because
+        // we need a contiguous buffer.
+        let segment_size = huffman_tables.segments[curr].size;
+        // Fill the new segment.
+        // We need at least 'size' but if that value is small, it is better to
+        // allocate a big chunk to prevent more allocations later. 'segment_size' is
+        // therefore chosen (any other arbitrary value could be chosen).
+        let next_size = if size > segment_size { size } else { segment_size };
+        let next = new_segment(next_size);
+        // Point to the new segment. (The current segment is the last of the chain.)
+        huffman_tables.segments.push(next);
+        huffman_tables.curr_segment = curr + 1;
+    }
+    true
+}
+
+/// `VP8LBuildHuffmanTable`: Builds Huffman lookup table assuming code lengths are in symbol
+/// order. The 'code_lengths' is pre-allocated temporary memory buffer used for creating
+/// the huffman table.
+/// Returns the built table size, 0 for an invalid tree. (The C gives a negative value
+/// in case of memory error.)
+pub fn vp8l_build_huffman_table(
+    root_table: Option<&mut HuffmanTables>,
+    root_bits: usize,
+    code_lengths: &[usize],
+    code_lengths_size: usize,
+) -> usize
+    ensures {
+        (specs.Asked root_bits code_lengths.now code_lengths_size →
+            (result ≡ specs.table_size (take code_lengths_size code_lengths.now) root_bits)
+            × ((t : _) → root_table ≡ Some t → specs.Stored root_bits code_lengths.now code_lengths_size t.new))
+        × (result ≢ 0 → code_lengths_size < 2 ^ 31 → specs.Accepted code_lengths.now code_lengths_size)
+    }
+    ensures frame { (t : _) → root_table ≡ Some t → specs.Built result t.old t.new }
+    ensures held {
+        specs.Asked root_bits code_lengths.now code_lengths_size → (t : _) → root_table ≡ Some t
+        → specs.HeldNow root_bits (take code_lengths_size code_lengths.now) result t.new
+    }
+{
+    let total_size = build_huffman_table(None, root_bits, code_lengths, code_lengths_size, None);
+    let root_table = match root_table {
+        Some(root_table) => root_table,
+        None => {
+            return total_size;
+        }
+    };
+    if total_size == 0 {
+        return total_size;
+    }
+
+    if !vp8l_huffman_tables_ensure_capacity(total_size, root_table) {
+        return 0;
+    }
+    let curr = root_table.curr_segment;
+    let curr_table = root_table.segments[curr].curr_table;
+    if code_lengths_size <= SORTED_SIZE_CUTOFF {
+        // use local stack-allocated array.
+        let mut sorted = [0u16; SORTED_SIZE_CUTOFF];
+        build_huffman_table(
+            Some(&mut root_table.segments[curr].start[curr_table..curr_table + total_size]),
+            root_bits,
+            code_lengths,
+            code_lengths_size,
+            Some(&mut sorted[..]),
+        );
+    } else {
+        // rare case. Use heap allocation.
+        let mut sorted: Vec<u16> = Vec::new();
+        sorted.resize(code_lengths_size, 0);
+        build_huffman_table(
+            Some(&mut root_table.segments[curr].start[curr_table..curr_table + total_size]),
+            root_bits,
+            code_lengths,
+            code_lengths_size,
+            Some(&mut sorted[..]),
+        );
+    }
+    total_size
+}
+
+/// `VP8LHuffmanTablesAllocate`: Allocates a HuffmanTables with 'size' contiguous HuffmanCodes.
+/// Returns 0 on memory allocation error (never here), 1 otherwise.
+pub fn vp8l_huffman_tables_allocate(size: usize, huffman_tables: &mut HuffmanTables) -> bool
+    ensures { specs.Allocated size huffman_tables.new result }
+{
+    // Have 'segment' point to the first segment for now, 'root'.
+    huffman_tables.segments = Vec::new();
+    huffman_tables.curr_segment = 0;
+    // Allocate root.
+    huffman_tables.segments.push(new_segment(size));
+    true
+}
+
+/// `VP8LHuffmanTablesDeallocate`
+pub fn vp8l_huffman_tables_deallocate(huffman_tables: &mut HuffmanTables) {
+    // Free the root node and the following nodes.
+    huffman_tables.segments = Vec::new();
+    huffman_tables.curr_segment = 0;
+}

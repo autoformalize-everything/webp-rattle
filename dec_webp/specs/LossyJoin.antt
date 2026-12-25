@@ -1,0 +1,268 @@
+-- **The two halves of a lossy image joined**: `stream_lossy` and `stream_alpha` (dec_vp8/specs/Passes.antt: from the bytes of the
+-- 'VP8 ' chunk to the rows handed to `put`, with the rows of the alpha plane if there is one) with `output_is_picture` (Calls.antt:
+-- from the rows handed to `put` to the output buffer), for the very calls that `decode_into` makes (`LossyCall`, FrameData.antt).
+-- The result is `LossyDone`.
+--
+-- What is asked is about the chunks alone: `StreamPasses` for the 'VP8 ' chunk, `AlphaPlain` for the alpha data.
+
+from Rattle.dec_common.types use VP8Io, VP8StatusCode, WebPDecBuffer
+from Rattle.dec_vp8.specs.Decode use DecodeRuns, TearsRel, headers_io
+from Rattle.dec_vp8.specs.Alpha use WithAlpha
+from Rattle.dec_vp8.specs.Headers use GetsHeaders, SameHeaders
+from Rattle.dec_vp8.specs.Info use Bytes
+from Rattle.dec_vp8.specs.Lasts use StreamLasts
+from Rattle.dec_vp8.specs.LoopRow use AlphaFresh, PutsRel
+from Rattle.dec_vp8.specs.Passes use headers_open, stream_alpha, stream_lossy
+from Rattle.dec_vp8.specs.Picture use CallsFrom
+from Rattle.dec_vp8.specs.Refuse use CallsRefused, not_refused
+from Rattle.dec_vp8.specs.Start use StreamFits
+from Rattle.dec_vp8.specs.Whole use HeadersPass, ImageHanded, PutRefused, Starts
+from Rattle.dec_vp8.types use vp8i_dec-VP8Decoder as LossyDecoder
+from Rattle.dec_vp8l.specs use AlphaChunk
+from Rattle.dec_webp.specs.AlphaData use AlphaPlain, PlaneFrom, alpha_chunk, header_sizes
+from Rattle.dec_webp.specs.Buffer use Allocates, allocated_holds
+from Rattle.dec_webp.specs.Calls use
+    HandedAlpha, HookPuts, HookSets, HookTears, Painted, Put, Puts, PutsRows, WholeIo, painted_start, set_up, setup_accepts,
+    setup_plain, setup_sized, torn_down
+from Rattle.dec_webp.specs.Decoded use frame_size
+from Rattle.dec_webp.specs.Emit use Holds
+from Rattle.dec_webp.specs.FrameData use LossyCall, LossyDone
+from Rattle.dec_webp.specs.Into use LossyRun, Provided, provided_ok
+from Rattle.dec_webp.types use io_dec-OutputFunc as OutputFunc, webp_dec-WebPDecParams as Params
+from Rattle.dsp_yuv.specs.Upsample use row_now
+from Rattle.webp_spec.specs.Alpha use decode_with, unfilter
+from Rattle.webp_spec.specs.Lossless use decode_stream
+from Rattle.webp_spec_vp8.specs.BoolDecoder use spec_prims
+from Rattle.webp_spec_vp8.specs.Dixie use Headers, decode_headers
+from Rattle.webp_spec_vp8.specs.Frame use Frame
+from Rattle.webp_spec_vp8.specs.Quirks use decode_quirks, libwebp_quirks
+from RattleOwnership.References use RefValue
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, false, inl, inr, refl, true, ℕ, ⊤, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from std.Bool use false≢true
+from std.Option use none-ne-some, some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- What is asked of the chunk
+
+-- NAMED HYPOTHESIS on the payload of a 'VP8 ' chunk, about its bytes alone. `HeadersPass`: the headers are not among those that only
+-- libwebp refuses (../FINDINGS.md, table "libwebp vs RFC 6386", 3 and 4). `StreamFits`: segmentation brings its data
+-- (there, 6), no quantizer index -1 without deltas (8), filter levels in range before the deltas (7), and coefficients
+-- of ordinary size (9, 10). `StreamLasts`: the specification's decoder does not read past the end of a partition (there, 1
+-- and 2: libwebp refuses a partition that runs out, the specification goes on with zeros).
+abbrev pub StreamPasses : List ℕ → Type 0
+StreamPasses pay =
+    (H : Headers) → decode_headers spec_prims pay ≡ Some H
+    → HeadersPass pay H × StreamFits pay H ((H.hdr.w + 15) / 16) ((H.hdr.h + 15) / 16)
+      × StreamLasts pay H ((H.hdr.w + 15) / 16) ((H.hdr.h + 15) / 16)
+
+-- ---- From the calls of `put` to `Puts`
+
+-- What a call, with either result, gives to the output stage. `P` is `HookPuts`, or a relation that says more of the alpha rows.
+abbrev pub GivesRows : {X : Type 0} (P : PutsRel Params) (al : Option X) (f : Frame) (plane : Option (List ℕ)) → Type 0
+GivesRows P al f plane =
+    (h h' : Params) (io : VP8Io) (y u v : List ℕ) (a : Option (List ℕ)) (r : Bool) → (al ≡ None → a ≡ None) → P h io y u v a r h'
+    → HandedAlpha plane a io f.width × PutsRows io h h' y u v a r
+
+-- `io` after `setup`, for the frame `f`.
+abbrev WholeOf : Frame → VP8Io → Type 0
+WholeOf f io = (io.crop_top ≡ 0) × (io.crop_bottom ≡ f.height) × (io.fancy_upsampling ≡ true) × (1 ≤ f.width)
+
+pub puts_of : {X : Type 0} (P : PutsRel Params) (al : Option X) (f : Frame) (plane : Option (List ℕ)) (io0 : VP8Io)
+    → GivesRows P al f plane → WholeOf f io0 → (k n : ℕ) (h h9 : Params) → CallsFrom P al f io0 k n h h9
+    → (calls : List Put) × Puts f plane h n calls h9
+puts_of P al f plane io0 gives whole zero n h h9 c = ([], c)
+puts_of P al f plane io0 gives whole (suc k) n h h9 (io, y, u, v, a, hp, is, cut, handed, none, some, put, rest) =
+    let more = puts_of P al f plane io0 gives whole k (n + io.mb_h) hp h9 rest in
+    let g = gives h hp io y u v a true none put in
+    ( record { io = io; y = y; u = u; v = v; a = a; after = hp; result = true } ∷ more.0
+    , ( ap (λ i. i.mb_y) is
+      , ( ap (λ i. i.mb_w) is, ap (λ i. i.crop_top) is ∙ whole.0, ap (λ i. i.crop_bottom) is ∙ whole.1
+        , ap (λ i. i.fancy_upsampling) is ∙ whole.2, whole.3 )
+      , cut, handed, g.0, g.1, more.1 ) )
+
+-- `setup` leaves the whole picture.
+set_whole : (f : Frame) (iz i1 i2 : VP8Io) (h0 h2 : Params) (ys us : ℕ) → 1 ≤ f.width → i1 ≡ headers_io f.width f.height iz
+    → HookSets h0 i1 true h2 i2 → WholeOf f (record i2 { mb_y = 0; y_stride = ys; uv_stride = us })
+set_whole f iz i1 i2 h0 h2 ys us wide came s =
+    let w = s.2 in
+    (w.3, w.5 ∙ ap (λ i. i.height) came, w.7, wide)
+
+-- **The run**: the calls that `ImageHanded` reports, as the output stage takes them.
+pub run_of : (P : PutsRel Params) (pay : List ℕ) (d0 : LossyDecoder) (i1 : VP8Io) (p0 p1 : Params) (plane : Option (List ℕ))
+    → (c : ImageHanded HookSets P HookTears pay d0 i1 p0 p1) → 1 ≤ c.picture.width → GivesRows P d0.alpha_data c.picture plane
+    → LossyRun c.picture plane p0 p1
+run_of P pay d0 i1 p0 p1 plane c wide gives =
+    let io0 : VP8Io = record c.i2 { mb_y = 0; y_stride = c.y_stride; uv_stride = c.uv_stride } in
+    let whole = set_whole c.picture c.came.0 i1 c.i2 p0 c.h2 c.y_stride c.uv_stride wide c.came.1 c.sets in
+    let puts = puts_of P d0.alpha_data c.picture plane io0 gives whole ((c.picture.height + 15) / 16) 0 c.h2 c.h4 c.calls in
+    record {
+      io = c.i2; fancy = c.sets.2.7; calls = puts.0; last = c.h4;
+      puts = subst (λ p. Puts c.picture plane p 0 puts.0 c.h4) c.sets.1 puts.1;
+      torn = c.tears; }
+
+-- Without alpha data there are no alpha rows.
+pub plain_rows : {X : Type 0} (al : Option X) (f : Frame) → al ≡ None → GivesRows HookPuts al f None
+plain_rows al f none h h' io y u v a r gone put =
+    ( subst (λ a. HandedAlpha None a io f.width) (sym (gone none)) tt, put.0 )
+
+-- With them, each call has the rows of the plane.
+pub alpha_rows : {X : Type 0} (al : Option X) (f : Frame) (p : List ℕ) (w : ℕ) → w ≡ f.width → GivesRows (WithAlpha p w HookPuts) al f (Some p)
+alpha_rows al f p w w_is h h' io y u v a r gone put = (subst (λ w. HandedAlpha (Some p) a io w) w_is put.1, put.0.0)
+
+-- ---- `put` is never refused
+
+pub put_not_refused : (P : PutsRel Params) (pay : List ℕ) (al : Option (RefValue (List ℕ))) (plane : Option (List ℕ)) (w h : ℕ) (p0 p1 : Params) → 1 ≤ w → 1 ≤ h → Holds w h p0.output.stride p0.output.rgba
+    → ((f : Frame) → f.width ≡ w → GivesRows P al f plane)
+    → PutRefused HookSets P HookTears pay al w h p0 p1 → ⊥
+put_not_refused P pay al plane w h p0 p1 wide high holds gives c =
+    let f = c.picture in
+    let q : Params = set_up c.i2 p0 in
+    let io0 : VP8Io = record c.i2 { mb_y = 0; y_stride = c.y_stride; uv_stride = c.uv_stride } in
+    let came : c.i1 ≡ headers_io f.width f.height c.came.0 =
+        c.came.1 ∙ (λ j. headers_io (sym c.wide j) (sym c.high j) c.came.0) in
+    let whole = set_whole f c.came.0 c.i1 c.i2 p0 c.h2 c.y_stride c.uv_stride (omega (wide, c.wide)) came c.sets in
+    let held : Holds f.width f.height p0.output.stride p0.output.rgba =
+        transport' (λ w. λ h. Holds w h p0.output.stride p0.output.rgba) (sym c.wide) (sym c.high) holds in
+    let first : Painted f plane q 0 q =
+        painted_start f plane q (omega (high, c.high)) (ap (λ b. cond b OutputFunc.EmitFancyRgb OutputFunc.EmitSampledRgb) c.sets.2.7) refl in
+    let wrong : false ≡ true =
+        not_refused P al f io0 (λ n p. Painted f plane q n p)
+          (λ n r p p' now one.
+            (let y_is : one.io.mb_y ≡ n = ap (λ i. i.mb_y) one.io_is in
+             let g = gives f c.wide p p' one.io one.y one.u one.v one.a r one.none one.put in
+             let got = g.1 f plane q
+                   ( ap (λ i. i.mb_w) one.io_is, ap (λ i. i.crop_top) one.io_is ∙ whole.0, ap (λ i. i.crop_bottom) one.io_is ∙ whole.1
+                   , ap (λ i. i.fancy_upsampling) one.io_is ∙ whole.2, whole.3 )
+                   one.cut held one.handed g.0 (subst (λ n. Painted f plane q n p) (sym y_is) now) in
+             (got.0, subst (λ n. Painted f plane q n p') (ap (λ n. n + one.io.mb_h) y_is) got.1)))
+          c.k 0 c.h2 c.h4 (subst (λ p. Painted f plane q 0 p) (sym c.sets.1) first) c.calls in
+    absurd (false≢true wrong)
+  where
+    transport' : (P : ℕ → ℕ → Type 0) {w w' h h' : ℕ} → w ≡ w' → h ≡ h' → P w h → P w' h'
+    transport' P {w} {w'} {h} {h'} a b p = subst (λ w. P w h') a (subst (λ h. P w h) b p)
+
+-- ---- **The call of `decode_into` for a lossy image**
+
+no_row : (o : Option (RefValue (List ℕ))) → row_now o ≡ None → o ≡ None
+no_row None e = refl
+no_row (Some r) e = absurd (none-ne-some r.now (sym e))
+
+a_row : (o : Option (RefValue (List ℕ))) (pay : List ℕ) → row_now o ≡ Some pay → (r : RefValue (List ℕ)) × (o ≡ Some r) × (r.now ≡ pay)
+a_row None pay e = absurd (none-ne-some pay e)
+a_row (Some r) pay e = (r, refl, some-injective r.now pay e)
+
+mod _ {pay : List ℕ} {alpha : Option (List ℕ)} {external : Bool} {b0 b1 : WebPDecBuffer} {r : VP8StatusCode}
+      (c : LossyCall pay alpha external b0 b1 r) (f : Frame) (decodes : decode_quirks libwebp_quirks pay ≡ Some f) (passes : StreamPasses pay)
+      (provided : Provided external b0 f.width f.height) where
+
+  -- The specification's headers.
+  size : (H : Headers) × (decode_headers spec_prims pay ≡ Some H) × (f.width ≡ H.hdr.w) × (f.height ≡ H.hdr.h)
+  size = frame_size libwebp_quirks pay f decodes
+
+  abbrev H : Headers
+  H = size.0
+
+  asked : HeadersPass pay H × StreamFits pay H ((H.hdr.w + 15) / 16) ((H.hdr.h + 15) / 16)
+      × StreamLasts pay H ((H.hdr.w + 15) / 16) ((H.hdr.h + 15) / 16)
+  asked = passes H size.1
+
+  sizes : (1 ≤ H.hdr.w) × (H.hdr.w ≤ 16384) × (1 ≤ H.hdr.h) × (H.hdr.h ≤ 16384)
+  sizes = header_sizes pay H size.1
+
+  -- `vp8_get_headers` gave true, and the decoder holds them.
+  open_ : c.dec1.br.eof ≡ false
+  open_ = headers_open pay H c.dec0 c.dec1 c.got size.1 asked.0 asked.2 c.new.1 c.headers
+
+  got : c.got ≡ true
+  got = ((c.headers H size.1 c.new.1).0 open_).0 asked.0.0 asked.0.1 asked.0.2
+
+  same : SameHeaders pay H c.dec1
+  same = ((c.headers H size.1 c.new.1).0 open_).1 got
+
+  w_is : c.io.width ≡ f.width
+  w_is = ap (λ i. i.width) (c.given got) ∙ same.0 ∙ sym size.2
+
+  h_is : c.io.height ≡ f.height
+  h_is = ap (λ i. i.height) (c.given got) ∙ same.1 ∙ sym size.3
+
+  -- The buffer was accepted.
+  post : Allocates f.width f.height external b0 c.p0.output c.room
+  post = subst (λ w. Allocates w f.height external b0 c.p0.output c.room) w_is
+           (subst (λ h. Allocates c.io.width h external b0 c.p0.output c.room) h_is (c.allocated got))
+
+  ok : c.room ≡ VP8StatusCode.Ok
+  ok = provided_ok f.width f.height external b0 c.p0.output c.room post provided
+
+  holds : Holds H.hdr.w H.hdr.h c.p0.output.stride c.p0.output.rgba
+  holds =
+      subst (λ w. Holds w H.hdr.h c.p0.output.stride c.p0.output.rgba) size.2
+        (subst (λ h. Holds f.width h c.p0.output.stride c.p0.output.rgba) size.3
+          (allocated_holds f.width f.height external b0 c.p0.output c.room post ok).3.1)
+
+  runs : DecodeRuns HookSets HookPuts HookTears c.dec1 c.io c.p0 c.p1 c.done
+  runs = c.runs got ok
+
+  starts : Starts pay c.dec1 c.io
+  starts = inl (same.13, (c.dec0, c.io0, c.new.1, subst (λ b. GetsHeaders c.dec0 pay c.dec1 b) got c.headers, c.sizes got, c.given got))
+
+  fresh : AlphaFresh c.dec1.alpha
+  fresh = subst AlphaFresh (sym c.same_state) c.fresh
+
+  -- What `vp8_decode` gives, for a relation `P` of which each call hands over the rows of `plane`.
+  abbrev Gives : PutsRel Params → Type 0
+  Gives P =
+      ((c.done ≡ true) × ((i1 : VP8Io) × ImageHanded HookSets P HookTears pay c.dec1 i1 c.p0 c.p1))
+      ⊎ ((c.done ≡ false) × PutRefused HookSets P HookTears pay c.dec1.alpha_data H.hdr.w H.hdr.h c.p0 c.p1)
+
+  finish : (P : PutsRel Params) (plane : Option (List ℕ)) → ((g : Frame) → g.width ≡ H.hdr.w → GivesRows P c.dec1.alpha_data g plane)
+      → Gives P → LossyDone f plane c
+  finish P plane gives out =
+      elim out [
+        inl good ↦
+          (let img = good.1.1 in
+           let is : img.picture ≡ f = some-injective _ f (sym img.is_decoded ∙ decodes) in
+           let wide : img.picture.width ≡ H.hdr.w = ap (λ g. g.width) is ∙ size.2 in
+           let run : LossyRun img.picture plane c.p0 c.p1 =
+               run_of P pay c.dec1 good.1.0 c.p0 c.p1 plane img (omega (wide, sizes.0)) (gives img.picture wide) in
+           (got, w_is, h_is, (λ z. (good.0, subst (λ g. LossyRun g plane c.p0 c.p1) is run))))
+      | inr bad ↦
+          absurd (put_not_refused P pay c.dec1.alpha_data plane H.hdr.w H.hdr.h c.p0 c.p1 sizes.0 sizes.2 holds gives bad.1)
+      ]
+
+  -- Without alpha data.
+  plain_done : alpha ≡ None → LossyDone f None c
+  plain_done none =
+      let gone : c.dec1.alpha_data ≡ None = c.same_alpha ∙ no_row c.dec0.alpha_data (c.alpha_is ∙ none) in
+      finish HookPuts None (λ g w. plain_rows c.dec1.alpha_data g gone)
+        (stream_lossy HookSets HookPuts HookTears pay H c.dec1 c.io c.p0 c.p1 c.done c.bytes size.1 starts asked.0 asked.1 asked.2 gone
+          setup_accepts (setup_plain H.hdr.w H.hdr.h c.p0) runs)
+
+  -- With alpha data `dat`, which the specification decodes to the plane `p`.
+  alpha_done : (dat p : List ℕ) → alpha ≡ Some dat → AlphaChunk dat H.hdr.w H.hdr.h p → LossyDone f (Some p) c
+  alpha_done dat p some chunk =
+      let row = a_row c.dec0.alpha_data dat (c.alpha_is ∙ some) in
+      finish (WithAlpha p H.hdr.w HookPuts) (Some p) (λ g w. alpha_rows c.dec1.alpha_data g p H.hdr.w (sym w))
+        (stream_alpha HookSets HookPuts HookTears pay H c.dec1 c.io c.p0 c.p1 c.done c.bytes size.1 starts asked.0 asked.1 asked.2
+          setup_accepts (setup_plain H.hdr.w H.hdr.h c.p0) (setup_sized H.hdr.w H.hdr.h c.p0) row.0 p (c.same_alpha ∙ row.1)
+          (subst (λ d. AlphaChunk d H.hdr.w H.hdr.h p) (sym row.2) chunk) fresh runs)
+
+  by_alpha : (a : Option (List ℕ)) (plane : Option (List ℕ)) → alpha ≡ a → PlaneFrom a f plane → AlphaPlain a → LossyDone f plane c
+  by_alpha None plane is from plain = subst (λ o. LossyDone f o c) (sym from) (plain_done is)
+  by_alpha (Some dat) plane is from plain =
+      subst (λ o. LossyDone f o c) (sym from.1)
+        (alpha_done dat from.0 is
+          (alpha_chunk dat H.hdr.w H.hdr.h from.0
+            (ap (λ w. decode_with unfilter decode_stream dat w H.hdr.h) (sym size.2)
+             ∙ ap (λ h. decode_with unfilter decode_stream dat f.width h) (sym size.3) ∙ from.2)
+            plain sizes.0 sizes.2 sizes.1 sizes.3))
+
+-- **The joined theorem.** `pay` is a 'VP8 ' chunk that the specification decodes to the frame `f` (in libwebp's mode), `alpha` the
+-- payload of the 'ALPH' chunk, if there is one, and `plane` what the specification reads from it. Under the two conditions on the
+-- bytes, the two calls of the lossy decoder give true, and `put` was handed all rows of `f` and of `plane`.
+pub lossy_joined : {pay : List ℕ} {alpha : Option (List ℕ)} {external : Bool} {b0 b1 : WebPDecBuffer} {r : VP8StatusCode}
+    (c : LossyCall pay alpha external b0 b1 r) (f : Frame) (plane : Option (List ℕ)) → decode_quirks libwebp_quirks pay ≡ Some f
+    → PlaneFrom alpha f plane → StreamPasses pay → AlphaPlain alpha → Provided external b0 f.width f.height → LossyDone f plane c
+lossy_joined {alpha = alpha} c f plane decodes from passes plain provided =
+    by_alpha c f decodes passes provided alpha plane refl from plain

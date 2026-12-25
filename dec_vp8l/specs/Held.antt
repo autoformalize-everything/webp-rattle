@@ -1,0 +1,208 @@
+-- Where `HeaderHeld` (specs/Main.antt) comes from: the groups that `ReadHuffmanCodesHelper` stored
+-- (`GroupsStored`), the port's image of group indices (`GroupImage`), and `UpdateDecoder`
+-- (P10b; notes/P10b.md, E).
+
+from Rattle.dec_vp8l.specs.Groups use GroupsGiven, groups_done, groups_step
+from Rattle.dec_vp8l.specs.Lengths use build_code_some, code_read
+from Rattle.dec_vp8l.specs.Main use GreenBelow, HeaderHeld, Masked, Task
+from Rattle.dec_vp8l.specs.Meta use GroupImage, InImage, MetaIndex, meta_group
+from Rattle.dec_vp8l.specs.Monad use bind_some, guard_bind, if_some, pure_some, rb_bind
+from Rattle.dec_vp8l.specs.Pixels use Tile, decoded_below, tile_none
+from Rattle.dec_vp8l.specs.Tables use GroupHeld, GroupsHeld, Maps, group_at, groups_all
+from Rattle.dec_vp8l.types use vp8l_dec-VP8LMetadata as Metadata
+from Rattle.utils_vp8l.specs.BitReader use position
+from Rattle.utils_vp8l.types use bit_reader_utils-VP8LBitReader as BitReader
+from Rattle.utils_vp8l.types use huffman_utils-HTreeGroup as HTreeGroup
+from Rattle.webp_spec.specs.Bits use read_bits_val
+from Rattle.webp_spec.specs.Lossless use
+    Group, MetaInfo, cache_size, group_index, read_code_lengths_fuel, read_groups, read_prefix_code, spec_prims
+from Rattle.webp_spec.specs.Prefix use Code, build
+from native.List use get_elem?, get_elem?-eq-none, length-append, length-replicate, length-set, replicate, set
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], eqb, false, inl, inr, length, ltb, refl, true, ℕ, ℤ, ⊤, ◌%◌, ◌*◌, ◌++◌,
+    ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- A prefix code decodes symbols of its alphabet
+
+one_more : (ls : List ℕ) (c n : ℕ) → length ls < n → length (ls ++ [ c ]) ≤ n
+one_more ls c n lt = omega (length-append ls [ c ], lt)
+
+more_reps : (ls : List ℕ) (k v n : ℕ) → length ls + k ≤ n → length (ls ++ replicate k v) ≤ n
+more_reps ls k v n le = omega (length-append ls (replicate k v), length-replicate k v, le)
+
+-- The specification's lengths never overflow the alphabet.
+pub lens_short : (fuel : ℕ) (d : List ℕ) (code : Code) (n mx prev : ℕ) (ls : List ℕ) (at : ℕ) (r : List ℕ × ℕ)
+    → read_code_lengths_fuel fuel spec_prims d code n mx prev ls at ≡ Some r → length ls ≤ n → length r.0 ≤ n
+unfolding read_code_lengths_fuel
+lens_short zero d code n mx prev ls at r given le = subst (λ x. length x ≤ n) (sym (pure_some ls at r given).0) le
+lens_short (suc fuel) d code n mx prev ls at r given le =
+    elim (if_some (ltb (length ls) n) _ _ at r given) [
+      inr done ↦ subst (λ x. length x ≤ n) (sym (pure_some ls at r done.1).0) le
+    | inl go ↦
+        elim (if_some (eqb mx 0) _ _ at r go.1) [
+          inl stop ↦ subst (λ x. length x ≤ n) (sym (pure_some ls at r stop.1).0) le
+        | inr read ↦
+            let got = bind_some (code.decode at) _ r read.1 in
+            let c = got.0 in
+            let q1 = got.1 in
+            let lt : length ls < n = grind only (go.0) in
+            elim (if_some (ltb c 16) _ _ q1 r got.3) [
+              inl lit ↦ lens_short fuel d code n _ _ (ls ++ [ c ]) q1 r lit.1 (one_more ls c n lt)
+            | inr rep ↦
+                elim (if_some (eqb c 16) _ _ q1 r rep.1) [
+                  inl r16 ↦
+                    let rd = rb_bind d 2 q1 _ r r16.1 in
+                    let k = read_bits_val d q1 2 + 3 in
+                    let guard = guard_bind (ltb n (length ls + k)) (q1 + 2) _ r rd.1 in
+                    lens_short fuel d code n _ _ (ls ++ replicate k prev) (q1 + 2) r guard.1
+                      (more_reps ls k prev n (grind only (guard.0)))
+                | inr other ↦
+                    elim (if_some (eqb c 17) _ _ q1 r other.1) [
+                      inl r17 ↦
+                        let rd = rb_bind d 3 q1 _ r r17.1 in
+                        let k = read_bits_val d q1 3 + 3 in
+                        let guard = guard_bind (ltb n (length ls + k)) (q1 + 3) _ r rd.1 in
+                        lens_short fuel d code n _ _ (ls ++ replicate k 0) (q1 + 3) r guard.1
+                          (more_reps ls k 0 n (grind only (guard.0)))
+                    | inr r18 ↦
+                        let rd = rb_bind d 7 q1 _ r r18.1 in
+                        let k = read_bits_val d q1 7 + 11 in
+                        let guard = guard_bind (ltb n (length ls + k)) (q1 + 7) _ r rd.1 in
+                        lens_short fuel d code n _ _ (ls ++ replicate k 0) (q1 + 7) r guard.1
+                          (more_reps ls k 0 n (grind only (guard.0)))
+                    ]
+                ]
+            ]
+        ]
+    ]
+
+filled_len : (lens : List ℕ) (n : ℕ) → length lens ≤ n → length (lens ++ replicate (n - length lens) 0) ≡ n
+filled_len lens n le =
+    let z : ℕ = 0 in
+    omega (length-append lens (replicate (n - length lens) z), length-replicate (n - length lens) z, le)
+
+-- The lengths that `read_prefix_code` built its code from are as many as the alphabet has symbols.
+pub code_lens : (d : List ℕ) (n at : ℕ) (code : Code) (q : ℕ) → read_prefix_code spec_prims d n at ≡ Some (code, q)
+    → (lens : List ℕ) × (length lens ≡ n) × (build d lens ≡ Some code)
+code_lens d n at code q given =
+    elim (code_read d n at code q given).1 [
+      inl simple ↦
+        let a = at + 1 in
+        let w = 1 + 7 * read_bits_val d (a + 1) 1 in
+        let s0 = read_bits_val d (a + 1 + 1) w in
+        let s1 = read_bits_val d (a + 1 + 1 + w) 8 in
+        let zeros = replicate n 0 in
+        let len0 : length (set zeros s0 1) ≡ n = length-set zeros s0 1 ∙ length-replicate n 0 in
+        elim simple.1.3 [
+          inl two ↦ (set (set zeros s0 1) s1 1, length-set (set zeros s0 1) s1 1 ∙ len0, two.2)
+        | inr one ↦ (set zeros s0 1, len0, one.1)
+        ]
+    | inr normal ↦
+        let N = normal.1 in
+        let lens = N.6 in
+        let tail = N.8 in
+        let none : List ℕ = [] in
+        let start : length none ≤ n = omega in
+        let short : length lens ≤ n =
+            elim tail.1 [
+              inl all ↦ lens_short _ d N.4 n _ _ [] _ (lens, N.7) all.1 start
+            | inr some ↦ lens_short _ d N.4 n _ _ [] _ (lens, N.7) some.4 start
+            ] in
+        (lens ++ replicate (n - length lens) 0, filled_len lens n short, N.9)
+    ]
+
+pub code_symbols : (d : List ℕ) (n at : ℕ) (code : Code) (q : ℕ) → read_prefix_code spec_prims d n at ≡ Some (code, q)
+    → (p s q' : ℕ) → code.decode p ≡ Some (s, q') → s < n
+code_symbols d n at code q given p s q' decoded =
+    let L = code_lens d n at code q given in
+    omega (decoded_below d L.0 code L.2 p s q' decoded, L.1)
+
+at_inside : {A : Type 0} → (l : List A) (i : ℕ) (a : A) → get_elem? l i ≡ Some a → i < length l
+at_inside l i a at =
+    let side : (i < length l) ⊎ (length l ≤ i) = omega in
+    elim side [ inl lt ↦ lt | inr ge ↦ absurd (cc (sym at ∙ get_elem?-eq-none l ge)) ]
+
+-- ---- The groups of `read_groups`
+
+-- An element of `acc ++ [ a ]` is one of `acc`, or `a`.
+snoc_at : {A : Type 0} → (l : List A) (a : A) (i : ℕ) (b : A) → get_elem? (l ++ [ a ]) i ≡ Some b
+    → (get_elem? l i ≡ Some b) ⊎ (b ≡ a)
+snoc_at [] a zero b at = inr (cc (sym at))
+snoc_at [] a (suc i) b at = absurd (cc at)
+snoc_at (x ∷ xs) a zero b at = inl at
+snoc_at (x ∷ xs) a (suc i) b at = snoc_at xs a i b at
+
+-- As many as asked for, and their green codes stay inside the alphabet.
+pub groups_good : (k : ℕ) (d : List ℕ) (cb : ℕ) (acc : List Group) (at : ℕ) (r : List Group × ℕ)
+    → read_groups spec_prims d cb k acc at ≡ Some r
+    → ((i : ℕ) (g : Group) → get_elem? acc i ≡ Some g → GreenBelow cb g)
+    → (length r.0 ≡ length acc + k) × ((i : ℕ) (g : Group) → get_elem? r.0 i ≡ Some g → GreenBelow cb g)
+groups_good zero d cb acc at r given good =
+    let same = groups_all d cb acc at r given in
+    (ap length same ∙ omega, λ i g at_i. good i g (ap (λ l. get_elem? l i) (sym same) ∙ at_i))
+groups_good (suc k) d cb acc at r given good =
+    let st = groups_step d cb k acc at r given in
+    let g0 = st.0 in
+    let ga = group_at d cb at g0 st.1 st.2 in
+    let below : GreenBelow cb g0 = code_symbols d _ (ga.0 0) g0.green (ga.0 1) (ga.3 0 omega) in
+    let rest = groups_good k d cb (acc ++ [ g0 ]) st.1 r st.3
+        (λ i g at_i.
+          elim (snoc_at acc g0 i g at_i) [
+            inl before ↦ good i g before
+          | inr same ↦ subst (λ x. GreenBelow cb x) (sym same) below
+          ]) in
+    (omega (rest.0, length-append acc [ g0 ]), rest.1)
+
+-- ---- `HeaderHeld`
+
+-- `remap` sends the specification's group index to the port's (the identity without a mapping).
+pub header_from : (S : Task) (hdr : Metadata) (mapping : Option (List ℤ)) (remap : ℕ → ℕ) (total : ℕ)
+    (d : List ℕ) (p : ℕ) (r : List Group × ℕ)
+    → d ≡ S.d → read_groups spec_prims d S.cb total [] p ≡ Some r → S.groups ≡ r.0
+    → GroupsHeld d hdr.huffman_tables mapping hdr.htree_groups r.0 total
+    → GroupImage remap S.mi hdr.huffman_image hdr.huffman_xsize hdr.huffman_subsample_bits
+    → ((x y : ℕ) → x < S.w → y < S.h → InImage S.mi x y)
+    → ((x y : ℕ) → x < S.w → y < S.h → Maps mapping (group_index S.mi x y) (remap (group_index S.mi x y)))
+    → hdr.color_cache_size ≡ cache_size S.cb → Masked hdr.huffman_subsample_bits hdr.huffman_mask
+    → Tile S.mi hdr.huffman_mask S.w S.h → HeaderHeld S hdr
+header_from S hdr mapping remap total d p r d_is read groups_is held image inside maps size masked tile =
+    let good = groups_good total d S.cb [] p r read (λ i g at_i. absurd (cc at_i)) in
+    ( size, masked, tile
+    , λ x y gi in_w in_h meta g at_g.
+        let idx = group_index S.mi x y in
+        let at_r : get_elem? r.0 idx ≡ Some g = ap (λ l. get_elem? l idx) (sym groups_is) ∙ at_g in
+        let lt : idx < total = omega (at_inside r.0 idx g at_r, good.0) in
+        let gi_is : gi ≡ remap idx =
+            meta_group remap S.mi hdr.huffman_image hdr.huffman_xsize hdr.huffman_subsample_bits x y gi image
+              (inside x y in_w in_h) meta in
+        let got = held idx lt g at_r gi (subst (λ k. Maps mapping idx k) (sym gi_is) (maps x y in_w in_h)) in
+        (got.0, got.1, subst (λ z. GroupHeld z hdr.huffman_tables got.0 g) d_is got.2, good.1 idx g at_r) )
+
+pub header_held : (S : Task) (hdr : Metadata) (mapping : Option (List ℤ)) (remap : ℕ → ℕ) (total : ℕ)
+    (start : BitReader) (r : List Group × ℕ)
+    → start.buf.now ≡ S.d → GroupsGiven S.cb total start r → S.groups ≡ r.0
+    → GroupsHeld start.buf.now hdr.huffman_tables mapping hdr.htree_groups r.0 total
+    → GroupImage remap S.mi hdr.huffman_image hdr.huffman_xsize hdr.huffman_subsample_bits
+    → ((x y : ℕ) → x < S.w → y < S.h → InImage S.mi x y)
+    → ((x y : ℕ) → x < S.w → y < S.h → Maps mapping (group_index S.mi x y) (remap (group_index S.mi x y)))
+    → hdr.color_cache_size ≡ cache_size S.cb → Masked hdr.huffman_subsample_bits hdr.huffman_mask
+    → Tile S.mi hdr.huffman_mask S.w S.h → HeaderHeld S hdr
+header_held S hdr mapping remap total start r d_is given groups_is held image inside maps size masked tile =
+    header_from S hdr mapping remap total start.buf.now (position start) r d_is given.2 groups_is held image inside maps size
+      masked tile
+
+-- One group and no entropy image: the sub-images (the entropy image itself, the transforms' data,
+-- the color map), and main images without the meta bit.
+pub single_held : (S : Task) (hdr : Metadata) (start : BitReader) (r : List Group × ℕ)
+    → start.buf.now ≡ S.d → S.mi ≡ None → GroupsGiven S.cb 1 start r → S.groups ≡ r.0
+    → GroupsHeld start.buf.now hdr.huffman_tables None hdr.htree_groups r.0 1
+    → hdr.huffman_subsample_bits ≡ 0 → hdr.color_cache_size ≡ cache_size S.cb → HeaderHeld S hdr
+unfolding group_index GroupImage InImage
+single_held S hdr start r d_is none given groups_is held bits size =
+    header_held S hdr None (λ i. i) 1 start r d_is given groups_is held
+      (subst (λ m. GroupImage (λ i. i) m hdr.huffman_image hdr.huffman_xsize hdr.huffman_subsample_bits) (sym none)
+         (bits, refl))
+      (λ x y in_w in_h. subst (λ m. InImage m x y) (sym none) tt) (λ x y in_w in_h. inl (refl, refl)) size (inl bits)
+      (subst (λ m. Tile m hdr.huffman_mask S.w S.h) (sym none) (tile_none hdr.huffman_mask S.w S.h))

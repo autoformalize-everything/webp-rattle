@@ -1,0 +1,309 @@
+-- Bit reversal and the reversed increment: libwebp's `GetNextKey` walks the canonical codewords
+-- in the order a table indexed by `ReadBits` needs them.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, cond, eqb, false, inl, inr, leb, length, ltb, not, refl, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌,
+    ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌↔◌, ◌⊎◌
+from Rattle.webp_lemmas.specs.BitLaws use mod_mod_two_pow, mod_two_pow_suc
+from Rattle.webp_lemmas.specs.PrefixLaws use bit_lt_two, bits_msb_suc
+from Rattle.webp_spec.specs.Bits use bit, read_bits_val
+from Rattle.webp_spec.specs.Prefix use bits_msb
+from native.Bits use
+    bit_and-two-pow, bit_and-two-pow-sub-one, eq_of_test_bit-eq_of_lt, test_bit, test_bit-mod-two-pow, test_bit-mul-two-pow-add_of_le,
+    test_bit-mul-two-pow-add_of_lt, test_bit-suc, test_bit-zero, test_bit_def, two-pow-pos
+from native.Nat use
+    add-mul-mod_self_right, div-div-eq-div-mul, mod-eq_of_lt, pow-add, pow-suc, pow-succ'
+from std.Path use ap, sym, ◌∙◌
+
+-- ---- (a) Bit reversal
+
+-- `rev_bits n x`: the number whose bit `i` (for `i < n`) is bit `n - 1 - i` of `x`. The lowest
+-- bit of `x` goes to the top.
+unfoldable pub rev_bits : ℕ → ℕ → ℕ
+rev_bits zero x = 0
+rev_bits (suc n) x = rev_bits n (x / 2) + x % 2 * 2 ^ n
+
+pub rev_bits_zero : (x : ℕ) → rev_bits 0 x ≡ 0
+unfolding rev_bits
+rev_bits_zero x = refl
+
+pub rev_bits_suc : (n x : ℕ) → rev_bits (suc n) x ≡ rev_bits n (x / 2) + x % 2 * 2 ^ n
+unfolding rev_bits
+rev_bits_suc n x = refl
+
+-- The same by the lowest bit, with no product.
+pub rev_bits_even : (n x : ℕ) → x % 2 ≡ 0 → rev_bits (suc n) x ≡ rev_bits n (x / 2)
+rev_bits_even n x e = omega (rev_bits_suc n x, ap (λ b. b * 2 ^ n) e)
+
+pub rev_bits_odd : (n x : ℕ) → x % 2 ≡ 1 → rev_bits (suc n) x ≡ rev_bits n (x / 2) + 2 ^ n
+rev_bits_odd n x e = omega (rev_bits_suc n x, ap (λ b. b * 2 ^ n) e)
+
+pub rev_bits_lt : (n x : ℕ) → rev_bits n x < 2 ^ n
+rev_bits_lt zero x = omega (rev_bits_zero x)
+rev_bits_lt (suc n) x =
+    let cases : (x % 2 ≡ 0) ⊎ (x % 2 ≡ 1) = omega in
+    elim cases [
+      inl e ↦ omega (rev_bits_even n x e, rev_bits_lt n (x / 2), pow-suc 2 n)
+    | inr e ↦ omega (rev_bits_odd n x e, rev_bits_lt n (x / 2), pow-suc 2 n)
+    ]
+
+-- The low bits of a reversal are the reversal of the high bits.
+pub rev_bits_low : (n x : ℕ) → rev_bits (suc n) x % 2 ^ n ≡ rev_bits n (x / 2)
+rev_bits_low n x =
+    ap (λ v. v % 2 ^ n) (rev_bits_suc n x)
+    ∙ add-mul-mod_self_right (rev_bits n (x / 2)) (x % 2) (2 ^ n)
+    ∙ mod-eq_of_lt (rev_bits_lt n (x / 2))
+
+-- The top bit of a reversal is the lowest bit.
+pub rev_bits_top : (n x : ℕ) → test_bit (rev_bits (suc n) x) n ≡ eqb (x % 2) 1
+rev_bits_top n x =
+    let r = rev_bits n (x / 2) in
+    let b = x % 2 in
+    let swapped : rev_bits (suc n) x ≡ b * 2 ^ n + r = omega (rev_bits_suc n x) in
+    let same : n - n ≡ 0 = omega in
+    ap (λ v. test_bit v n) swapped
+    ∙ test_bit-mul-two-pow-add_of_le n b r n (rev_bits_lt n (x / 2)) omega
+    ∙ ap (test_bit b) same
+    ∙ test_bit-zero b
+    ∙ ap (λ v. eqb v 1) (omega)
+
+-- The bit-wise characterization, with `test_bit`.
+pub rev_bits_test_bit : (n x i : ℕ) → i < n → test_bit (rev_bits n x) i ≡ test_bit x (n - 1 - i)
+rev_bits_test_bit zero x i h = absurd omega
+rev_bits_test_bit (suc n) x i h =
+    let r = rev_bits n (x / 2) in
+    let b = x % 2 in
+    let cases : (i < n) ⊎ (i ≡ n) = omega in
+    elim cases [
+      inl lt ↦
+        let swapped : rev_bits (suc n) x ≡ b * 2 ^ n + r = omega (rev_bits_suc n x) in
+        let place : suc (n - 1 - i) ≡ suc n - 1 - i = omega in
+        ap (λ v. test_bit v i) swapped
+        ∙ test_bit-mul-two-pow-add_of_lt n b r i lt
+        ∙ rev_bits_test_bit n (x / 2) i lt
+        ∙ sym (test_bit-suc x (n - 1 - i))
+        ∙ ap (test_bit x) place
+    | inr e ↦
+        let place : 0 ≡ suc n - 1 - i = omega in
+        ap (test_bit (rev_bits (suc n) x)) e
+        ∙ rev_bits_top n x
+        ∙ sym (test_bit-zero x)
+        ∙ ap (test_bit x) place
+    ]
+
+bit_of_test : (a b : ℕ) → eqb (a % 2) 1 ≡ eqb (b % 2) 1 → a % 2 ≡ b % 2
+bit_of_test a b h = grind
+
+-- The bit-wise characterization, with quotients.
+pub rev_bits_bit : (n x i : ℕ) → i < n → rev_bits n x / 2 ^ i % 2 ≡ x / 2 ^ (n - 1 - i) % 2
+rev_bits_bit n x i h =
+    bit_of_test (rev_bits n x / 2 ^ i) (x / 2 ^ (n - 1 - i))
+        (sym (test_bit_def (rev_bits n x) i) ∙ rev_bits_test_bit n x i h ∙ test_bit_def x (n - 1 - i))
+
+-- Reversal is an involution on numbers of `n` bits.
+pub rev_bits_rev_bits : (n x : ℕ) → x < 2 ^ n → rev_bits n (rev_bits n x) ≡ x
+rev_bits_rev_bits n x h =
+    eq_of_test_bit-eq_of_lt n (rev_bits n (rev_bits n x)) x (rev_bits_lt n (rev_bits n x)) h (λ i lt.
+        let back : n - 1 - (n - 1 - i) ≡ i = omega in
+        rev_bits_test_bit n (rev_bits n x) i lt
+        ∙ rev_bits_test_bit n x (n - 1 - i) omega
+        ∙ ap (test_bit x) back)
+
+-- Reversal reads only the low `n` bits.
+pub rev_bits_mod : (n x : ℕ) → rev_bits n (x % 2 ^ n) ≡ rev_bits n x
+rev_bits_mod zero x = rev_bits_zero (x % 2 ^ 0) ∙ sym (rev_bits_zero x)
+rev_bits_mod (suc n) x =
+    let y = x % 2 ^ suc n in
+    let half : y / 2 ≡ x / 2 % 2 ^ n = omega (mod_two_pow_suc x n) in
+    let low : y % 2 ≡ x % 2 = omega (mod_two_pow_suc x n) in
+    rev_bits_suc n y
+    ∙ ap (λ v. rev_bits n v + y % 2 * 2 ^ n) half
+    ∙ ap (λ v. v + y % 2 * 2 ^ n) (rev_bits_mod n (x / 2))
+    ∙ ap (λ b. rev_bits n (x / 2) + b * 2 ^ n) low
+    ∙ sym (rev_bits_suc n x)
+
+-- The first bit of the stream is the top bit of the codeword.
+pub bits_msb_cons : (d : List ℕ) (n pos : ℕ)
+    → bits_msb d pos (suc n) ≡ bit d pos * 2 ^ n + bits_msb d (suc pos) n
+unfolding bits_msb
+bits_msb_cons d zero pos =
+    let here : pos + 0 ≡ pos = omega in
+    omega (ap (bit d) here)
+bits_msb_cons d (suc n) pos =
+    let there : pos + suc n ≡ suc pos + n = omega in
+    omega (bits_msb_cons d n pos, ap (bit d) there, ap (λ q. bit d pos * q) (pow-suc 2 n))
+
+-- The codeword as the specification reads it (first stream bit most significant) is the
+-- reversal of what `ReadBits(n)` gives.
+pub bits_msb_eq_rev : (d : List ℕ) (n pos : ℕ) → bits_msb d pos n ≡ rev_bits n (read_bits_val d pos n)
+bits_msb_eq_rev d zero pos = unfold bits_msb in sym (rev_bits_zero (read_bits_val d pos 0))
+bits_msb_eq_rev d (suc n) pos =
+    let rest = read_bits_val d (suc pos) n in
+    let b = bit d pos in
+    let small : b < 2 = bit_lt_two d pos in
+    let whole : read_bits_val d pos (suc n) ≡ b + 2 * rest = unfold read_bits_val in refl in
+    let half : (b + 2 * rest) / 2 ≡ rest = omega in
+    let low : (b + 2 * rest) % 2 ≡ b = omega in
+    let reversed : rev_bits (suc n) (b + 2 * rest) ≡ rev_bits n rest + b * 2 ^ n =
+        rev_bits_suc n (b + 2 * rest)
+        ∙ ap (λ v. rev_bits n v + (b + 2 * rest) % 2 * 2 ^ n) half
+        ∙ ap (λ v. rev_bits n rest + v * 2 ^ n) low in
+    bits_msb_cons d n pos
+    ∙ omega (bits_msb_eq_rev d n (suc pos), reversed)
+    ∙ sym (ap (rev_bits (suc n)) whole)
+
+-- ---- (b) The reversed increment: libwebp's `GetNextKey`
+
+-- A key of length `n` read as a key of length `n + 1` is the doubled codeword: this is how the
+-- doubling of `first_code`'s recurrence shows up in libwebp's loop (the key does not change
+-- between two lengths).
+pub rev_bits_double : (n c : ℕ) → rev_bits (suc n) (2 * c) ≡ rev_bits n c
+rev_bits_double n c =
+    let half : 2 * c / 2 ≡ c = omega in
+    rev_bits_even n (2 * c) omega ∙ ap (rev_bits n) half
+
+-- libwebp `GetNextKey(key, len)`:
+--   uint32_t step = 1 << (len - 1);
+--   while (key & step) step >>= 1;
+--   return step ? (key & (step - 1)) + step : key;
+-- `next_key key (suc i)` is the loop at `step = 2 ^ i`; `next_key key 0` is the loop at `step = 0`.
+unfoldable pub next_key : ℕ → ℕ → ℕ
+next_key key zero = key
+next_key key (suc i) = cond (test_bit key i) (next_key key i) (key % 2 ^ i + 2 ^ i)
+
+pub next_key_zero : (key : ℕ) → next_key key 0 ≡ key
+unfolding next_key
+next_key_zero key = refl
+
+pub next_key_suc : (key i : ℕ)
+    → next_key key (suc i) ≡ cond (test_bit key i) (next_key key i) (key % 2 ^ i + 2 ^ i)
+unfolding next_key
+next_key_suc key i = refl
+
+-- The same with the C operators: `key & step` and `key & (step - 1)` at `step = 2 ^ i`.
+pub next_key_and : (key i : ℕ)
+    → next_key key (suc i)
+      ≡ cond (eqb (bit_and key (2 ^ i)) 0) (bit_and key (2 ^ i - 1) + 2 ^ i) (next_key key i)
+next_key_and key i =
+    grind_qf (next_key_suc key i, bit_and-two-pow i key, bit_and-two-pow-sub-one i key, two-pow-pos i)
+
+-- The top bit and the low bits of a key that ends in a reversal.
+key_top : (n c key : ℕ) → key % 2 ^ suc n ≡ rev_bits (suc n) c → test_bit key n ≡ eqb (c % 2) 1
+key_top n c key h =
+    let masked : test_bit (key % 2 ^ suc n) n ≡ test_bit key n = grind (test_bit-mod-two-pow (suc n) key n) in
+    sym masked ∙ ap (λ v. test_bit v n) h ∙ rev_bits_top n c
+
+key_low : (n c key : ℕ) → key % 2 ^ suc n ≡ rev_bits (suc n) c → key % 2 ^ n ≡ rev_bits n (c / 2)
+key_low n c key h =
+    sym (mod_mod_two_pow key n (suc n) omega) ∙ ap (λ v. v % 2 ^ n) h ∙ rev_bits_low n c
+
+-- `GetNextKey` on the reversal of `c` gives the reversal of `c + 1`. Only the low `len` bits of
+-- the key need to be the reversal.
+pub next_key_rev_low : (len c key : ℕ) → key % 2 ^ len ≡ rev_bits len c → c + 1 < 2 ^ len
+    → next_key key len ≡ rev_bits len (c + 1)
+next_key_rev_low zero c key h small = absurd omega
+next_key_rev_low (suc n) c key h small =
+    let top : test_bit key n ≡ eqb (c % 2) 1 = key_top n c key h in
+    let low : key % 2 ^ n ≡ rev_bits n (c / 2) = key_low n c key h in
+    let cases : (c % 2 ≡ 0) ⊎ (c % 2 ≡ 1) = omega in
+    elim cases [
+      inl even ↦
+        let clear : test_bit key n ≡ false = grind in
+        let half : (c + 1) / 2 ≡ c / 2 = omega in
+        let stepped : next_key key (suc n) ≡ key % 2 ^ n + 2 ^ n = grind_qf (next_key_suc key n) in
+        stepped
+        ∙ ap (λ v. v + 2 ^ n) low
+        ∙ sym (ap (λ v. rev_bits n v + 2 ^ n) half)
+        ∙ sym (rev_bits_odd n (c + 1) omega)
+    | inr odd ↦
+        let set : test_bit key n ≡ true = grind in
+        let half : (c + 1) / 2 ≡ c / 2 + 1 = omega in
+        let stepped : next_key key (suc n) ≡ next_key key n = grind_qf (next_key_suc key n) in
+        stepped
+        ∙ next_key_rev_low n (c / 2) key low (omega (pow-suc 2 n))
+        ∙ sym (ap (rev_bits n) half)
+        ∙ sym (rev_bits_even n (c + 1) omega)
+    ]
+
+-- At the last codeword of the length (all ones) the key does not change.
+pub next_key_last_low : (len c key : ℕ) → key % 2 ^ len ≡ rev_bits len c → c + 1 ≡ 2 ^ len
+    → next_key key len ≡ key
+next_key_last_low zero c key h last = next_key_zero key
+next_key_last_low (suc n) c key h last =
+    let top : test_bit key n ≡ eqb (c % 2) 1 = key_top n c key h in
+    let low : key % 2 ^ n ≡ rev_bits n (c / 2) = key_low n c key h in
+    let odd : c % 2 ≡ 1 = omega (pow-suc 2 n) in
+    let set : test_bit key n ≡ true = grind in
+    let stepped : next_key key (suc n) ≡ next_key key n = grind_qf (next_key_suc key n) in
+    stepped ∙ next_key_last_low n (c / 2) key low (omega (pow-suc 2 n))
+
+pub next_key_rev : (len c : ℕ) → c + 1 < 2 ^ len → next_key (rev_bits len c) len ≡ rev_bits len (c + 1)
+next_key_rev len c small =
+    next_key_rev_low len c (rev_bits len c) (mod-eq_of_lt (rev_bits_lt len c)) small
+
+pub next_key_last : (len c : ℕ) → c + 1 ≡ 2 ^ len → next_key (rev_bits len c) len ≡ rev_bits len c
+next_key_last len c last =
+    next_key_last_low len c (rev_bits len c) (mod-eq_of_lt (rev_bits_lt len c)) last
+
+-- ---- Keys against the stream
+
+-- A reversal over `a + b` bits, by its low `a` and high `b` bits: the low bits of a key are the
+-- reversal of the first bits of the codeword (the root index of a two-level table), and the high
+-- bits are the reversal of its last bits.
+pub rev_bits_split : (a b x : ℕ) → rev_bits (a + b) x ≡ rev_bits a (x / 2 ^ b) + rev_bits b x * 2 ^ a
+rev_bits_split a zero x =
+    let same : a + 0 ≡ a = omega in
+    let whole : x / 2 ^ 0 ≡ x = omega in
+    ap (λ n. rev_bits n x) same
+    ∙ sym (ap (rev_bits a) whole)
+    ∙ omega (ap (λ v. v * 2 ^ a) (rev_bits_zero x))
+rev_bits_split a (suc b) x =
+    let same : a + suc b ≡ suc (a + b) = omega in
+    let quotient : x / 2 ^ suc b ≡ x / 2 / 2 ^ b =
+        ap (λ c. x / c) (pow-succ' 2 b) ∙ sym (div-div-eq-div-mul x 2 (2 ^ b)) in
+    ap (λ n. rev_bits n x) same
+    ∙ omega (rev_bits_suc (a + b) x, rev_bits_split a b (x / 2), ap (λ q. x % 2 * q) (pow-add 2 a b),
+        ap (λ v. v * 2 ^ a) (rev_bits_suc b x), ap (rev_bits a) quotient)
+
+pub rev_bits_swap : (n x y : ℕ) → x < 2 ^ n → rev_bits n x ≡ y → x ≡ rev_bits n y
+rev_bits_swap n x y h e = sym (rev_bits_rev_bits n x h) ∙ ap (rev_bits n) e
+
+pub read_bits_val_lt : (d : List ℕ) (n pos : ℕ) → read_bits_val d pos n < 2 ^ n
+unfolding read_bits_val
+read_bits_val_lt d zero pos = omega
+read_bits_val_lt d (suc n) pos = omega (bit_lt_two d pos, read_bits_val_lt d n (suc pos), pow-suc 2 n)
+
+-- The low bits of a longer read are the shorter read: a table index holds the key of every
+-- shorter codeword that starts the stream.
+pub read_bits_val_mod : (d : List ℕ) (l n pos : ℕ) → l ≤ n
+    → read_bits_val d pos n % 2 ^ l ≡ read_bits_val d pos l
+unfolding read_bits_val
+read_bits_val_mod d zero n pos h = omega
+read_bits_val_mod d (suc l) zero pos h = absurd omega
+read_bits_val_mod d (suc l) (suc n) pos h =
+    let b = bit d pos in
+    let rest = read_bits_val d (suc pos) n in
+    let small : b < 2 = bit_lt_two d pos in
+    let half : (b + 2 * rest) / 2 ≡ rest = omega in
+    omega (mod_two_pow_suc (b + 2 * rest) l, ap (λ v. v % 2 ^ l) half, read_bits_val_mod d l n (suc pos) omega)
+
+-- The codeword `c` of length `l` starts the stream at `pos` iff `ReadBits(l)` there gives its
+-- key, the reversed codeword.
+pub msb_eq_iff_key : (d : List ℕ) (pos l c : ℕ) → c < 2 ^ l
+    → (bits_msb d pos l ≡ c) ↔ (read_bits_val d pos l ≡ rev_bits l c)
+msb_eq_iff_key d pos l c h =
+    (λ e. rev_bits_swap l (read_bits_val d pos l) c (read_bits_val_lt d l pos) (sym (bits_msb_eq_rev d l pos) ∙ e),
+     λ e. bits_msb_eq_rev d l pos ∙ ap (rev_bits l) e ∙ rev_bits_rev_bits l c h)
+
+-- ---- Tests of the definitions
+
+rev_bits_tests : (rev_bits 3 1 ≡ 4) × (rev_bits 4 3 ≡ 12) × (rev_bits 5 22 ≡ 13) × (rev_bits 3 9 ≡ 4)
+unfolding rev_bits
+rev_bits_tests = (refl, refl, refl, refl)
+
+-- The keys of length 3 in the order libwebp walks them: 0, 4, 2, 6, 1, 5, 3, 7; and 7 stays.
+next_key_tests : (next_key 0 3 ≡ 4) × (next_key 4 3 ≡ 2) × (next_key 2 3 ≡ 6) × (next_key 6 3 ≡ 1)
+    × (next_key 1 3 ≡ 5) × (next_key 5 3 ≡ 3) × (next_key 3 3 ≡ 7) × (next_key 7 3 ≡ 7)
+unfolding next_key test_bit
+next_key_tests = (refl, refl, refl, refl, refl, refl, refl, refl)

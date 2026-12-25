@@ -1,0 +1,129 @@
+-- **Animations of any frames**, lossless and lossy, the latter with or without an 'ALPH' chunk: `animation_plays` (Played.antt)
+-- without a hypothesis on the calls of `webp_decode`. What is asked is about the file: each lossy frame is one that `LossyPasses`
+-- (dec_webp/specs/StillPixels.antt) admits.
+
+from Rattle.dec_common.types use VP8StatusCode
+from Rattle.dec_webp.specs.AlphaData use AlphaPlain
+from Rattle.dec_webp.specs.LossyJoin use StreamPasses, lossy_joined
+from Rattle.dec_webp.specs.StillPixels use LossyPasses
+from Rattle.dec_webp.types use webp_dec-WebPDecoderConfig as Config
+from Rattle.demux.specs.Called use DecodeCall, PaintsRgba, room_left
+from Rattle.demux.specs.Ends use EndStep, RefusedCall, last_of, run_ends
+from Rattle.demux.specs.Playing use Drawn, Playing, drawn_inside, lossless_call, lossy_by, new_plays, playing_drawn, tag_cases
+from Rattle.demux.specs.Played use PlaysAll, frames_of, left_frame
+from Rattle.demux.specs.Run use Ready, Run, RunDecoded, canvases
+from Rattle.demux.specs.Shows use DecoderShows, run_is_decodes
+from Rattle.demux.types use anim_decode-WebPAnimDecoder as Decoder, demux-WebPIterator as Iter
+from Rattle.webp_spec.specs.AnimQuirks use libwebp_quirks
+from Rattle.webp_spec.specs.Bits use VP8L
+from Rattle.webp_spec.specs.Container use Demux, FrameInfo, Layout, VP8XInfo
+from Rattle.webp_spec.specs.Core use ForAll
+from Rattle.webp_spec.specs.Decode use Output
+from Rattle.webp_spec.specs.DecodeQuirks use decode_layout_with
+from Rattle.webp_spec_vp8.specs.Quirks use lossy_with
+use Rattle.webp_spec_vp8.specs.Quirks
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], drop, eqb, false, inl, inr, length, refl, take, true, ℕ, ℤ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌,
+    ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, take_of_length-le
+from std.List use map
+from std.Option use none-ne-some, some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- What is asked
+
+-- NAMED HYPOTHESIS, about the bytes of the file alone, frame by frame: `LossyPasses`. Empty for a lossless frame.
+abbrev pub FramesPass : List ℕ → List FrameInfo → Type 0
+FramesPass d frames = ForAll (λ f. LossyPasses d f.alph f.bits) frames
+
+-- ---- One call
+
+-- The call for the next frame draws it.
+pub call_draws : {d : List ℕ} {old : Decoder} {x : FrameInfo × List ℕ} {xs : List (FrameInfo × List ℕ)} {it : Iter}
+    {key : Bool} {cfg1 : Config} {r : VP8StatusCode} → Playing Quirks.libwebp_quirks d old (x ∷ xs) → (c : DecodeCall old it key cfg1 r)
+    → LossyPasses d x.0.alph x.0.bits → Drawn c x
+call_draws {d} {old} {x} {xs} {it} {key} {cfg1} {r} p c passes =
+    elim (tag_cases x.0) [
+      inl t ↦ lossless_call p c t
+    | inr t ↦
+        (let ask = passes (not_less x.0.bits.tag t) in
+         lossy_by p c t
+          (λ mode q alph w h at tag head f plane run from pay al room.
+            lossy_joined (c.allows.2 mode q alph w h at tag head) f plane run from (subst StreamPasses (sym pay) ask.0)
+              (subst AlphaPlain (sym al) ask.1) room))
+    ]
+  where
+    not_less : (t : ℕ) → t ≢ VP8L → eqb t VP8L ≡ false
+    not_less t ne = grind
+
+-- **And it writes no byte past the end of the canvas**: `webp_anim_decoder_get_next` does not stop at its check there.
+pub stays_inside : {d : List ℕ} {old : Decoder} {x : FrameInfo × List ℕ} {xs : List (FrameInfo × List ℕ)} {it : Iter}
+    {key : Bool} {cfg1 : Config} {r : VP8StatusCode} → Playing Quirks.libwebp_quirks d old (x ∷ xs) → (c : DecodeCall old it key cfg1 r)
+    → LossyPasses d x.0.alph x.0.bits
+    → old.info.canvas_width * 4 * (cfg1.output.height - 1) + cfg1.output.width * 4 ≤ room_left old it key
+stays_inside p c passes = drawn_inside p c (call_draws p c passes)
+
+-- ---- A run
+
+pub run_draws : (d : List ℕ) (d0 : Decoder) (after : List Decoder) (xs : List (FrameInfo × List ℕ))
+    → Playing Quirks.libwebp_quirks d d0 xs → (run : Run d0 after) → length after ≤ length xs → FramesPass d (map (λ z. z.0) xs)
+    → RunDecoded d0 after run xs × Playing Quirks.libwebp_quirks d (last_of d0 after) (drop (length after) xs)
+run_draws d d0 [] xs p run le pass = (tt, p)
+run_draws d d0 (next ∷ rest) [] p run le pass = absurd (omega (le))
+run_draws d d0 (next ∷ rest) (x ∷ xs) p run le pass =
+    let one = playing_drawn p run.0 (call_draws p run.0.5.1 pass.0) in
+    let more = run_draws d next rest xs one.1 run.1 (omega (le)) pass.1 in
+    ((one.0, more.0), more.1)
+
+pass_at : (d : List ℕ) (fs : List FrameInfo) (n : ℕ) (f : FrameInfo) → FramesPass d fs → get_elem? fs n ≡ Some f
+    → LossyPasses d f.alph f.bits
+pass_at d [] n f h e = absurd (none-ne-some f e)
+pass_at d (g ∷ fs) zero f h e = subst (λ f. LossyPasses d f.alph f.bits) (some-injective g f e) h.0
+pass_at d (g ∷ fs) (suc n) f h e = pass_at d fs n f h.1 e
+
+-- ---- The theorem
+
+-- **An animation** `d` of lossless and lossy frames, whose output in libwebp mode (for the blending, the flags and the loop filter) is
+-- `out`: the calls show its canvases, all of them, and then `None` (`PlaysAll`).
+pub mixed_animation : {d : List ℕ} {x : VP8XInfo} {bg loops : ℕ} {frames : List FrameInfo} {out : Output}
+    → Demux d (Layout.animated x bg loops frames)
+    → decode_layout_with libwebp_quirks (lossy_with Quirks.libwebp_quirks) d (Layout.animated x bg loops frames) ≡ Some out
+    → FramesPass d frames
+    → (d0 : Decoder) → Ready d0 → DecoderShows d d0 → PaintsRgba d0.config
+    → (after : List Decoder) → (run : Run d0 after)
+    → (new : Decoder) (result : Option ℤ) → EndStep (last_of d0 after) new result
+    → PlaysAll out frames d0 after new result
+mixed_animation {d} {x} {bg} {loops} {frames} {out} dem h pass d0 ready shows paints after run new result step =
+    let vq = Quirks.libwebp_quirks in
+    let r = run_is_decodes vq after ready shows dem h run in
+    let decoded = r.0 in
+    let same = frames_of vq d frames decoded r.1 in
+    let e = run_ends dem d0 ready shows after run new result step in
+    let p =
+        run_draws d d0 after decoded (new_plays vq {dec = d0} ready shows paints dem r.1) run (omega (e.0, r.4))
+          (subst (FramesPass d) same pass) in
+    let cs = r.2 p.0 in
+    let all : length after ≡ length frames → canvases after ≡ map (λ z. z.1) out.frames =
+        λ n. cs ∙ take_of_length-le (map (λ z. z.1) out.frames) (omega (n, r.3)) in
+    ( cs, e.0
+    , (λ none.
+        let done : length after ≡ length frames =
+            elim (ends_or_less (length after) (length frames) e.0) [
+              inl n ↦ n
+            | inr lt ↦
+                elim (e.2 none) [
+                  inl n ↦ n
+                | inr ref ↦
+                    let y = left_frame decoded (length after) (omega (lt, r.4)) in
+                    let q : Playing vq d (last_of d0 after) (y.0 ∷ y.1) = subst (Playing vq d (last_of d0 after)) y.2 p.1 in
+                    absurd
+                      (ref.5.5
+                        (call_draws q ref.5.4 (pass_at d frames (length after) y.0.0 pass (ap (λ l. get_elem? l (length after)) same ∙ y.3))).0)
+                ]
+            ] in
+        (done, all done, (e.1 done).1))
+    , (λ n. (e.1 n).0) )
+  where
+    ends_or_less : (k m : ℕ) → k ≤ m → (k ≡ m) ⊎ (k < m)
+    ends_or_less k m h = omega (h)

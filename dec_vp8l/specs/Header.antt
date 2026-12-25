@@ -1,0 +1,133 @@
+-- `ReadImageInfo`, `VP8LCheckSignature`, `VP8LGetInfo` against the specification's `read_header`.
+
+from Rattle.dec_vp8l.specs.Monad use guard_bind, pure_some, rb_bind, run_some
+from Rattle.dec_vp8l.specs.Reader use read_at, read_on, room_less
+from Rattle.utils_vp8l.specs.BitReader use Loaded, Reads, Ready, Room, Started, position, ready_loaded, ready_room
+from Rattle.webp_lemmas.specs.PrefixKeys use read_bits_val_lt
+from Rattle.utils_vp8l.types use bit_reader_utils-VP8LBitReader as BitReader
+from Rattle.webp_lemmas.specs.BitLaws use Bytes, byte_lt, read_bits_val_eq_field
+from Rattle.webp_spec.specs.Bits use bit, byte, read_bits_val
+from Rattle.webp_spec.specs.Lossless use rb, read_header, read_header_only, run, spec_prims, throw_if
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use get_elem?, get_or, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- `ReadImageInfo`: where the specification reads a header, the port reads the same one.
+abbrev pub InfoRead : BitReader → BitReader → ℕ → ℕ → Bool → Bool → Type 0
+InfoRead old new width height alpha result =
+    Loaded old → Room old 8 → (w h : ℕ) (a : Bool) (q : ℕ)
+    → read_header spec_prims old.buf.now (position old) ≡ Some ((w, h, a), q)
+    → (result ≡ true) × (width ≡ w) × (height ≡ h) × (alpha ≡ a) × Ready new × (position new ≡ q)
+      × (new.buf.now ≡ old.buf.now)
+
+-- `VP8LCheckSignature`.
+abbrev pub signature_ok : List ℕ → Bool
+signature_ok d = leb 5 (length d) && (eqb (byte d 0) 47 && eqb (byte d 4 / 2 ^ 5) 0)
+
+-- `VP8LGetInfo`.
+abbrev pub InfoGot : List ℕ → Option (ℕ × ℕ × Bool) → Type 0
+InfoGot d result = (r : ℕ × ℕ × Bool) → read_header_only d ≡ Some r → result ≡ Some r
+
+-- What a header that the specification reads says about the stream.
+pub header_read : (d : List ℕ) (at : ℕ) (r : (ℕ × ℕ × Bool) × ℕ) → read_header spec_prims d at ≡ Some r
+    → (at + 40 ≤ 8 * length d) × (read_bits_val d at 8 ≡ 47) × (r.0.0 ≡ read_bits_val d (at + 8) 14 + 1)
+      × (r.0.1 ≡ read_bits_val d (at + 22) 14 + 1) × (r.0.2 ≡ eqb (read_bits_val d (at + 36) 1) 1)
+      × (read_bits_val d (at + 37) 3 ≡ 0) × (r.1 ≡ at + 40)
+unfolding read_header
+header_read d at r given =
+    let s1 = rb_bind d 8 at _ r given in
+    let s2 = guard_bind (not (eqb (read_bits_val d at 8) 47)) (at + 8) _ r s1.1 in
+    let s3 = rb_bind d 14 (at + 8) _ r s2.1 in
+    let s4 = rb_bind d 14 (at + 8 + 14) _ r s3.1 in
+    let s5 = rb_bind d 1 (at + 8 + 14 + 14) _ r s4.1 in
+    let s6 = rb_bind d 3 (at + 8 + 14 + 14 + 1) _ r s5.1 in
+    let s7 = guard_bind (not (eqb (read_bits_val d (at + 8 + 14 + 14 + 1) 3) 0)) (at + 8 + 14 + 14 + 1 + 3) _ r s6.1 in
+    let last = pure_some _ _ r s7.1 in
+    let p22 : at + 8 + 14 ≡ at + 22 = omega in
+    let p36 : at + 8 + 14 + 14 ≡ at + 36 = omega in
+    let p37 : at + 8 + 14 + 14 + 1 ≡ at + 37 = omega in
+    let sig : read_bits_val d at 8 ≡ 47 = grind only (s2.0) in
+    let ver : read_bits_val d (at + 8 + 14 + 14 + 1) 3 ≡ 0 = grind only (s7.0) in
+    ( omega (s6.0)
+    , sig
+    , ap (λ t. t.0) last.0
+    , ap (λ t. t.1) last.0 ∙ ap (λ p. read_bits_val d p 14 + 1) p22
+    , ap (λ t. t.2) last.0 ∙ ap (λ p. eqb (read_bits_val d p 1) 1) p36
+    , ap (λ p. read_bits_val d p 3) (sym p37) ∙ ver
+    , omega (last.1)
+    )
+
+-- The bits of one byte.
+pub byte_field : (d : List ℕ) (k s n : ℕ) → s + n ≤ 8
+    → read_bits_val d (8 * k + s) n ≡ byte d k / 2 ^ s % 2 ^ n
+byte_field d k s n fits =
+    read_bits_val_eq_field d (byte d k) n (8 * k + s) s (λ j lt.
+        let e1 : (8 * k + s + j) / 8 ≡ k = omega in
+        let e2 : (8 * k + s + j) % 8 ≡ s + j = omega in
+        ap (λ i. byte d i / 2 ^ ((8 * k + s + j) % 8) % 2) e1 ∙ ap (λ t. byte d k / 2 ^ t % 2) e2)
+
+-- The first read of `ReadImageInfo`: the signature.
+pub info_first : (b0 b1 : BitReader) (v1 : ℕ) → Reads b0 8 b1 v1 → Loaded b0 → Room b0 8
+    → (r : (ℕ × ℕ × Bool) × ℕ) → read_header spec_prims b0.buf.now (position b0) ≡ Some r → v1 ≡ 47
+info_first b0 b1 v1 k1 loaded room r given =
+    let d = b0.buf.now in
+    let at = position b0 in
+    let hd = header_read d at r given in
+    let a1 = read_at d b0 b1 8 8 v1 at k1 loaded room omega omega refl refl (omega (hd.0)) in
+    a1.0 ∙ hd.1
+
+-- The five reads of `ReadImageInfo`.
+pub info_chain : (b0 b1 b2 b3 b4 b5 : BitReader) (v1 v2 v3 v4 v5 : ℕ)
+    → Reads b0 8 b1 v1 → Reads b1 14 b2 v2 → Reads b2 14 b3 v3 → Reads b3 1 b4 v4 → Reads b4 3 b5 v5
+    → Loaded b0 → Room b0 8 → (r : (ℕ × ℕ × Bool) × ℕ) → read_header spec_prims b0.buf.now (position b0) ≡ Some r
+    → (v2 + 1 ≡ r.0.0) × (v3 + 1 ≡ r.0.1) × (not (eqb v4 0) ≡ r.0.2) × (v5 ≡ 0) × Ready b5
+      × (position b5 ≡ r.1) × (b5.buf.now ≡ b0.buf.now)
+info_chain b0 b1 b2 b3 b4 b5 v1 v2 v3 v4 v5 k1 k2 k3 k4 k5 loaded room r given =
+    let d = b0.buf.now in
+    let at = position b0 in
+    let hd = header_read d at r given in
+    let a1 = read_at d b0 b1 8 8 v1 at k1 loaded room omega omega refl refl (omega (hd.0)) in
+    let a2 = read_on d b1 b2 14 v2 (at + 8) k2 a1.1 omega a1.3 a1.2 (omega (hd.0)) in
+    let a3 = read_on d b2 b3 14 v3 (at + 22) k3 a2.1 omega a2.3 (omega (a2.2)) (omega (hd.0)) in
+    let a4 = read_on d b3 b4 1 v4 (at + 36) k4 a3.1 omega a3.3 (omega (a3.2)) (omega (hd.0)) in
+    let a5 = read_on d b4 b5 3 v5 (at + 37) k5 a4.1 omega a4.3 (omega (a4.2)) (omega (hd.0)) in
+    let bit : read_bits_val d (at + 36) 1 < 2 ^ 1 = read_bits_val_lt d 1 (at + 36) in
+    let alpha : not (eqb v4 0) ≡ r.0.2 = grind only (a4.0, hd.4, bit) in
+    ( ap (λ x. x + 1) a2.0 ∙ sym hd.2
+    , ap (λ x. x + 1) a3.0 ∙ sym hd.3
+    , alpha
+    , a5.0 ∙ hd.5
+    , a5.1
+    , omega (a5.2, hd.6)
+    , a5.3
+    )
+
+-- A header that the specification reads from the start of the data: `VP8LCheckSignature` holds.
+pub header_only : (d : List ℕ) → Bytes d → (r : ℕ × ℕ × Bool) → read_header_only d ≡ Some r
+    → (5 ≤ length d) × (signature_ok d ≡ true) × ((q : ℕ) × (read_header spec_prims d 0 ≡ Some (r, q)))
+unfolding read_header_only
+header_only d bytes r given =
+    let ran = run_some (read_header spec_prims d) 0 r given in
+    let hd = header_read d 0 (r, ran.0) ran.1 in
+    let f0 : read_bits_val d 0 8 ≡ byte d 0 / 2 ^ 0 % 2 ^ 8 = byte_field d 0 0 8 omega in
+    let f4 : read_bits_val d 37 3 ≡ byte d 4 / 2 ^ 5 % 2 ^ 3 = byte_field d 4 5 3 omega in
+    let b0 : byte d 0 ≡ 47 = omega (f0, hd.1, byte_lt d bytes 0) in
+    let b4 : byte d 4 / 2 ^ 5 ≡ 0 = omega (f4, hd.5, byte_lt d bytes 4) in
+    let long : 5 ≤ length d = omega (hd.0) in
+    (long, grind only (long, b0, b4), ran)
+
+-- `VP8LGetInfo` after `VP8LInitBitReader` and `ReadImageInfo`.
+pub info_got : (d : List ℕ) (b1 b2 : BitReader) (w h : ℕ) (a res : Bool) → Started d b1 → InfoRead b1 b2 w h a res
+    → (r : ℕ × ℕ × Bool) (q : ℕ) → read_header spec_prims d 0 ≡ Some (r, q)
+    → (res ≡ true) × (Some (w, h, a) ≡ Some r)
+info_got d b1 b2 w h a res started read r q given =
+    let here : read_header spec_prims b1.buf.now (position b1) ≡ Some ((r.0, r.1, r.2), q) =
+        ap (λ b. read_header spec_prims b (position b1)) started.2 ∙ ap (λ p. read_header spec_prims d p) started.1 ∙ given in
+    let got = read (ready_loaded b1 started.0) (room_less b1 56 8 (ready_room b1 started.0) omega) r.0 r.1 r.2 q here in
+    ( got.0
+    , ap (λ x. Some (x, h, a)) got.1 ∙ ap (λ y. Some (r.0, y, a)) got.2 ∙ ap (λ z. Some (r.0, r.1, z)) got.3
+    )

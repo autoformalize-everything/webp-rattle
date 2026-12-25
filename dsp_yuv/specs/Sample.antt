@@ -1,0 +1,449 @@
+-- libwebp's point sampler (`YuvToRgbaRow`, `WebPSamplerProcessPlane` of `yuv.c`) and
+-- `DispatchAlpha_C` of `alpha_processing.c`, one pixel at a time.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.dsp_yuv.specs.Upsample use for_count_snoc
+from Rattle.dsp_yuv.specs.Yuv use put_at, put_rgb, put_rgba_at
+from Rattle.webp_lemmas.specs.BitLaws use Bytes, byte_at, byte_lt
+from Rattle.webp_spec_vp8.specs.Basics use basics_computes, for_count, for_range, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.ToRGBA use
+    clip8, mul_hi, put_rgba, rd_plane, wr_plane, yuv_to_b, yuv_to_g, yuv_to_r
+from native.Bits use
+    bit_and-bit_not-two-pow-sub-one, bit_and-le_left, bit_and-le_right, bit_and-two-pow-sub-one
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- `YuvToRgbaRow`
+
+-- The pixel `i` of a row: its luma, and the chroma sample `i / 2` (no filter).
+abbrev pub sample_px : (y u v : List ℕ) (o : ℕ) (i : ℕ) (out : List ℕ) → List ℕ
+sample_px y u v o i out = put_at out (o + 4 * i) (rd_plane y i) (rd_plane u (i / 2)) (rd_plane v (i / 2))
+
+-- Where the row starts at a pixel, this is the specification's `put_rgba`.
+pub sample_px_rgba : (y u v : List ℕ) (p i : ℕ) (out : List ℕ)
+    → sample_px y u v (4 * p) i out ≡ put_rgba out (p + i) (rd_plane y i) (rd_plane u (i / 2)) (rd_plane v (i / 2))
+sample_px_rgba y u v p i out =
+    let place : 4 * p + 4 * i ≡ 4 * (p + i) = omega in
+    ap (λ o. put_at out o (rd_plane y i) (rd_plane u (i / 2)) (rd_plane v (i / 2))) place
+    ∙ sym (put_rgba_at out (p + i) (rd_plane y i) (rd_plane u (i / 2)) (rd_plane v (i / 2)))
+
+-- A row of `len` pixels, written from the byte offset `o`.
+unfoldable pub sample_row : (y u v : List ℕ) (out : List ℕ) (o len : ℕ) → List ℕ
+sample_row y u v out o len = for_range 0 len out (sample_px y u v o)
+
+-- ---- `WebPSamplerProcessPlane`
+
+-- The row `j` of a plane: rows of luma are `y_stride` apart, rows of chroma `uv_stride` (one
+-- for two rows of luma), rows of pixels `dst_stride`.
+abbrev pub sample_line : (y : List ℕ) (y_stride : ℕ) (u v : List ℕ) (uv_stride o dst_stride width : ℕ)
+    (j : ℕ) (out : List ℕ) → List ℕ
+sample_line y y_stride u v uv_stride o dst_stride width j out =
+    sample_row (drop (j * y_stride) y) (drop (j / 2 * uv_stride) u) (drop (j / 2 * uv_stride) v) out
+      (o + j * dst_stride) width
+
+unfoldable pub sample_plane : (y : List ℕ) (y_stride : ℕ) (u v : List ℕ) (uv_stride : ℕ) (out : List ℕ)
+    (o dst_stride width height : ℕ) → List ℕ
+sample_plane y y_stride u v uv_stride out o dst_stride width height =
+    for_range 0 height out (sample_line y y_stride u v uv_stride o dst_stride width)
+
+-- ---- `DispatchAlpha_C`
+
+-- The alpha value `i` of a row goes to every fourth byte.
+abbrev pub alpha_px : (alpha : List ℕ) (a d : ℕ) (i : ℕ) (out : List ℕ) → List ℕ
+alpha_px alpha a d i out = set out (d + 4 * i) (rd_plane alpha (a + i))
+
+abbrev pub alpha_line : (alpha : List ℕ) (alpha_stride width o dst_stride : ℕ) (j : ℕ) (out : List ℕ) → List ℕ
+alpha_line alpha alpha_stride width o dst_stride j out =
+    for_range 0 width out (alpha_px alpha (j * alpha_stride) (o + j * dst_stride))
+
+-- What `DispatchAlpha_C` writes: `width` x `height` alpha values, into the bytes `o + 4 i` of
+-- each row of the picture.
+unfoldable pub alpha_plane : (alpha : List ℕ) (alpha_stride width height : ℕ) (out : List ℕ) (o dst_stride : ℕ)
+    → List ℕ
+alpha_plane alpha alpha_stride width height out o dst_stride =
+    for_range 0 height out (alpha_line alpha alpha_stride width o dst_stride)
+
+-- The `&` of the alpha values of a row, and of all rows, from `0xff`.
+abbrev pub mask_line : (alpha : List ℕ) (alpha_stride width : ℕ) (j : ℕ) (m : ℕ) → ℕ
+mask_line alpha alpha_stride width j m =
+    for_range 0 width m (λ i m. bit_and m (rd_plane alpha (j * alpha_stride + i)))
+
+unfoldable pub alpha_mask : (alpha : List ℕ) (alpha_stride width height : ℕ) → ℕ
+alpha_mask alpha alpha_stride width height = for_range 0 height 255 (mask_line alpha alpha_stride width)
+
+-- ---- The loops of the port
+
+-- `yuv_to_rgba_row` after `k` turns (two pixels a turn).
+abbrev pub RowPairs : (y u v old : List ℕ) (o : ℕ) (dst : List ℕ) (d y_pos k : ℕ) → Type 0
+RowPairs y u v old o dst d y_pos k =
+    (y_pos ≡ 2 * k) × (d ≡ o + 8 * k) × (dst ≡ for_count (2 * k) 0 old (sample_px y u v o))
+
+-- `webp_sampler_process_plane` after `j` rows.
+abbrev pub PlaneRows : (y : List ℕ) (y_stride : ℕ) (u v : List ℕ) (uv_stride : ℕ) (old : List ℕ)
+    (o dst_stride width height : ℕ) (dst : List ℕ) (y_pos uv_pos d j : ℕ) → Type 0
+PlaneRows y y_stride u v uv_stride old o dst_stride width height dst y_pos uv_pos d j =
+    (j ≤ height) × (y_pos ≡ j * y_stride) × (uv_pos ≡ j / 2 * uv_stride) × (d ≡ o + j * dst_stride)
+    × (dst ≡ for_count j 0 old (sample_line y y_stride u v uv_stride o dst_stride width))
+
+-- `dispatch_alpha` after `j` rows, and after `i` values of a row.
+abbrev pub AlphaRows : (alpha : List ℕ) (alpha_stride width height : ℕ) (old : List ℕ) (o dst_stride : ℕ)
+    (dst : List ℕ) (mask a d j : ℕ) → Type 0
+AlphaRows alpha alpha_stride width height old o dst_stride dst mask a d j =
+    (j ≤ height) × (a ≡ j * alpha_stride) × (d ≡ o + j * dst_stride)
+    × (dst ≡ for_count j 0 old (alpha_line alpha alpha_stride width o dst_stride))
+    × (mask ≡ for_count j 0 255 (mask_line alpha alpha_stride width))
+
+abbrev pub AlphaRow : (alpha : List ℕ) (width a d : ℕ) (dst0 : List ℕ) (mask0 : ℕ) (dst : List ℕ) (mask i : ℕ)
+    → Type 0
+AlphaRow alpha width a d dst0 mask0 dst mask i =
+    (i ≤ width) × (dst ≡ for_count i 0 dst0 (alpha_px alpha a d))
+    × (mask ≡ for_count i 0 mask0 (λ i m. bit_and m (rd_plane alpha (a + i))))
+
+-- One more turn of a loop that counts from 0.
+pub count_next : {S : Type 0} (f : ℕ → S → S) (s cur new : S) (n n' : ℕ) → n' ≡ n + 1
+    → cur ≡ for_count n 0 s f → new ≡ f n cur → new ≡ for_count n' 0 s f
+count_next f s cur new n n' next at step =
+    let more : n' ≡ suc n = omega in
+    let index : 0 + n ≡ n = omega in
+    step
+    ∙ ap (f n) at
+    ∙ sym (ap (λ j. f j (for_count n 0 s f)) index)
+    ∙ sym (for_count_snoc n 0 s f)
+    ∙ sym (ap (λ m. for_count m 0 s f) more)
+
+-- All the turns of a loop that counts from 0, as `for_range` has them.
+pub count_all : {S : Type 0} (f : ℕ → S → S) (s cur : S) (n len : ℕ) → n ≡ len
+    → cur ≡ for_count n 0 s f → cur ≡ for_range 0 len s f
+count_all f s cur n len all at =
+    let same : n ≡ len - 0 = omega in
+    at ∙ ap (λ m. for_count m 0 s f) same
+
+-- ---- `yuv_to_rgba_row`
+
+-- `len & ~1`, in the 64-bit `usize`.
+pub even_part : (space len : ℕ) → space ≡ 2 ^ 64 → len < space → bit_and len (space - 1 - 1) ≡ len / 2 * 2
+even_part space len wide small =
+    let small' : len < 2 ^ 64 = omega in
+    let mask : space - 1 - 1 ≡ 2 ^ 64 - 1 - (2 ^ 1 - 1) = omega in
+    ap (bit_and len) mask ∙ bit_and-bit_not-two-pow-sub-one 64 1 len small'
+
+-- A pixel, as the port writes it.
+pub px_written : (y u v : List ℕ) (o i j d a b c : ℕ) (out new : List ℕ)
+    → get_elem? y i ≡ Some a → get_elem? u j ≡ Some b → get_elem? v j ≡ Some c
+    → j ≡ i / 2 → d ≡ o + 4 * i
+    → new ≡ put_at out d a b c
+    → new ≡ sample_px y u v o i out
+px_written y u v o i j d a b c out new at_y at_u at_v half place written =
+    written
+    ∙ ap (λ s. put_at out s a b c) place
+    ∙ ap (λ s. put_at out (o + 4 * i) s b c) (sym (byte_at y i a at_y))
+    ∙ ap (λ s. put_at out (o + 4 * i) (rd_plane y i) s c) (sym (byte_at u j b at_u) ∙ ap (rd_plane u) half)
+    ∙ ap (λ s. put_at out (o + 4 * i) (rd_plane y i) (rd_plane u (i / 2)) s)
+        (sym (byte_at v j c at_v) ∙ ap (rd_plane v) half)
+
+-- The two pixels of a turn.
+pub row_next : (y u v old : List ℕ) (o : ℕ) (dst n1 n2 : List ℕ) (d y_pos k d' y_pos' k' a a' b c : ℕ)
+    → RowPairs y u v old o dst d y_pos k
+    → get_elem? y y_pos ≡ Some a → get_elem? y (y_pos + 1) ≡ Some a'
+    → get_elem? u k ≡ Some b → get_elem? v k ≡ Some c
+    → n1 ≡ put_at dst d a b c → n2 ≡ put_at n1 (d + 4) a' b c
+    → y_pos' ≡ y_pos + 2 → k' ≡ k + 1 → d' ≡ d + 2 * 4
+    → RowPairs y u v old o n2 d' y_pos' k'
+row_next y u v old o dst n1 n2 d y_pos k d' y_pos' k' a a' b c inv at_y at_y' at_u at_v e1 e2 ny nk nd =
+    let f = sample_px y u v o in
+    let p1 : n1 ≡ f y_pos dst =
+        px_written y u v o y_pos k d a b c dst n1 at_y at_u at_v (omega (inv.0)) (omega (inv.0, inv.1)) e1 in
+    let p2 : n2 ≡ f (y_pos + 1) n1 =
+        px_written y u v o (y_pos + 1) k (d + 4) a' b c n1 n2 at_y' at_u at_v (omega (inv.0))
+          (omega (inv.0, inv.1)) e2 in
+    let at0 : dst ≡ for_count y_pos 0 old f = inv.2 ∙ ap (λ m. for_count m 0 old f) (sym inv.0) in
+    let at1 : n1 ≡ for_count (y_pos + 1) 0 old f = count_next f old dst n1 y_pos (y_pos + 1) refl at0 p1 in
+    let at2 : n2 ≡ for_count (2 * k') 0 old f =
+        count_next f old n1 n2 (y_pos + 1) (2 * k') (omega (inv.0, nk)) at1 p2 in
+    (omega (inv.0, ny, nk), omega (inv.1, nd, nk), at2)
+
+-- The end of a row of even length, and of odd length.
+pub row_even : (y u v old : List ℕ) (o len space : ℕ) (dst new : List ℕ) (d y_pos k : ℕ)
+    → RowPairs y u v old o dst d y_pos k
+    → space ≡ 2 ^ 64 → len < space → d ≡ o + bit_and len (space - 1 - 1) * 4
+    → bit_and len 1 ≡ 0 → new ≡ dst
+    → new ≡ sample_row y u v old o len
+row_even y u v old o len space dst new d y_pos k inv wide small done even e =
+    let part = even_part space len wide small in
+    let low : bit_and len 1 ≡ len % 2 = bit_and-two-pow-sub-one 1 len in
+    let all : 2 * k ≡ len = omega (inv.1, done, part, low, even) in
+    e ∙ count_all (sample_px y u v o) old dst (2 * k) len all inv.2 ∙ unfold sample_row in refl
+
+pub row_odd : (y u v old : List ℕ) (o len space : ℕ) (dst new : List ℕ) (d y_pos k a b c : ℕ)
+    → RowPairs y u v old o dst d y_pos k
+    → space ≡ 2 ^ 64 → len < space → d ≡ o + bit_and len (space - 1 - 1) * 4
+    → bit_and len 1 ≢ 0
+    → get_elem? y y_pos ≡ Some a → get_elem? u k ≡ Some b → get_elem? v k ≡ Some c
+    → new ≡ put_at dst d a b c
+    → new ≡ sample_row y u v old o len
+row_odd y u v old o len space dst new d y_pos k a b c inv wide small done odd at_y at_u at_v e =
+    let f = sample_px y u v o in
+    let part = even_part space len wide small in
+    let low : bit_and len 1 ≡ len % 2 = bit_and-two-pow-sub-one 1 len in
+    let rem : len % 2 ≡ 1 = grind only (low, odd) in
+    let all : 2 * k + 1 ≡ len = omega (inv.1, done, part, rem) in
+    let p : new ≡ f (2 * k) dst =
+        px_written y u v o (2 * k) k d a b c dst new
+          (subst (λ m. get_elem? y m ≡ Some a) inv.0 at_y) at_u at_v omega (omega (inv.1)) e in
+    count_all f old new (2 * k + 1) len all (count_next f old dst new (2 * k) (2 * k + 1) refl inv.2 p)
+    ∙ unfold sample_row in refl
+
+-- ---- `webp_sampler_process_plane`
+
+-- A row of the plane, as the port writes it.
+pub line_written : (y : List ℕ) (y_stride : ℕ) (u v : List ℕ) (uv_stride o dst_stride width : ℕ)
+    (j y_pos uv_pos d : ℕ) (ys us vs out new : List ℕ)
+    → y_pos ≡ j * y_stride → uv_pos ≡ j / 2 * uv_stride → d ≡ o + j * dst_stride
+    → ys ≡ drop y_pos y → us ≡ drop uv_pos u → vs ≡ drop uv_pos v
+    → new ≡ sample_row ys us vs out d width
+    → new ≡ sample_line y y_stride u v uv_stride o dst_stride width j out
+line_written y y_stride u v uv_stride o dst_stride width j y_pos uv_pos d ys us vs out new py puv pd ey eu ev e =
+    e
+    ∙ ap (λ l. sample_row l us vs out d width) (ey ∙ ap (λ n. drop n y) py)
+    ∙ ap (λ l. sample_row (drop (j * y_stride) y) l vs out d width) (eu ∙ ap (λ n. drop n u) puv)
+    ∙ ap (λ l. sample_row (drop (j * y_stride) y) (drop (j / 2 * uv_stride) u) l out d width)
+        (ev ∙ ap (λ n. drop n v) puv)
+    ∙ ap (λ n. sample_row (drop (j * y_stride) y) (drop (j / 2 * uv_stride) u) (drop (j / 2 * uv_stride) v) out
+            n width) pd
+
+-- A row further down: `a` rows of `s` and one more.
+pub stride_next : (j s p p' : ℕ) → p ≡ j * s → p' ≡ p + s → p' ≡ (j + 1) * s
+stride_next j s p p' at next = next ∙ ap (λ q. q + s) at ∙ grind
+
+-- The chroma row moves after an odd row of luma.
+pub chroma_moves : (j s p p' : ℕ) → p ≡ j / 2 * s → bit_and j 1 ≢ 0 → p' ≡ p + s → p' ≡ (j + 1) / 2 * s
+chroma_moves j s p p' at odd next =
+    let low : bit_and j 1 ≡ j % 2 = bit_and-two-pow-sub-one 1 j in
+    let rem : j % 2 ≡ 1 = grind only (low, odd) in
+    let half : j / 2 + 1 ≡ (j + 1) / 2 = omega in
+    stride_next (j / 2) s p p' at next ∙ ap (λ q. q * s) half
+
+pub chroma_stays : (j s p p' : ℕ) → p ≡ j / 2 * s → bit_and j 1 ≡ 0 → p' ≡ p → p' ≡ (j + 1) / 2 * s
+chroma_stays j s p p' at even same =
+    let low : bit_and j 1 ≡ j % 2 = bit_and-two-pow-sub-one 1 j in
+    let half : j / 2 ≡ (j + 1) / 2 = omega in
+    same ∙ at ∙ ap (λ q. q * s) half
+
+-- One more row.
+pub plane_next : (y : List ℕ) (y_stride : ℕ) (u v : List ℕ) (uv_stride : ℕ) (old : List ℕ)
+    (o dst_stride width height : ℕ) (dst new ys us vs : List ℕ) (y_pos uv_pos d j y_pos' uv_pos' d' j' : ℕ)
+    → PlaneRows y y_stride u v uv_stride old o dst_stride width height dst y_pos uv_pos d j
+    → j < height
+    → ys ≡ drop y_pos y → us ≡ drop uv_pos u → vs ≡ drop uv_pos v
+    → new ≡ sample_row ys us vs dst d width
+    → y_pos' ≡ y_pos + y_stride
+    → ((bit_and j 1 ≢ 0) × (uv_pos' ≡ uv_pos + uv_stride)) ⊎ ((bit_and j 1 ≡ 0) × (uv_pos' ≡ uv_pos))
+    → d' ≡ d + dst_stride → j' ≡ j + 1
+    → PlaneRows y y_stride u v uv_stride old o dst_stride width height new y_pos' uv_pos' d' j'
+plane_next y y_stride u v uv_stride old o dst_stride width height dst new ys us vs y_pos uv_pos d j y_pos'
+  uv_pos' d' j' inv more ey eu ev e ny nuv nd nj =
+    let f = sample_line y y_stride u v uv_stride o dst_stride width in
+    let line : new ≡ f j dst =
+        line_written y y_stride u v uv_stride o dst_stride width j y_pos uv_pos d ys us vs dst new inv.1 inv.2
+          inv.3 ey eu ev e in
+    let back : j + 1 ≡ j' = omega in
+    let chroma : uv_pos' ≡ (j + 1) / 2 * uv_stride =
+        elim nuv [
+          inl odd ↦ chroma_moves j uv_stride uv_pos uv_pos' inv.2 odd.0 odd.1
+        | inr even ↦ chroma_stays j uv_stride uv_pos uv_pos' inv.2 even.0 even.1
+        ] in
+    let place : d' ≡ o + (j + 1) * dst_stride =
+        nd ∙ ap (λ q. q + dst_stride) inv.3 ∙ grind in
+    ( omega
+    , stride_next j y_stride y_pos y_pos' inv.1 ny ∙ ap (λ q. q * y_stride) back
+    , chroma ∙ ap (λ q. q / 2 * uv_stride) back
+    , place ∙ ap (λ q. o + q * dst_stride) back
+    , count_next f old dst new j j' nj inv.4 line )
+
+-- All the rows.
+pub plane_done : (y : List ℕ) (y_stride : ℕ) (u v : List ℕ) (uv_stride : ℕ) (old : List ℕ)
+    (o dst_stride width height : ℕ) (dst new : List ℕ) (y_pos uv_pos d j : ℕ)
+    → PlaneRows y y_stride u v uv_stride old o dst_stride width height dst y_pos uv_pos d j
+    → height ≤ j → new ≡ dst
+    → new ≡ sample_plane y y_stride u v uv_stride old o dst_stride width height
+plane_done y y_stride u v uv_stride old o dst_stride width height dst new y_pos uv_pos d j inv done e =
+    e
+    ∙ count_all (sample_line y y_stride u v uv_stride o dst_stride width) old dst j height omega inv.4
+    ∙ unfold sample_plane in refl
+
+-- ---- `dispatch_alpha`
+
+-- One more alpha value of a row.
+pub alpha_next : (alpha : List ℕ) (width a d : ℕ) (dst0 : List ℕ) (mask0 : ℕ) (dst new : List ℕ)
+    (mask i mask' i' e av : ℕ)
+    → AlphaRow alpha width a d dst0 mask0 dst mask i
+    → i < width
+    → get_elem? alpha (a + i) ≡ Some e → e < 2 ^ 8 → av ≡ e
+    → new ≡ set dst (d + 4 * i) (av % 2 ^ 8)
+    → mask' ≡ bit_and mask av
+    → i' ≡ i + 1
+    → AlphaRow alpha width a d dst0 mask0 new mask' i'
+alpha_next alpha width a d dst0 mask0 dst new mask i mask' i' e av inv more at small is written masked next =
+    let value : rd_plane alpha (a + i) ≡ e = byte_at alpha (a + i) e at in
+    let low : av % 2 ^ 8 ≡ rd_plane alpha (a + i) = omega (value, small, is) in
+    let same : av ≡ rd_plane alpha (a + i) = omega (value, is) in
+    ( omega
+    , count_next (alpha_px alpha a d) dst0 dst new i i' next inv.1
+        (written ∙ ap (λ b. set dst (d + 4 * i) b) low)
+    , count_next (λ i m. bit_and m (rd_plane alpha (a + i))) mask0 mask mask' i i' next inv.2
+        (masked ∙ ap (λ b. bit_and mask b) same) )
+
+-- One more row of alpha values.
+pub alpha_rows_next : (alpha : List ℕ) (alpha_stride width height : ℕ) (old : List ℕ) (o dst_stride : ℕ)
+    (dst new : List ℕ) (mask a d j mask' i a' d' j' : ℕ)
+    → AlphaRows alpha alpha_stride width height old o dst_stride dst mask a d j
+    → j < height
+    → AlphaRow alpha width a d dst mask new mask' i
+    → width ≤ i
+    → a' ≡ a + alpha_stride → d' ≡ d + dst_stride → j' ≡ j + 1
+    → AlphaRows alpha alpha_stride width height old o dst_stride new mask' a' d' j'
+alpha_rows_next alpha alpha_stride width height old o dst_stride dst new mask a d j mask' i a' d' j' inv more row
+  done na nd nj =
+    let back : j + 1 ≡ j' = omega in
+    let place : d' ≡ o + (j + 1) * dst_stride = nd ∙ ap (λ q. q + dst_stride) inv.2 ∙ grind in
+    let line : new ≡ alpha_line alpha alpha_stride width o dst_stride j dst =
+        count_all (alpha_px alpha a d) dst new i width omega row.1
+        ∙ ap (λ q. for_range 0 width dst (alpha_px alpha q d)) inv.1
+        ∙ ap (λ q. for_range 0 width dst (alpha_px alpha (j * alpha_stride) q)) inv.2 in
+    let masked : mask' ≡ mask_line alpha alpha_stride width j mask =
+        count_all (λ i m. bit_and m (rd_plane alpha (a + i))) mask mask' i width omega row.2
+        ∙ ap (λ q. for_range 0 width mask (λ i m. bit_and m (rd_plane alpha (q + i)))) inv.1 in
+    ( omega
+    , stride_next j alpha_stride a a' inv.1 na ∙ ap (λ q. q * alpha_stride) back
+    , place ∙ ap (λ q. o + q * dst_stride) back
+    , count_next (alpha_line alpha alpha_stride width o dst_stride) old dst new j j' nj inv.3 line
+    , count_next (mask_line alpha alpha_stride width) 255 mask mask' j j' nj inv.4 masked )
+
+-- All the rows of alpha values: what is written, and the mask.
+pub alpha_written : (alpha : List ℕ) (alpha_stride width height : ℕ) (old : List ℕ) (o dst_stride : ℕ)
+    (dst new : List ℕ) (mask a d j : ℕ)
+    → AlphaRows alpha alpha_stride width height old o dst_stride dst mask a d j
+    → height ≤ j → new ≡ dst
+    → new ≡ alpha_plane alpha alpha_stride width height old o dst_stride
+alpha_written alpha alpha_stride width height old o dst_stride dst new mask a d j inv done e =
+    e
+    ∙ count_all (alpha_line alpha alpha_stride width o dst_stride) old dst j height omega inv.3
+    ∙ unfold alpha_plane in refl
+
+pub alpha_masked : (alpha : List ℕ) (alpha_stride width height : ℕ) (old : List ℕ) (o dst_stride : ℕ)
+    (dst : List ℕ) (mask a d j : ℕ)
+    → AlphaRows alpha alpha_stride width height old o dst_stride dst mask a d j
+    → height ≤ j
+    → mask ≡ alpha_mask alpha alpha_stride width height
+alpha_masked alpha alpha_stride width height old o dst_stride dst mask a d j inv done =
+    count_all (mask_line alpha alpha_stride width) 255 mask j height omega inv.4
+    ∙ unfold alpha_mask in refl
+
+-- ---- What the mask says: it is 0xff where every alpha value is
+
+-- Every alpha value of the `width` x `height` window is 0xff.
+abbrev pub Opaque : (alpha : List ℕ) (alpha_stride width height : ℕ) → Type 0
+Opaque alpha alpha_stride width height =
+    (j i : ℕ) → j < height → i < width → rd_plane alpha (j * alpha_stride + i) ≡ 255
+
+-- `&` of two bytes is 0xff only where both are.
+and_full : (m v : ℕ) → m ≤ 255 → v ≤ 255 → bit_and m v ≡ 255 → (m ≡ 255) × (v ≡ 255)
+and_full m v sm sv full = (omega (bit_and-le_left m v, full, sm), omega (bit_and-le_right m v, full, sv))
+
+-- The `&` of `n` values `g i, g (i + 1), ..`, from `m`.
+abbrev fold_and : (g : ℕ → ℕ) (n i m : ℕ) → ℕ
+fold_and g n i m = for_count n i m (λ k s. bit_and s (g k))
+
+fold_le : (g : ℕ → ℕ) (n i m : ℕ) → fold_and g n i m ≤ m
+unfolding for_count
+fold_le g zero i m = omega
+fold_le g (suc n) i m = omega (fold_le g n (suc i) (bit_and m (g i)), bit_and-le_left m (g i))
+
+fold_full : (g : ℕ → ℕ) (n i m : ℕ) → m ≤ 255 → ((k : ℕ) → g k ≤ 255) → fold_and g n i m ≡ 255
+    → (m ≡ 255) × ((k : ℕ) → i ≤ k → k < i + n → g k ≡ 255)
+unfolding for_count
+fold_full g zero i m sm sg full = (full, λ k ge lt. absurd omega)
+fold_full g (suc n) i m sm sg full =
+    let small : bit_and m (g i) ≤ 255 = omega (bit_and-le_left m (g i), sm) in
+    let rest = fold_full g n (suc i) (bit_and m (g i)) small sg full in
+    let here = and_full m (g i) sm (sg i) rest.0 in
+    ( here.0
+    , λ k ge lt.
+        let cases : (i ≡ k) ⊎ (suc i ≤ k) = omega in
+        elim cases [
+          inl same ↦ subst (λ q. g q ≡ 255) same here.1
+        | inr more ↦ rest.1 k more omega
+        ] )
+
+fold_ones : (g : ℕ → ℕ) (n i m : ℕ) → m ≡ 255 → ((k : ℕ) → i ≤ k → k < i + n → g k ≡ 255)
+    → fold_and g n i m ≡ 255
+unfolding for_count
+fold_ones g zero i m full ones = full
+fold_ones g (suc n) i m full ones =
+    let one : g i ≡ 255 = ones i omega omega in
+    let both : bit_and m (g i) ≡ 255 = ap (λ a. bit_and a (g i)) full ∙ ap (bit_and 255) one in
+    fold_ones g n (suc i) (bit_and m (g i)) both (λ k ge lt. ones k omega omega)
+
+-- The same for `n` rows of `w` values `g j 0, g j 1, ..`.
+abbrev rows_and : (g : ℕ → ℕ → ℕ) (w n j m : ℕ) → ℕ
+rows_and g w n j m = for_count n j m (λ r s. fold_and (g r) w 0 s)
+
+rows_full : (g : ℕ → ℕ → ℕ) (w n j m : ℕ) → m ≤ 255 → ((r k : ℕ) → g r k ≤ 255) → rows_and g w n j m ≡ 255
+    → (m ≡ 255) × ((r k : ℕ) → j ≤ r → r < j + n → k < w → g r k ≡ 255)
+unfolding for_count
+rows_full g w zero j m sm sg full = (full, λ r k ge lt in_row. absurd omega)
+rows_full g w (suc n) j m sm sg full =
+    let small : fold_and (g j) w 0 m ≤ 255 = omega (fold_le (g j) w 0 m, sm) in
+    let rest = rows_full g w n (suc j) (fold_and (g j) w 0 m) small sg full in
+    let here = fold_full (g j) w 0 m sm (sg j) rest.0 in
+    ( here.0
+    , λ r k ge lt in_row.
+        let cases : (j ≡ r) ⊎ (suc j ≤ r) = omega in
+        elim cases [
+          inl same ↦ subst (λ q. g q k ≡ 255) same (here.1 k omega omega)
+        | inr more ↦ rest.1 r k more omega in_row
+        ] )
+
+rows_ones : (g : ℕ → ℕ → ℕ) (w n j m : ℕ) → m ≡ 255
+    → ((r k : ℕ) → j ≤ r → r < j + n → k < w → g r k ≡ 255)
+    → rows_and g w n j m ≡ 255
+unfolding for_count
+rows_ones g w zero j m full ones = full
+rows_ones g w (suc n) j m full ones =
+    let row : fold_and (g j) w 0 m ≡ 255 = fold_ones (g j) w 0 m full (λ k ge lt. ones j k omega omega omega) in
+    rows_ones g w n (suc j) (fold_and (g j) w 0 m) row (λ r k ge lt in_row. ones r k omega omega in_row)
+
+-- The mask is 0xff exactly where the window is opaque.
+pub mask_opaque : (alpha : List ℕ) (alpha_stride width height : ℕ) → Bytes alpha
+    → alpha_mask alpha alpha_stride width height ≡ 255 → Opaque alpha alpha_stride width height
+mask_opaque alpha alpha_stride width height bytes full =
+    let g : ℕ → ℕ → ℕ = λ j i. rd_plane alpha (j * alpha_stride + i) in
+    let all = rows_full g (width - 0) (height - 0) 0 255 omega
+                (λ r k. omega (byte_lt alpha bytes (r * alpha_stride + k))) (unfold alpha_mask in full) in
+    λ j i in_plane in_row. all.1 j i omega omega omega
+
+pub opaque_mask : (alpha : List ℕ) (alpha_stride width height : ℕ)
+    → Opaque alpha alpha_stride width height → alpha_mask alpha alpha_stride width height ≡ 255
+unfolding alpha_mask
+opaque_mask alpha alpha_stride width height opaque =
+    let g : ℕ → ℕ → ℕ = λ j i. rd_plane alpha (j * alpha_stride + i) in
+    rows_ones g (width - 0) (height - 0) 0 255 refl (λ r k ge lt in_row. opaque r k omega omega)
+
+-- What `dispatch_alpha` returns: whether some alpha value is not 0xff.
+pub returns_opaque : (alpha : List ℕ) (alpha_stride width height : ℕ) (result : Bool) → Bytes alpha
+    → result ≡ not (eqb (alpha_mask alpha alpha_stride width height) 255)
+    → result ≡ false → Opaque alpha alpha_stride width height
+returns_opaque alpha alpha_stride width height result bytes is none =
+    let full : alpha_mask alpha alpha_stride width height ≡ 255 = grind (is, none) in
+    mask_opaque alpha alpha_stride width height bytes full
+
+pub opaque_returns : (alpha : List ℕ) (alpha_stride width height : ℕ) (result : Bool)
+    → result ≡ not (eqb (alpha_mask alpha alpha_stride width height) 255)
+    → Opaque alpha alpha_stride width height → result ≡ false
+opaque_returns alpha alpha_stride width height result is opaque =
+    is ∙ ap (λ m. not (eqb m 255)) (opaque_mask alpha alpha_stride width height opaque)

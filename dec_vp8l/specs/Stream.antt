@@ -1,0 +1,274 @@
+-- `DecodeImageStream` at level 0 against the specification's `decode_image_stream`: the transforms, the
+-- color cache, the meta bit with the entropy image, and the groups (P14; notes/P14.md, C).
+
+from Rattle.dec_vp8l.specs.Entropy use MetaGiven, MetaHeld, MetaRead, SpatialParts, spatial_parts
+from Rattle.dec_vp8l.specs.Tables use GroupsHeld
+from Rattle.dec_vp8l.specs.HeldEntropy use InBlocks, entropy_held
+from Rattle.dec_vp8l.specs.Inverse use preds, preds_none
+from Rattle.dec_vp8l.specs.Listed use ListHeld
+from Rattle.dec_vp8l.specs.OnePredictor use one_predictor
+from Rattle.dec_vp8l.specs.Main use HeaderHeld, Masked, Task
+from Rattle.dec_vp8l.specs.Meta use GroupImage
+from Rattle.dec_vp8l.specs.Monad use bind_some, pure_some
+from Rattle.dec_vp8l.specs.ReadTransforms use
+    AfterMore, BeforeMore, NextTransform, OnlyTransforms, SeenAs, TransformRead, Transforming, count_of, seen_start,
+    transforms_step
+from Rattle.dec_vp8l.specs.Reader use InPlace, read_at, ready_place
+from Rattle.dec_vp8l.specs.Sub use BrAt, CacheNow, Handed, OnlySub
+from Rattle.dec_vp8l.types use vp8l_dec-VP8LDecoder as Decoder
+from Rattle.dec_vp8l.types use vp8l_dec-VP8LDecodeState as DecodeState
+from Rattle.utils_vp8l.specs.BitReader use Reads, Ready, position
+from Rattle.utils_vp8l.specs.ColorCache use Caches
+from Rattle.utils_vp8l.types use bit_reader_utils-VP8LBitReader as BitReader
+from Rattle.utils_vp8l.types use color_cache_utils-VP8LColorCache as ColorCache
+from Rattle.webp_spec.specs.Bits use read_bits_val
+from Rattle.webp_spec.specs.Lossless use
+    Group, MetaInfo, Transform, apply_inverse_transforms, cache_size, decode_image_stream, decode_pixels,
+    decode_spatially_coded_image, read_groups, read_transforms, spec_prims, sub_sample_size
+from native.List use replicate
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, Option, Some, [], cond, false, inl, inr, length, refl, true, ℕ, ◌*◌, ◌++◌, ◌+◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- The specification in parts
+
+-- `F` are the transforms, the width after them and the position there; `img` the image that is coded
+-- after them.
+abbrev pub StreamParts : List ℕ → (w h at : ℕ) → List ℕ × ℕ → (List Transform × ℕ) × ℕ → List ℕ × ℕ → Type 0
+StreamParts d w h at R F img =
+    (read_transforms spec_prims d h 5 [] w [] at ≡ Some F)
+    × (decode_spatially_coded_image spec_prims d F.0.1 h F.1 ≡ Some img)
+    × (R.0 ≡ apply_inverse_transforms h F.0.0 img.0) × (R.1 ≡ img.1)
+
+pub stream_parts : (d : List ℕ) (w h at : ℕ) (R : List ℕ × ℕ) → decode_image_stream spec_prims d w h at ≡ Some R
+    → (F : (List Transform × ℕ) × ℕ) × (img : List ℕ × ℕ) × StreamParts d w h at R F img
+unfolding decode_image_stream
+stream_parts d w h at R given =
+    let t = bind_some (read_transforms spec_prims d h 5 [] w [] at) _ R given in
+    let i = bind_some (decode_spatially_coded_image spec_prims d t.0.1 h t.1) _ R t.3 in
+    let last = pure_some (apply_inverse_transforms h t.0.0 i.0) i.1 R i.3 in
+    ((t.0, t.1), (i.0, i.1), (t.2, i.2, last.0, last.1))
+
+-- ---- The caller's side
+
+-- NAMED HYPOTHESIS: the decoder as `VP8LDecodeHeader` hands it on (a reader in the data, no transform
+-- read yet, an empty header), a width below `2 ^ 31`, and the specification decodes `R` from here.
+abbrev pub StreamGiven : Decoder → (w h : ℕ) → List ℕ × ℕ → Type 0
+StreamGiven old w h R =
+    InPlace old.br × (old.last_pixel ≡ 0) × (old.window_start_row ≡ 0) × (old.hdr.huffman_subsample_bits ≡ 0)
+    × (w < 2 ^ 31) × (length old.transforms ≡ 4) × (old.next_transform ≡ 0) × (old.transforms_seen ≡ 0)
+    × (decode_image_stream spec_prims old.br.buf.now w h (position old.br) ≡ Some R)
+
+-- ---- The loop over the transforms
+
+-- Before each test of `while (ok && VP8LReadBits(br, 1))`.
+abbrev pub StreamLoop : (old : Decoder) (w h : ℕ) → Decoder → (xs : ℕ) → Bool → Type 0
+StreamLoop old w h dec xs ok =
+    (R : List ℕ × ℕ) → StreamGiven old w h R → (F : (List Transform × ℕ) × ℕ) (img : List ℕ × ℕ)
+    → StreamParts old.br.buf.now w h (position old.br) R F img
+    → (ok ≡ true) × (acc : List Transform) × (seen : List ℕ) × (fuel : ℕ) × BeforeMore dec h w xs acc seen fuel F
+      × (dec.br.buf.now ≡ old.br.buf.now) × OnlyTransforms old dec
+
+pub stream_init : (old : Decoder) (w h : ℕ) → StreamLoop old w h old w true
+unfolding ListHeld
+stream_init old w h R given F img parts =
+    let seen = subst (λ m. SeenAs m [] old.next_transform) (sym given.7)
+        (subst (λ n. SeenAs 0 [] n) (sym given.6) seen_start) in
+    ( refl, [], [], 5
+    , ( (given.0, given.1, given.2, given.3, given.4, given.5, given.6, seen, refl), omega (given.6), parts.0 )
+    , refl, refl )
+
+one_le : (b : Bool) → cond b 1 0 ≤ 1
+one_le true = omega
+one_le false = omega
+
+count_le : (b0 b1 b2 b3 : Bool) → count_of b0 b1 b2 b3 ≤ 4
+count_le b0 b1 b2 b3 = omega (one_le b0, one_le b1, one_le b2, one_le b3)
+
+-- The "more" bit: 0 ends the specification's loop too, 1 starts a transform.
+abbrev pub MoreRead : Decoder → (h w0 xs : ℕ) → List Transform → List ℕ → (List Transform × ℕ) × ℕ → BitReader → (v : ℕ)
+    → Type 0
+MoreRead dec h w0 xs acc seen F b1 v =
+    Ready b1 × (b1.buf.now ≡ dec.br.buf.now)
+    × ((v ≡ 0) → (F.0.0 ≡ acc) × (F.0.1 ≡ xs) × (F.1 ≡ position b1))
+    × (v ≢ 0 → (fuel : ℕ) × AfterMore (record dec { br = b1 }) h w0 xs acc seen fuel F)
+
+pub more_read : (dec : Decoder) (h w0 xs : ℕ) (acc : List Transform) (seen : List ℕ) (fuel : ℕ)
+    (F : (List Transform × ℕ) × ℕ) (b1 : BitReader) (v : ℕ) → BeforeMore dec h w0 xs acc seen fuel F
+    → Reads dec.br 1 b1 v → MoreRead dec h w0 xs acc seen F b1 v
+more_read dec h w0 xs acc seen zero F b1 v before read =
+    let s = before.0.7 in
+    absurd (omega (before.1, s.5, count_le s.0 s.1 s.2 s.3))
+more_read dec h w0 xs acc seen (suc fuel) F b1 v before read =
+    let d = dec.br.buf.now in
+    let at = position dec.br in
+    let T = before.0 in
+    let step = transforms_step d h fuel seen xs acc at F before.2 in
+    let one = read_at d dec.br b1 1 1 v at read T.0.0 T.0.1 omega omega refl refl step.0 in
+    ( one.1, one.3
+    , (λ none.
+        elim step.1 [
+          inl stop ↦ (stop.1, stop.2, stop.3 ∙ sym one.2)
+        | inr go ↦ absurd (go.0 (sym one.0 ∙ none))
+        ])
+    , (λ some.
+        elim step.1 [
+          inl stop ↦ absurd (some (one.0 ∙ stop.0))
+        | inr go ↦
+            ( fuel
+            , ( (ready_place b1 one.1, T.1, T.2, T.3, T.4, T.5, T.6, T.7, T.8), omega (before.1)
+              , subst (λ p. NextTransform b1.buf.now h fuel seen xs acc p F) (sym one.2)
+                  (subst (λ x. NextTransform x h fuel seen xs acc (at + 1) F) (sym one.3) go.1)
+              , one.1 ) )
+        ]) )
+
+pub stream_next : (old dec new : Decoder) (w h xs xs' : ℕ) (ok ok' : Bool) (b1 : BitReader) (v : ℕ)
+    → StreamLoop old w h dec xs ok → Reads dec.br 1 b1 v → v ≢ 0
+    → ((w0 : ℕ) (acc : List Transform) (seen : List ℕ) (fuel : ℕ) (F : (List Transform × ℕ) × ℕ)
+       → AfterMore (record dec { br = b1 }) h w0 xs acc seen fuel F
+       → TransformRead (record dec { br = b1 }) h w0 acc seen fuel F new xs' ok')
+    → StreamLoop old w h new xs' ok'
+stream_next old dec new w h xs xs' ok ok' b1 v loop read some call R given F img parts =
+    let L = loop R given F img parts in
+    let acc = L.1 in
+    let seen = L.2 in
+    let more = more_read dec h w xs acc seen L.3 F b1 v L.4 read in
+    let go = more.3 some in
+    let T = call w acc seen go.0 F go.1 in
+    let to : Decoder → Decoder = λ x.
+        record x { br = new.br; status = new.status; width = new.width; height = new.height; last_pixel = new.last_pixel;
+                   hdr = new.hdr; transforms = new.transforms; next_transform = new.next_transform;
+                   transforms_seen = new.transforms_seen } in
+    ( T.0, acc ++ [ T.1 ], T.2 ∷ seen, go.0, T.3, T.4 ∙ more.1 ∙ L.5
+    , T.5 ∙ ap to L.6 )
+
+-- After the loop: the reader is where the specification's transforms end.
+abbrev pub LoopEnd : (old dec : Decoder) (w h xs : ℕ) (F : (List Transform × ℕ) × ℕ) (b1 : BitReader) → Type 0
+LoopEnd old dec w h xs F b1 =
+    BrAt old.br.buf.now F.1 b1 × (F.0.1 ≡ xs) × (xs < 2 ^ 31) × (dec.last_pixel ≡ 0) × (dec.window_start_row ≡ 0)
+    × (dec.hdr.huffman_subsample_bits ≡ 0) × (length dec.transforms ≡ 4)
+    × (dec.next_transform ≡ length F.0.0) × ListHeld dec.transforms h 0 F.0.0 w xs × OnlyTransforms old dec
+
+pub loop_end : (old dec : Decoder) (w h xs : ℕ) (ok : Bool) (b1 : BitReader) (v : ℕ) → StreamLoop old w h dec xs ok
+    → Reads dec.br 1 b1 v → v ≡ 0 → (R : List ℕ × ℕ) → StreamGiven old w h R → (F : (List Transform × ℕ) × ℕ)
+    (img : List ℕ × ℕ) → StreamParts old.br.buf.now w h (position old.br) R F img
+    → LoopEnd old (record dec { br = b1 }) w h xs F b1
+loop_end old dec w h xs ok b1 v loop read none R given F img parts =
+    let L = loop R given F img parts in
+    let more = more_read dec h w xs L.1 L.2 L.3 F b1 v L.4 read in
+    let stop = more.2 none in
+    let T = L.4.0 in
+    let place = ready_place b1 more.0 in
+    ( (place.0, place.1, sym stop.2, more.1 ∙ L.5), stop.1, T.4, T.1, T.2, T.3, T.5
+    , T.6 ∙ ap length (sym stop.0), subst (λ l. ListHeld dec.transforms h 0 l w xs) (sym stop.0) T.8
+    , ap (λ x. record x { br = b1 }) L.6 )
+
+-- ---- The decoder at the end of level 0
+
+abbrev pub OnlyStream : Decoder → Decoder → Type 0
+OnlyStream old new =
+    new ≡ record old { br = new.br; status = new.status; state = DecodeState.ReadHdr; width = new.width; height = new.height;
+                       last_pixel = new.last_pixel; hdr = new.hdr; transforms = new.transforms;
+                       next_transform = new.next_transform; transforms_seen = new.transforms_seen }
+
+-- `DecodeImageStream` succeeds where the specification's does, and leaves the decoder ready for
+-- `DecodeImageData` on the specification's task `S` (the image coded after the transforms `ts`; its width
+-- `S.w` is the width after them). Undoing `ts` on `S.R` gives the specification's pixels.
+abbrev pub StreamDone : Decoder → Decoder → (w h : ℕ) → List ℕ × ℕ → Bool → Type 0
+StreamDone old new w h R result =
+    (result ≡ true) × (S : Task) × (ts : List Transform)
+    × (S.d ≡ old.br.buf.now) × (S.h ≡ h) × (S.w < 2 ^ 31) × (new.width ≡ S.w) × (new.height ≡ h)
+    × InPlace new.br × (new.br.buf.now ≡ S.d) × (new.last_pixel ≡ 0) × (new.window_start_row ≡ 0)
+    × HeaderHeld S new.hdr × ((S.cb ≡ 0) ⊎ Caches new.hdr.color_cache S.cb (replicate (cache_size S.cb) 0))
+    × (decode_pixels spec_prims S.d S.w S.h S.cb S.groups S.mi 0 (replicate (S.w * S.h) 0)
+         (replicate (cache_size S.cb) 0) (position new.br) ≡ Some S.R)
+    × (length new.transforms ≡ 4) × (new.next_transform ≡ length ts) × ListHeld new.transforms h 0 ts w S.w
+    × (R.0 ≡ apply_inverse_transforms h ts S.R.0) × (R.1 ≡ S.R.1) × (preds ts ≤ 1) × OnlyStream old new
+
+-- ---- After the loop
+
+-- The image after the transforms, at the port's width.
+pub stream_spatial : (old dec : Decoder) (w h xs : ℕ) (R : List ℕ × ℕ) (F : (List Transform × ℕ) × ℕ) (img : List ℕ × ℕ)
+    (b1 : BitReader) → StreamParts old.br.buf.now w h (position old.br) R F img → LoopEnd old dec w h xs F b1
+    → SpatialParts old.br.buf.now xs h F.1 img
+stream_spatial old dec w h xs R F img b1 parts ended =
+    let d = old.br.buf.now in
+    spatial_parts d xs h F.1 img
+      (subst (λ x. decode_spatially_coded_image spec_prims d x h F.1 ≡ Some img) ended.1 parts.1)
+
+-- The call of `ReadHuffmanCodes`.
+pub stream_meta : (old dec : Decoder) (w h xs cb cb' q n q2 : ℕ) (F : (List Transform × ℕ) × ℕ) (b1 b : BitReader)
+    (mi : Option MetaInfo) (r : List Group × ℕ) → LoopEnd old dec w h xs F b1 → BrAt old.br.buf.now q b
+    → cb' ≡ cb → MetaRead old.br.buf.now xs h q mi n q2
+    → read_groups spec_prims old.br.buf.now cb n [] q2 ≡ Some r
+    → MetaGiven xs h cb' (record dec { br = b }) mi n q2 r
+stream_meta old dec w h xs cb cb' q n q2 F b1 b mi r ended here cb_is read groups =
+    let d = old.br.buf.now in
+    ( ended.2, (here.0, here.1), ended.3, ended.4, ended.5
+    , subst (λ x. MetaRead x xs h (position b) mi n q2) (sym here.3)
+        (subst (λ x. MetaRead d xs h x mi n q2) (sym here.2) read)
+    , ap (λ x. read_groups spec_prims x cb' n [] q2) here.3
+      ∙ ap (λ x. read_groups spec_prims d x n [] q2) cb_is ∙ groups )
+
+pub stream_done : (old dec d1 d3 new : Decoder) (w h xs cb q n q2 size last : ℕ) (b1 b : BitReader)
+    (mi : Option MetaInfo) (r : List Group × ℕ) (R : List ℕ × ℕ) (F : (List Transform × ℕ) × ℕ) (img : List ℕ × ℕ)
+    (kc : ColorCache) (res : Bool)
+    → StreamParts old.br.buf.now w h (position old.br) R F img → LoopEnd old dec w h xs F b1 → BrAt old.br.buf.now q b
+    → MetaRead old.br.buf.now xs h q mi n q2 → read_groups spec_prims old.br.buf.now cb n [] q2 ≡ Some r
+    → decode_pixels spec_prims old.br.buf.now xs h cb r.0 mi 0 (replicate (xs * h) 0) (replicate (cache_size cb) 0) r.1
+        ≡ Some img
+    → MetaHeld (record dec { br = b }) d1 xs h mi n r true → CacheNow cb size kc → Handed old d1 b xs h size kc d3
+    → InBlocks xs d1.hdr.huffman_subsample_bits d3.hdr.huffman_xsize → new ≡ record d3 { state = DecodeState.ReadHdr; last_pixel = last }
+    → last ≡ 0 → res ≡ true → StreamDone old new w h R res
+stream_done old dec d1 d3 new w h xs cb q n q2 size last b1 b mi r R F img kc res parts ended here meta groups pixels
+    held cache handed blocks new_is last_is ok =
+    let d = old.br.buf.now in
+    let S : Task = record { d = d; w = xs; h = h; cb = cb; groups = r.0; mi = mi; R = img; last = h; buf0 = [];
+                              cap = xs * h; s = 0 } in
+    let br_is : d3.br ≡ d1.br = ap (λ x. x.br) handed.3 in
+    let hdr_is = ap (λ x. x.hdr) handed.3 in
+    let bits_is : d3.hdr.huffman_subsample_bits ≡ d1.hdr.huffman_subsample_bits = ap (λ x. x.huffman_subsample_bits) hdr_is in
+    let ts_is : d3.transforms ≡ dec.transforms =
+        ap (λ x. x.transforms) handed.3 ∙ ap (λ x. x.transforms) held.12 in
+    let n_is : d3.next_transform ≡ dec.next_transform =
+        ap (λ x. x.next_transform) handed.3 ∙ ap (λ x. x.next_transform) held.12 in
+    let start_is : d3.window_start_row ≡ dec.window_start_row =
+        ap (λ x. x.window_start_row) handed.3 ∙ ap (λ x. x.window_start_row) held.12 in
+    let groups_held : GroupsHeld d d3.hdr.huffman_tables held.6 d3.hdr.htree_groups r.0 n =
+        subst (λ x. GroupsHeld d x.huffman_tables held.6 x.htree_groups r.0 n) (sym hdr_is)
+          (subst (λ z. GroupsHeld z d1.hdr.huffman_tables held.6 d1.hdr.htree_groups r.0 n) here.3 held.9) in
+    let image : GroupImage held.7 mi d3.hdr.huffman_image d3.hdr.huffman_xsize d3.hdr.huffman_subsample_bits =
+        subst (λ x. GroupImage held.7 mi x d3.hdr.huffman_xsize d3.hdr.huffman_subsample_bits)
+          (sym (ap (λ x. x.huffman_image) hdr_is))
+          (subst (λ x. GroupImage held.7 mi d1.hdr.huffman_image d3.hdr.huffman_xsize x) (sym bits_is)
+            (subst (λ x. GroupImage held.7 mi d1.hdr.huffman_image x d1.hdr.huffman_subsample_bits) (sym blocks) held.10)) in
+    let header : HeaderHeld S d3.hdr =
+        entropy_held S d3.hdr held.6 held.7 n q q2 q2 d r meta refl groups refl held.5 held.8 groups_held image held.11
+          (ap (λ x. x.color_cache_size) hdr_is ∙ cache.0)
+          (subst (λ x. Masked x d3.hdr.huffman_mask) (sym bits_is) handed.2) in
+    let kc_is : d3.hdr.color_cache ≡ kc = ap (λ x. x.color_cache) hdr_is in
+    let caches : (cb ≡ 0) ⊎ Caches d3.hdr.color_cache cb (replicate (cache_size cb) 0) =
+        elim cache.1 [
+          inl none ↦ inl none
+        | inr on ↦ inr (subst (λ x. Caches x cb (replicate (cache_size cb) 0)) (sym kc_is) on)
+        ] in
+    let place : InPlace d3.br = subst (λ x. InPlace x) (sym br_is) held.1 in
+    let to : Decoder → Decoder = λ x.
+        record x { br = d3.br; status = d3.status; state = DecodeState.ReadHdr; width = d3.width; height = d3.height; last_pixel = last;
+                   hdr = d3.hdr; transforms = d3.transforms; next_transform = d3.next_transform;
+                   transforms_seen = d3.transforms_seen } in
+    let seen_is : d3.transforms_seen ≡ dec.transforms_seen =
+        ap (λ x. x.transforms_seen) handed.3 ∙ ap (λ x. x.transforms_seen) held.12 in
+    let none_is : preds [] ≡ 0 = preds_none in
+    let none_yet : preds [] ≤ 1 = omega (none_is) in
+    let done : StreamDone old (record d3 { state = DecodeState.ReadHdr; last_pixel = last }) w h R true =
+        ( refl, S, F.0.0, refl, refl, ended.2, handed.0, handed.1, place
+        , ap (λ x. x.buf.now) br_is ∙ held.3 ∙ here.3, last_is, start_is ∙ ended.4, header, caches
+        , ap (λ p. decode_pixels spec_prims d xs h cb r.0 mi 0 (replicate (xs * h) 0) (replicate (cache_size cb) 0) p)
+            (ap position br_is ∙ held.2) ∙ pixels
+        , ap length ts_is ∙ ended.6, n_is ∙ ended.7
+        , subst (λ x. ListHeld x h 0 F.0.0 w xs) (sym ts_is) ended.8, parts.2, parts.3
+        , one_predictor old.br.buf.now h 5 [] w [] (position old.br) F parts.0 none_yet (λ z. none_is)
+        , ap to handed.3 ∙ ap to held.12 ∙ ap to ended.9 ) in
+    subst (λ x. StreamDone old new w h R x) (sym ok) (subst (λ x. StreamDone old x w h R true) (sym new_is) done)

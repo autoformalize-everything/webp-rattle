@@ -1,0 +1,396 @@
+-- The alpha rows of a lossy picture. For a decoder that holds an ALPH chunk which the specification accepts
+-- (`AlphaChunk`, dec_vp8l/specs/Handed.antt), the `a` of every call of `io->put` holds the rows of the
+-- specification's alpha plane for the same lines as `y`, `u` and `v`.
+--
+-- The contracts of the decoder hold for every relation `Puts`. So the alpha rows are added to `Puts` itself:
+-- `stages_alpha` turns a run that calls `Puts` into one that calls `WithAlpha plane w Puts`, and the theorems of
+-- Whole.antt are used for that relation.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.Path use ap, subst, sym, transport, ◌∙◌
+from Rattle.dec_common.types use VP8Io
+from RattleOwnership.References use RefValue
+from Rattle.dec_vp8.types use vp8i_dec-VP8Decoder as VP8Decoder
+from Rattle.dec_vp8l.specs use AlphaBetween, AlphaChunk, CodedRows, RawRows, alpha_handed, plane_of
+from Rattle.dec_vp8l.types use alpha_dec-AlphaState as AlphaState
+from Rattle.dec_vp8.specs.Decode use DecodeRuns, Opened, SetsRel, Stages, TearsRel, headers_io
+from Rattle.dec_vp8.specs.FrameRows use FrameStops, RanRows, RowRefused, RowTurn
+from Rattle.dec_vp8.specs.FrameStep use lines_above
+from Rattle.dec_vp8.specs.Headers use accepted, head_facts
+from Rattle.dec_vp8.specs.Info use Bytes
+from Rattle.dec_vp8.specs.LoopRow use
+    AlphaFresh, AlphaRow, GivesRow, HandsRow, PutsRel, WithRows, extra_rows, gives_map, io_for, rows_from, rows_to
+from Rattle.dec_vp8.specs.Picture use Band, Numbers, end_of, first_of, given_to, numbers_of
+from Rattle.dec_vp8.specs.Refuse use AlphaFails
+from Rattle.dec_vp8.specs.Setup use Entered, Inited
+from Rattle.dec_vp8.specs.Start use PlainIo, StreamFits
+from Rattle.dec_vp8.specs.TokenLaws use bool_cases
+from Rattle.dec_vp8.specs.Whole use
+    AlphaRefused, HeadersPass, ImageHanded, PutRefused, ReaderEnds, SetupAccepts, SetupPlain, Starts, opened_read, read_io, whole_any
+from Rattle.webp_spec_vp8.specs.Basics use if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.BoolDecoder use spec_prims
+from Rattle.webp_spec_vp8.specs.Dixie use Headers, decode_headers
+
+-- The `a` of a call against the alpha plane, as `HandedAlpha` of dec_webp/specs/Calls.antt (which this crate cannot
+-- name): `rows` holds the lines `io.mb_y .. io.mb_y + io.mb_h` of `plane`, `w` samples each, `io.width` apart.
+abbrev pub HandedAlpha : (plane rows : Option (List ℕ)) (io : VP8Io) (w : ℕ) → Type 0
+HandedAlpha None None io w = ⊤
+HandedAlpha None (Some rows) io w = ⊥
+HandedAlpha (Some plane) None io w = ⊥
+HandedAlpha (Some plane) (Some rows) io w = Band rows plane io.width w io.mb_y io.mb_h
+
+-- `Puts`, and the alpha rows of the call are those of `plane` for its lines.
+abbrev pub WithAlpha : {S : Type 0} (plane : List ℕ) (w : ℕ) (Puts : PutsRel S) → PutsRel S
+WithAlpha plane w Puts h io y u v a r h' = Puts h io y u v a r h' × HandedAlpha (Some plane) a io w
+
+some_is : {X : Type 0} {x y : X} → Some x ≡ Some y → x ≡ y
+some_is {x = x} e = ap (λ o. elim o [ Some v ↦ v | None ↦ x ]) e
+
+-- ---- One row, then all rows
+
+mod _ {S : Type 0} (Puts : PutsRel S) (d3 : VP8Decoder) (i3 : VP8Io) (h2 : S) (w h ht : ℕ) (adat : RefValue (List ℕ)) (plane : List ℕ)
+      (has : d3.alpha_data ≡ Some adat) (good : AlphaChunk adat.now w ht plane) (kind3 : d3.filter_type < 3) (rows3 : d3.br_mb_y ≡ h)
+      (h_is : h ≡ (ht + 15) / 16) (wide : i3.width ≡ w) (high : i3.height ≡ ht) (left : i3.crop_left ≡ 0) (top : i3.crop_top ≡ 0)
+      (bottom : i3.crop_bottom ≡ ht) (start : AlphaBetween d3.alpha adat.now i3 0) where
+
+  abbrev T : ℕ
+  T = extra_rows d3.filter_type
+
+  t_is : (T ≡ 0) ⊎ (T ≡ 2) ⊎ (T ≡ 8)
+  t_is =
+      let ways : (d3.filter_type ≡ 0) ⊎ (d3.filter_type ≡ 1) ⊎ (d3.filter_type ≡ 2) = omega (kind3) in
+      elim ways [
+        inl k ↦ inl (ap extra_rows k)
+      | inr k ↦ (elim k [ inl k ↦ inr (inl (ap extra_rows k)) | inr k ↦ inr (inr (ap extra_rows k)) ])
+      ]
+
+  numbers : (r : ℕ) → r < h → Numbers T h ht r
+  numbers r lt = numbers_of T h ht t_is h_is r lt
+
+  abbrev SameIo : VP8Io → Type 0
+  SameIo io = io ≡ record i3 { mb_y = io.mb_y; mb_w = io.mb_w; mb_h = io.mb_h }
+
+  -- The decoder before row `r`: the fields that the calls depend on, and the alpha lines below have been given.
+  pub record Before (r : ℕ) (p : VP8Decoder) (ip : VP8Io) : Type 0 where
+    pub kind : p.filter_type ≡ d3.filter_type
+    pub rows : p.br_mb_y ≡ h
+    pub at : p.mb_y ≡ r
+    pub chunk : p.alpha_data ≡ Some adat
+    pub io : SameIo ip
+    pub alpha : r < h → AlphaBetween p.alpha adat.now i3 (first_of T h ht r)
+
+  abbrev Puts' : PutsRel S
+  Puts' = WithAlpha plane w Puts
+
+  -- The call of row `r`, from `m` to `e`.
+  mod _ (r : ℕ) (lt : r < h) (p m e : VP8Decoder) (ip iq : VP8Io) (hp hq : S) (b : Bool) (B : Before r p ip)
+        (m_kind : m.filter_type ≡ p.filter_type) (m_rows : m.br_mb_y ≡ p.br_mb_y) (m_at : m.thread_ctx.mb_y ≡ p.mb_y)
+        (m_chunk : m.alpha_data ≡ p.alpha_data) (m_alpha : m.alpha ≡ p.alpha) (al : AlphaRow Puts m e ip iq hp hq b) where
+
+    ip_left : ip.crop_left ≡ 0
+    ip_left = ap (λ i. i.crop_left) B.io ∙ left
+    ip_top : ip.crop_top ≡ 0
+    ip_top = ap (λ i. i.crop_top) B.io ∙ top
+
+    F : ℕ
+    F = rows_from (extra_rows m.filter_type) m.thread_ctx.mb_y
+    L : ℕ
+    L = rows_to (extra_rows m.filter_type) m.thread_ctx.mb_y m.br_mb_y ip.crop_bottom
+    f_is : F ≡ first_of T h ht r
+    unfolding F
+    f_is = λ i. rows_from (extra_rows ((m_kind ∙ B.kind) i)) ((m_at ∙ B.at) i)
+    l_is : L ≡ end_of T h ht r
+    unfolding L
+    l_is = λ i. rows_to (extra_rows ((m_kind ∙ B.kind) i)) ((m_at ∙ B.at) i) ((m_rows ∙ B.rows) i) ((ap (λ i. i.crop_bottom) B.io ∙ bottom) i)
+
+    due : F < L
+    due = let N = numbers r lt in omega (N.due, f_is, l_is)
+
+    chunk : m.alpha_data ≡ Some adat
+    chunk = m_chunk ∙ B.chunk
+
+    -- What `VP8DecompressAlphaRows` gives for the lines of the row.
+    band : (place : Option ℕ) → RawRows m.alpha adat.now ip F (L - F) e.alpha place → CodedRows m.alpha adat.now ip F (L - F) e.alpha place
+        → (at : ℕ) × (place ≡ Some at) × Band (drop at (plane_of e.alpha)) plane ip.width w F (L - F)
+          × (suc r < h → AlphaBetween e.alpha adat.now i3 (first_of T h ht (suc r)))
+    band place raw coded =
+        let N = numbers r lt in
+        let at0 : AlphaBetween m.alpha adat.now ip F = transport (λ i. AlphaBetween (sym m_alpha i) adat.now (sym B.io i) (sym f_is i)) (B.alpha lt) in
+        let width : ip.width ≡ w = ap (λ i. i.width) B.io ∙ wide in
+        let height : ip.height ≡ ht = ap (λ i. i.height) B.io ∙ high in
+        let got = alpha_handed m.alpha e.alpha adat.now ip F (L - F) place plane raw coded
+              (transport (λ i. AlphaChunk adat.now (sym width i) (sym height i) plane) good)
+              ip_top (ap (λ i. i.crop_bottom) B.io ∙ bottom ∙ sym height) at0 (omega (due)) (omega (N.many_y, t_is, few, f_is, l_is))
+              (omega (N.inside, due, height, l_is)) in
+        ( got.0, got.1
+        , subst (λ x. Band (drop got.0 (plane_of e.alpha)) plane ip.width x F (L - F)) width got.2
+        , (λ more.
+            (let N' = numbers (suc r) more in
+             let next : F + (L - F) ≡ first_of T h ht (suc r) = omega (due, f_is, l_is, N.ends, given more) in
+             let left_over : F + (L - F) < ip.height = omega (height, N'.due, N'.inside, next) in
+             transport (λ i. AlphaBetween e.alpha adat.now (B.io i) (next i)) (got.3 left_over))) )
+      where
+        few : lines_above T r ≤ T
+        few = elim (bool_cases (eqb r 0)) [ inl on ↦ simp (on) omega | inr off ↦ simp (off) omega ]
+        given : suc r < h → given_to T h ht (suc r) ≡ first_of T h ht (suc r)
+        given more = let off : eqb (suc r) h ≡ false = grind (more) in ap (λ b. if b then ht else rows_from T (suc r)) off
+
+    -- The call's `a` is the plane from `at` on: these are the rows of the call.
+    tied : (at : ℕ) → Band (drop at (plane_of e.alpha)) plane ip.width w F (L - F) → iq ≡ io_for ip F L
+        → (a : Option (List ℕ)) → a ≡ Some (drop at (plane_of e.alpha)) → HandedAlpha (Some plane) a iq w
+    tied at rows io_is a a_is =
+        subst (λ o. HandedAlpha (Some plane) o iq w) (sym a_is)
+          (subst (λ io. HandedAlpha (Some plane) (Some (drop at (plane_of e.alpha))) io w) (sym io_is) rows)
+
+    -- `put` is called, with the rows of the plane; and the alpha decoder is ready for the next row.
+    pub alpha_call : GivesRow Puts' m ip iq hp hq b × (suc r < h → AlphaBetween e.alpha adat.now i3 (first_of T h ht (suc r)))
+    unfolding F L
+    alpha_call =
+        let c = al ip_left ip_top due adat chunk in
+        let got = band c.0 c.1 c.2 in
+        ( (elim c.3 [
+            inl bad ↦ absurd (grind (sym got.1 ∙ bad.0))
+          | inr g ↦
+              (let same : got.0 ≡ g.0 = some_is (sym got.1 ∙ g.1) in
+               let rows_are = subst (λ k. Band (drop k (plane_of e.alpha)) plane ip.width w F (L - F)) same got.2 in
+               gives_map (WithRows Puts (Some (drop g.0 (plane_of e.alpha)))) Puts' m ip iq hp hq b
+                 (λ y u v a put. (put.0, tied g.0 rows_are g.2.3 a put.1)) g.2) ])
+        , got.3 )
+
+    pub alpha_hands : HandsRow Puts' m ip iq hp hq b
+    unfolding F L
+    alpha_hands = λ l t. ( (λ none. absurd (omega (none, due))), (λ d. inr alpha_call.0) )
+
+    pub alpha_row : AlphaRow Puts' m e ip iq hp hq b
+    unfolding F L
+    alpha_row = λ l t d adat' is.
+        let c = al l t d adat' is in
+        let same : adat' ≡ adat = some_is (sym is ∙ chunk) in
+        let got = band c.0 (subst (λ x. RawRows m.alpha x.now ip F (L - F) e.alpha c.0) same c.1)
+              (subst (λ x. CodedRows m.alpha x.now ip F (L - F) e.alpha c.0) same c.2) in
+        ( c.0, c.1, c.2
+        , (elim c.3 [
+            inl bad ↦ inl bad
+          | inr g ↦
+              (let there : got.0 ≡ g.0 = some_is (sym got.1 ∙ g.1) in
+               let rows_are = subst (λ k. Band (drop k (plane_of e.alpha)) plane ip.width w F (L - F)) there got.2 in
+               let a1 : Option (List ℕ) = Some (drop g.0 (plane_of e.alpha)) in
+               inr ( g.0, g.1
+                   , gives_map (WithRows Puts a1) (WithRows Puts' a1) m ip iq hp hq b
+                       (λ y u v a put. ((put.0, tied g.0 rows_are g.2.3 a put.1), put.1)) g.2 ))
+          ]) )
+
+    pub io_kept : SameIo iq
+    unfolding F L
+    io_kept =
+        let is = alpha_call.0.3 in
+        let full : iq ≡ record i3 { mb_y = F; mb_w = ip.crop_right; mb_h = L - F } =
+            is ∙ (λ i. record (B.io i) { mb_y = F; mb_w = ip.crop_right; mb_h = L - F }) in
+        full ∙ (λ i. record i3 { mb_y = (sym full i).mb_y; mb_w = (sym full i).mb_w; mb_h = (sym full i).mb_h })
+
+  -- The rows before `k`: the same run calls `Puts'`.
+  pub all_rows : (k : ℕ) → k ≤ h → (p : VP8Decoder) (ip : VP8Io) (hp : S) → RanRows Puts k d3 p i3 ip h2 hp
+      → RanRows Puts' k d3 p i3 ip h2 hp × Before k p ip
+  all_rows zero le p ip hp is =
+      ( is
+      , record {
+          kind = ap (λ d. d.filter_type) is.0; rows = ap (λ d. d.br_mb_y) is.0 ∙ rows3; at = ap (λ d. d.mb_y) is.0;
+          chunk = ap (λ d. d.alpha_data) is.0 ∙ has;
+          io = is.1 ∙ (λ i. record i3 { mb_y = (sym is.1 i).mb_y; mb_w = (sym is.1 i).mb_w; mb_h = (sym is.1 i).mb_h });
+          alpha = λ lt. (let none : 0 ≡ first_of T h ht 0 = omega in
+                         transport (λ i. AlphaBetween (sym (ap (λ d. d.alpha) is.0) i) adat.now i3 (none i)) start);
+        } )
+  all_rows (suc k) le q iq hq (p, ip, hp, before, t) =
+      let lt : k < h = omega (le) in
+      let ih = all_rows k (omega (le)) p ip hp before in
+      let B = ih.1 in
+      let m = t.process.0 in
+      let kept = t.process.2 in
+      let m_kind : m.filter_type ≡ p.filter_type = ap (λ d. d.filter_type) kept ∙ ap (λ d. d.filter_type) t.parses in
+      let m_rows : m.br_mb_y ≡ p.br_mb_y = ap (λ d. d.br_mb_y) kept ∙ ap (λ d. d.br_mb_y) t.parses in
+      let m_at : m.thread_ctx.mb_y ≡ p.mb_y = ap (λ d. d.thread_ctx.mb_y) kept ∙ ap (λ d. d.mb_y) t.parses in
+      let m_chunk : m.alpha_data ≡ p.alpha_data = ap (λ d. d.alpha_data) kept ∙ ap (λ d. d.alpha_data) t.parses in
+      let m_alpha : m.alpha ≡ p.alpha = ap (λ d. d.alpha) kept ∙ ap (λ d. d.alpha) t.parses in
+      let fin = t.process.4 (inr refl) in
+      let hands = alpha_hands k lt p m t.e ip iq hp hq true B m_kind m_rows m_at m_chunk m_alpha t.process.6 in
+      let row = alpha_row k lt p m t.e ip iq hp hq true B m_kind m_rows m_at m_chunk m_alpha t.process.6 in
+      let call = alpha_call k lt p m t.e ip iq hp hq true B m_kind m_rows m_at m_chunk m_alpha t.process.6 in
+      ( ( p, ip, hp, ih.0
+        , record {
+            a = t.a; e = t.e; parses = t.parses; b = t.b; c = t.c; modes = t.modes; modes_only = t.modes_only; mbs = t.mbs; scan = t.scan;
+            process = (m, t.process.1, kept, t.process.3, t.process.4, hands, row); typed = t.typed; next = t.next;
+          } )
+      , record {
+          kind = ap (λ d. d.filter_type) t.next ∙ ap (λ d. d.filter_type) fin ∙ m_kind ∙ B.kind;
+          rows = ap (λ d. d.br_mb_y) t.next ∙ ap (λ d. d.br_mb_y) fin ∙ m_rows ∙ B.rows;
+          at = ap (λ d. d.mb_y) t.next ∙ ap (λ d. d.mb_y + 1) fin ∙ ap (λ d. d.mb_y + 1) kept ∙ ap (λ d. d.mb_y + 1) t.parses ∙ omega (B.at);
+          chunk = ap (λ d. d.alpha_data) t.next ∙ ap (λ d. d.alpha_data) fin ∙ m_chunk ∙ B.chunk;
+          io = io_kept k lt p m t.e ip iq hp hq true B m_kind m_rows m_at m_chunk m_alpha t.process.6;
+          alpha = λ more. subst (λ st. AlphaBetween st adat.now i3 (first_of T h ht (suc k))) (sym (ap (λ d. d.alpha) t.next)) (call.1 more);
+        } )
+
+  -- A row whose `put` gives false.
+  refused_row : (k : ℕ) → k < h → (p : VP8Decoder) (ip : VP8Io) (hp h9 : S) → Before k p ip → RowRefused Puts p ip hp h9 → RowRefused Puts' p ip hp h9
+  refused_row k lt p ip hp h9 B t =
+      let m = t.process.0 in
+      let kept = t.process.2 in
+      let m_kind : m.filter_type ≡ p.filter_type = ap (λ d. d.filter_type) kept ∙ ap (λ d. d.filter_type) t.parses in
+      let m_rows : m.br_mb_y ≡ p.br_mb_y = ap (λ d. d.br_mb_y) kept ∙ ap (λ d. d.br_mb_y) t.parses in
+      let m_at : m.thread_ctx.mb_y ≡ p.mb_y = ap (λ d. d.thread_ctx.mb_y) kept ∙ ap (λ d. d.mb_y) t.parses in
+      let m_chunk : m.alpha_data ≡ p.alpha_data = ap (λ d. d.alpha_data) kept ∙ ap (λ d. d.alpha_data) t.parses in
+      let m_alpha : m.alpha ≡ p.alpha = ap (λ d. d.alpha) kept ∙ ap (λ d. d.alpha) t.parses in
+      record {
+        a = t.a; e = t.e; iq = t.iq; parses = t.parses; b = t.b; c = t.c; modes = t.modes; mbs = t.mbs; scan = t.scan;
+        process =
+          ( m, t.process.1, kept, t.process.3, t.process.4
+          , alpha_hands k lt p m t.e ip t.iq hp h9 false B m_kind m_rows m_at m_chunk m_alpha t.process.6
+          , alpha_row k lt p m t.e ip t.iq hp h9 false B m_kind m_rows m_at m_chunk m_alpha t.process.6 );
+        typed = t.typed;
+      }
+
+  pub frame_stops : (h4 : S) → FrameStops Puts d3 i3 h2 h4 → FrameStops Puts' d3 i3 h2 h4
+  frame_stops h4 (k, p, ip, hp, lt, before, stop) =
+      let lt' : k < h = omega (lt, rows3) in
+      let R = all_rows k (omega (lt')) p ip hp before in
+      ( k, p, ip, hp, lt, R.0
+      , (elim stop [
+          inl m ↦ inl m
+        | inr s ↦ (elim s [ inl t ↦ inr (inl t) | inr x ↦ inr (inr (refused_row k lt' p ip hp h4 R.1 x)) ]) ]) )
+
+  -- An accepted chunk is never refused.
+  pub never_fails : (k : ℕ) → k < h → (p : VP8Decoder) (ip : VP8Io) (hp h9 : S) (al : Option (RefValue (List ℕ))) → al ≡ Some adat
+      → RanRows Puts k d3 p i3 ip h2 hp → AlphaFails al (first_of T h ht k) (end_of T h ht k - first_of T h ht k) p ip hp h9 → ⊥
+  never_fails k lt p ip hp h9 al al_is before (adat', is, kept, (st, raw, coded)) =
+      let B = (all_rows k (omega (lt)) p ip hp before).1 in
+      let N = numbers k lt in
+      let same : adat' ≡ adat = some_is (sym is ∙ al_is) in
+      let height : ip.height ≡ ht = ap (λ i. i.height) B.io ∙ high in
+      let width : ip.width ≡ w = ap (λ i. i.width) B.io ∙ wide in
+      let few : lines_above T k ≤ T = elim (bool_cases (eqb k 0)) [ inl on ↦ simp (on) omega | inr off ↦ simp (off) omega ] in
+      let got = alpha_handed p.alpha st adat.now ip (first_of T h ht k) (end_of T h ht k - first_of T h ht k) None plane
+            (subst (λ x. RawRows p.alpha x.now ip (first_of T h ht k) (end_of T h ht k - first_of T h ht k) st None) same raw)
+            (subst (λ x. CodedRows p.alpha x.now ip (first_of T h ht k) (end_of T h ht k - first_of T h ht k) st None) same coded)
+            (transport (λ i. AlphaChunk adat.now (sym width i) (sym height i) plane) good)
+            (ap (λ i. i.crop_top) B.io ∙ top) (ap (λ i. i.crop_bottom) B.io ∙ bottom ∙ sym height)
+            (subst (λ i. AlphaBetween p.alpha adat.now i (first_of T h ht k)) (sym B.io) (B.alpha lt))
+            (omega (N.due)) (omega (N.many_y, t_is, few)) (omega (N.inside, N.due, height)) in
+      absurd (grind (got.1))
+
+-- ---- `VP8Decode`
+
+-- HYPOTHESIS about the hooks: `setup`, called with a picture `w` x `h`, leaves its size in `io`.
+abbrev pub SetupSized : {S : Type 0} (Sets : SetsRel S) (w h : ℕ) (h0 : S) → Type 0
+SetupSized {S} Sets w h h0 = (iz i2 : VP8Io) (h2 : S) → Sets h0 (headers_io w h iz) true h2 i2 → (i2.width ≡ w) × (i2.height ≡ h)
+
+mod _ {S : Type 0} (Sets : SetsRel S) (dat : List ℕ) (H : Headers) (d0 : VP8Decoder) (i0 : VP8Io) (h0 : S) (bytes : Bytes dat)
+      (accepts : decode_headers spec_prims dat ≡ Some H) (starts : Starts dat d0 i0) (asked : SetupPlain Sets H.hdr.w H.hdr.h h0)
+      (sized : SetupSized Sets H.hdr.w H.hdr.h h0) (adat : RefValue (List ℕ)) (plane : List ℕ) (has : d0.alpha_data ≡ Some adat)
+      (good : AlphaChunk adat.now H.hdr.w H.hdr.h plane) (fresh : AlphaFresh d0.alpha) where
+
+  abbrev h : ℕ
+  h = (H.hdr.h + 15) / 16
+
+  -- What the stages before the rows leave.
+  mod _ (d1 d2 d3 : VP8Decoder) (i1 i2 : VP8Io) (h2 : S) (opened : Opened d0 d1 i0 i1) (sets : Sets h0 i1 true h2 i2) (E : Entered d1 i2 d2)
+        (I : Inited d2 d3) where
+
+    abbrev i3 : VP8Io
+    i3 = record i2 { mb_y = 0; y_stride = d3.cache_y_stride; uv_stride = d3.cache_uv_stride }
+
+    pub record Ready : Type 0 where
+      pub has3 : d3.alpha_data ≡ Some adat
+      pub kind : d3.filter_type < 3
+      pub rows : d3.br_mb_y ≡ h
+      pub wide : i3.width ≡ H.hdr.w
+      pub high : i3.height ≡ H.hdr.h
+      pub left : i3.crop_left ≡ 0
+      pub top : i3.crop_top ≡ 0
+      pub bottom : i3.crop_bottom ≡ H.hdr.h
+      pub start : AlphaBetween d3.alpha adat.now i3 0
+
+    pub ready : Ready
+    ready =
+        let read = opened_read dat d0 d1 i0 i1 starts opened in
+        let i1_is = read_io dat H bytes accepts d1 i1 read.0 in
+        let sets' : Sets h0 (headers_io H.hdr.w H.hdr.h read.0.1) true h2 i2 = subst (λ i. Sets h0 i true h2 i2) i1_is sets in
+        let plain = asked read.0.1 i2 h2 sets' in
+        let size = sized read.0.1 i2 h2 sets' in
+        let f = head_facts dat H bytes (accepted dat H accepts) in
+        let high1 : d1.mb_h ≡ h = read.0.4.2 ∙ ap (λ k. (k + 15) / 16) (sym f.2) in
+        let st1 : d1.alpha ≡ d0.alpha = elim opened [ inl was ↦ ap (λ d. d.alpha) was.1 | inr now ↦ now.5 ] in
+        let st3 : d3.alpha ≡ d0.alpha = ap (λ d. d.alpha) I.only ∙ ap (λ d. d.alpha) E.only ∙ st1 in
+        record {
+          has3 = ap (λ d. d.alpha_data) I.only ∙ ap (λ d. d.alpha_data) E.only ∙ read.1 ∙ has;
+          kind = subst (λ f. f < 3) (sym (ap (λ d. d.filter_type) I.only)) E.kinds;
+          rows = ap (λ d. d.br_mb_y) I.only ∙ E.bottom (omega (high1, plain.bottom)) ∙ high1;
+          wide = size.0; high = size.1; left = plain.left; top = plain.top; bottom = plain.bottom;
+          start = subst (λ st. AlphaBetween st adat.now i3 0) (sym st3) (fresh adat.now i3);
+        }
+
+  -- The same run calls `WithAlpha plane w Puts`.
+  pub runs_alpha : (Puts : PutsRel S) (Tears : TearsRel S) (h9 : S) (r : Bool) → DecodeRuns Sets Puts Tears d0 i0 h0 h9 r
+      → DecodeRuns Sets (WithAlpha plane H.hdr.w Puts) Tears d0 i0 h0 h9 r
+  runs_alpha Puts Tears h9 r runs =
+      elim runs [
+        inl bad ↦ inl bad
+      | inr go ↦
+          (let d1 = go.0 in
+           let i1 = go.1 in
+           let i2 = go.2 in
+           let h2 = go.3 in
+           inr (d1, i1, i2, h2, go.4
+           , (elim go.5 [
+                inl bad ↦ inl bad
+              | inr on ↦
+                  (let st = on.1 in
+                   let G = ready d1 st.d2 st.d3 i1 i2 h2 go.4 on.0 st.entered st.inited in
+                   let i3 : VP8Io = record i2 { mb_y = 0; y_stride = st.d3.cache_y_stride; uv_stride = st.d3.cache_uv_stride } in
+                   inr (on.0, record {
+                     d2 = st.d2; d3 = st.d3; d4 = st.d4; i4 = st.i4; h4 = st.h4; entered = st.entered; inited = st.inited;
+                     rows = λ ok.
+                       subst (λ k. RanRows (WithAlpha plane H.hdr.w Puts) k st.d3 st.d4 i3 st.i4 h2 st.h4) (sym G.rows)
+                         (all_rows Puts st.d3 i3 h2 H.hdr.w h H.hdr.h adat plane G.has3 good G.kind G.rows refl G.wide G.high G.left G.top G.bottom G.start
+                           h omega st.d4 st.i4 st.h4 (subst (λ k. RanRows Puts k st.d3 st.d4 i3 st.i4 h2 st.h4) G.rows (st.rows ok))).0;
+                     stops = λ no.
+                       frame_stops Puts st.d3 i3 h2 H.hdr.w h H.hdr.h adat plane G.has3 good G.kind G.rows refl G.wide G.high G.left G.top G.bottom G.start
+                         st.h4 (st.stops no);
+                     torn = st.torn;
+                   }))
+              ])))
+      ]
+
+  pub not_refused : (Puts : PutsRel S) (Tears : TearsRel S) (h9 : S) → AlphaRefused Sets Puts Tears H.hdr.h d0 i0 h0 h9 → ⊥
+  not_refused Puts Tears h9 R =
+      let G = ready R.d1 R.d2 R.d3 R.i1 R.i2 R.h2 R.opened R.sets R.entered R.inited in
+      let i3 : VP8Io = record R.i2 { mb_y = 0; y_stride = R.d3.cache_y_stride; uv_stride = R.d3.cache_uv_stride } in
+      never_fails Puts R.d3 i3 R.h2 H.hdr.w h H.hdr.h adat plane G.has3 good G.kind G.rows refl G.wide G.high G.left G.top G.bottom G.start
+        R.k R.row R.p R.ip R.hp R.h4 d0.alpha_data has R.before R.fails
+
+-- **The theorem for images with alpha.** `adat` is the ALPH chunk, which the specification decodes to `plane`. As
+-- `whole_any`, with two differences: every call of `put`, the one that gives false included, gets the rows of `plane`
+-- for its lines; and the alpha rows are never refused.
+pub whole_alpha : {S : Type 0} (Sets : SetsRel S) (Puts : PutsRel S) (Tears : TearsRel S) (dat : List ℕ) (H : Headers) (d0 : VP8Decoder)
+    (i0 : VP8Io) (h0 h9 : S) (r : Bool) → Bytes dat → decode_headers spec_prims dat ≡ Some H → Starts dat d0 i0 → HeadersPass dat H
+    → StreamFits dat H ((H.hdr.w + 15) / 16) ((H.hdr.h + 15) / 16)
+    → SetupAccepts Sets → SetupPlain Sets H.hdr.w H.hdr.h h0 → SetupSized Sets H.hdr.w H.hdr.h h0
+    → (adat : RefValue (List ℕ)) (plane : List ℕ) → d0.alpha_data ≡ Some adat → AlphaChunk adat.now H.hdr.w H.hdr.h plane → AlphaFresh d0.alpha
+    → DecodeRuns Sets Puts Tears d0 i0 h0 h9 r
+    → (let Puts' : PutsRel S = WithAlpha plane H.hdr.w Puts in
+       ((r ≡ true) × ((i1 : VP8Io) × ImageHanded Sets Puts' Tears dat d0 i1 h0 h9))
+       ⊎ ((r ≡ false) × (ReaderEnds Sets Puts' d0 i0 h0 ⊎ PutRefused Sets Puts' Tears dat d0.alpha_data H.hdr.w H.hdr.h h0 h9)))
+whole_alpha {S} Sets Puts Tears dat H d0 i0 h0 h9 r bytes accepts starts pass fits never asked sized adat plane has good fresh runs =
+    let Puts' : PutsRel S = WithAlpha plane H.hdr.w Puts in
+    elim (whole_any Sets Puts' Tears dat H d0 i0 h0 h9 r bytes accepts starts pass fits never asked
+            (runs_alpha Sets dat H d0 i0 h0 bytes accepts starts asked sized adat plane has good fresh Puts Tears h9 r runs)) [
+      inl t ↦ inl t
+    | inr e ↦ inr (e.0, (elim e.1 [
+        inl ends ↦ inl ends
+      | inr more ↦
+          (elim more [
+            inl put ↦ inr put
+          | inr al ↦ absurd (not_refused Sets dat H d0 i0 h0 bytes accepts starts asked sized adat plane has good fresh Puts' Tears h9 al) ]) ]))
+    ]

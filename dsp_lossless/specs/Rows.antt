@@ -1,0 +1,312 @@
+-- What the row functions do: the predicates of their contracts.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from RattleIntegers.Integer use modulo
+from Rattle.webp_spec.specs.Lossless use
+    add_pixels, argb, ch_a, ch_b, ch_g, ch_r, color_transform_delta, inverse_color_pixel, predict
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, get_or-set-ne, get_or-set_same, length-set, set
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- A row function of libwebp reads `in[i]` and writes `out[i]`, for `i` from 0. Here both are in
+-- one buffer, at the offsets `src` and `dst`. After `i` turns, with `f` the function of one pixel:
+-- the `i` pixels at `dst` are `f` of the old ones at `src`, and nothing else has changed. That
+-- needs the writes not to run ahead into what is still to be read: `dst ≤ src` (in place, or
+-- moving down), or the two rows apart.
+abbrev pub RowPart : (ℕ → ℕ) → List ℕ → (src n dst i : ℕ) → List ℕ → Type 0
+RowPart f old src n dst i cur =
+    (dst ≤ src) ⊎ (src + n ≤ dst)
+    → (length cur ≡ length old)
+      × ((j : ℕ) → j < i → get_or cur (dst + j) 0 ≡ f (get_or old (src + j) 0))
+      × ((k : ℕ) → (k < dst) ⊎ (dst + i ≤ k) → get_or cur k 0 ≡ get_or old k 0)
+
+-- The whole row.
+abbrev pub RowMapped : (ℕ → ℕ) → List ℕ → (src n dst : ℕ) → List ℕ → Type 0
+RowMapped f old src n dst new = RowPart f old src n dst n new
+
+-- The specification's `inverse_color_pixel`, with the three multipliers of the color transform
+-- element apart, as libwebp's `VP8LMultipliers` holds them.
+abbrev pub color_pixel : (g2r g2b r2b : ℕ) → ℕ → ℕ
+color_pixel g2r g2b r2b p =
+    let green = ch_g p in
+    let new_red = modulo (pos (ch_r p) +ℤ color_transform_delta g2r green) 256 in
+    let new_blue =
+      modulo (pos (ch_b p) +ℤ color_transform_delta g2b green +ℤ color_transform_delta r2b new_red) 256 in
+    argb (ch_a p) new_red green new_blue
+
+pub color_pixel_is : (cte p : ℕ) → inverse_color_pixel cte p ≡ color_pixel (ch_b cte) (ch_g cte) (ch_r cte) p
+unfolding inverse_color_pixel
+color_pixel_is cte p = refl
+
+-- An index's fact, as `get_or` says it.
+pub at_get_or : (l : List ℕ) (i v : ℕ) → get_elem? l i ≡ Some v → get_or l i 0 ≡ v
+at_get_or l i v at = cc (get_elem?-eq-get_or l 0 (at_bound l i at), at)
+
+-- One turn of a row function: it reads `v` at `src + i` and writes `w`, which is `f v`, at
+-- `dst + i`.
+pub row_step : (f : ℕ → ℕ) (old cur : List ℕ) (src n dst i v w : ℕ)
+    → RowPart f old src n dst i cur
+    → i < n
+    → get_elem? cur (src + i) ≡ Some v
+    → dst + i < length cur
+    → w ≡ f v
+    → RowPart f old src n dst (i + 1) (set cur (dst + i) w)
+row_step f old cur src n dst i v w before more read inside w_is apart =
+    let h = before apart in
+    let behind : (src + i < dst) ⊎ (dst + i ≤ src + i) = omega in
+    let v_old : v ≡ get_or old (src + i) 0 = sym (at_get_or cur (src + i) v read) ∙ h.2 (src + i) behind in
+    ( length-set cur (dst + i) w ∙ h.0
+    , (λ j lt.
+        let cases : (j < i) ⊎ (j ≡ i) = omega in
+        elim cases [
+          inl earlier ↦ get_or-set-ne cur (dst + i) (dst + j) w 0 omega ∙ h.1 j earlier
+        | inr here ↦
+            ap (λ t. get_or (set cur (dst + i) w) (dst + t) 0) here
+            ∙ get_or-set_same cur (dst + i) w 0 inside
+            ∙ w_is
+            ∙ ap f v_old
+            ∙ ap (λ t. f (get_or old (src + t) 0)) (sym here)
+        ])
+    , (λ k out. get_or-set-ne cur (dst + i) k w 0 omega ∙ h.2 k omega)
+    )
+
+-- The next counter of a `for i in 0..n`, as a goal shows it.
+pub next_index : (i n a : ℕ) → i < n → n < a → a ≡ 2 ^ 64 → i + 1 ≡ (i + 1) % a
+next_index i n a lt small e =
+    let wide : (i + 1) % 2 ^ 64 ≡ i + 1 = omega in
+    sym (ap (λ t. (i + 1) % t) e ∙ wide)
+
+-- ---- The predictor rows (`PredictorAdd0_C` .. `PredictorAdd13_C`)
+
+-- `PredictorAddK_C(in, upper, n, out)` reads `in[x]`, the pixel on the left `out[x - 1]`, and
+-- `upper[x - 1]`, `upper[x]`, `upper[x + 1]`, and writes `out[x]`. Here all are offsets in one
+-- buffer. It computes what it should if no write runs ahead into what is still to be read: the
+-- residuals (`out ≤ in_`, or apart), and the row above, which libwebp keeps just before `out`
+-- (its last read is at `upper + n`). `out[-1]` is read, so `out` is not 0.
+abbrev pub AddApart : (in_ upper n out : ℕ) → Type 0
+AddApart in_ upper n out = ((out ≤ in_) ⊎ (in_ + n ≤ out)) × (upper + n < out) × (1 ≤ out)
+
+-- After `i` turns, with `p left top top_right top_left` the predictor: each pixel written is its
+-- residual plus the prediction from its neighbors in the buffer as it is now, and nothing else has
+-- changed.
+abbrev pub AddPart : (ℕ → ℕ → ℕ → ℕ → ℕ) → List ℕ → (in_ upper n out i : ℕ) → List ℕ → Type 0
+AddPart p old in_ upper n out i cur =
+    AddApart in_ upper n out
+    → (length cur ≡ length old)
+      × ((j : ℕ) → j < i
+         → get_or cur (out + j) 0
+           ≡ add_pixels (get_or old (in_ + j) 0)
+               (p (get_or cur (out + j - 1) 0) (get_or cur (upper + j) 0) (get_or cur (upper + j + 1) 0)
+                  (get_or cur (upper + j - 1) 0)))
+      × ((k : ℕ) → (k < out) ⊎ (out + i ≤ k) → get_or cur k 0 ≡ get_or old k 0)
+
+-- The whole call.
+abbrev pub Added : (ℕ → ℕ → ℕ → ℕ → ℕ) → List ℕ → (in_ upper n out : ℕ) → List ℕ → Type 0
+Added p old in_ upper n out new = AddPart p old in_ upper n out n new
+
+p4_cong : (p : ℕ → ℕ → ℕ → ℕ → ℕ) (a b c d a' b' c' d' : ℕ) → a ≡ a' → b ≡ b' → c ≡ c' → d ≡ d'
+    → p a b c d ≡ p a' b' c' d'
+p4_cong p a b c d a' b' c' d' ea eb ec ed = rw (ea, eb, ec, ed) refl
+
+-- One turn of `PredictorAddK_C`: it reads the residual `v` at `in_ + i` and writes `w`.
+pub add_step : (p : ℕ → ℕ → ℕ → ℕ → ℕ) (old cur : List ℕ) (in_ upper n out i v w : ℕ)
+    → AddPart p old in_ upper n out i cur
+    → i < n
+    → get_elem? cur (in_ + i) ≡ Some v
+    → out + i < length cur
+    → w ≡ add_pixels v
+            (p (get_or cur (out + i - 1) 0) (get_or cur (upper + i) 0) (get_or cur (upper + i + 1) 0)
+               (get_or cur (upper + i - 1) 0))
+    → AddPart p old in_ upper n out (i + 1) (set cur (out + i) w)
+add_step p old cur in_ upper n out i v w before more read inside w_is apart =
+    let h = before apart in
+    let new = set cur (out + i) w in
+    let behind : (in_ + i < out) ⊎ (out + i ≤ in_ + i) = omega (apart.0) in
+    let v_old : v ≡ get_or old (in_ + i) 0 = sym (at_get_or cur (in_ + i) v read) ∙ h.2 (in_ + i) behind in
+    let same : (k : ℕ) → k ≢ out + i → get_or new k 0 ≡ get_or cur k 0 =
+        λ k ne. get_or-set-ne cur (out + i) k w 0 (λ e. ne (sym e)) in
+    let args_same : (j : ℕ) → j ≤ i
+        → p (get_or new (out + j - 1) 0) (get_or new (upper + j) 0) (get_or new (upper + j + 1) 0)
+            (get_or new (upper + j - 1) 0)
+          ≡ p (get_or cur (out + j - 1) 0) (get_or cur (upper + j) 0) (get_or cur (upper + j + 1) 0)
+              (get_or cur (upper + j - 1) 0) =
+        λ j le. p4_cong p _ _ _ _ _ _ _ _ (same (out + j - 1) (omega (apart.2))) (same (upper + j) (omega (apart.1)))
+                  (same (upper + j + 1) (omega (apart.1))) (same (upper + j - 1) (omega (apart.1))) in
+    let at_i : get_or new (out + i) 0
+               ≡ add_pixels (get_or old (in_ + i) 0)
+                   (p (get_or new (out + i - 1) 0) (get_or new (upper + i) 0) (get_or new (upper + i + 1) 0)
+                      (get_or new (upper + i - 1) 0)) =
+        get_or-set_same cur (out + i) w 0 inside
+        ∙ w_is
+        ∙ ap (λ t. add_pixels t
+                     (p (get_or cur (out + i - 1) 0) (get_or cur (upper + i) 0) (get_or cur (upper + i + 1) 0)
+                        (get_or cur (upper + i - 1) 0))) v_old
+        ∙ ap (λ t. add_pixels (get_or old (in_ + i) 0) t) (sym (args_same i omega)) in
+    ( length-set cur (out + i) w ∙ h.0
+    , (λ j lt.
+        let cases : (j < i) ⊎ (j ≡ i) = omega in
+        elim cases [
+          inl earlier ↦
+            same (out + j) omega ∙ h.1 j earlier
+            ∙ ap (λ t. add_pixels (get_or old (in_ + j) 0) t) (sym (args_same j omega))
+        | inr here ↦
+            subst (λ t. get_or new (out + t) 0
+                        ≡ add_pixels (get_or old (in_ + t) 0)
+                            (p (get_or new (out + t - 1) 0) (get_or new (upper + t) 0) (get_or new (upper + t + 1) 0)
+                               (get_or new (upper + t - 1) 0)))
+              (sym here) at_i
+        ])
+    , (λ k out_side. same k omega ∙ h.2 k omega)
+    )
+
+-- `PredictorAdd1_C` keeps the pixel on the left in a local and reads no row above.
+abbrev pub LeftPart : List ℕ → (in_ n out i : ℕ) → List ℕ → Type 0
+LeftPart old in_ n out i cur =
+    ((out ≤ in_) ⊎ (in_ + n ≤ out)) × (1 ≤ out)
+    → (length cur ≡ length old)
+      × ((j : ℕ) → j < i
+         → get_or cur (out + j) 0 ≡ add_pixels (get_or old (in_ + j) 0) (get_or cur (out + j - 1) 0))
+      × ((k : ℕ) → (k < out) ⊎ (out + i ≤ k) → get_or cur k 0 ≡ get_or old k 0)
+
+abbrev pub LeftAdded : List ℕ → (in_ n out : ℕ) → List ℕ → Type 0
+LeftAdded old in_ n out new = LeftPart old in_ n out n new
+
+-- One turn of `PredictorAdd1_C`: `left` is the pixel before `out + i`.
+pub left_step : (old cur : List ℕ) (in_ n out i v left w : ℕ)
+    → LeftPart old in_ n out i cur
+    → i < n
+    → get_elem? cur (in_ + i) ≡ Some v
+    → out + i < length cur
+    → left ≡ get_or cur (out + i - 1) 0
+    → w ≡ add_pixels v left
+    → LeftPart old in_ n out (i + 1) (set cur (out + i) w)
+left_step old cur in_ n out i v left w before more read inside left_is w_is apart =
+    let h = before apart in
+    let new = set cur (out + i) w in
+    let behind : (in_ + i < out) ⊎ (out + i ≤ in_ + i) = omega (apart.0) in
+    let v_old : v ≡ get_or old (in_ + i) 0 = sym (at_get_or cur (in_ + i) v read) ∙ h.2 (in_ + i) behind in
+    let same : (k : ℕ) → k ≢ out + i → get_or new k 0 ≡ get_or cur k 0 =
+        λ k ne. get_or-set-ne cur (out + i) k w 0 (λ e. ne (sym e)) in
+    let at_i : get_or new (out + i) 0 ≡ add_pixels (get_or old (in_ + i) 0) (get_or new (out + i - 1) 0) =
+        get_or-set_same cur (out + i) w 0 inside
+        ∙ w_is
+        ∙ ap (λ t. add_pixels t left) v_old
+        ∙ ap (λ t. add_pixels (get_or old (in_ + i) 0) t) (left_is ∙ sym (same (out + i - 1) (omega (apart.1)))) in
+    ( length-set cur (out + i) w ∙ h.0
+    , (λ j lt.
+        let cases : (j < i) ⊎ (j ≡ i) = omega in
+        elim cases [
+          inl earlier ↦
+            same (out + j) omega ∙ h.1 j earlier
+            ∙ ap (λ t. add_pixels (get_or old (in_ + j) 0) t) (sym (same (out + j - 1) (omega (apart.1))))
+        | inr here ↦
+            subst (λ t. get_or new (out + t) 0 ≡ add_pixels (get_or old (in_ + t) 0) (get_or new (out + t - 1) 0))
+              (sym here) at_i
+        ])
+    , (λ k out_side. same k omega ∙ h.2 k omega)
+    )
+
+-- `PredictorAdd0_C` on one pixel.
+abbrev pub add_black : ℕ → ℕ
+add_black v = add_pixels v 0xff000000
+
+-- ---- `VP8LPredictorsAdd[mode]`: the three shapes above as one statement
+
+-- Mode `k` under the name `mode`, on the buffer under another name.
+pub added_as : (mode k : ℕ) (old : List ℕ) (in_ upper n out : ℕ) (new mid got : List ℕ)
+    → mode ≡ k → new ≡ mid → mid ≡ got
+    → Added (predict k) old in_ upper n out got
+    → Added (predict mode) old in_ upper n out new
+added_as mode k old in_ upper n out new mid got is_k e1 e2 h = rw (is_k, e1, e2) h
+
+-- A predictor that is the constant opaque black: `PredictorAdd0_C` (modes 0, 14, 15 and the
+-- undefined ones).
+pub black_added : (p : ℕ → ℕ → ℕ → ℕ → ℕ) (old : List ℕ) (in_ upper n out : ℕ) (new : List ℕ)
+    → ((l t tr tl : ℕ) → p l t tr tl ≡ 0xff000000)
+    → RowMapped add_black old in_ n out new
+    → Added p old in_ upper n out new
+black_added p old in_ upper n out new black h apart =
+    let m = h apart.0 in
+    ( m.0
+    , (λ j lt. m.1 j lt ∙ ap (λ t. add_pixels (get_or old (in_ + j) 0) t) (sym (black _ _ _ _)))
+    , m.2
+    )
+
+-- A predictor that is the pixel on the left: `PredictorAdd1_C`.
+pub left_added : (p : ℕ → ℕ → ℕ → ℕ → ℕ) (old : List ℕ) (in_ upper n out : ℕ) (new : List ℕ)
+    → ((l t tr tl : ℕ) → p l t tr tl ≡ l)
+    → LeftAdded old in_ n out new
+    → Added p old in_ upper n out new
+left_added p old in_ upper n out new left h apart =
+    let m = h (apart.0, apart.2) in
+    ( m.0
+    , (λ j lt. m.1 j lt ∙ ap (λ t. add_pixels (get_or old (in_ + j) 0) t) (sym (left _ _ _ _)))
+    , m.2
+    )
+
+pub predict_0 : (l t tr tl : ℕ) → predict 0 l t tr tl ≡ 0xff000000
+unfolding predict
+predict_0 l t tr tl = refl
+
+pub predict_1 : (l t tr tl : ℕ) → predict 1 l t tr tl ≡ l
+unfolding predict
+predict_1 l t tr tl = refl
+
+-- The RFC defines modes 0..13; like libwebp, the specification reads the others as mode 0.
+pub predict_other : (mode l t tr tl : ℕ) → 14 ≤ mode → predict mode l t tr tl ≡ 0xff000000
+unfolding predict
+predict_other mode l t tr tl large = grind
+
+-- ---- `PredictorAdd2_C` again: the pixel above only
+
+-- Mode 2 reads the row above at the same column only, so it needs less room than `AddApart`:
+-- the row above may end where `out` begins (an image one pixel wide).
+abbrev pub TopPart : List ℕ → (in_ upper n out i : ℕ) → List ℕ → Type 0
+TopPart old in_ upper n out i cur =
+    ((out ≤ in_) ⊎ (in_ + n ≤ out)) × (upper + n ≤ out)
+    → (length cur ≡ length old)
+      × ((j : ℕ) → j < i → get_or cur (out + j) 0 ≡ add_pixels (get_or old (in_ + j) 0) (get_or old (upper + j) 0))
+      × ((k : ℕ) → (k < out) ⊎ (out + i ≤ k) → get_or cur k 0 ≡ get_or old k 0)
+
+abbrev pub TopAdded : List ℕ → (in_ upper n out : ℕ) → List ℕ → Type 0
+TopAdded old in_ upper n out new = TopPart old in_ upper n out n new
+
+pub predict_2 : (l t tr tl : ℕ) → predict 2 l t tr tl ≡ t
+unfolding predict
+predict_2 l t tr tl = refl
+
+-- One turn of `PredictorAdd2_C`.
+pub top_step : (old cur : List ℕ) (in_ upper n out i v w l tr tl : ℕ)
+    → TopPart old in_ upper n out i cur
+    → i < n
+    → get_elem? cur (in_ + i) ≡ Some v
+    → out + i < length cur
+    → w ≡ add_pixels v (predict 2 l (get_or cur (upper + i) 0) tr tl)
+    → TopPart old in_ upper n out (i + 1) (set cur (out + i) w)
+top_step old cur in_ upper n out i v w l tr tl before more read inside w_is apart =
+    let h = before apart in
+    let new = set cur (out + i) w in
+    let behind : (in_ + i < out) ⊎ (out + i ≤ in_ + i) = omega (apart.0) in
+    let v_old : v ≡ get_or old (in_ + i) 0 = sym (at_get_or cur (in_ + i) v read) ∙ h.2 (in_ + i) behind in
+    let same : (k : ℕ) → k ≢ out + i → get_or new k 0 ≡ get_or cur k 0 =
+        λ k ne. get_or-set-ne cur (out + i) k w 0 (λ e. ne (sym e)) in
+    let at_i : get_or new (out + i) 0 ≡ add_pixels (get_or old (in_ + i) 0) (get_or old (upper + i) 0) =
+        get_or-set_same cur (out + i) w 0 inside
+        ∙ w_is
+        ∙ ap (λ t. add_pixels v t) (predict_2 l (get_or cur (upper + i) 0) tr tl ∙ h.2 (upper + i) (omega (apart.1, more)))
+        ∙ ap (λ t. add_pixels t (get_or old (upper + i) 0)) v_old in
+    ( length-set cur (out + i) w ∙ h.0
+    , (λ j lt.
+        let cases : (j < i) ⊎ (j ≡ i) = omega in
+        elim cases [
+          inl earlier ↦ same (out + j) omega ∙ h.1 j earlier
+        | inr here ↦
+            subst (λ t. get_or new (out + t) 0 ≡ add_pixels (get_or old (in_ + t) 0) (get_or old (upper + t) 0))
+              (sym here) at_i
+        ])
+    , (λ k out_side. same k omega ∙ h.2 k omega)
+    )

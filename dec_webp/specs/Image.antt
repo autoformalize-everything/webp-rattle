@@ -1,0 +1,72 @@
+-- The specification's image of a lossy chunk (`decode_image`) is the `picture` of its frame and alpha
+-- plane, the one that the output stage paints (Calls.antt, Into.antt).
+
+from Rattle.dec_webp.specs.Calls use picture
+from Rattle.dec_webp.specs.Decoded use map_some, opt_bind, with_plane
+from Rattle.webp_spec.specs.Basic use RGBAImage
+from Rattle.webp_spec.specs.Bits use VP8L
+from Rattle.webp_spec.specs.Container use Chunk
+from Rattle.webp_spec.specs.Core use if◌then◌else◌, ◌>>=◌
+from Rattle.webp_spec.specs.Decode use argb_to_rgba, decode_image, payload, set_alpha, spec_components
+use Rattle.webp_spec.specs.Alpha
+use Rattle.webp_spec.specs.Lossless
+from Rattle.webp_spec.specs.Lossless use Image
+from Rattle.webp_spec_vp8.specs.Frame use Frame
+from Rattle.webp_spec_vp8.specs.ToRGBA use frame_to_rgba
+from Rattle.webp_spec_vp8.specs.Quirks use Quirks, decode_quirks, lossy_with
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, eqb, false, refl, true, ℕ, ◌≡◌
+from std.Bool use false≢true
+from std.Option use none-ne-some, some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The alpha plane that the specification reads from the 'ALPH' chunk, if there is one.
+abbrev pub PlaneOf : List ℕ → Option Chunk → Frame → Option (List ℕ) → Type 0
+PlaneOf d None f plane = plane ≡ None
+PlaneOf d (Some a) f plane =
+    (p : List ℕ) × (plane ≡ Some p)
+    × (Alpha.decode_with Alpha.unfilter Lossless.decode_stream (payload d a) f.width f.height ≡ Some p)
+
+abbrev of_frame : Frame → RGBAImage
+of_frame f = record { width = f.width; height = f.height; rgba = frame_to_rgba f }
+
+plane_of : (d : List ℕ) (alph : Option Chunk) (f : Frame) (img : RGBAImage) → with_plane d alph (of_frame f) ≡ Some img
+    → (plane : Option (List ℕ)) × PlaneOf d alph f plane × (img.width ≡ f.width) × (img.height ≡ f.height)
+      × (img.rgba ≡ picture f plane)
+plane_of d None f img h =
+    let e = some-injective (of_frame f) img h in
+    (None, refl, sym (ap (λ x. x.width) e), sym (ap (λ x. x.height) e), sym (ap (λ x. x.rgba) e))
+plane_of d (Some a) f img h =
+    let s =
+        opt_bind (Alpha.decode_with Alpha.unfilter Lossless.decode_stream (payload d a) f.width f.height)
+          (λ plane. Some (record { width = f.width; height = f.height; rgba = set_alpha (frame_to_rgba f) plane })) img h in
+    let e = some-injective _ img s.2 in
+    (Some s.0, (s.0, refl, s.1), sym (ap (λ x. x.width) e), sym (ap (λ x. x.height) e), sym (ap (λ x. x.rgba) e))
+
+pub lossy_image : (vq : Quirks) (d : List ℕ) (alph : Option Chunk) (bits : Chunk) (img : RGBAImage) → eqb bits.tag VP8L ≡ false
+    → decode_image (spec_components (lossy_with vq)) d alph bits ≡ Some img
+    → (f : Frame) × (plane : Option (List ℕ)) × (decode_quirks vq (payload d bits) ≡ Some f) × PlaneOf d alph f plane
+      × (img.width ≡ f.width) × (img.height ≡ f.height) × (img.rgba ≡ picture f plane)
+unfolding decode_image lossy_with
+lossy_image vq d alph bits img tag h =
+    let h2 : (lossy_with vq (payload d bits) >>= with_plane d alph) ≡ Some img =
+        subst (λ t. (if t then (Lossless.decode (payload d bits) >>= λ i. Some (record { width = i.width; height = i.height; rgba = argb_to_rgba i.pixels }))
+                     else (lossy_with vq (payload d bits) >>= with_plane d alph)) ≡ Some img) tag h in
+    let s = opt_bind (lossy_with vq (payload d bits)) (with_plane d alph) img h2 in
+    let m = map_some {A = Frame} {B = RGBAImage} of_frame (decode_quirks vq (payload d bits)) s.0 s.1 in
+    let p = plane_of d alph m.0 img (subst (λ i. with_plane d alph i ≡ Some img) (sym m.2) s.2) in
+    (m.0, p.0, m.1, p.1, p.2, p.3, p.4)
+
+-- The specification's image of a lossless chunk: the pixels of its stream. An 'ALPH' chunk is not read.
+pub lossless_image : (vq : Quirks) (d : List ℕ) (alph : Option Chunk) (bits : Chunk) (img : RGBAImage) → eqb bits.tag VP8L ≡ true
+    → decode_image (spec_components (lossy_with vq)) d alph bits ≡ Some img
+    → (i : Image) × (Lossless.decode (payload d bits) ≡ Some i) × (img.width ≡ i.width) × (img.height ≡ i.height)
+      × (img.rgba ≡ argb_to_rgba i.pixels)
+unfolding decode_image lossy_with
+lossless_image vq d alph bits img tag h =
+    let whole : Image → RGBAImage = λ i. record { width = i.width; height = i.height; rgba = argb_to_rgba i.pixels } in
+    let h2 : (Lossless.decode (payload d bits) >>= λ i. Some (whole i)) ≡ Some img =
+        subst (λ t. (if t then (Lossless.decode (payload d bits) >>= λ i. Some (whole i))
+                     else (lossy_with vq (payload d bits) >>= with_plane d alph)) ≡ Some img) tag h in
+    let s = opt_bind (Lossless.decode (payload d bits)) (λ i. Some (whole i)) img h2 in
+    let e = some-injective (whole s.0) img s.2 in
+    (s.0, s.1, sym (ap (λ x. x.width) e), sym (ap (λ x. x.height) e), sym (ap (λ x. x.rgba) e))

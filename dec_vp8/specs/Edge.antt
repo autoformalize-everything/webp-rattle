@@ -1,0 +1,236 @@
+-- The loop filter run on two buffers side by side (`Window.antt`): every edge of the specification
+-- does the same in both. Here every cell of the window is known, and may be written.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.webp_spec_vp8.specs.Basics use asr, for_count, for_range, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.IdctAdd use px, set_px
+from Rattle.webp_spec_vp8.specs.LoopFilter use
+    filter_common, filter_mb_edge, filter_mb_edge_loop, filter_simple_edge_loop, filter_subblock_edge_loop,
+    high_edge_variance, iabs, normal_threshold, saturate_int8, saturate_uint8, simple_threshold
+from RattleIntegers.Integer use leb_ℤ, ltb_ℤ
+from Rattle.dec_vp8.specs.Window use Room, Sim, Two, cell, for_two0, sim_px, sim_set
+
+abbrev pub All : (r c : ℕ) → Type 0
+All r c = ◌≡◌ {A = ℕ} 0 0
+
+abbrev pub Same : (g : Two) (a1 a2 b1 b2 : List ℕ) → Type 0
+Same g a1 a2 b1 b2 = Sim g All All a1 a2 b1 b2
+
+-- Two indices of the same cell of the window.
+abbrev pub Pair : (g : Two) (k1 k2 : ℕ) → Type 0
+Pair g k1 k2 = (r : ℕ) × (c : ℕ) × (r < g.H) × (c < g.W) × (k1 ≡ cell g.o1 g.s1 r c) × (k2 ≡ cell g.o2 g.s2 r c)
+
+-- A choice made the same way on both sides.
+pub if_both : (R : List ℕ → List ℕ → Type 0) (b : Bool) (x x' y y' : List ℕ) → R x y → R x' y'
+    → R (if b then x else x') (if b then y else y')
+if_both R true x x' y y' t f = t
+if_both R false x x' y y' t f = f
+
+mod _ (g : Two) (a1 a2 : List ℕ) (room : Room g a1 a2) where
+
+  pub pair_px : (b1 b2 : List ℕ) (k1 k2 : ℕ) → Pair g k1 k2 → Same g a1 a2 b1 b2 → px b1 k1 ≡ px b2 k2
+  pair_px b1 b2 k1 k2 p s = sim_px g All All a1 a2 b1 b2 k1 k2 p.0 p.1 p.2 p.3 refl p.4 p.5 s
+
+  pub pair_set : (b1 b2 : List ℕ) (k1 k2 : ℕ) (v1 v2 : ℤ) → Pair g k1 k2 → v1 ≡ v2 → Same g a1 a2 b1 b2
+      → Same g a1 a2 (set_px b1 k1 v1) (set_px b2 k2 v2)
+  pair_set b1 b2 k1 k2 v1 v2 p vals s =
+      sim_set g All All All a1 a2 b1 b2 k1 k2 p.0 p.1 v1 v2 room p.2 p.3 refl p.4 p.5 vals (λ r c lr lc k. inl refl) s
+
+  -- The pixels across an edge at `s1`, `s2`: the two nearest on each side, the next, the last.
+  pub record Near (s1 t1 s2 t2 : ℕ) : Type 0 where
+    pub p1 : Pair g (s1 - 2 * t1) (s2 - 2 * t2)
+    pub p0 : Pair g (s1 - t1) (s2 - t2)
+    pub q0 : Pair g s1 s2
+    pub q1 : Pair g (s1 + t1) (s2 + t2)
+
+  pub record Wide (s1 t1 s2 t2 : ℕ) : Type 0 where
+    pub near : Near s1 t1 s2 t2
+    pub p3 : Pair g (s1 - 4 * t1) (s2 - 4 * t2)
+    pub p2 : Pair g (s1 - 3 * t1) (s2 - 3 * t2)
+    pub q2 : Pair g (s1 + 2 * t1) (s2 + 2 * t2)
+    pub q3 : Pair g (s1 + 3 * t1) (s2 + 3 * t2)
+
+  mod _ (b1 b2 : List ℕ) (s1 t1 s2 t2 : ℕ) (same : Same g a1 a2 b1 b2) where
+
+    pub two_simple : Near s1 t1 s2 t2 → (limit : ℤ) → simple_threshold b1 s1 t1 limit ≡ simple_threshold b2 s2 t2 limit
+    unfolding simple_threshold
+    two_simple n limit =
+        let P1 = pair_px b1 b2 (s1 - 2 * t1) (s2 - 2 * t2) n.p1 same in
+        let P0 = pair_px b1 b2 (s1 - t1) (s2 - t2) n.p0 same in
+        let Q0 = pair_px b1 b2 s1 s2 n.q0 same in
+        let Q1 = pair_px b1 b2 (s1 + t1) (s2 + t2) n.q1 same in
+        λ i. leb_ℤ (iabs (P0 i -ℤ Q0 i) *ℤ pos 2 +ℤ asr (iabs (P1 i -ℤ Q1 i)) 1) limit
+
+    pub two_hev : Near s1 t1 s2 t2 → (thresh : ℤ) → high_edge_variance b1 s1 t1 thresh ≡ high_edge_variance b2 s2 t2 thresh
+    unfolding high_edge_variance
+    two_hev n thresh =
+        let P1 = pair_px b1 b2 (s1 - 2 * t1) (s2 - 2 * t2) n.p1 same in
+        let P0 = pair_px b1 b2 (s1 - t1) (s2 - t2) n.p0 same in
+        let Q0 = pair_px b1 b2 s1 s2 n.q0 same in
+        let Q1 = pair_px b1 b2 (s1 + t1) (s2 + t2) n.q1 same in
+        λ i. ltb_ℤ thresh (iabs (P1 i -ℤ P0 i)) || ltb_ℤ thresh (iabs (Q1 i -ℤ Q0 i))
+
+    pub two_normal : Wide s1 t1 s2 t2 → (E I : ℤ) → normal_threshold b1 s1 t1 E I ≡ normal_threshold b2 s2 t2 E I
+    unfolding normal_threshold
+    two_normal w E I =
+        let n = w.near in
+        let S = two_simple n (pos 2 *ℤ E +ℤ I) in
+        let P3 = pair_px b1 b2 (s1 - 4 * t1) (s2 - 4 * t2) w.p3 same in
+        let P2 = pair_px b1 b2 (s1 - 3 * t1) (s2 - 3 * t2) w.p2 same in
+        let P1 = pair_px b1 b2 (s1 - 2 * t1) (s2 - 2 * t2) n.p1 same in
+        let P0 = pair_px b1 b2 (s1 - t1) (s2 - t2) n.p0 same in
+        let Q0 = pair_px b1 b2 s1 s2 n.q0 same in
+        let Q1 = pair_px b1 b2 (s1 + t1) (s2 + t2) n.q1 same in
+        let Q2 = pair_px b1 b2 (s1 + 2 * t1) (s2 + 2 * t2) w.q2 same in
+        let Q3 = pair_px b1 b2 (s1 + 3 * t1) (s2 + 3 * t2) w.q3 same in
+        λ i. S i && leb_ℤ (iabs (P3 i -ℤ P2 i)) I && leb_ℤ (iabs (P2 i -ℤ P1 i)) I && leb_ℤ (iabs (P1 i -ℤ P0 i)) I
+             && leb_ℤ (iabs (Q3 i -ℤ Q2 i)) I && leb_ℤ (iabs (Q2 i -ℤ Q1 i)) I && leb_ℤ (iabs (Q1 i -ℤ Q0 i)) I
+
+    pub two_common : Near s1 t1 s2 t2 → (outer : Bool) → Same g a1 a2 (filter_common b1 s1 t1 outer) (filter_common b2 s2 t2 outer)
+    unfolding filter_common
+    two_common n outer =
+        let P1 = pair_px b1 b2 (s1 - 2 * t1) (s2 - 2 * t2) n.p1 same in
+        let P0 = pair_px b1 b2 (s1 - t1) (s2 - t2) n.p0 same in
+        let Q0 = pair_px b1 b2 s1 s2 n.q0 same in
+        let Q1 = pair_px b1 b2 (s1 + t1) (s2 + t2) n.q1 same in
+        let a : (P1 P0 Q0 Q1 : ℤ) → ℤ =
+            λ P1 P0 Q0 Q1.
+              saturate_int8 (if outer then pos 3 *ℤ (Q0 -ℤ P0) +ℤ saturate_int8 (P1 -ℤ Q1) else pos 3 *ℤ (Q0 -ℤ P0)) in
+        let f1 : ℤ → ℤ = λ a. asr (if ltb_ℤ (pos 127) (a +ℤ pos 4) then pos 127 else a +ℤ pos 4) 3 in
+        let f2 : ℤ → ℤ = λ a. asr (if ltb_ℤ (pos 127) (a +ℤ pos 3) then pos 127 else a +ℤ pos 3) 3 in
+        let first = pair_set b1 b2 (s1 - t1) (s2 - t2) _ _ n.p0 (λ i. saturate_uint8 (P0 i +ℤ f2 (a (P1 i) (P0 i) (Q0 i) (Q1 i)))) same in
+        let second = pair_set _ _ s1 s2 _ _ n.q0 (λ i. saturate_uint8 (Q0 i -ℤ f1 (a (P1 i) (P0 i) (Q0 i) (Q1 i)))) first in
+        if_both (λ x y. Same g a1 a2 x y) (not outer) _ _ _ _
+          (pair_set _ _ (s1 + t1) (s2 + t2) _ _ n.q1
+            (λ i. saturate_uint8 (Q1 i -ℤ asr (f1 (a (P1 i) (P0 i) (Q0 i) (Q1 i)) +ℤ pos 1) 1))
+            (pair_set _ _ (s1 - 2 * t1) (s2 - 2 * t2) _ _ n.p1
+              (λ i. saturate_uint8 (P1 i +ℤ asr (f1 (a (P1 i) (P0 i) (Q0 i) (Q1 i)) +ℤ pos 1) 1)) second))
+          second
+
+    pub two_mb : Wide s1 t1 s2 t2 → Same g a1 a2 (filter_mb_edge b1 s1 t1) (filter_mb_edge b2 s2 t2)
+    unfolding filter_mb_edge
+    two_mb w =
+        let n = w.near in
+        let P2 = pair_px b1 b2 (s1 - 3 * t1) (s2 - 3 * t2) w.p2 same in
+        let P1 = pair_px b1 b2 (s1 - 2 * t1) (s2 - 2 * t2) n.p1 same in
+        let P0 = pair_px b1 b2 (s1 - t1) (s2 - t2) n.p0 same in
+        let Q0 = pair_px b1 b2 s1 s2 n.q0 same in
+        let Q1 = pair_px b1 b2 (s1 + t1) (s2 + t2) n.q1 same in
+        let Q2 = pair_px b1 b2 (s1 + 2 * t1) (s2 + 2 * t2) w.q2 same in
+        let x : (k : ℤ) (P1 P0 Q0 Q1 : ℤ) → ℤ =
+            λ k P1 P0 Q0 Q1. asr (k *ℤ saturate_int8 (saturate_int8 (P1 -ℤ Q1) +ℤ pos 3 *ℤ (Q0 -ℤ P0)) +ℤ pos 63) 7 in
+        let X : (k : ℤ) → x k (px b1 (s1 - 2 * t1)) (px b1 (s1 - t1)) (px b1 s1) (px b1 (s1 + t1))
+                       ≡ x k (px b2 (s2 - 2 * t2)) (px b2 (s2 - t2)) (px b2 s2) (px b2 (s2 + t2)) =
+            λ k i. x k (P1 i) (P0 i) (Q0 i) (Q1 i) in
+        let w1 = pair_set b1 b2 (s1 - t1) (s2 - t2) _ _ n.p0 (λ i. saturate_uint8 (P0 i +ℤ X (pos 27) i)) same in
+        let w2 = pair_set _ _ s1 s2 _ _ n.q0 (λ i. saturate_uint8 (Q0 i -ℤ X (pos 27) i)) w1 in
+        let w3 = pair_set _ _ (s1 - 2 * t1) (s2 - 2 * t2) _ _ n.p1 (λ i. saturate_uint8 (P1 i +ℤ X (pos 18) i)) w2 in
+        let w4 = pair_set _ _ (s1 + t1) (s2 + t2) _ _ n.q1 (λ i. saturate_uint8 (Q1 i -ℤ X (pos 18) i)) w3 in
+        let w5 = pair_set _ _ (s1 - 3 * t1) (s2 - 3 * t2) _ _ w.p2 (λ i. saturate_uint8 (P2 i +ℤ X (pos 9) i)) w4 in
+        pair_set _ _ (s1 + 2 * t1) (s2 + 2 * t2) _ _ w.q2 (λ i. saturate_uint8 (Q2 i -ℤ X (pos 9) i)) w5
+
+  -- A turn of an edge loop: filtered in both or in none.
+  pub two_turn : (c1 c2 : Bool) (x1 x2 b1 b2 : List ℕ) → c1 ≡ c2 → Same g a1 a2 x1 x2 → Same g a1 a2 b1 b2
+      → Same g a1 a2 (if c1 then x1 else b1) (if c2 then x2 else b2)
+  two_turn c1 c2 x1 x2 b1 b2 same took left =
+      subst (λ c. Same g a1 a2 (if c1 then x1 else b1) (if c then x2 else b2)) same (if_both (λ x y. Same g a1 a2 x y) c1 x1 b1 x2 b2 took left)
+
+  mod _ (b1 b2 : List ℕ) (src1 src2 a1' a2' l1 l2 : ℕ) (same : Same g a1 a2 b1 b2) where
+
+    pub two_simple_loop : ((i : ℕ) → i < 16 → Near (src1 + i * l1) a1' (src2 + i * l2) a2') → (limit : ℤ)
+        → Same g a1 a2 (filter_simple_edge_loop b1 src1 a1' l1 limit) (filter_simple_edge_loop b2 src2 a2' l2 limit)
+    unfolding filter_simple_edge_loop
+    two_simple_loop near limit =
+        for_two0 {S = List ℕ} {T = List ℕ} (λ i x y. Same g a1 a2 x y) 16 b1 b2 _ _
+          (λ i x y lt sx.
+            two_turn _ _ _ _ x y (two_simple x y (src1 + i * l1) a1' (src2 + i * l2) a2' sx (near i lt) limit)
+              (two_common x y (src1 + i * l1) a1' (src2 + i * l2) a2' sx (near i lt) true) sx) same
+
+    pub two_mb_loop : (size : ℕ) → ((i : ℕ) → i < 8 * size → Wide (src1 + i * l1) a1' (src2 + i * l2) a2') → (E I H : ℤ)
+        → Same g a1 a2 (filter_mb_edge_loop b1 src1 a1' l1 E I H size) (filter_mb_edge_loop b2 src2 a2' l2 E I H size)
+    unfolding filter_mb_edge_loop
+    two_mb_loop size wide E I H =
+        for_two0 {S = List ℕ} {T = List ℕ} (λ i x y. Same g a1 a2 x y) (8 * size - 0) b1 b2 _ _
+          (λ i x y lt sx.
+            let s1 : ℕ = src1 + i * l1 in
+            let s2 : ℕ = src2 + i * l2 in
+            let w = wide i (omega (lt)) in
+            two_turn _ _ _ _ x y (two_normal x y s1 a1' s2 a2' sx w E I)
+              (two_turn _ _ _ _ _ _ (two_hev x y s1 a1' s2 a2' sx w.near H) (two_common x y s1 a1' s2 a2' sx w.near true)
+                (two_mb x y s1 a1' s2 a2' sx w)) sx) same
+
+    pub two_sub_loop : (size : ℕ) → ((i : ℕ) → i < 8 * size → Wide (src1 + i * l1) a1' (src2 + i * l2) a2') → (E I H : ℤ)
+        → Same g a1 a2 (filter_subblock_edge_loop b1 src1 a1' l1 E I H size) (filter_subblock_edge_loop b2 src2 a2' l2 E I H size)
+    unfolding filter_subblock_edge_loop
+    two_sub_loop size wide E I H =
+        for_two0 {S = List ℕ} {T = List ℕ} (λ i x y. Same g a1 a2 x y) (8 * size - 0) b1 b2 _ _
+          (λ i x y lt sx.
+            let s1 : ℕ = src1 + i * l1 in
+            let s2 : ℕ = src2 + i * l2 in
+            let w = wide i (omega (lt)) in
+            let hev = two_hev x y s1 a1' s2 a2' sx w.near H in
+            two_turn _ _ _ _ x y (two_normal x y s1 a1' s2 a2' sx w E I)
+              (subst (λ h. Same g a1 a2 (filter_common x s1 a1' (high_edge_variance x s1 a1' H)) (filter_common y s2 a2' h)) hev
+                (two_common x y s1 a1' s2 a2' sx w.near (high_edge_variance x s1 a1' H))) sx) same
+
+  -- The pixels across a vertical edge (`across = 1`) whose first pixel after it is the window's cell
+  -- (r, c + 4), and across a horizontal one (`across` is the stride) at the cell (r + 4, c).
+  pub wide_v : (k1 k2 r c : ℕ) → k1 ≡ cell g.o1 g.s1 r (c + 4) → k2 ≡ cell g.o2 g.s2 r (c + 4) → r < g.H → c + 8 ≤ g.W
+      → Wide k1 1 k2 1
+  wide_v k1 k2 r c e1 e2 lr lc =
+      record {
+        near = record {
+          p1 = (r, c + 2, lr, omega (lc), omega (e1), omega (e2));
+          p0 = (r, c + 3, lr, omega (lc), omega (e1), omega (e2));
+          q0 = (r, c + 4, lr, omega (lc), e1, e2);
+          q1 = (r, c + 5, lr, omega (lc), omega (e1), omega (e2));
+        };
+        p3 = (r, c, lr, omega (lc), omega (e1), omega (e2));
+        p2 = (r, c + 1, lr, omega (lc), omega (e1), omega (e2));
+        q2 = (r, c + 6, lr, omega (lc), omega (e1), omega (e2));
+        q3 = (r, c + 7, lr, omega (lc), omega (e1), omega (e2));
+      }
+
+  pub wide_h : (k1 k2 r c : ℕ) → k1 ≡ cell g.o1 g.s1 (r + 4) c → k2 ≡ cell g.o2 g.s2 (r + 4) c → r + 8 ≤ g.H → c < g.W
+      → Wide k1 g.s1 k2 g.s2
+  wide_h k1 k2 r c e1 e2 lr lc =
+      record {
+        near = record {
+          p1 = (r + 2, c, omega (lr), lc, omega (e1), omega (e2));
+          p0 = (r + 3, c, omega (lr), lc, omega (e1), omega (e2));
+          q0 = (r + 4, c, omega (lr), lc, e1, e2);
+          q1 = (r + 5, c, omega (lr), lc, omega (e1), omega (e2));
+        };
+        p3 = (r, c, omega (lr), lc, omega (e1), omega (e2));
+        p2 = (r + 1, c, omega (lr), lc, omega (e1), omega (e2));
+        q2 = (r + 6, c, omega (lr), lc, omega (e1), omega (e2));
+        q3 = (r + 7, c, omega (lr), lc, omega (e1), omega (e2));
+      }
+
+  -- The four pixels that the simple filter looks at: the edge is at the cell (r, c + 2) or (r + 2, c).
+  pub near_v : (k1 k2 r c : ℕ) → k1 ≡ cell g.o1 g.s1 r (c + 2) → k2 ≡ cell g.o2 g.s2 r (c + 2) → r < g.H → c + 4 ≤ g.W
+      → Near k1 1 k2 1
+  near_v k1 k2 r c e1 e2 lr lc =
+      record {
+        p1 = (r, c, lr, omega (lc), omega (e1), omega (e2));
+        p0 = (r, c + 1, lr, omega (lc), omega (e1), omega (e2));
+        q0 = (r, c + 2, lr, omega (lc), e1, e2);
+        q1 = (r, c + 3, lr, omega (lc), omega (e1), omega (e2));
+      }
+
+  pub near_h : (k1 k2 r c : ℕ) → k1 ≡ cell g.o1 g.s1 (r + 2) c → k2 ≡ cell g.o2 g.s2 (r + 2) c → r + 4 ≤ g.H → c < g.W
+      → Near k1 g.s1 k2 g.s2
+  near_h k1 k2 r c e1 e2 lr lc =
+      record {
+        p1 = (r, c, omega (lr), lc, omega (e1), omega (e2));
+        p0 = (r + 1, c, omega (lr), lc, omega (e1), omega (e2));
+        q0 = (r + 2, c, omega (lr), lc, e1, e2);
+        q1 = (r + 3, c, omega (lr), lc, omega (e1), omega (e2));
+      }

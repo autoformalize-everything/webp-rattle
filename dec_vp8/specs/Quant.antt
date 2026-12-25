@@ -1,0 +1,638 @@
+-- `VP8ParseQuant` against the specification's `decode_quantizer_header` and `dequant_init`
+-- (spec_vp8/specs/Header.antt).
+
+from Rattle.webp_spec_vp8.specs.Basics use if◌then◌else◌, to_nat
+from Rattle.webp_spec_vp8.specs.BoolDecoder use
+    BoolDecoder, BoolM, bool_get, get_int, get_uint, maybe_get_int, pure, spec_prims, ◌>>=◌
+from Rattle.webp_spec_vp8.specs.Basics use for_count
+from Rattle.dec_vp8.specs.TokenLaws use bool_cases
+from Rattle.dsp_dec.specs.Clip use eqb_ℤ_true
+from Rattle.webp_spec_vp8.specs.Header use
+    DequantFactors, QuantHdr, SegmentHdr, ac_q, cdiv, clamp_q, dc_q, decode_quantizer_header, dequant_init
+from Rattle.webp_spec_vp8.specs.Tables use ac_q_lookup, dc_q_lookup
+from Rattle.utils_vp8.specs use GetsOne, GetsSignedValue, GetsValue, Rel
+from Rattle.dec_vp8.specs.Tokens use dqf_of
+from Rattle.dec_vp8.specs.Dry use Dry, Goes, dry_get, dry_one, dry_signed, dry_value, goes_then, not_both, open_or_shut, stays_if, stays_int, stays_maybe, stays_pure, stays_uint
+from Rattle.dec_vp8.specs.Residuals use SameFactors
+from RattleIntegers.Integer use eqb_ℤ, ltb_ℤ, negsuc
+from Rattle.utils_vp8.types use bit_reader_utils-VP8BitReader as VP8BitReader
+from Rattle.dec_vp8.types use vp8i_dec-VP8QuantMatrix as VP8QuantMatrix
+from Rattle.dec_vp8.types use vp8i_dec-VP8SegmentHeader as VP8SegmentHeader
+from Rattle.dec_vp8.types use tables-K_AC_TABLE as K_AC_TABLE
+from Rattle.dec_vp8.types use tables-K_DC_TABLE as K_DC_TABLE
+from Rattle.webp_lemmas.specs.BitLaws use byte_at as byte_is
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_other, at_set_same, same_or_not
+from RattleIntegers.Integer use floor_div
+from RattleIntegers.Proofs.Integer use integers
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- libwebp's `clip(v, M)`, for `M ≥ 0`.
+abbrev pub ClipIs : (v m : ℤ) (result : ℕ) → Type 0
+ClipIs v m result =
+    pos 0 ≤ℤ m
+    → (v <ℤ pos 0 → result ≡ 0) × (m <ℤ v → pos result ≡ m) × (pos 0 ≤ℤ v → v ≤ℤ m → pos result ≡ v)
+
+
+-- ---- What the loop leaves
+
+-- The quantizer index of segment `k`, as libwebp computes it (`q` in `VP8ParseQuant`).
+abbrev pub port_q : (hdr : VP8SegmentHeader) (base : ℤ) (k : ℕ) → ℤ
+port_q hdr base k =
+    cond hdr.use_segment
+      (cond hdr.absolute_delta (get_or hdr.quantizer k (pos 0)) (get_or hdr.quantizer k (pos 0) +ℤ base))
+      base
+
+-- The six factors of the specification's `dequant_init` for the index `q` and the five deltas
+-- (`y1_dc`, `y2_dc`, `y2_ac`, `uv_dc`, `uv_ac`, in the order read).
+abbrev pub factors : (q d1 d2 d3 d4 d5 : ℤ) → List ℤ
+factors q d1 d2 d3 d4 d5 =
+    let y1dc : ℤ = dc_q (q +ℤ d1) in
+    let y1ac : ℤ = ac_q q in
+    let uvdc : ℤ = dc_q (q +ℤ d4) in
+    let uvac : ℤ = ac_q (q +ℤ d5) in
+    let y2dc : ℤ = dc_q (q +ℤ d2) *ℤ pos 2 in
+    let y2ac : ℤ = cdiv (ac_q (q +ℤ d3) *ℤ pos 155) (pos 100) in
+    let y2ac : ℤ = if ltb_ℤ y2ac (pos 8) then pos 8 else y2ac in
+    let uvdc : ℤ = if ltb_ℤ (pos 132) uvdc then pos 132 else uvdc in
+    [ y1dc, y1ac, uvdc, uvac, y2dc, y2ac ]
+
+-- A matrix of `dec.dqm`: the specification's factors, and `uv_quant` (libwebp's own, for the
+-- dithering strength): the index plus the `uv_ac` delta, not clipped.
+abbrev pub IsMat : (q d1 d2 d3 d4 d5 : ℤ) (m : VP8QuantMatrix) → Type 0
+IsMat q d1 d2 d3 d4 d5 m = SameFactors (factors q d1 d2 d3 d4 d5) m × (m.uv_quant ≡ q +ℤ d5)
+
+-- The invariant of the loop over the segments.
+abbrev pub QInv : (hdr : VP8SegmentHeader) (base d1 d2 d3 d4 d5 : ℤ) (dqm : List VP8QuantMatrix) (i : ℕ) → Type 0
+QInv hdr base d1 d2 d3 d4 d5 dqm i =
+    (j : ℕ) (m : VP8QuantMatrix) → j < i → get_elem? dqm j ≡ Some m → IsMat (port_q hdr base j) d1 d2 d3 d4 d5 m
+
+
+-- ---- The tables
+
+-- A test that holds below `n`, by computation.
+unfoldable pub below : (f : ℕ → Bool) → ℕ → Bool
+below f zero = true
+below f (suc n) = f n && below f n
+
+pub below_at : (f : ℕ → Bool) (n k : ℕ) → below f n ≡ true → k < n → f k ≡ true
+unfolding below
+below_at f zero k h lt = absurd (omega (lt))
+below_at f (suc n) k h lt =
+    elim (same_or_not k n) [
+      inl e ↦ (let t : f n ≡ true = grind (h) in subst (λ x. f x ≡ true) (sym e) t)
+    | inr ne ↦ (let t : below f n ≡ true = grind (h) in below_at f n k t (omega (lt, ne)))
+    ]
+
+abbrev dc : ℕ → ℕ
+dc k = get_or dc_q_lookup k 0
+
+abbrev ac : ℕ → ℕ
+ac k = get_or ac_q_lookup k 0
+
+-- `kDcTable`, `kAcTable` are the specification's `dc_q_lookup`, `ac_q_lookup`.
+dc_is : (n v : ℕ) → get_elem? K_DC_TABLE n ≡ Some v → dc n ≡ v
+unfolding dc_q_lookup
+dc_is n v at_ = byte_is K_DC_TABLE n v at_
+
+ac_is : (n v : ℕ) → get_elem? K_AC_TABLE n ≡ Some v → ac n ≡ v
+unfolding ac_q_lookup
+ac_is n v at_ = byte_is K_AC_TABLE n v at_
+
+-- libwebp clips the index of the chroma DC factor to 117, the specification the factor to 132:
+-- `dc_q_lookup[117] = 132`, and the table grows.
+dc_117 : (k : ℕ) → k < 128 → cond (ltb 132 (dc k)) 132 (dc k) ≡ dc (min k 117)
+unfolding dc_q_lookup below
+dc_117 k lt =
+    let t = below_at (λ k. eqb (cond (ltb 132 (dc k)) 132 (dc k)) (dc (min k 117))) 128 k refl lt in
+    grind (t)
+
+-- libwebp's `(x * 101581) >> 16` is the specification's `x * 155 / 100`, on the table.
+ac_155 : (k : ℕ) → k < 128 → ac k * 101581 / 2 ^ 16 ≡ ac k * 155 / 100
+unfolding ac_q_lookup below
+ac_155 k lt =
+    let t = below_at (λ k. eqb (ac k * 101581 / 2 ^ 16) (ac k * 155 / 100)) 128 k refl lt in
+    grind (t)
+
+-- ---- One matrix
+
+-- libwebp's `clip(v, 127)` is the specification's `clamp_q`.
+clamp_big : (v : ℤ) → 128 ≤ clamp_q v → ⊥
+unfolding clamp_q
+clamp_big v big = grind (integers, big)
+
+clip_clamp : (v : ℤ) (r : ℕ) → ClipIs v (pos 127) r → r ≡ clamp_q v
+unfolding clamp_q
+clip_clamp (negsuc n) r c =
+    let t : ltb_ℤ (negsuc n) (pos 0) ≡ true = grind integers in
+    (c (grind integers)).0 (grind integers)
+    ∙ sym (ap (λ b. if b then 0 else if ltb_ℤ (pos 127) (negsuc n) then 127 else to_nat (negsuc n)) t)
+clip_clamp (pos n) r c =
+    let k = c (grind integers) in
+    let t : ltb_ℤ (pos n) (pos 0) ≡ false = grind integers in
+    let ways : (n ≤ 127) ⊎ (127 < n) = omega in
+    elim ways [
+      inl le ↦ (let e : pos r ≡ pos n = k.2 (grind integers) (grind (integers, le)) in
+        let u : ltb_ℤ (pos 127) (pos n) ≡ false = grind (integers, le) in
+        let w : r ≡ n = grind (integers, e) in
+        w ∙ sym (ap (λ b. if b then 127 else n) u)
+          ∙ sym (ap (λ b. if b then 0 else if ltb_ℤ (pos 127) (pos n) then 127 else n) t))
+    | inr big ↦ (let e : pos r ≡ pos 127 = k.1 (grind (integers, big)) in
+        let u : ltb_ℤ (pos 127) (pos n) ≡ true = grind (integers, big) in
+        let w : r ≡ 127 = grind (integers, e) in
+        w ∙ sym (ap (λ b. if b then 127 else n) u)
+          ∙ sym (ap (λ b. if b then 0 else if ltb_ℤ (pos 127) (pos n) then 127 else n) t))
+    ]
+
+clamp_small : (v : ℤ) → clamp_q v < 128
+clamp_small v =
+    let ways : (clamp_q v < 128) ⊎ (128 ≤ clamp_q v) = omega in
+    elim ways [ inl lt ↦ lt | inr big ↦ absurd (clamp_big v big) ]
+
+dc_of : (x : ℤ) (r v : ℕ) → ClipIs x (pos 127) r → get_elem? K_DC_TABLE r ≡ Some v → pos v ≡ dc_q x
+unfolding dc_q
+dc_of x r v c at_ = ap pos (sym (dc_is r v at_) ∙ ap dc (clip_clamp x r c))
+
+ac_of : (x : ℤ) (r v : ℕ) → ClipIs x (pos 127) r → get_elem? K_AC_TABLE r ≡ Some v → pos v ≡ ac_q x
+unfolding ac_q
+ac_of x r v c at_ = ap pos (sym (ac_is r v at_) ∙ ap ac (clip_clamp x r c))
+
+min_low : (a b : ℕ) → a ≤ b → min a b ≡ a
+min_low a b le = grind (le)
+
+min_high : (a b : ℕ) → b ≤ a → min a b ≡ b
+min_high a b le = grind (le)
+
+-- libwebp's `clip(v, 117)`, of the clamped index.
+clip_117 : (v : ℤ) (r : ℕ) → ClipIs v (pos 117) r → r ≡ min (clamp_q v) 117
+unfolding clamp_q
+clip_117 (negsuc n) r c =
+    let t : ltb_ℤ (negsuc n) (pos 0) ≡ true = grind integers in
+    let z : clamp_q (negsuc n) ≡ 0 =
+        ap (λ b. if b then 0 else if ltb_ℤ (pos 127) (negsuc n) then 127 else to_nat (negsuc n)) t in
+    (c (grind integers)).0 (grind integers) ∙ sym (ap (λ x. min x 117) z ∙ min_low 0 117 omega)
+clip_117 (pos n) r c =
+    let k = c (grind integers) in
+    let t : ltb_ℤ (pos n) (pos 0) ≡ false = grind integers in
+    let ways : (n ≤ 117) ⊎ ((117 < n) × (n ≤ 127)) ⊎ (127 < n) = omega in
+    elim ways [
+      inl le ↦ (let e : pos r ≡ pos n = k.2 (grind integers) (grind (integers, le)) in
+        let u : ltb_ℤ (pos 127) (pos n) ≡ false = grind (integers, le) in
+        let w : r ≡ n = grind (integers, e) in
+        let z : clamp_q (pos n) ≡ n =
+            ap (λ b. if b then 0 else if ltb_ℤ (pos 127) (pos n) then 127 else n) t
+            ∙ ap (λ b. if b then 127 else n) u in
+        w ∙ sym (ap (λ x. min x 117) z ∙ min_low n 117 le))
+    | inr rest ↦ elim rest [
+        inl mid ↦ (let e : pos r ≡ pos 117 = k.1 (grind (integers, mid.0)) in
+          let u : ltb_ℤ (pos 127) (pos n) ≡ false = grind (integers, mid.1) in
+          let w : r ≡ 117 = grind (integers, e) in
+          let z : clamp_q (pos n) ≡ n =
+              ap (λ b. if b then 0 else if ltb_ℤ (pos 127) (pos n) then 127 else n) t
+              ∙ ap (λ b. if b then 127 else n) u in
+          w ∙ sym (ap (λ x. min x 117) z ∙ min_high n 117 (omega (mid.0))))
+      | inr big ↦ (let e : pos r ≡ pos 117 = k.1 (grind (integers, big)) in
+          let u : ltb_ℤ (pos 127) (pos n) ≡ true = grind (integers, big) in
+          let w : r ≡ 117 = grind (integers, e) in
+          let z : clamp_q (pos n) ≡ 127 =
+              ap (λ b. if b then 0 else if ltb_ℤ (pos 127) (pos n) then 127 else n) t
+              ∙ ap (λ b. if b then 127 else n) u in
+          w ∙ sym (ap (λ x. min x 117) z ∙ min_high 127 117 omega))
+      ]
+    ]
+
+-- The specification's clamp of the factor, on naturals.
+pos_132 : (a : ℕ) → pos (cond (ltb 132 a) 132 a) ≡ (if ltb_ℤ (pos 132) (pos a) then pos 132 else pos a)
+pos_132 a =
+    let ways : (a ≤ 132) ⊎ (132 < a) = omega in
+    elim ways [
+      inl le ↦ (let t : ltb 132 a ≡ false = grind (le) in
+        let u : ltb_ℤ (pos 132) (pos a) ≡ false = grind (integers, le) in
+        ap (λ b. pos (cond b 132 a)) t ∙ sym (ap (λ b. if b then pos 132 else pos a) u))
+    | inr big ↦ (let t : ltb 132 a ≡ true = grind (big) in
+        let u : ltb_ℤ (pos 132) (pos a) ≡ true = grind (integers, big) in
+        ap (λ b. pos (cond b 132 a)) t ∙ sym (ap (λ b. if b then pos 132 else pos a) u))
+    ]
+
+uvdc_of : (x : ℤ) (r v : ℕ) → ClipIs x (pos 117) r → get_elem? K_DC_TABLE r ≡ Some v
+    → pos v ≡ (if ltb_ℤ (pos 132) (dc_q x) then pos 132 else dc_q x)
+unfolding dc_q
+uvdc_of x r v c at_ =
+    let e : v ≡ cond (ltb 132 (dc (clamp_q x))) 132 (dc (clamp_q x)) =
+        sym (dc_is r v at_) ∙ ap dc (clip_117 x r c) ∙ sym (dc_117 (clamp_q x) (clamp_small x)) in
+    ap pos e ∙ pos_132 (dc (clamp_q x))
+
+y2ac_of : (x : ℤ) (r v : ℕ) → ClipIs x (pos 127) r → get_elem? K_AC_TABLE r ≡ Some v
+    → floor_div (pos v *ℤ pos 101581) (2 ^ 16) ≡ cdiv (ac_q x *ℤ pos 155) (pos 100)
+unfolding ac_q
+y2ac_of x r v c at_ =
+    let e : v ≡ ac (clamp_q x) = sym (ac_is r v at_) ∙ ap ac (clip_clamp x r c) in
+    ap (λ t. floor_div (pos t *ℤ pos 101581) (2 ^ 16)) e ∙ ap pos (ac_155 (clamp_q x) (clamp_small x))
+
+-- Two elements written, of two.
+pub pair_set : (l : List ℤ) (a b : ℤ) → length l ≡ 2 → dqf_of (set (set l 0 a) 1 b) ≡ (a, b)
+pair_set [] a b h = absurd (omega (h))
+pair_set (x ∷ []) a b h = absurd (omega (h))
+pair_set (x ∷ y ∷ []) a b h = refl
+pair_set (x ∷ y ∷ z ∷ r) a b h = absurd (omega (h))
+
+tri_set : (l : List ℤ) (a b c : ℤ) → length l ≡ 2 → dqf_of (set (set (set l 0 a) 1 b) 1 c) ≡ (a, c)
+tri_set [] a b c h = absurd (omega (h))
+tri_set (x ∷ []) a b c h = absurd (omega (h))
+tri_set (x ∷ y ∷ []) a b c h = refl
+tri_set (x ∷ y ∷ z ∷ r) a b c h = absurd (omega (h))
+
+-- `y2_mat`, with its minimum of 8 at `[1]`.
+pub y2_set : (l l' : List ℤ) (a b e : ℤ) → length l ≡ 2
+    → get_elem? (set (set l 0 a) 1 b) 1 ≡ Some e
+    → ((e <ℤ pos 8) × (l' ≡ set (set (set l 0 a) 1 b) 1 (pos 8))) ⊎ ((pos 8 ≤ℤ e) × (l' ≡ set (set l 0 a) 1 b))
+    → dqf_of l' ≡ (a, (if ltb_ℤ b (pos 8) then pos 8 else b))
+y2_set l l' a b e len at_ ways =
+    let got : get_elem? (set (set l 0 a) 1 b) 1 ≡ Some b = at_set_same (set l 0 a) 1 b (grind (len)) in
+    let same : e ≡ b = grind (at_, got) in
+    elim ways [
+      inl w ↦ (let t : ltb_ℤ b (pos 8) ≡ true = grind (integers, w.0, same) in
+        ap dqf_of w.1 ∙ tri_set l a b (pos 8) len ∙ sym (ap (λ c. (a, (if c then pos 8 else b))) t))
+    | inr w ↦ (let t : ltb_ℤ b (pos 8) ≡ false = grind (integers, w.0, same) in
+        ap dqf_of w.1 ∙ pair_set l a b len ∙ sym (ap (λ c. (a, (if c then pos 8 else b))) t))
+    ]
+
+-- The matrix that one turn of the loop writes.
+pub mat_is : (q d1 d2 d3 d4 d5 : ℤ) (m : VP8QuantMatrix) (r1 r2 r3 r4 r5 r6 v1 v2 v3 v4 v5 v6 : ℕ)
+    → ClipIs (q +ℤ d1) (pos 127) r1 → get_elem? K_DC_TABLE r1 ≡ Some v1
+    → ClipIs (q +ℤ pos 0) (pos 127) r2 → get_elem? K_AC_TABLE r2 ≡ Some v2
+    → ClipIs (q +ℤ d2) (pos 127) r3 → get_elem? K_DC_TABLE r3 ≡ Some v3
+    → ClipIs (q +ℤ d3) (pos 127) r4 → get_elem? K_AC_TABLE r4 ≡ Some v4
+    → ClipIs (q +ℤ d4) (pos 117) r5 → get_elem? K_DC_TABLE r5 ≡ Some v5
+    → ClipIs (q +ℤ d5) (pos 127) r6 → get_elem? K_AC_TABLE r6 ≡ Some v6
+    → dqf_of m.y1_mat ≡ (pos v1, pos v2)
+    → dqf_of m.y2_mat
+        ≡ ( pos v3 *ℤ pos 2
+          , (if ltb_ℤ (floor_div (pos v4 *ℤ pos 101581) (2 ^ 16)) (pos 8) then pos 8
+             else floor_div (pos v4 *ℤ pos 101581) (2 ^ 16)) )
+    → dqf_of m.uv_mat ≡ (pos v5, pos v6)
+    → m.uv_quant ≡ q +ℤ d5
+    → IsMat q d1 d2 d3 d4 d5 m
+mat_is q d1 d2 d3 d4 d5 m r1 r2 r3 r4 r5 r6 v1 v2 v3 v4 v5 v6 c1 a1 c2 a2 c3 a3 c4 a4 c5 a5 c6 a6 y1 y2 uv uq =
+    let q0 : q +ℤ pos 0 ≡ q = grind integers in
+    let e1 : pos v1 ≡ dc_q (q +ℤ d1) = dc_of (q +ℤ d1) r1 v1 c1 a1 in
+    let e2 : pos v2 ≡ ac_q q = ac_of (q +ℤ pos 0) r2 v2 c2 a2 ∙ ap ac_q q0 in
+    let e3 : pos v3 ≡ dc_q (q +ℤ d2) = dc_of (q +ℤ d2) r3 v3 c3 a3 in
+    let e4 : floor_div (pos v4 *ℤ pos 101581) (2 ^ 16) ≡ cdiv (ac_q (q +ℤ d3) *ℤ pos 155) (pos 100) =
+        y2ac_of (q +ℤ d3) r4 v4 c4 a4 in
+    let e5 = uvdc_of (q +ℤ d4) r5 v5 c5 a5 in
+    let e6 : pos v6 ≡ ac_q (q +ℤ d5) = ac_of (q +ℤ d5) r6 v6 c6 a6 in
+    ( ( y1 ∙ ap (λ t. (t, pos v2)) e1 ∙ ap (λ t. (dc_q (q +ℤ d1), t)) e2
+      , uv ∙ ap (λ t. (t, pos v6)) e5
+          ∙ ap (λ t. ((if ltb_ℤ (pos 132) (dc_q (q +ℤ d4)) then pos 132 else dc_q (q +ℤ d4)), t)) e6
+      , y2 ∙ ap (λ t. (t *ℤ pos 2, (if ltb_ℤ (floor_div (pos v4 *ℤ pos 101581) (2 ^ 16)) (pos 8) then pos 8
+                                     else floor_div (pos v4 *ℤ pos 101581) (2 ^ 16)))) e3
+          ∙ ap (λ t. (dc_q (q +ℤ d2) *ℤ pos 2, (if ltb_ℤ t (pos 8) then pos 8 else t))) e4 )
+    , uq )
+
+-- The invariant after a turn.
+pub inv_set : (hdr : VP8SegmentHeader) (base d1 d2 d3 d4 d5 : ℤ) (dqm : List VP8QuantMatrix) (i : ℕ)
+    (m : VP8QuantMatrix) (i' : ℕ) → QInv hdr base d1 d2 d3 d4 d5 dqm i → i < length dqm
+    → IsMat (port_q hdr base i) d1 d2 d3 d4 d5 m → i' ≡ i + 1
+    → QInv hdr base d1 d2 d3 d4 d5 (set dqm i m) i'
+inv_set hdr base d1 d2 d3 d4 d5 dqm i m i' inv inside is next =
+    λ j m' lt' at_.
+      let lt : j < i + 1 = omega (lt', next) in
+      elim (same_or_not j i) [
+        inl e ↦
+          (let got : get_elem? (set dqm i m) i ≡ Some m = at_set_same dqm i m inside in
+           let at_i : get_elem? (set dqm i m) i ≡ Some m' = subst (λ k. get_elem? (set dqm i m) k ≡ Some m') e at_ in
+           let same : m ≡ m' = grind (got, at_i) in
+           subst (λ k. IsMat (port_q hdr base k) d1 d2 d3 d4 d5 m') (sym e)
+             (subst (λ x. IsMat (port_q hdr base i) d1 d2 d3 d4 d5 x) same is))
+      | inr ne ↦ inv j m' (omega (lt, ne)) (sym (at_set_other dqm i j m ne) ∙ at_)
+      ]
+
+-- Without segments, the matrices 1 to 3 are copies of the first.
+pub inv_copy : (hdr : VP8SegmentHeader) (base d1 d2 d3 d4 d5 : ℤ) (dqm : List VP8QuantMatrix) (i : ℕ)
+    (m : VP8QuantMatrix) (i' : ℕ) → QInv hdr base d1 d2 d3 d4 d5 dqm i → i < length dqm
+    → hdr.use_segment ≡ false → 0 < i → get_elem? dqm 0 ≡ Some m → i' ≡ i + 1
+    → QInv hdr base d1 d2 d3 d4 d5 (set dqm i m) i'
+inv_copy hdr base d1 d2 d3 d4 d5 dqm i m i' inv inside off gt at0 next =
+    let is0 : IsMat (port_q hdr base 0) d1 d2 d3 d4 d5 m = inv 0 m gt at0 in
+    let q_same : port_q hdr base 0 ≡ port_q hdr base i =
+        ap (λ b. cond b (cond hdr.absolute_delta (get_or hdr.quantizer 0 (pos 0)) (get_or hdr.quantizer 0 (pos 0) +ℤ base)) base) off
+        ∙ sym (ap (λ b. cond b (cond hdr.absolute_delta (get_or hdr.quantizer i (pos 0)) (get_or hdr.quantizer i (pos 0) +ℤ base)) base) off) in
+    inv_set hdr base d1 d2 d3 d4 d5 dqm i m i' inv inside
+      (subst (λ q. IsMat q d1 d2 d3 d4 d5 m) q_same is0) next
+
+-- The index of the turn, from what the code read.
+pub q_seg : (hdr : VP8SegmentHeader) (base q v : ℤ) (i : ℕ) → hdr.use_segment ≡ true
+    → get_elem? hdr.quantizer i ≡ Some v
+    → ((hdr.absolute_delta ≡ false) × (q ≡ v +ℤ base)) ⊎ ((hdr.absolute_delta ≡ true) × (q ≡ v))
+    → q ≡ port_q hdr base i
+q_seg hdr base q v i on at_ ways =
+    let inside : i < length hdr.quantizer = at_bound hdr.quantizer i at_ in
+    let val : v ≡ get_or hdr.quantizer i (pos 0) = cc (get_elem?-eq-get_or hdr.quantizer (pos 0) inside, at_) in
+    let open_ : port_q hdr base i
+        ≡ cond hdr.absolute_delta (get_or hdr.quantizer i (pos 0)) (get_or hdr.quantizer i (pos 0) +ℤ base) =
+        ap (λ b. cond b (cond hdr.absolute_delta (get_or hdr.quantizer i (pos 0)) (get_or hdr.quantizer i (pos 0) +ℤ base)) base) on in
+    elim ways [
+      inl w ↦ w.1 ∙ ap (λ t. t +ℤ base) val
+          ∙ sym (open_ ∙ ap (λ b. cond b (get_or hdr.quantizer i (pos 0)) (get_or hdr.quantizer i (pos 0) +ℤ base)) w.0)
+    | inr w ↦ w.1 ∙ val
+          ∙ sym (open_ ∙ ap (λ b. cond b (get_or hdr.quantizer i (pos 0)) (get_or hdr.quantizer i (pos 0) +ℤ base)) w.0)
+    ]
+
+pub q_base : (hdr : VP8SegmentHeader) (base : ℤ) (i : ℕ) → hdr.use_segment ≡ false → base ≡ port_q hdr base i
+q_base hdr base i off =
+    sym (ap (λ b. cond b (cond hdr.absolute_delta (get_or hdr.quantizer i (pos 0)) (get_or hdr.quantizer i (pos 0) +ℤ base)) base) off)
+
+-- ---- Reading the header
+
+-- `eof` is never cleared.
+pub still_open : (old new : VP8BitReader) → (old.eof ≡ true → new.eof ≡ true) → new.eof ≡ false → old.eof ≡ false
+still_open old new mono open_ =
+    elim (bool_cases old.eof) [ inl shut ↦ absurd (grind only (mono shut, open_)) | inr o ↦ o ]
+
+-- A read: the reader goes from `old` to `new` and gives `v`; where it is not at `eof`
+-- afterwards, that is the specification's `m`; where `eof` was set on the way, the specification's decoder has
+-- no byte left after `m`.
+abbrev pub Reads : {A : Type 0} (m : BoolM A) (old new : VP8BitReader) (v : A) → Type 0
+Reads m old new v =
+    (new.buf.now ≡ old.buf.now) × (old.eof ≡ true → new.eof ≡ true)
+    × ((d : BoolDecoder) → Rel old d → new.eof ≡ false → (v ≡ (m d).0) × Rel new (m d).1)
+    × ((d : BoolDecoder) → Rel old d → old.eof ≡ false → new.eof ≡ true → Dry (m d).1)
+
+pub goes_of : {A : Type 0} (m : BoolM A) (a b : VP8BitReader) (v : A) → Reads m a b v → (d : BoolDecoder) → Goes a b d (m d).1
+goes_of m a b v r d = (r.1, λ rel. ((λ open_. (r.2 d rel open_).1), (λ open_ shut. r.3 d rel open_ shut)))
+
+-- `VP8GetValue(br, n)`.
+pub reads_value : (old new : VP8BitReader) (n r : ℕ) → n ≤ 8 → GetsValue old n new r
+    → Reads (get_uint spec_prims n) old new r
+reads_value old new n r small g =
+    ( g.0, g.1, (λ d rel open_. let h = g.3 d rel (inl open_) in (h.0, h.1))
+    , (λ d rel open_ shut. stays_uint n d (dry_value old new n r g small d rel open_ shut)) )
+
+-- `VP8Get(br) ? VP8GetSignedValue(br, n) : 0`.
+pub reads_maybe : (b0 b1 b2 : VP8BitReader) (flag n : ℕ) (v : ℤ) → n ≤ 8 → GetsOne b0 b1 flag
+    → ((flag ≢ 0) × GetsSignedValue b1 n b2 v) ⊎ ((flag ≡ 0) × (b2 ≡ b1) × (v ≡ pos 0))
+    → Reads (maybe_get_int spec_prims n) b0 b2 v
+unfolding maybe_get_int spec_prims
+reads_maybe b0 b1 b2 flag n v small one ways =
+    elim ways [
+      inl w ↦
+        ( w.1.0 ∙ one.0
+        , (λ shut. w.1.1 (one.1 shut))
+        , (λ d rel open2.
+            let open1 = still_open b1 b2 w.1.1 open2 in
+            let h1 = one.3 d rel (inl open1) in
+            let bit : (bool_get d 128).0 ≡ true = grind (h1.0, w.0) in
+            let h2 = w.1.2 (bool_get d 128).1 h1.1 (omega (small)) (inl open2) in
+            subst
+              (λ b. (v ≡ ((if b then get_int spec_prims n else pure (pos 0)) (bool_get d 128).1).0)
+                    × Rel b2 ((if b then get_int spec_prims n else pure (pos 0)) (bool_get d 128).1).1)
+              (sym bit) (h2.0, h2.1))
+        , (λ d rel open0 shut2. ends d rel open0
+            (λ rel1 open1. stays_int n (bool_get d 128).1 (dry_signed b1 b2 n v w.1 small (bool_get d 128).1 rel1 open1 shut2)) w.0) )
+    | inr w ↦
+        subst (λ b. Reads (maybe_get_int spec_prims n) b0 b v) (sym w.1)
+          ( one.0
+          , one.1
+          , (λ d rel open1.
+              let h1 = one.3 d rel (inl open1) in
+              let bit : (bool_get d 128).0 ≡ false = grind (h1.0, w.0) in
+              subst
+                (λ b. (v ≡ ((if b then get_int spec_prims n else pure (pos 0)) (bool_get d 128).1).0)
+                      × Rel b1 ((if b then get_int spec_prims n else pure (pos 0)) (bool_get d 128).1).1)
+                (sym bit) (w.2, h1.1))
+          , (λ d rel open0 shut1.
+              let x : Dry (bool_get d 128).1 = dry_get 128 d (dry_one b0 b1 flag one d rel open0 shut1) in
+              stays_if (bool_get d 128).0 (get_int spec_prims n) (pure (pos 0)) (stays_int n) (stays_pure (pos 0)) (bool_get d 128).1 x) )
+    ]
+  where
+    ends : (d : BoolDecoder) → Rel b0 d → b0.eof ≡ false
+        → (Rel b1 (bool_get d 128).1 → b1.eof ≡ false → Dry (get_int spec_prims n (bool_get d 128).1).1)
+        → flag ≢ 0 → Dry (maybe_get_int spec_prims n d).1
+    ends d rel open0 second on =
+        elim (open_or_shut b1.eof) [
+          inl gone ↦ stays_maybe n d (dry_one b0 b1 flag one d rel open0 gone)
+        | inr still ↦
+            (let h1 = one.3 d rel (inl still) in
+             let bit : (bool_get d 128).0 ≡ true = grind (h1.0, on) in
+             subst (λ b. Dry ((if b then get_int spec_prims n else pure (pos 0)) (bool_get d 128).1).1) (sym bit)
+               (second h1.1 still))
+        ]
+
+-- The quantizer header, read: the index and the five deltas, in the order read.
+abbrev pub ReadsQuant : (b0 b6 : VP8BitReader) (q : ℕ) (d1 d2 d3 d4 d5 : ℤ) → Type 0
+ReadsQuant b0 b6 q d1 d2 d3 d4 d5 =
+    (b6.buf.now ≡ b0.buf.now) × (b0.eof ≡ true → b6.eof ≡ true)
+    × ((d : BoolDecoder) → Rel b0 d → b6.eof ≡ false
+        → Rel b6 (decode_quantizer_header spec_prims d).1
+          × ((decode_quantizer_header spec_prims d).0.q_index ≡ q)
+          × ((decode_quantizer_header spec_prims d).0.y1_dc_delta_q ≡ d1)
+          × ((decode_quantizer_header spec_prims d).0.y2_dc_delta_q ≡ d2)
+          × ((decode_quantizer_header spec_prims d).0.y2_ac_delta_q ≡ d3)
+          × ((decode_quantizer_header spec_prims d).0.uv_dc_delta_q ≡ d4)
+          × ((decode_quantizer_header spec_prims d).0.uv_ac_delta_q ≡ d5))
+    × ((d : BoolDecoder) → Goes b0 b6 d (decode_quantizer_header spec_prims d).1)
+
+pub reads_quant : (b0 b1 b2 b3 b4 b5 b6 : VP8BitReader) (q : ℕ) (d1 d2 d3 d4 d5 : ℤ)
+    → Reads (get_uint spec_prims 7) b0 b1 q
+    → Reads (maybe_get_int spec_prims 4) b1 b2 d1 → Reads (maybe_get_int spec_prims 4) b2 b3 d2
+    → Reads (maybe_get_int spec_prims 4) b3 b4 d3 → Reads (maybe_get_int spec_prims 4) b4 b5 d4
+    → Reads (maybe_get_int spec_prims 4) b5 b6 d5
+    → ReadsQuant b0 b6 q d1 d2 d3 d4 d5
+unfolding decode_quantizer_header
+reads_quant b0 b1 b2 b3 b4 b5 b6 q d1 d2 d3 d4 d5 r0 r1 r2 r3 r4 r5 =
+    ( r5.0 ∙ r4.0 ∙ r3.0 ∙ r2.0 ∙ r1.0 ∙ r0.0
+    , (λ shut. r5.1 (r4.1 (r3.1 (r2.1 (r1.1 (r0.1 shut))))))
+    , (λ d rel open6.
+        let open5 = still_open b5 b6 r5.1 open6 in
+        let open4 = still_open b4 b5 r4.1 open5 in
+        let open3 = still_open b3 b4 r3.1 open4 in
+        let open2 = still_open b2 b3 r2.1 open3 in
+        let open1 = still_open b1 b2 r1.1 open2 in
+        let s0 = r0.2 d rel open1 in
+        let s1 = r1.2 (get_uint spec_prims 7 d).1 s0.1 open2 in
+        let s2 = r2.2 _ s1.1 open3 in
+        let s3 = r3.2 _ s2.1 open4 in
+        let s4 = r4.2 _ s3.1 open5 in
+        let s5 = r5.2 _ s4.1 open6 in
+        (s5.1, sym s0.0, sym s1.0, sym s2.0, sym s3.0, sym s4.0, sym s5.0))
+    , (λ d.
+        let m4 = maybe_get_int spec_prims 4 in
+        let e0 = (get_uint spec_prims 7 d).1 in
+        let e1 = (m4 e0).1 in
+        let e2 = (m4 e1).1 in
+        let e3 = (m4 e2).1 in
+        let e4 = (m4 e3).1 in
+        goes_then b0 b5 b6 d e4 (m4 e4).1 (stays_maybe 4 e4)
+          (goes_then b0 b4 b5 d e3 e4 (stays_maybe 4 e3)
+            (goes_then b0 b3 b4 d e2 e3 (stays_maybe 4 e2)
+              (goes_then b0 b2 b3 d e1 e2 (stays_maybe 4 e1)
+                (goes_then b0 b1 b2 d e0 e1 (stays_maybe 4 e0)
+                  (goes_of (get_uint spec_prims 7) b0 b1 q r0 d) (goes_of m4 b1 b2 d1 r1 e0))
+                (goes_of m4 b2 b3 d2 r2 e1))
+              (goes_of m4 b3 b4 d3 r3 e2))
+            (goes_of m4 b4 b5 d4 r4 e3))
+          (goes_of m4 b5 b6 d5 r5 e4)) )
+
+-- ---- Against `dequant_init`
+
+-- The quantizer index of segment `i` in the specification's `dequant_init`.
+abbrev pub spec_q : (seg : SegmentHdr) (quant : QuantHdr) (i : ℕ) → ℤ
+spec_q seg quant i =
+    let q : ℤ = pos quant.q_index in
+    if seg.enabled then
+      (if not seg.abs then q +ℤ get_or seg.quant_idx i (pos 0) else get_or seg.quant_idx i (pos 0))
+    else q
+
+-- The specification's segment of libwebp's matrix `i`: without segmentation every macroblock is
+-- in segment 0, and libwebp copies the first matrix to the three others.
+abbrev pub seg_index : (enabled : Bool) (i : ℕ) → ℕ
+seg_index enabled i = if enabled then i else 0
+
+-- HYPOTHESIS (FINDINGS.md, libwebp vs RFC 6386, 8). The reference decoder caches the factors by
+-- quantizer index, starting from the index -1 with all factors zero: a segment whose index is -1
+-- keeps the zeros unless the header changes something (`delta_update`). libwebp has no cache.
+abbrev pub NotStale : (seg : SegmentHdr) (quant : QuantHdr) (i : ℕ) → Type 0
+NotStale seg quant i = spec_q seg quant i ≡ negsuc 0 → quant.delta_update ≡ true
+
+-- What `VP8ParseQuant` reads of the segment header, against the specification's.
+abbrev pub SameSegQ : (seg : SegmentHdr) (hdr : VP8SegmentHeader) → Type 0
+SameSegQ seg hdr =
+    (seg.enabled ≡ hdr.use_segment) × (seg.enabled ≡ true → seg.abs ≡ hdr.absolute_delta)
+    × ((i : ℕ) → i < 4 → get_or seg.quant_idx i (pos 0) ≡ get_or hdr.quantizer i (pos 0))
+
+-- One turn of `dequant_init`'s loop.
+abbrev choose : (inside update : Bool) (new : DequantFactors) → DequantFactors
+choose inside update new =
+    let dqf : DequantFactors =
+      record { quant_idx = negsuc 0; factor = [ pos 0, pos 0, pos 0, pos 0, pos 0, pos 0 ] } in
+    if inside then (if update then new else dqf) else dqf
+
+abbrev spec_new : (seg : SegmentHdr) (quant : QuantHdr) (i : ℕ) → DequantFactors
+spec_new seg quant i =
+    record {
+      quant_idx = spec_q seg quant i;
+      factor = factors (spec_q seg quant i) quant.y1_dc_delta_q quant.y2_dc_delta_q quant.y2_ac_delta_q
+          quant.uv_dc_delta_q quant.uv_ac_delta_q;
+    }
+
+abbrev spec_one : (seg : SegmentHdr) (quant : QuantHdr) (i : ℕ) → DequantFactors
+spec_one seg quant i =
+    choose (ltb i (if seg.enabled then 4 else 1))
+      (not (eqb_ℤ (negsuc 0) (spec_q seg quant i)) || quant.delta_update) (spec_new seg quant i)
+
+dequant_at : (seg : SegmentHdr) (quant : QuantHdr) (i : ℕ) → i < 4
+    → get_elem? (dequant_init seg quant) i ≡ Some (spec_one seg quant i)
+unfolding dequant_init for_count
+dequant_at seg quant zero lt = refl
+dequant_at seg quant (suc zero) lt = refl
+dequant_at seg quant (suc (suc zero)) lt = refl
+dequant_at seg quant (suc (suc (suc zero))) lt = refl
+dequant_at seg quant (suc (suc (suc (suc k)))) lt = absurd (omega (lt))
+
+-- The factors of a segment that is in use and not stale.
+spec_factors : (seg : SegmentHdr) (quant : QuantHdr) (i : ℕ) → i < 4 → (seg.enabled ≡ false → i ≡ 0)
+    → NotStale seg quant i → get_elem? (dequant_init seg quant) i ≡ Some (spec_new seg quant i)
+spec_factors seg quant i lt first live =
+    let inside : ltb i (if seg.enabled then 4 else 1) ≡ true =
+        elim (bool_cases seg.enabled) [
+          inl on ↦ ap (λ b. ltb i (if b then 4 else 1)) on ∙ grind (lt)
+        | inr off ↦ ap (λ b. ltb i (if b then 4 else 1)) off ∙ grind (first off)
+        ] in
+    let update : (not (eqb_ℤ (negsuc 0) (spec_q seg quant i)) || quant.delta_update) ≡ true =
+        elim (bool_cases (eqb_ℤ (negsuc 0) (spec_q seg quant i))) [
+          inl t ↦ (let du = live (sym (eqb_ℤ_true (negsuc 0) (spec_q seg quant i) t)) in
+            ap (λ b. not b || quant.delta_update) t ∙ ap (λ b. false || b) du)
+        | inr f ↦ ap (λ b. not b || quant.delta_update) f
+        ] in
+    dequant_at seg quant i lt
+    ∙ ap (λ b. Some (choose b (not (eqb_ℤ (negsuc 0) (spec_q seg quant i)) || quant.delta_update) (spec_new seg quant i))) inside
+    ∙ ap (λ b. Some (choose true b (spec_new seg quant i))) update
+
+-- libwebp's index is the specification's.
+q_core : (en ab : Bool) (x y base : ℤ) (qi : ℕ) → base ≡ pos qi → (en ≡ true → x ≡ y)
+    → cond en (cond ab y (y +ℤ base)) base ≡ (if en then (if not ab then pos qi +ℤ x else x) else pos qi)
+q_core true true x y base qi b e = sym (e refl)
+q_core true false x y base qi b e = grind (integers, b, e refl)
+q_core false ab x y base qi b e = b
+
+abs_same : (en a b : Bool) (x y z : ℤ) → (en ≡ true → b ≡ a) → cond en (cond a x y) z ≡ cond en (cond b x y) z
+abs_same true a b x y z same = ap (λ c. cond c x y) (sym (same refl))
+abs_same false a b x y z same = refl
+
+q_agree : (seg : SegmentHdr) (hdr : VP8SegmentHeader) (quant : QuantHdr) (base : ℤ) (i : ℕ) → SameSegQ seg hdr
+    → i < 4 → base ≡ pos quant.q_index → port_q hdr base i ≡ spec_q seg quant (seg_index seg.enabled i)
+q_agree seg hdr quant base i same lt b =
+    let core = q_core seg.enabled seg.abs (get_or seg.quant_idx (seg_index seg.enabled i) (pos 0))
+        (get_or hdr.quantizer i (pos 0)) base quant.q_index b
+        (λ on. ap (λ c. get_or seg.quant_idx (if c then i else 0) (pos 0)) on ∙ same.2 i lt) in
+    ap (λ c. cond c (cond hdr.absolute_delta (get_or hdr.quantizer i (pos 0)) (get_or hdr.quantizer i (pos 0) +ℤ base)) base) (sym same.0)
+    ∙ abs_same seg.enabled hdr.absolute_delta seg.abs (get_or hdr.quantizer i (pos 0)) (get_or hdr.quantizer i (pos 0) +ℤ base) base same.1
+    ∙ core
+
+-- The matrices of `dec.dqm` against `dequant_init seg quant`: matrix `i` holds the factors of
+-- the specification's segment `i` (segment 0 without segmentation), and `uv_quant` is that
+-- segment's index plus the `uv_ac` delta.
+abbrev pub Dequants : (seg : SegmentHdr) (quant : QuantHdr) (hdr : VP8SegmentHeader)
+    (dqm : List VP8QuantMatrix) → Type 0
+Dequants seg quant hdr dqm =
+    SameSegQ seg hdr → (i : ℕ) (m : VP8QuantMatrix) → i < 4 → get_elem? dqm i ≡ Some m
+    → NotStale seg quant (seg_index seg.enabled i)
+    → (f : DequantFactors) × (get_elem? (dequant_init seg quant) (seg_index seg.enabled i) ≡ Some f)
+      × SameFactors f.factor m × (m.uv_quant ≡ f.quant_idx +ℤ quant.uv_ac_delta_q)
+
+-- `VP8ParseQuant`: where the reader is not at `eof` afterwards, it has read the specification's
+-- quantizer header, and the matrices are the specification's dequantization factors.
+abbrev pub ParsesQuant : (br0 : VP8BitReader) (hdr : VP8SegmentHeader) (br' : VP8BitReader)
+    (dqm' : List VP8QuantMatrix) → Type 0
+ParsesQuant br0 hdr br' dqm' =
+    (br'.buf.now ≡ br0.buf.now) × (br0.eof ≡ true → br'.eof ≡ true)
+    × ((d : BoolDecoder) → Rel br0 d → br'.eof ≡ false
+        → Rel br' (decode_quantizer_header spec_prims d).1
+          × ((seg : SegmentHdr) → Dequants seg (decode_quantizer_header spec_prims d).0 hdr dqm'))
+    × ((d : BoolDecoder) → Goes br0 br' d (decode_quantizer_header spec_prims d).1)
+
+is_cast : (q q' d1 d2 d3 d4 d5 e1 e2 e3 e4 e5 : ℤ) (m : VP8QuantMatrix) → q ≡ q' → d1 ≡ e1 → d2 ≡ e2
+    → d3 ≡ e3 → d4 ≡ e4 → d5 ≡ e5 → IsMat q d1 d2 d3 d4 d5 m → IsMat q' e1 e2 e3 e4 e5 m
+is_cast q q' d1 d2 d3 d4 d5 e1 e2 e3 e4 e5 m c0 c1 c2 c3 c4 c5 is =
+    subst (λ t. IsMat q' e1 e2 e3 e4 t m) c5
+      (subst (λ t. IsMat q' e1 e2 e3 t d5 m) c4
+        (subst (λ t. IsMat q' e1 e2 t d4 d5 m) c3
+          (subst (λ t. IsMat q' e1 t d3 d4 d5 m) c2
+            (subst (λ t. IsMat q' t d2 d3 d4 d5 m) c1
+              (subst (λ t. IsMat t d1 d2 d3 d4 d5 m) c0 is)))))
+
+pub quant_done : (hdr : VP8SegmentHeader) (br0 br' : VP8BitReader) (q : ℕ) (base d1 d2 d3 d4 d5 : ℤ)
+    (dqm' : List VP8QuantMatrix) → ReadsQuant br0 br' q d1 d2 d3 d4 d5 → base ≡ pos q
+    → QInv hdr base d1 d2 d3 d4 d5 dqm' 4 → ParsesQuant br0 hdr br' dqm'
+quant_done hdr br0 br' q base d1 d2 d3 d4 d5 dqm' rq b inv =
+    ( rq.0
+    , rq.1
+    , (λ d rel open_.
+        let h = rq.2 d rel open_ in
+        let quant : QuantHdr = (decode_quantizer_header spec_prims d).0 in
+        ( h.0
+        , (λ seg same i m lt at_ live.
+            let j : ℕ = seg_index seg.enabled i in
+            let qa : port_q hdr base i ≡ spec_q seg quant j = q_agree seg hdr quant base i same lt (b ∙ ap pos (sym h.1)) in
+            let is : IsMat (spec_q seg quant j) quant.y1_dc_delta_q quant.y2_dc_delta_q quant.y2_ac_delta_q
+                quant.uv_dc_delta_q quant.uv_ac_delta_q m =
+                is_cast (port_q hdr base i) (spec_q seg quant j) d1 d2 d3 d4 d5 quant.y1_dc_delta_q
+                  quant.y2_dc_delta_q quant.y2_ac_delta_q quant.uv_dc_delta_q quant.uv_ac_delta_q m qa
+                  (sym h.2) (sym h.3) (sym h.4) (sym h.5) (sym h.6) (inv i m lt at_) in
+            let j_small : j < 4 =
+                elim (bool_cases seg.enabled) [
+                  inl on ↦ omega (ap (λ c. if c then i else 0) on, lt)
+                | inr off ↦ omega (ap (λ c. if c then i else 0) off)
+                ] in
+            ( spec_new seg quant j
+            , spec_factors seg quant j j_small (λ off. ap (λ c. if c then i else 0) off) live
+            , is.0
+            , is.1 )) ))
+    , rq.3 )

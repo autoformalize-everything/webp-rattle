@@ -1,0 +1,96 @@
+-- `HeaderHeld` (specs/Main.antt) with an entropy image: what `ReadHuffmanCodes` and `UpdateDecoder`
+-- leave is the hypothesis of the pixel loop (P14; notes/P14.md, A).
+
+from Rattle.dec_vp8l.specs.Entropy use EntropySize, MapsAll, MetaRead, below_top, group_of, top_group
+from Rattle.dec_vp8l.specs.Held use header_from
+from Rattle.dec_vp8l.specs.Main use HeaderHeld, Masked, Task
+from Rattle.dec_vp8l.specs.Meta use GroupImage, InImage
+from Rattle.dec_vp8l.specs.Pixels use Tile, tile_none, tile_some
+from Rattle.dec_vp8l.specs.Tables use GroupsHeld, Injective, Maps
+from Rattle.dec_vp8l.types use vp8l_dec-VP8LMetadata as Metadata
+from Rattle.dsp_lossless.specs.Indexing use byte_in_row
+from Rattle.dsp_lossless.specs.Scan use cell_lt
+from Rattle.webp_spec.specs.Lossless use Group, MetaInfo, cache_size, group_index, read_groups, spec_prims, sub_sample_size
+from native.Bits use two-pow-pos
+from native.List use get_or
+from native.Nat use div-mul-le_self, mul_comm
+from RattleGenerated.Prelude use
+    List, [], None, Option, Some, inl, inr, length, refl, ℕ, ℤ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from std.List use foldl
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The block of a column (or row) is one of the sub-sampled image.
+pub block_lt : (w b x : ℕ) → x < w → x / 2 ^ b < sub_sample_size w b
+block_lt w b x lt = byte_in_row w (2 ^ b) (x / 2 ^ b) (two-pow-pos b) (omega (div-mul-le_self x (2 ^ b), lt))
+
+pub entropy_cell : (w h : ℕ) (m : MetaInfo) (x y : ℕ) → EntropySize w h (Some m) → x < w → y < h
+    → y / 2 ^ m.bits * m.width + x / 2 ^ m.bits < length m.image
+entropy_cell w h m x y size in_w in_h =
+    let s = size m refl in
+    let H = sub_sample_size h m.bits in
+    let in_x : x / 2 ^ m.bits < m.width = omega (block_lt w m.bits x in_w, s.0) in
+    omega (cell_lt m.width H (y / 2 ^ m.bits) (x / 2 ^ m.bits) in_x (block_lt h m.bits y in_h), s.1, mul_comm m.width H)
+
+entropy_inside : (mi : Option MetaInfo) (w h x y : ℕ) → EntropySize w h mi → x < w → y < h → InImage mi x y
+unfolding InImage
+entropy_inside None w h x y size in_w in_h = tt
+entropy_inside (Some m) w h x y size in_w in_h = entropy_cell w h m x y size in_w in_h
+
+entropy_maps : (mi : Option MetaInfo) (mapping : Option (List ℤ)) (remap : ℕ → ℕ) (w h x y : ℕ) → EntropySize w h mi
+    → MapsAll mapping remap mi → x < w → y < h → Maps mapping (group_index mi x y) (remap (group_index mi x y))
+unfolding group_index
+entropy_maps None mapping remap w h x y size maps in_w in_h = maps
+entropy_maps (Some m) mapping remap w h x y size maps in_w in_h = maps _ (entropy_cell w h m x y size in_w in_h)
+
+group_bound : (d : List ℕ) (w h at : ℕ) (m : MetaInfo) (n q k : ℕ) → MetaRead d w h at (Some m) n q
+    → k < length m.image → group_of (get_or m.image k 0) < n
+group_bound d w h at m n q k read lt =
+    elim read.1 [
+      inl none ↦ absurd (cc none.1)
+    | inr way ↦
+        let is : m ≡ record { bits = way.2; width = sub_sample_size w way.2; image = way.4 } = cc way.6 in
+        let image : m.image ≡ way.4 = ap (λ x. x.image) is in
+        omega (below_top m.image 0 k lt, ap (λ l. foldl top_group 0 l) image, way.7)
+    ]
+
+-- One group for the columns from `x` to `x | mask`. When one group is left, the port's mask is all ones:
+-- then the specification's groups are the same everywhere, since no two go to one group of the port.
+entropy_tile : (mi : Option MetaInfo) (d : List ℕ) (w h at n q : ℕ) (mapping : Option (List ℤ)) (remap : ℕ → ℕ)
+    (image : List ℕ) (xs bits mask : ℕ) → MetaRead d w h at mi n q → EntropySize w h mi → Injective mapping n
+    → MapsAll mapping remap mi → GroupImage remap mi image xs bits → Masked bits mask → Tile mi mask w h
+unfolding group_index GroupImage
+entropy_tile None d w h at n q mapping remap image xs bits mask read size inj maps rel masked = tile_none mask w h
+entropy_tile (Some m) d w h at n q mapping remap image xs bits mask read size inj maps rel masked =
+    elim rel [
+      inl flat ↦ (λ x x' y in_w in_h le inside.
+        let k' = y / 2 ^ m.bits * m.width + x' / 2 ^ m.bits in
+        let k = y / 2 ^ m.bits * m.width + x / 2 ^ m.bits in
+        let lt' : k' < length m.image = entropy_cell w h m x' y size in_w in_h in
+        let lt : k < length m.image = entropy_cell w h m x y size (omega (le, in_w)) in_h in
+        inj (group_of (get_or m.image k' 0)) (group_of (get_or m.image k 0)) 0 (group_bound d w h at m n q k' read lt')
+          (group_bound d w h at m n q k read lt)
+          (subst (λ g. Maps mapping (group_of (get_or m.image k' 0)) g) (flat.1 k' lt') (maps k' lt'))
+          (subst (λ g. Maps mapping (group_of (get_or m.image k 0)) g) (flat.1 k lt) (maps k lt)))
+    | inr more ↦
+        elim masked [
+          inl none ↦ absurd (more.0 none)
+        | inr some ↦ tile_some m mask w h (some.1 ∙ ap (λ b. 2 ^ b - 1) more.1)
+        ]
+    ]
+
+pub entropy_held : (S : Task) (hdr : Metadata) (mapping : Option (List ℤ)) (remap : ℕ → ℕ) (n at q p : ℕ)
+    (d : List ℕ) (r : List Group × ℕ) → MetaRead S.d S.w S.h at S.mi n q → d ≡ S.d
+    → read_groups spec_prims d S.cb n [] p ≡ Some r → S.groups ≡ r.0 → EntropySize S.w S.h S.mi → Injective mapping n
+    → GroupsHeld d hdr.huffman_tables mapping hdr.htree_groups r.0 n
+    → GroupImage remap S.mi hdr.huffman_image hdr.huffman_xsize hdr.huffman_subsample_bits → MapsAll mapping remap S.mi
+    → hdr.color_cache_size ≡ cache_size S.cb → Masked hdr.huffman_subsample_bits hdr.huffman_mask → HeaderHeld S hdr
+entropy_held S hdr mapping remap n at q p d r read d_is groups groups_is size inj held image maps cache masked =
+    header_from S hdr mapping remap n d p r d_is groups groups_is held image
+      (λ x y in_w in_h. entropy_inside S.mi S.w S.h x y size in_w in_h)
+      (λ x y in_w in_h. entropy_maps S.mi mapping remap S.w S.h x y size maps in_w in_h) cache masked
+      (entropy_tile S.mi S.d S.w S.h at n q mapping remap hdr.huffman_image hdr.huffman_xsize hdr.huffman_subsample_bits
+         hdr.huffman_mask read size inj maps image masked)
+
+-- The width of the entropy image, as `UpdateDecoder` sets it.
+abbrev pub InBlocks : (w bits x : ℕ) → Type 0
+InBlocks w bits x = x ≡ sub_sample_size w bits

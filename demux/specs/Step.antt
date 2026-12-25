@@ -1,0 +1,143 @@
+-- One call of `webp_anim_decoder_get_next` (`WebPAnimDecoderGetNext`) against one step of the
+-- specification's composition in libwebp-quirks mode (`spec/specs/AnimQuirks.antt`:
+-- `step_with libwebp_quirks`, `lib_render_frame`, `disposed_canvas`, `lib_key_frame`).
+--
+-- This file: what the function leaves, as the clauses `key`, `canvas`, `disposal` of
+-- `src/anim_decode.rt` state it (proved in `proofs/Step.antt`). `StepLaws.antt` shows that this
+-- is the specification's step.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.demux.specs.Canvas use copied, zero_rect, zeroed
+from Rattle.demux.specs.CanvasLaws use InRows, OutRows
+from Rattle.demux.specs.Quirks use is_background, is_blend, is_none
+from Rattle.demux.types use demux-WebPIterator as Iter
+from Rattle.webp_spec.specs.AnimQuirks use lib_blend_byte
+from std.Bool use false≢true
+
+-- Pixel `(cx, cy)` is in the rectangle at `(x, y)` of `w` x `h` pixels (`Anim.in_rect`, on
+-- numbers).
+abbrev pub inside : (x y w h cx cy : ℕ) → Bool
+inside x y w h cx cy = leb x cx && ltb cx (x + w) && leb y cy && ltb cy (y + h)
+
+-- No pixel is left out of the blend (the loop of the case `WEBP_MUX_DISPOSE_NONE`).
+abbrev pub nowhere : ℕ → ℕ → Bool
+nowhere cx cy = false
+
+-- The blending loops of `WebPAnimDecoderGetNext` after `rows` rows of a frame at `(fx, fy)`,
+-- `fw` pixels wide, on a canvas `W` pixels wide: `cur` is the canvas, `stored` the canvas before
+-- the loop (the frame's pixels as decoded), `dst` the canvas blended with
+-- (`dec->prev_frame_disposed`), and `cl` the pixels that are left out
+-- (`FindBlendRangeAtRow`). Byte `k` is channel `k % 4` of pixel `k / 4`, in column `k / 4 % W`
+-- of row `k / 4 / W`:
+-- * outside these rows of the frame, or left out: as stored;
+-- * else: the specification's `lib_blend_byte` of the stored byte, the stored alpha, and the
+--   same two bytes of `dst`.
+abbrev pub BlendedTo : (W : ℕ) (stored dst : List ℕ) (fx fy fw rows : ℕ) (cl : ℕ → ℕ → Bool) (cur : List ℕ)
+    → Type 0
+BlendedTo W stored dst fx fy fw rows cl cur =
+    (length cur ≡ length stored)
+    × ((k : ℕ) → OutRows W fx fy fw rows k ⊎ (cl (k / 4 % W) (k / 4 / W) ≡ true)
+        → get_or cur k 0 ≡ get_or stored k 0)
+    × ((k : ℕ) → InRows W fx fy fw rows k → cl (k / 4 % W) (k / 4 / W) ≡ false
+        → get_or cur k 0
+          ≡ lib_blend_byte (k % 4) (get_or stored k 0) (get_or stored (k / 4 * 4 + 3) 0) (get_or dst k 0)
+              (get_or dst (k / 4 * 4 + 3) 0))
+
+-- The frame's rectangle lies in a canvas of `len` bytes that is `W` pixels wide. (Where it does
+-- not, `blend_pixel_row_non_premult` stops at an index, as the C would read or write outside
+-- the canvas; the demuxer refuses such frames.)
+abbrev pub Placed : (W fx fy fw fh len : ℕ) → Type 0
+Placed W fx fy fw fh len = (1 ≤ W) × (fx + fw ≤ W) × ((fy + fh) * W * 4 ≤ len)
+
+-- The invariant of both blending loops, and with `rows = fh` what they leave.
+abbrev pub BlendInv : (W : ℕ) (stored dst : List ℕ) (fx fy fw fh rows : ℕ) (cl : ℕ → ℕ → Bool) (cur : List ℕ)
+    → Type 0
+BlendInv W stored dst fx fy fw fh rows cl cur =
+    (rows ≤ fh) × (Placed W fx fy fw fh (length stored) → BlendedTo W stored dst fx fy fw rows cl cur)
+
+-- "Initialize": `ZeroFillCanvas(dec->curr_frame, ..)` for a key frame, else
+-- `CopyCanvas(dec->prev_frame_disposed, dec->curr_frame, ..)`.
+abbrev pub start_canvas : (key : Bool) (curr disposed : List ℕ) (W H : ℕ) → List ℕ
+start_canvas key curr disposed W H = cond key (zeroed curr 0 (W * H * 4)) (copied disposed curr (W * H * 4))
+
+-- The buffer that the frame's decoder is handed: `size` bytes, the first `n` of them the bytes
+-- of the canvas from `off` on. (In the C the decoder writes into the canvas itself, at
+-- `dec->curr_frame + out_offset`; see the comment in `webp_anim_decoder_get_next`.)
+abbrev pub passed : (init : List ℕ) (off n size : ℕ) → List ℕ
+passed init off n size = drop off (take (off + n) init) ++ drop n (replicate size 0)
+
+-- The canvas after the first `n` bytes of the decoder's buffer `out` are copied back to `off`.
+abbrev pub store : (init : List ℕ) (off n : ℕ) (out : List ℕ) → List ℕ
+store init off n out = (take off (take (off + n) init) ++ take n out) ++ drop (off + n) init
+
+-- `iter.frame_num > 1 && iter.blend_method == WEBP_MUX_BLEND && !is_key_frame`.
+abbrev pub blends : (it : Iter) (key : Bool) → Bool
+blends it key = ltb 1 it.frame_num && is_blend it.blend_method && not key
+
+-- The canvas `cur` after the blending loops, from the canvas `stored` before them:
+-- * as stored, when the frame does not blend, is a key frame or is the first;
+-- * every pixel of the frame's rectangle blended, when the previous frame was not disposed;
+-- * else every pixel of the frame's rectangle outside the previous frame's rectangle blended.
+abbrev pub CanvasBody : (W : ℕ) (old_disposed : List ℕ) (prev it : Iter) (key : Bool) (stored cur : List ℕ)
+    → Type 0
+CanvasBody W old_disposed prev it key stored cur =
+    (blends it key ≡ false → cur ≡ stored)
+    × (blends it key ≡ true → is_none prev.dispose_method ≡ true
+        → BlendInv W stored old_disposed it.x_offset it.y_offset it.width it.height it.height nowhere cur)
+    × (blends it key ≡ true → is_none prev.dispose_method ≡ false
+        → BlendInv W stored old_disposed it.x_offset it.y_offset it.width it.height it.height
+            (inside prev.x_offset prev.y_offset prev.width prev.height) cur)
+
+-- The canvas `new_curr` that a successful call of `webp_anim_decoder_get_next` leaves, from the two canvases
+-- before (`old_curr`, `old_disposed`), the previous iterator `prev`, the frame's iterator `it`, the key-frame
+-- decision `key`, and `out`, the buffer that the call of `webp_decode` left: the start canvas with the first `n`
+-- bytes of `out` copied in at the frame's offset, and then blended (`CanvasBody`). The clause `canvas` of the
+-- function (`DecodesFrame`, Called.antt) says which call of `webp_decode` left `out`, and what its contract says.
+abbrev pub CanvasStep : (W H : ℕ) (old_curr old_disposed : List ℕ) (prev it : Iter) (key : Bool) (out new_curr : List ℕ)
+    → Type 0
+CanvasStep W H old_curr old_disposed prev it key out new_curr =
+    CanvasBody W old_disposed prev it key
+      (store (start_canvas key old_curr old_disposed W H) (it.y_offset * (W * 4) + it.x_offset * 4)
+        (min (it.height * (W * 4))
+          (length (start_canvas key old_curr old_disposed W H) - (it.y_offset * (W * 4) + it.x_offset * 4)))
+        out)
+      new_curr
+
+-- The clause `disposal` of `webp_anim_decoder_get_next`: `dec->prev_frame_disposed` after a
+-- successful call. `CopyCanvas(dec->curr_frame, dec->prev_frame_disposed, ..)`, then
+-- `ZeroFillFrameRect` if the frame is disposed to the background.
+abbrev pub disposal : (W H : ℕ) (it : Iter) (new_curr old_disposed : List ℕ) → List ℕ
+disposal W H it new_curr old_disposed =
+    cond (is_background it.dispose_method)
+      (zero_rect (copied new_curr old_disposed (W * H * 4)) (W * 4) it.x_offset it.y_offset it.width it.height)
+      (copied new_curr old_disposed (W * H * 4))
+
+-- ---- Facts for `proofs/Step.antt`
+
+-- `canvas[off..off + n].copy_from_slice(&out[0..n])`, from the library's facts.
+pub store_filled : (init new part_new source out : List ℕ) (off n : ℕ)
+    → new ≡ (take off (take (off + n) init) ++ part_new) ++ drop (off + n) init
+    → part_new ≡ source → source ≡ drop 0 (take n out)
+    → new ≡ store init off n out
+store_filled init new part_new source out off n back copy lent =
+    back ∙ ap (λ t. (take off (take (off + n) init) ++ t) ++ drop (off + n) init) (copy ∙ lent)
+
+pub blends_true : (a b c : Bool) → a ≡ true → b ≡ true → c ≡ false → (a && b && not c) ≡ true
+blends_true a b c pa pb pc = λ j. pa j && pb j && not (pc j)
+
+pub blends_false : (a b c : Bool) → (a ≡ false) ⊎ ((b ≡ false) ⊎ (c ≡ true)) → (a && b && not c) ≡ false
+blends_false false b c h = refl
+blends_false true false c h = refl
+blends_false true true true h = refl
+blends_false true true false h =
+    elim h [
+      inl x ↦ absurd (false≢true (sym x))
+    | inr r ↦ elim r [ inl y ↦ absurd (false≢true (sym y)) | inr z ↦ absurd (false≢true z) ]
+    ]

@@ -1,0 +1,65 @@
+-- `GetMetaIndex` and `GetHtreeGroupForPos` against the specification's `group_index`.
+
+from Rattle.webp_spec.specs.Lossless use MetaInfo, group_index
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use get_elem?, get_or, replicate, set
+from native.Nat use mul_comm
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- `GetMetaIndex(image, xsize, bits, x, y)`.
+abbrev pub MetaIndex : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+MetaIndex image xsize bits x y result =
+    ((bits ≡ 0) × (result ≡ 0))
+    ⊎ ((bits ≢ 0) × (get_elem? image (xsize * (y / 2 ^ bits) + x / 2 ^ bits) ≡ Some result))
+
+-- The port's image of group indices (`hdr->huffman_image`, with `huffman_xsize` and
+-- `huffman_subsample_bits`) against the specification's entropy image `mi`. The specification
+-- keeps the ARGB pixels and takes the group from red and green (`/ 2 ^ 8 % 65536`);
+-- `ReadHuffmanCodes` stores the group itself, renumbered by `remap` when it built a `mapping`
+-- (the identity otherwise), and drops the image (`bits ≡ 0`) when one group is left.
+unfoldable pub GroupImage : (ℕ → ℕ) → Option MetaInfo → List ℕ → ℕ → ℕ → Type 0
+GroupImage remap None image xsize bits = (bits ≡ 0) × (remap 0 ≡ 0)
+GroupImage remap (Some m) image xsize bits =
+    ((bits ≡ 0) × ((k : ℕ) → k < length m.image → remap (get_or m.image k 0 / 2 ^ 8 % 65536) ≡ 0))
+    ⊎ ((bits ≢ 0) × (bits ≡ m.bits) × (xsize ≡ m.width)
+       × ((k : ℕ) → k < length m.image
+          → get_elem? image k ≡ Some (remap (get_or m.image k 0 / 2 ^ 8 % 65536))))
+
+-- The pixel `(x, y)` has an entry in the specification's entropy image.
+unfoldable pub InImage : Option MetaInfo → ℕ → ℕ → Type 0
+InImage None x y = ⊤
+InImage (Some m) x y = y / 2 ^ m.bits * m.width + x / 2 ^ m.bits < length m.image
+
+-- `GetMetaIndex` gives the specification's `group_index`, renumbered.
+pub meta_group : (remap : ℕ → ℕ) (mi : Option MetaInfo) (image : List ℕ) (xsize bits x y result : ℕ)
+    → GroupImage remap mi image xsize bits → InImage mi x y → MetaIndex image xsize bits x y result
+    → result ≡ remap (group_index mi x y)
+unfolding group_index GroupImage InImage
+meta_group remap None image xsize bits x y result rel inside got =
+    elim got [
+      inl none ↦ none.1 ∙ sym rel.1
+    | inr some ↦ absurd (some.0 rel.0)
+    ]
+meta_group remap (Some m) image xsize bits x y result rel inside got =
+    let idx = y / 2 ^ m.bits * m.width + x / 2 ^ m.bits in
+    elim rel [
+      inl flat ↦
+        elim got [
+          inl none ↦ none.1 ∙ sym (flat.1 idx inside)
+        | inr some ↦ absurd (some.0 flat.0)
+        ]
+    | inr mapped ↦
+        elim got [
+          inl none ↦ absurd (mapped.0 none.0)
+        | inr some ↦
+            let at : xsize * (y / 2 ^ bits) + x / 2 ^ bits ≡ idx =
+                ap (λ b. xsize * (y / 2 ^ b) + x / 2 ^ b) mapped.1
+                ∙ ap (λ w. w * (y / 2 ^ m.bits) + x / 2 ^ m.bits) mapped.2
+                ∙ ap (λ t. t + x / 2 ^ m.bits) (mul_comm m.width (y / 2 ^ m.bits)) in
+            cc (sym some.1 ∙ ap (λ i. get_elem? image i) at ∙ mapped.3 idx inside)
+        ]
+    ]

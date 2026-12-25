@@ -1,0 +1,492 @@
+//! Alpha-plane decompression: libwebp's `src/dec/alpha_dec.c`, with the type of
+//! `src/dec/alphai_dec.h`.
+//!
+//! What the C can't have as it is, and what is here instead:
+//! - The C keeps the state of the alpha decoder in the lossy decoder (`VP8Decoder.alph_dec`,
+//!   `alpha_plane`, `is_alpha_decoded`, `alpha_data`) and reports errors with `VP8SetError`. The
+//!   lossy decoder is another crate, which depends on this one. So that state is `AlphaState`
+//!   here, the ALPH payload is an argument, and the status that the C gives to `VP8SetError` is
+//!   `AlphaState::status()`.
+//! - `VP8Decoder.alpha_plane` is allocated by `AllocateMemory` of `frame_dec.c`, as
+//!   `pic_hdr.width * WebPGetAlphaWindowRows(dec, io)` bytes. Here `vp8_decompress_alpha_rows`
+//!   allocates it at its first call, with the same size.
+//! - `ALPHDecoder.output` is a second pointer to `VP8Decoder.alpha_plane`. Here the plane is
+//!   owned by the `ALPHDecoder` (`output`) while there is one, and by the `AlphaState` before
+//!   and after; `AlphaState::alpha_plane()` gives it in both cases.
+//! - `ALPHDecoder.prev_line` points into `output`; here it is an offset in it.
+//! - `ALPHDecoder.io.opaque` points back at the `ALPHDecoder`: see `vp8l_dec.rt`.
+//! - A failed allocation aborts, so the branches for `VP8_STATUS_OUT_OF_MEMORY` are gone.
+//!
+//! Not ported: alpha dithering (`alpha_dithering`, `WebPDequantizeLevels`).
+
+use crate::vp8l_dec::vp8l_decode_alpha_header;
+use crate::vp8l_dec::vp8l_decode_alpha_image_stream;
+use crate::vp8l_dec::vp8l_delete;
+use crate::vp8l_dec::vp8l_get_window_rows;
+use crate::vp8l_dec::vp8l_shift_window_buffer;
+use crate::vp8l_dec::VP8LDecoder;
+use dec_common::VP8Io;
+use dec_common::VP8StatusCode;
+use dsp_lossless::filters::webp_unfilters;
+use dsp_lossless::filters::WebPFilterType;
+use utils_vp8l::format_constants::ALPHA_HEADER_LEN;
+use utils_vp8l::format_constants::ALPHA_LOSSLESS_COMPRESSION;
+use utils_vp8l::format_constants::ALPHA_NO_COMPRESSION;
+use utils_vp8l::format_constants::ALPHA_PREPROCESSED_LEVELS;
+
+/// `ALPHDecoder`
+pub struct ALPHDecoder<'a> {
+    pub width: usize,
+    pub height: usize,
+    pub method: u32,
+    pub filter: WebPFilterType,
+    pub pre_processing: u32,
+    pub vp8l_dec: Option<VP8LDecoder<'a>>,
+    pub io: VP8Io,
+    /// Although alpha channel requires only 1 byte per
+    /// pixel, sometimes VP8LDecoder may need to allocate
+    /// 4 bytes per pixel internally during decode.
+    pub use_8b_decode: bool,
+    /// The alpha plane (the C's `dec->alpha_plane`).
+    pub output: Vec<u8>,
+    /// last output row (or NULL): an offset in `output`
+    pub prev_line: Option<usize>,
+    /// number of rows allocated in output
+    pub num_output_rows: usize,
+    /// image row index corresponding to output[0]
+    pub output_start_row: usize,
+    /// earliest row still needed by caller
+    pub min_needed_row: usize,
+}
+
+/// `GetAlphaWindowRowOffset`: Returns the pixel offset of image row 'row' relative to the start
+/// of the alpha sliding window buffer ('alph_dec->output').
+/// The offset is a `ptrdiff_t` in the C and can be negative: with cropping, `WebPShiftAlphaWindow`
+/// can move the window's start beyond `row` (see there).
+pub fn get_alpha_window_row_offset(alph_dec: &ALPHDecoder<'_>, row: usize) -> isize
+    ensures {
+        row < 2 ^ 63 → alph_dec.now.output_start_row < 2 ^ 63 → alph_dec.now.width < 2 ^ 63
+        → result ≡ (pos row -ℤ pos alph_dec.now.output_start_row) *ℤ pos alph_dec.now.width
+    }
+{
+    ((row as isize) - (alph_dec.output_start_row as isize)) * (alph_dec.width as isize)
+}
+
+/// `alph_dec->output + GetAlphaWindowRowOffset(alph_dec, row)`, for a pointer that the C reads
+/// or writes through: the offset in `alph_dec.output`.
+/// If the offset is negative, the C's pointer is before the start of the alpha plane. Here the
+/// result is then beyond any buffer (the offset as a `usize`), and using it aborts.
+pub fn alpha_window_row_pos(alph_dec: &ALPHDecoder<'_>, row: usize) -> usize
+    ensures {
+        alph_dec.now.output_start_row ≤ row → row < 2 ^ 31 → alph_dec.now.width < 2 ^ 31
+        → result ≡ (row - alph_dec.now.output_start_row) * alph_dec.now.width
+    }
+{
+    get_alpha_window_row_offset(alph_dec, row) as usize
+}
+
+/// What the C keeps in `VP8Decoder` for alpha.
+pub struct AlphaState<'a> {
+    /// `dec->alph_dec`
+    alph_dec: Option<ALPHDecoder<'a>>,
+    /// `dec->is_alpha_decoded`: true if alpha_data is decoded in alpha_plane
+    is_alpha_decoded: bool,
+    /// `dec->alpha_plane`, while `alph_dec` is `None`; otherwise it is `alph_dec.output`.
+    alpha_plane: Vec<u8>,
+    /// Whether `alpha_plane` has been allocated (which `AllocateMemory` does in the C).
+    is_allocated: bool,
+    /// The status that the C gave to `VP8SetError`, or `Ok`.
+    status: VP8StatusCode,
+}
+
+impl<'a> AlphaState<'a> {
+    /// The state of a `VP8Decoder` after `VP8New`.
+    pub fn new() -> AlphaState<'a>
+        ensures { (dat : _) → (io : _) → specs.RawState result dat io 0 }
+        ensures coded { (dat : _) → (io : _) → specs.CodedState result dat io 0 }
+    {
+        AlphaState {
+            alph_dec: None,
+            is_alpha_decoded: false,
+            alpha_plane: Vec::new(),
+            is_allocated: false,
+            status: VP8StatusCode::Ok,
+        }
+    }
+
+    /// `dec->alpha_plane`: the sliding window of the alpha plane, rows of `io.width` bytes.
+    pub fn alpha_plane(&self) -> &[u8]
+        ensures { result.now ≡ specs.plane_of self.now }
+    {
+        match &self.alph_dec {
+            Some(alph_dec) => &alph_dec.output[..],
+            None => &self.alpha_plane[..],
+        }
+    }
+
+    /// The status that the C's `VP8DecompressAlphaRows` gave to `VP8SetError` before it
+    /// returned NULL, or `Ok` if it gave none.
+    pub fn status(&self) -> VP8StatusCode {
+        self.status
+    }
+
+    /// `dec->is_alpha_decoded`
+    pub fn is_alpha_decoded(&self) -> bool {
+        self.is_alpha_decoded
+    }
+}
+
+/// `VP8SetError(dec, error, ..)`, for the status that `AlphaState` keeps: the first error stays.
+fn alpha_set_error(state: &mut AlphaState<'_>, error: VP8StatusCode) -> bool {
+    match state.status {
+        VP8StatusCode::Ok => {
+            state.status = error;
+        }
+        _ => {}
+    }
+    false
+}
+
+//------------------------------------------------------------------------------
+// ALPHDecoder object.
+
+/// `ALPHNew`: Allocates a new alpha decoder instance.
+fn alph_new<'a>() -> ALPHDecoder<'a>
+    ensures { (result.prev_line ≡ None) × (result.output_start_row ≡ 0) }
+{
+    ALPHDecoder {
+        width: 0,
+        height: 0,
+        method: 0,
+        filter: WebPFilterType::None,
+        pre_processing: 0,
+        vp8l_dec: None,
+        io: VP8Io::new(),
+        use_8b_decode: false,
+        output: Vec::new(),
+        prev_line: None,
+        num_output_rows: 0,
+        output_start_row: 0,
+        min_needed_row: 0,
+    }
+}
+
+/// `ALPHDelete`: Clears and deallocates an alpha decoder instance.
+/// Gives back the alpha plane, which the C's `VP8Decoder` still points at.
+fn alph_delete(dec: ALPHDecoder<'_>) -> Vec<u8>
+    ensures { result ≡ dec.output }
+{
+    let mut dec = dec;
+    match dec.vp8l_dec.take() {
+        Some(vp8l_dec) => vp8l_delete(vp8l_dec),
+        None => {}
+    }
+    dec.output
+}
+
+//------------------------------------------------------------------------------
+// Decoding.
+
+/// `ALPHInit`: Initialize alpha decoding by parsing the alpha header and decoding the image
+/// header for alpha data stored using lossless compression.
+/// Returns VP8_STATUS_OK on success, the reason for the failure otherwise
+/// (data too short, invalid compression method or filter, error in the
+/// lossless header data, etc.).
+fn alph_init<'a>(dec: &mut ALPHDecoder<'a>, data: &'a [u8], src_io: &VP8Io, output: Vec<u8>) -> VP8StatusCode
+    ensures raw {
+        specs.RawStarted dec.old data.now src_io.now output dec.new result
+    }
+    ensures coded {
+        specs.CodedStarted dec.old data.now src_io.now output dec.new result
+    }
+{
+    let status: VP8StatusCode;
+    let data_size = data.len();
+
+    dec.output = output;
+    dec.width = src_io.width;
+    dec.height = src_io.height;
+
+    if data_size <= ALPHA_HEADER_LEN {
+        return VP8StatusCode::BitstreamError;
+    }
+
+    dec.method = ((data[0] >> 0) & 0x03) as u32;
+    // dec->filter >= WEBP_FILTER_LAST can't be: the value has two bits.
+    dec.filter = match (data[0] >> 2) & 0x03 {
+        0 => WebPFilterType::None,
+        1 => WebPFilterType::Horizontal,
+        2 => WebPFilterType::Vertical,
+        _ => WebPFilterType::Gradient,
+    };
+    dec.pre_processing = ((data[0] >> 4) & 0x03) as u32;
+    let rsrv = (data[0] >> 6) & 0x03;
+    if dec.method > ALPHA_LOSSLESS_COMPRESSION || dec.pre_processing > ALPHA_PREPROCESSED_LEVELS || rsrv != 0 {
+        return VP8StatusCode::BitstreamError;
+    }
+
+    // Copy the necessary parameters from src_io to io
+    dec.io = VP8Io::new();
+    dec.io.width = src_io.width;
+    dec.io.height = src_io.height;
+
+    dec.io.use_cropping = src_io.use_cropping;
+    dec.io.crop_left = src_io.crop_left;
+    dec.io.crop_right = src_io.crop_right;
+    dec.io.crop_top = src_io.crop_top;
+    dec.io.crop_bottom = src_io.crop_bottom;
+    // No need to copy the scaling parameters.
+
+    {
+        let alpha_data_size = data_size - ALPHA_HEADER_LEN;
+        if dec.method == ALPHA_NO_COMPRESSION {
+            let alpha_decoded_size = dec.width * dec.height;
+            status = if alpha_data_size >= alpha_decoded_size {
+                VP8StatusCode::Ok
+            } else {
+                VP8StatusCode::BitstreamError
+            };
+        } else {
+            // assert(dec->method == ALPHA_LOSSLESS_COMPRESSION);
+            status = vp8l_decode_alpha_header(dec, &data[ALPHA_HEADER_LEN..]);
+        }
+    }
+
+    status
+}
+
+/// `WebPGetAlphaWindowRows`: Returns the number of alpha rows to allocate in dec->alpha_plane
+/// (a sliding window; alpha dithering is not ported).
+/// (`dec->alpha_data == NULL`, for which the C gives 0, is the caller's to test.)
+pub fn webp_get_alpha_window_rows(io: &VP8Io) -> usize
+    ensures { (1 ≤ io.now.width) × (result ≡ specs.window_rows io.now.width io.now.crop_bottom 25) }
+{
+    let width = io.width;
+    // Alpha rows are always decoded starting from row 0 (for spatial filtering
+    // and lossless stream dependencies) and decoding stops at io->crop_bottom
+    // (which equals io->height when cropping is not used).
+    let height = io.crop_bottom;
+    // For each non-last macroblock row (16 pixel rows), FinishRow() in
+    // frame_dec.c holds back up to 8 bottom pixel rows (kFilterExtraRows[] for
+    // complex filtering) until the next macroblock row is decoded. On the last
+    // macroblock row, no bottom rows are held back, so FinishRow() requests the 8
+    // pixel rows held back from the previous macroblock row plus all 16 pixel
+    // rows of the last macroblock row (24 pixel rows total), while retaining 1
+    // preceding row (row - 1) for spatial unfiltering and fancy upsampling.
+    vp8l_get_window_rows(width, height, /*max_history_rows=*/ 25)
+}
+
+/// `WebPShiftAlphaWindow`: Shifts the sliding output window forward if needed to fit rows up to
+/// last_row.
+pub fn webp_shift_alpha_window(alph_dec: &mut ALPHDecoder<'_>, current_end_row: usize, last_row: usize)
+    ensures kept {
+        specs.WindowKept alph_dec.old.width alph_dec.old.min_needed_row alph_dec.old.num_output_rows current_end_row
+          last_row alph_dec.old.output_start_row alph_dec.new.output_start_row alph_dec.old.prev_line
+          alph_dec.new.prev_line alph_dec.old.output alph_dec.new.output
+    }
+    ensures frame {
+        alph_dec.new ≡ record (alph_dec.old) {
+          output = alph_dec.new.output; prev_line = alph_dec.new.prev_line;
+          output_start_row = alph_dec.new.output_start_row }
+    }
+{
+    let width = alph_dec.width;
+    let mut min_keep_row = alph_dec.min_needed_row;
+    // last_row - alph_dec->output_start_row <= alph_dec->num_output_rows
+    if last_row <= alph_dec.output_start_row + alph_dec.num_output_rows {
+        return;
+    }
+    match alph_dec.prev_line {
+        Some(prev_line) => {
+            let prev_row = alph_dec.output_start_row + prev_line / width;
+            if prev_row < min_keep_row {
+                min_keep_row = prev_row;
+            }
+        }
+        None => {}
+    }
+    // min_keep_row - alph_dec->output_start_row >= alph_dec->num_output_rows
+    // (This happens with cropping: the first rows that the lossy decoder asks for are those of
+    // `crop_top`, and nothing before them needs to be kept if there is no filter.)
+    if min_keep_row >= alph_dec.output_start_row + alph_dec.num_output_rows {
+        alph_dec.output_start_row = min_keep_row;
+        return;
+    }
+    // Negative if `current_end_row` is before the window's start (after the branch above, in an
+    // earlier call); VP8LShiftWindowBuffer copies nothing then.
+    let src_offset = get_alpha_window_row_offset(alph_dec, current_end_row);
+    let shift_pixels = vp8l_shift_window_buffer(
+        &mut alph_dec.output[..],
+        width,
+        min_keep_row as i32,
+        src_offset,
+        &mut alph_dec.output_start_row,
+    );
+    if shift_pixels > 0 {
+        match alph_dec.prev_line {
+            Some(prev_line) => {
+                alph_dec.prev_line = Some(prev_line - shift_pixels);
+            }
+            None => {}
+        }
+    }
+}
+
+/// `ALPHDecode`: Decodes, unfilters and dequantizes *at least* 'num_rows' rows of alpha
+/// starting from row number 'row'. It assumes that rows up to (row - 1) have
+/// already been decoded.
+/// Returns false in case of bitstream error.
+/// `alph_dec` is `dec->alph_dec` and `alpha_data` is `dec->alpha_data`; the status of an error
+/// (the C's `VP8SetError`) and `dec->is_alpha_decoded` are written through `status` and
+/// `is_alpha_decoded`.
+fn alph_decode(
+    alph_dec: &mut ALPHDecoder<'_>,
+    alpha_data: &[u8],
+    row: usize,
+    num_rows: usize,
+    status: &mut VP8StatusCode,
+    is_alpha_decoded: &mut bool,
+) -> bool
+    ensures raw {
+        specs.RawDecoded alph_dec.old alpha_data.now row num_rows alph_dec.new is_alpha_decoded.old
+          is_alpha_decoded.new result
+    }
+    ensures coded {
+        specs.CodedDecoded alph_dec.old row num_rows alph_dec.new is_alpha_decoded.old is_alpha_decoded.new result
+    }
+{
+    let width = alph_dec.width;
+    let height = alph_dec.io.crop_bottom;
+    // Fancy chroma upsampling looks 1 row back into alpha (GetAlphaSourceRow).
+    alph_dec.min_needed_row = if row > 0 { row - 1 } else { 0 };
+    if alph_dec.method == ALPHA_NO_COMPRESSION {
+        let mut deltas = ALPHA_HEADER_LEN + row * width;
+        webp_shift_alpha_window(alph_dec, row, row + num_rows);
+        let mut prev_line = alph_dec.prev_line;
+        let mut dst = alpha_window_row_pos(alph_dec, row);
+        'rows: for _y in 0..num_rows {
+            webp_unfilters(alph_dec.filter, prev_line, Some(alpha_data), deltas, &mut alph_dec.output[..], dst, width);
+            prev_line = Some(dst);
+            dst += width;
+            deltas += width;
+        }
+        alph_dec.prev_line = prev_line;
+    } else {
+        // alph_dec->method == ALPHA_LOSSLESS_COMPRESSION
+        if !vp8l_decode_alpha_image_stream(alph_dec, row + num_rows) {
+            // SUSPENDED means truncated, but the ALPH chunk is whole by now.
+            let vp8l_status = match &alph_dec.vp8l_dec {
+                Some(vp8l_dec) => vp8l_dec.status,
+                None => VP8StatusCode::BitstreamError,
+            };
+            // VP8SetError(dec, ..)
+            *status = match vp8l_status {
+                VP8StatusCode::Suspended => VP8StatusCode::BitstreamError,
+                _ => vp8l_status,
+            };
+            return false;
+        }
+    }
+
+    if row + num_rows >= height {
+        *is_alpha_decoded = true;
+    }
+    true
+}
+
+/// `WebPDeallocateAlphaMemory`: Deallocate memory associated to dec->alpha_plane decoding
+fn webp_deallocate_alpha_memory(state: &mut AlphaState<'_>) {
+    state.alpha_plane = Vec::new();
+    match state.alph_dec.take() {
+        Some(alph_dec) => {
+            alph_delete(alph_dec);
+        }
+        None => {}
+    }
+}
+
+//------------------------------------------------------------------------------
+// Main entry point.
+
+/// `VP8DecompressAlphaRows`: Decodes the rows `row .. row + num_rows` of the alpha plane.
+/// `state` holds what the C has in `dec`, and `alpha_data` is `dec->alpha_data` (with
+/// `dec->alpha_data_size`): the payload of the ALPH chunk.
+/// Gives the offset in `state.alpha_plane()` of row `row` (the C returns a pointer there), or
+/// `None` for the C's NULL; `state.status()` is then the status that the C gave to
+/// `VP8SetError`, if it gave one.
+pub fn vp8_decompress_alpha_rows<'a>(
+    state: &mut AlphaState<'a>,
+    alpha_data: &'a [u8],
+    io: &VP8Io,
+    row: usize,
+    num_rows: usize,
+) -> Option<usize>
+    ensures raw { specs.RawRows state.old alpha_data.now io.now row num_rows state.new result }
+    ensures coded { specs.CodedRows state.old alpha_data.now io.now row num_rows state.new result }
+{
+    let width = io.width;
+    let height = io.crop_bottom;
+    let mut start_row: usize = 0;
+
+    if num_rows == 0 || row + num_rows > height {
+        return None;
+    }
+
+    if !state.is_alpha_decoded {
+        let mut alph_dec = match state.alph_dec.take() {
+            Some(alph_dec) => alph_dec,
+            None => {
+                // Initialize decoder.
+                // assert(dec->alpha_plane != NULL): here the plane is allocated now, as
+                // AllocateMemory of frame_dec.c does it.
+                let num_output_rows = webp_get_alpha_window_rows(io);
+                if !state.is_allocated {
+                    let mut plane: Vec<u8> = Vec::new();
+                    plane.resize(io.width * num_output_rows, 0);
+                    state.alpha_plane = plane;
+                    state.is_allocated = true;
+                }
+                let mut alph_dec = alph_new();
+                alph_dec.num_output_rows = num_output_rows;
+                let plane = core::mem::replace(&mut state.alpha_plane, Vec::new());
+                let status = alph_init(&mut alph_dec, alpha_data, io, plane);
+                match status {
+                    VP8StatusCode::Ok => {}
+                    _ => {
+                        alpha_set_error(state, status);
+                        // goto Error
+                        alph_delete(alph_dec);
+                        webp_deallocate_alpha_memory(state);
+                        return None;
+                    }
+                }
+                // (alpha dithering is not ported)
+                alph_dec
+            }
+        };
+
+        // assert(row + num_rows <= height);
+        let mut status = VP8StatusCode::Ok;
+        let mut is_alpha_decoded = false;
+        if !alph_decode(&mut alph_dec, alpha_data, row, num_rows, &mut status, &mut is_alpha_decoded) {
+            alpha_set_error(state, status);
+            // goto Error
+            alph_delete(alph_dec);
+            webp_deallocate_alpha_memory(state);
+            return None;
+        }
+        state.is_alpha_decoded = is_alpha_decoded;
+        start_row = alph_dec.output_start_row;
+
+        if state.is_alpha_decoded {
+            // finished?
+            state.alpha_plane = alph_delete(alph_dec);
+            // (alpha dithering is not ported)
+        } else {
+            state.alph_dec = Some(alph_dec);
+        }
+    }
+
+    // Return a pointer to the current decoded row.
+    Some((row - start_row) * width)
+}

@@ -1,0 +1,984 @@
+-- The second half of libwebp's `BuildHuffmanTable` (the loops that fill the root table and the
+-- second-level tables): the pure facts about the tree counters, `count[]`, the reversed keys, the
+-- groups of codewords that share a root index, and the size of the table.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, leb, length, ltb, refl, true, ℕ, ◌%◌,
+    ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from Rattle.webp_lemmas.specs.BitLaws use byte_at, mod_mod_two_pow
+from Rattle.webp_lemmas.specs.HuffmanSize use grp, ntbs_fn, rem, row, sub_len, table_size, total
+from Rattle.webp_lemmas.specs.HuffmanSort use Accepts, slot, slot_is
+from Rattle.webp_lemmas.specs.HuffmanTable use
+    Decodes, Long, LongAt, Short, lead_lt, long_at, ntbs, ntbs_go, rev_apart, rev_high, rev_low
+from Rattle.webp_lemmas.specs.PrefixKeys use
+    next_key, next_key_rev, rev_bits, rev_bits_double, rev_bits_even, rev_bits_lt, rev_bits_mod, rev_bits_rev_bits,
+    rev_bits_zero
+from Rattle.webp_lemmas.specs.PrefixKraft use
+    Fits, coded_count, complete_iff, first_code_suc_used, first_code_used, kraft_complete, num_coded, num_coded_is,
+    num_nodes, used, used_grows, used_suc, used_zero
+from Rattle.webp_lemmas.specs.PrefixLaws use count_eq_rank, rank, rank_lt_count, rank_suc, rank_zero
+from Rattle.webp_lemmas.specs.PrefixOrder use codeword_at, first_code_next
+from Rattle.webp_spec.specs.Prefix use codeword, coded, count, first_code, kraft
+from native.Bits use two-pow-le-two-pow, two-pow-lt-two-pow, two-pow-pos
+from native.List use get_elem?, get_or, get_or-eq_default, get_or-set-ne, get_or-set_same, length-set, set
+from native.Nat use
+    add-mul-mod_self_right, div-add-mod', div-eq_of_lt, div-lt_iff_lt-mul, le-div_iff_mul-le, lt-div-mul-add, mod-add-div',
+    mod-eq_of_lt, mod-lt, mul-add-div_right, mul-add-mod_self_right, mul-le-mul_right, mul-mod_left, pow-add, pow-suc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Complete codes
+
+-- What `build` accepts when there are two symbols or more.
+abbrev pub Complete : List ℕ → Type 0
+Complete lens =
+    ((s : ℕ) → get_or lens s 0 ≤ 15)
+    × (2 ≤ num_coded lens 15)
+    × ((l : ℕ) → l ≤ 15 → used lens l ≤ 2 ^ l)
+    × Fits lens 15
+    × (num_nodes lens 15 ≡ 2 * num_coded lens 15 - 1)
+    × (2 ≤ length (coded lens))
+
+pub accepts_complete : (lens : List ℕ) → Accepts lens → num_coded lens 15 ≢ 1 → Complete lens
+accepts_complete lens ok many =
+    let total = num_coded_is lens ok.0 in
+    elim ok.1 [
+      inl one ↦ absurd (many (omega (total, ap length one.1)))
+    | inr full ↦
+        let room = kraft_complete lens ok.0 full.1 in
+        let nodes = (complete_iff lens ok.0 (omega (total, full.0))).0 full.1 in
+        (ok.0, omega (total, full.0), room.1, nodes.0, nodes.1, full.0)
+    ]
+
+-- A codeword has as many bits as its length.
+pub cw_lt : (lens : List ℕ) → Complete lens → (l j : ℕ) → 1 ≤ l → l ≤ 15 → j < count lens l
+    → first_code lens l + j < 2 ^ l
+cw_lt lens full l j some short lt = omega (first_code_used lens l some, full.2 l short, lt)
+
+pub rank_le : (lens : List ℕ) (l s : ℕ) → rank lens l s ≤ s
+rank_le lens l zero = omega (rank_zero lens l)
+rank_le lens l (suc s) = grind (rank_suc lens l s, rank_le lens l s)
+
+pub count_le_length : (lens : List ℕ) (l : ℕ) → count lens l ≤ length lens
+count_le_length lens l = omega (count_eq_rank lens l, rank_le lens l (length lens))
+
+-- ---- `count[]`
+
+-- `count[]` when `j` symbols of length `l` are done (and the shorter ones done or left alone).
+abbrev pub Counts : List ℕ → List ℕ → ℕ → ℕ → Type 0
+Counts lens cnt l j =
+    (length cnt ≡ 16)
+    × ((k : ℕ) → get_or cnt k 0 ≤ count lens k)
+    × (l ≤ 15 → get_or cnt l 0 + j ≡ count lens l)
+    × ((k : ℕ) → l < k → k ≤ 15 → get_or cnt k 0 ≡ count lens k)
+
+pub counts_start : (lens cnt : List ℕ) → length cnt ≡ 16 → ((l : ℕ) → l ≤ 15 → get_or cnt l 0 ≡ count lens l)
+    → (l : ℕ) → Counts lens cnt l 0
+counts_start lens cnt len all l =
+    ( len
+    , (λ k.
+        let cases : (k ≤ 15) ⊎ (16 ≤ k) = omega in
+        elim cases [
+          inl small ↦ omega (all k small)
+        | inr big ↦ omega (get_or-eq_default cnt 0 {n = k} (omega (len, big)))
+        ])
+    , (λ short. omega (all l short))
+    , (λ k lt short. all k short)
+    )
+
+pub counts_up : (lens cnt : List ℕ) (l j : ℕ) → Counts lens cnt l j → Counts lens cnt (suc l) 0
+counts_up lens cnt l j inv =
+    (inv.0, inv.1, (λ short. omega (inv.3 (suc l) omega short)), (λ k lt short. inv.3 k omega short))
+
+pub counts_dec : (lens cnt : List ℕ) (l j c : ℕ) → Counts lens cnt l j → l ≤ 15 → get_elem? cnt l ≡ Some c
+    → 1 ≤ c → Counts lens (set cnt l (c - 1)) l (suc j) × (j < count lens l)
+counts_dec lens cnt l j c inv short at some =
+    let here : get_or cnt l 0 ≡ c = byte_at cnt l c at in
+    let hit : get_or (set cnt l (c - 1)) l 0 ≡ c - 1 = get_or-set_same cnt l (c - 1) 0 (omega (inv.0, short)) in
+    ( ( length-set cnt l (c - 1) ∙ inv.0
+      , (λ k.
+          elim (same_or_not l k) [
+            inl same ↦
+              omega (ap (λ x. get_or (set cnt l (c - 1)) x 0) same, hit, here, inv.1 l, ap (λ x. count lens x) same)
+          | inr other ↦ omega (get_or-set-ne cnt l k (c - 1) 0 other, inv.1 k)
+          ])
+      , (λ le. omega (hit, here, inv.2 short))
+      , (λ k lt le. get_or-set-ne cnt l k (c - 1) 0 omega ∙ inv.3 k lt le)
+      )
+    , omega (here, inv.2 short, some)
+    )
+
+pub counts_done : (lens cnt : List ℕ) (l j c : ℕ) → Counts lens cnt l j → l ≤ 15 → get_elem? cnt l ≡ Some c
+    → c ≤ 0 → j ≡ count lens l
+counts_done lens cnt l j c inv short at none = omega (byte_at cnt l c at, inv.2 short, none)
+
+pub counts_small : (lens cnt : List ℕ) (l j : ℕ) → Counts lens cnt l j → length lens ≤ 2 ^ 16
+    → (k : ℕ) → get_or cnt k 0 < 2 ^ 31
+counts_small lens cnt l j inv small k = omega (inv.1 k, count_le_length lens k, small)
+
+-- ---- Keys
+
+pub rev_bits_none : (n : ℕ) → rev_bits n 0 ≡ 0
+rev_bits_none zero = rev_bits_zero 0
+rev_bits_none (suc n) = rev_bits_even n 0 refl ∙ rev_bits_none n
+
+-- `key` is the reversal of the `l`-bit number `c`, as long as `c` has `l` bits.
+abbrev pub KeyAt : ℕ → ℕ → ℕ → Type 0
+KeyAt l c key = c < 2 ^ l → key ≡ rev_bits l c
+
+pub key_next : (l c key : ℕ) → KeyAt l c key → KeyAt l (c + 1) (next_key key l)
+key_next l c key inv small = ap (λ k. next_key k l) (inv omega) ∙ next_key_rev l c small
+
+pub key_double : (l c key : ℕ) → KeyAt l c key → KeyAt (suc l) (2 * c) key
+key_double l c key inv small = inv (omega (small, pow-suc 2 l)) ∙ sym (rev_bits_double l c)
+
+-- ---- Groups: the codewords that share a root index
+
+pub div_is : (x m q : ℕ) → q * m ≤ x → x < q * m + m → (x / m ≡ q) × (x % m ≡ x - q * m)
+div_is x m q lo hi =
+    let r = x - q * m in
+    let some : 0 < m = omega in
+    let split : x ≡ q * m + r = omega in
+    let small : r < m = omega in
+    ( ap (λ y. y / m) split ∙ mul-add-div_right some q r ∙ omega (div-eq_of_lt small)
+    , ap (λ y. y % m) split ∙ mul-add-mod_self_right q m r ∙ mod-eq_of_lt small
+    )
+
+-- `nxt` root indices are used up (wholly or in part) by the codewords below `cw`, which has
+-- `m` times the root index's weight.
+abbrev pub Group : ℕ → ℕ → ℕ → Type 0
+Group m cw nxt = (cw ≤ nxt * m) × (nxt * m < cw + m)
+
+-- `low`: no second-level table yet, or the (shifted, reversed) root index of the last one.
+abbrev pub LowIs : ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+LowIs root b u nxt low = ((nxt ≡ u) × (low ≡ 2 ^ 32 - 1)) ⊎ ((u < nxt) × (low ≡ rev_bits root (nxt - 1 - b)))
+
+pub pow_from : (root l : ℕ) → root ≤ l → 2 ^ l ≡ 2 ^ root * 2 ^ (l - root)
+pow_from root l le =
+    let e : l ≡ root + (l - root) = omega in
+    ap (λ x. 2 ^ x) e ∙ pow-add 2 root (l - root)
+
+pub pow_up : (root l : ℕ) → root ≤ l → 2 ^ (suc l - root) ≡ 2 * 2 ^ (l - root)
+pow_up root l le =
+    let e : suc l - root ≡ suc (l - root) = omega in
+    ap (λ x. 2 ^ x) e ∙ omega (pow-suc 2 (l - root))
+
+-- libwebp's test `(key & mask) != low`: it holds exactly for the first codeword of a root index.
+pub group_test : (root l b u nxt cw key low : ℕ) → root < l → root < 32 → cw < 2 ^ l → b ≤ u
+    → u * 2 ^ (l - root) ≤ cw → key ≡ rev_bits l (cw - b * 2 ^ (l - root))
+    → Group (2 ^ (l - root)) cw nxt → LowIs root b u nxt low
+    → ((cw % 2 ^ (l - root) ≡ 0) × (key % 2 ^ root ≢ low) × (key % 2 ^ root ≡ rev_bits root (nxt - b))
+        × (cw ≡ nxt * 2 ^ (l - root)) × (nxt < 2 ^ root))
+      ⊎ ((cw % 2 ^ (l - root) ≢ 0) × (key % 2 ^ root ≡ low) × (u < nxt) × (cw / 2 ^ (l - root) ≡ nxt - 1))
+group_test root l b u nxt cw key low deep narrow small base from is group lows =
+    let m = 2 ^ (l - root) in
+    let c = cw - b * m in
+    let e : l ≡ root + (l - root) = omega in
+    let whole : 2 ^ l ≡ 2 ^ root * m = pow_from root l omega in
+    let low_bits : key % 2 ^ root ≡ rev_bits root (c / m) =
+        ap (λ k. k % 2 ^ root) is ∙ ap (λ x. rev_bits x c % 2 ^ root) e ∙ rev_low root (l - root) c in
+    let below : b * m ≤ u * m = mul-le-mul_right m base in
+    let reach : u ≤ nxt = elim lows [ inl fresh ↦ omega (fresh.0) | inr going ↦ omega (going.0) ] in
+    let lead : cw / m < 2 ^ root = lead_lt root (l - root) cw (subst (λ x. cw < 2 ^ x) e small) in
+    let cases : (cw ≡ nxt * m) ⊎ (cw < nxt * m) = omega (group.0) in
+    elim cases [
+      inl first ↦
+        let q = nxt - b in
+        let sum : nxt ≡ q + b = omega in
+        let split : nxt * m ≡ (q + b) * m = ap (λ x. x * m) sum in
+        let quot = div_is c m q (omega (first, split)) (omega (first, split, two-pow-pos (l - root))) in
+        let own = div_is cw m nxt (omega (first)) (omega (first, two-pow-pos (l - root))) in
+        let bits : key % 2 ^ root ≡ rev_bits root q = low_bits ∙ ap (rev_bits root) quot.0 in
+        inl ( ap (λ y. y % m) first ∙ mul-mod_left nxt m
+            , (λ same.
+                elim lows [
+                  inl fresh ↦
+                    omega (rev_bits_lt root q, two-pow-lt-two-pow root 32 narrow, bits, same, fresh.1)
+                | inr going ↦
+                    let back : nxt - 1 - b ≡ q - 1 = omega in
+                    let eq : rev_bits root q ≡ rev_bits root (q - 1) =
+                        sym bits ∙ same ∙ going.1 ∙ ap (rev_bits root) back in
+                    let inj : q ≡ q - 1 =
+                        sym (rev_bits_rev_bits root q (omega (own.0, lead)))
+                        ∙ ap (rev_bits root) eq
+                        ∙ rev_bits_rev_bits root (q - 1) (omega (own.0, lead)) in
+                    omega (inj, going.0, base)
+                ])
+            , bits
+            , first
+            , omega (own.0, lead)
+            )
+    | inr inside ↦
+        let going : (u < nxt) × (low ≡ rev_bits root (nxt - 1 - b)) =
+            elim lows [
+              inl fresh ↦ absurd (omega (ap (λ x. x * m) fresh.0, inside, from))
+            | inr going ↦ going
+            ] in
+        let p = nxt - 1 in
+        let q = p - b in
+        let up : nxt * m ≡ (p + 1) * m = ap (λ x. x * m) (omega (going.0)) in
+        let split : p * m ≡ (q + b) * m = ap (λ x. x * m) (omega (going.0, base)) in
+        let own = div_is cw m p (omega (up, group.1)) (omega (up, inside)) in
+        let quot = div_is c m q (omega (up, split, group.1)) (omega (up, split, inside, below, from)) in
+        inr ( (λ none. omega (own.1, none, up, group.1))
+            , low_bits ∙ ap (rev_bits root) quot.0 ∙ sym going.1
+            , going.0
+            , own.0
+            )
+    ]
+
+-- Where the codewords longer than `root` start.
+pub first_code_ge : (lens : List ℕ) (root d : ℕ) → used lens root * 2 ^ suc d ≤ first_code lens (root + suc d)
+first_code_ge lens root d =
+    let e : root + suc d ≡ suc (root + d) = omega in
+    omega (ap (first_code lens) e, first_code_suc_used lens (root + d), used_grows lens root d,
+        ap (λ x. used lens root * x) (pow-suc 2 d))
+
+pub first_code_from : (lens : List ℕ) (root l : ℕ) → root < l → used lens root * 2 ^ (l - root) ≤ first_code lens l
+first_code_from lens root l lt =
+    let d = l - root - 1 in
+    let e1 : l ≡ root + suc d = omega in
+    let e2 : l - root ≡ suc d = omega in
+    omega (first_code_ge lens root d, ap (first_code lens) e1, ap (λ x. used lens root * 2 ^ x) e2)
+
+-- ---- The size
+
+pub ntbs_fn_of : (cnt : List ℕ) (f : ℕ → ℕ) (fuel len left : ℕ)
+    → ((k : ℕ) → len ≤ k → k < len + fuel → get_or cnt k 0 ≡ f k)
+    → ntbs_go cnt fuel len left ≡ ntbs_fn f fuel len left
+unfolding ntbs_go ntbs_fn
+ntbs_fn_of cnt f zero len left same = refl
+ntbs_fn_of cnt f (suc fuel) len left same =
+    let here = same len omega omega in
+    let rest = ntbs_fn_of cnt f fuel (suc len) (2 * (left - f len)) (λ k ge lt. same k omega omega) in
+    ap (λ c. cond (leb left c) len (ntbs_go cnt fuel (suc len) (2 * (left - c)))) here
+    ∙ ap (λ r. cond (leb left (f len)) len r) rest
+
+pub ntbs_fn_range : (f : ℕ → ℕ) (fuel len left : ℕ)
+    → (len ≤ ntbs_fn f fuel len left) × (ntbs_fn f fuel len left ≤ len + fuel)
+unfolding ntbs_fn
+ntbs_fn_range f zero len left = (omega, omega)
+ntbs_fn_range f (suc fuel) len left =
+    let rest = ntbs_fn_range f fuel (suc len) (2 * (left - f len)) in
+    (grind (rest.0), grind (rest.1))
+
+-- `NextTableBitSize(count, len, root_bits)` on the code's `count[]`.
+pub sub_len_is : (lens cnt : List ℕ) (root l j : ℕ) → Counts lens cnt l j → ntbs cnt l root ≡ sub_len lens root l j
+sub_len_is lens cnt root l j inv =
+    ntbs_fn_of cnt (rem lens l j) (15 - l) l (2 ^ (l - root)) (λ k ge lt.
+        elim (same_or_not k l) [
+          inl same ↦ grind (same, inv.2 omega)
+        | inr other ↦ grind (other, inv.3 k omega omega)
+        ])
+
+pub sub_len_range : (lens : List ℕ) (root l j : ℕ) → l ≤ 15
+    → (l ≤ sub_len lens root l j) × (sub_len lens root l j ≤ 15)
+sub_len_range lens root l j short =
+    let range = ntbs_fn_range (rem lens l j) (15 - l) l (2 ^ (l - root)) in
+    (range.0, omega (range.1))
+
+pub row_zero : (lens : List ℕ) (root l : ℕ) → row lens root l 0 ≡ 0
+unfolding row
+row_zero lens root l = refl
+
+pub row_suc : (lens : List ℕ) (root l j : ℕ) → row lens root l (suc j) ≡ row lens root l j + grp lens root l j
+unfolding row
+row_suc lens root l j = refl
+
+pub total_low : (lens : List ℕ) (root l : ℕ) → l ≤ root → total lens root l ≡ 0
+unfolding total
+total_low lens root zero le = refl
+total_low lens root (suc l) le = grind (total_low lens root l omega, le)
+
+pub total_suc : (lens : List ℕ) (root l : ℕ) → root < suc l
+    → total lens root (suc l) ≡ total lens root l + row lens root (suc l) (count lens (suc l))
+unfolding total
+total_suc lens root l lt = grind (lt)
+
+-- `total_size` when `j` symbols of length `l` are done.
+abbrev pub Sized : List ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Sized lens root l j ts = ts ≡ 2 ^ root + total lens root (l - 1) + row lens root l j
+
+pub sized_start : (lens : List ℕ) (root : ℕ) → Sized lens root (root + 1) 0 (2 ^ root)
+sized_start lens root =
+    let e : root + 1 - 1 ≡ root = omega in
+    omega (ap (total lens root) e, total_low lens root root omega, row_zero lens root (root + 1))
+
+pub sized_new : (lens : List ℕ) (root l j ts : ℕ) → Sized lens root l j ts
+    → (first_code lens l + j) % 2 ^ (l - root) ≡ 0
+    → Sized lens root l (suc j) (ts + 2 ^ (sub_len lens root l j - root))
+unfolding grp
+sized_new lens root l j ts inv first = grind (inv, row_suc lens root l j, first)
+
+pub sized_same : (lens : List ℕ) (root l j ts : ℕ) → Sized lens root l j ts
+    → (first_code lens l + j) % 2 ^ (l - root) ≢ 0 → Sized lens root l (suc j) ts
+unfolding grp
+sized_same lens root l j ts inv other = grind (inv, row_suc lens root l j, other)
+
+pub sized_up : (lens : List ℕ) (root l ts : ℕ) → root < l → Sized lens root l (count lens l) ts
+    → Sized lens root (suc l) 0 ts
+sized_up lens root zero ts lt inv = absurd omega
+sized_up lens root (suc p) ts lt inv =
+    let e1 : suc (suc p) - 1 ≡ suc p = omega in
+    let e2 : suc p - 1 ≡ p = omega in
+    omega (inv, ap (total lens root) e1, ap (total lens root) e2, total_suc lens root p lt,
+        row_zero lens root (suc (suc p)))
+
+-- ---- The state of the second loop
+
+-- When `j` symbols of length `l > root` are done. `b` is the number of root indices by which the
+-- keys are shifted: none when the table is filled, and all those of the short codewords when it
+-- is only measured (libwebp then leaves `key` at 0 in the first loop).
+abbrev pub SecondAt : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+SecondAt lens root l j b nxt key low ts =
+    (b ≤ used lens root)
+    × KeyAt l (first_code lens l + j - b * 2 ^ (l - root)) key
+    × Group (2 ^ (l - root)) (first_code lens l + j) nxt
+    × LowIs root b (used lens root) nxt low
+    × Sized lens root l j ts
+
+pub second_start : (lens : List ℕ) (root b key : ℕ)
+    → ((b ≡ 0) × KeyAt (root + 1) (first_code lens (root + 1)) key) ⊎ ((b ≡ used lens root) × (key ≡ 0))
+    → SecondAt lens root (root + 1) 0 b (used lens root) key (2 ^ 32 - 1) (2 ^ root)
+second_start lens root b key pass =
+    let u = used lens root in
+    let l = root + 1 in
+    let e : l - root ≡ 1 = omega in
+    let m_is : 2 ^ (l - root) ≡ 2 = ap (λ x. 2 ^ x) e in
+    let um : u * 2 ^ (l - root) ≡ u * 2 = ap (λ x. u * x) m_is in
+    let fc : first_code lens l ≡ 2 * u =
+        let s : l ≡ suc root = omega in
+        ap (first_code lens) s ∙ first_code_suc_used lens root in
+    ( elim pass [ inl fill ↦ omega (fill.0) | inr measure ↦ omega (measure.0) ]
+    , (λ small.
+        elim pass [
+          inl fill ↦
+            let bm : b * 2 ^ (l - root) ≡ 0 * 2 ^ (l - root) = ap (λ x. x * 2 ^ (l - root)) fill.0 in
+            let same : first_code lens l ≡ first_code lens l + 0 - b * 2 ^ (l - root) = omega (bm) in
+            fill.1 (omega (small, bm)) ∙ ap (rev_bits l) same
+        | inr measure ↦
+            let bm : b * 2 ^ (l - root) ≡ u * 2 = ap (λ x. x * 2 ^ (l - root)) measure.0 ∙ um in
+            let none : 0 ≡ first_code lens l + 0 - b * 2 ^ (l - root) = omega (bm, fc) in
+            measure.1 ∙ sym (rev_bits_none l) ∙ ap (rev_bits l) none
+        ])
+    , (omega (fc, um), omega (fc, um, m_is))
+    , inl (refl, refl)
+    , sized_start lens root
+    )
+
+-- The facts about the next codeword that the steps of the second loop share.
+pub second_test : (lens : List ℕ) (root l j b nxt key low ts : ℕ) → Complete lens → root < l → l ≤ 15
+    → j < count lens l → SecondAt lens root l j b nxt key low ts
+    → (((first_code lens l + j) % 2 ^ (l - root) ≡ 0) × (key % 2 ^ root ≢ low)
+        × (key % 2 ^ root ≡ rev_bits root (nxt - b)) × (first_code lens l + j ≡ nxt * 2 ^ (l - root))
+        × (nxt < 2 ^ root))
+      ⊎ (((first_code lens l + j) % 2 ^ (l - root) ≢ 0) × (key % 2 ^ root ≡ low) × (used lens root < nxt)
+        × ((first_code lens l + j) / 2 ^ (l - root) ≡ nxt - 1))
+second_test lens root l j b nxt key low ts full deep short more inv =
+    let cw = first_code lens l + j in
+    let m = 2 ^ (l - root) in
+    let small : cw < 2 ^ l = cw_lt lens full l j omega short more in
+    let from : used lens root * m ≤ cw = omega (first_code_from lens root l deep) in
+    let is : key ≡ rev_bits l (cw - b * m) = inv.1 (omega (small)) in
+    group_test root l b (used lens root) nxt cw key low deep omega small inv.0 from is inv.2 inv.3
+
+pub second_keyed : (lens : List ℕ) (root l j b nxt key low ts : ℕ) → root < l
+    → SecondAt lens root l j b nxt key low ts
+    → KeyAt l (first_code lens l + suc j - b * 2 ^ (l - root)) (next_key key l)
+second_keyed lens root l j b nxt key low ts deep inv =
+    let m = 2 ^ (l - root) in
+    let c = first_code lens l + j - b * m in
+    let below : b * m ≤ used lens root * m = mul-le-mul_right m inv.0 in
+    let from = first_code_from lens root l deep in
+    let e : c + 1 ≡ first_code lens l + suc j - b * m = omega (below, from) in
+    subst (λ x. KeyAt l x (next_key key l)) e (key_next l c key inv.1)
+
+-- After a codeword that opened a second-level table.
+pub second_new : (lens : List ℕ) (root l j b nxt key low ts : ℕ) → root < l
+    → SecondAt lens root l j b nxt key low ts
+    → (first_code lens l + j) % 2 ^ (l - root) ≡ 0 → key % 2 ^ root ≡ rev_bits root (nxt - b)
+    → first_code lens l + j ≡ nxt * 2 ^ (l - root)
+    → SecondAt lens root l (suc j) b (nxt + 1) (next_key key l) (key % 2 ^ root)
+        (ts + 2 ^ (sub_len lens root l j - root))
+second_new lens root l j b nxt key low ts deep inv first bits is =
+    let reach : used lens root ≤ nxt = elim inv.3 [ inl fresh ↦ omega (fresh.0) | inr going ↦ omega (going.0) ] in
+    let back : nxt - b ≡ nxt + 1 - 1 - b = omega in
+    ( inv.0
+    , second_keyed lens root l j b nxt key low ts deep inv
+    , (omega (is, two-pow-pos (l - root)), omega (is))
+    , inr (omega (reach), bits ∙ ap (rev_bits root) back)
+    , sized_new lens root l j ts inv.4 first
+    )
+
+-- After a codeword that went into the open second-level table.
+pub second_same : (lens : List ℕ) (root l j b nxt key low ts : ℕ) → root < l
+    → SecondAt lens root l j b nxt key low ts
+    → (first_code lens l + j) % 2 ^ (l - root) ≢ 0 → key % 2 ^ root ≡ low → used lens root < nxt
+    → SecondAt lens root l (suc j) b nxt (next_key key l) low ts
+second_same lens root l j b nxt key low ts deep inv other bits going =
+    let m = 2 ^ (l - root) in
+    let cw = first_code lens l + j in
+    let inside : cw < nxt * m =
+        let cases : (cw ≡ nxt * m) ⊎ (cw < nxt * m) = omega (inv.2.0) in
+        elim cases [
+          inl first ↦ absurd (other (ap (λ y. y % m) first ∙ mul-mod_left nxt m))
+        | inr inside ↦ inside
+        ] in
+    ( inv.0
+    , second_keyed lens root l j b nxt key low ts deep inv
+    , (omega (inside), omega (inv.2.1))
+    , elim inv.3 [ inl fresh ↦ absurd (omega (fresh.0, going)) | inr on ↦ inr on ]
+    , sized_same lens root l j ts inv.4 other
+    )
+
+-- From one length to the next.
+pub second_up : (lens : List ℕ) (root l b nxt key low ts : ℕ) → root < l
+    → SecondAt lens root l (count lens l) b nxt key low ts
+    → SecondAt lens root (suc l) 0 b nxt key low ts
+second_up lens root l b nxt key low ts deep inv =
+    let m = 2 ^ (l - root) in
+    let fc = first_code lens l in
+    let n = count lens l in
+    let c = fc + n - b * m in
+    let up : 2 ^ (suc l - root) ≡ 2 * m = pow_up root l omega in
+    let next : first_code lens (suc l) ≡ (fc + n) * 2 = first_code_next lens l omega in
+    let bm : b * 2 ^ (suc l - root) ≡ b * (2 * m) = ap (λ x. b * x) up in
+    let nm : nxt * 2 ^ (suc l - root) ≡ nxt * (2 * m) = ap (λ x. nxt * x) up in
+    let below : b * m ≤ used lens root * m = mul-le-mul_right m inv.0 in
+    let from = first_code_from lens root l deep in
+    let e : 2 * c ≡ first_code lens (suc l) + 0 - b * 2 ^ (suc l - root) = omega (next, bm, below, from) in
+    ( inv.0
+    , subst (λ x. KeyAt (suc l) x key) e (key_double l c key inv.1)
+    , (omega (inv.2.0, next, nm), omega (inv.2.1, next, nm, up))
+    , inv.3
+    , sized_up lens root l ts deep inv.4
+    )
+
+pub second_end : (lens : List ℕ) (root b nxt key low ts : ℕ) → SecondAt lens root 16 0 b nxt key low ts
+    → ts ≡ 2 ^ root + total lens root 15
+second_end lens root b nxt key low ts inv = omega (inv.4, row_zero lens root 16)
+
+-- ---- Small steps for the loops
+
+pub key_start : (lens : List ℕ) → KeyAt 1 (first_code lens 1) 0
+key_start lens small =
+    let none : 0 ≡ first_code lens 1 = omega (first_code_suc_used lens 0, used_zero lens) in
+    sym (rev_bits_none 1) ∙ ap (rev_bits 1) none
+
+pub key_same : (l c c' key : ℕ) → c ≡ c' → KeyAt l c key → KeyAt l c' key
+key_same l c c' key e inv = subst (λ x. KeyAt l x key) e inv
+
+-- From the last codeword of one length to the first of the next.
+pub key_level : (lens : List ℕ) (l l' j key : ℕ) → 1 ≤ l → l' ≡ l + 1 → j ≡ count lens l
+    → KeyAt l (first_code lens l + j) key → KeyAt l' (first_code lens l') key
+key_level lens l l' j key some next done inv =
+    let fc = first_code lens l in
+    let up : suc l ≡ l' = omega (next) in
+    let nx : 2 * (fc + j) ≡ first_code lens (suc l) = omega (first_code_next lens l some, done) in
+    subst (λ x. KeyAt x (first_code lens x) key) up (subst (λ c. KeyAt (suc l) c key) nx (key_double l (fc + j) key inv))
+
+pub second_as : (lens : List ℕ) (root l j b nxt key key' low low' ts ts' : ℕ) → key' ≡ key → low' ≡ low → ts' ≡ ts
+    → SecondAt lens root l j b nxt key low ts → SecondAt lens root l j b nxt key' low' ts'
+second_as lens root l j b nxt key key' low low' ts ts' ke le te inv =
+    subst (λ k. SecondAt lens root l j b nxt k low' ts') (sym ke)
+      (subst (λ w. SecondAt lens root l j b nxt key w ts') (sym le)
+        (subst (λ t. SecondAt lens root l j b nxt key low t) (sym te) inv))
+
+pub table_size_many : (lens : List ℕ) (root : ℕ) → num_coded lens 15 ≢ 1
+    → table_size lens root ≡ 2 ^ root + total lens root 15
+table_size_many lens root many = grind (many)
+
+-- ---- The contents of the table
+
+-- The pair (length, number within the length) `(l1, j1)` comes before `(l, j)`; and not before.
+abbrev pub Before : ℕ → ℕ → ℕ → ℕ → Type 0
+Before l1 j1 l j = (l1 < l) ⊎ ((l1 ≡ l) × (j1 < j))
+
+abbrev pub From : ℕ → ℕ → ℕ → ℕ → Type 0
+From l j l2 j2 = (l < l2) ⊎ ((l2 ≡ l) × (j ≤ j2))
+
+pub before_cases : (l1 j1 l j : ℕ) → Before l1 j1 l (suc j) → Before l1 j1 l j ⊎ ((l1 ≡ l) × (j1 ≡ j))
+before_cases l1 j1 l j before =
+    elim before [
+      inl shorter ↦ inl (inl shorter)
+    | inr same ↦
+        let cases : (j1 < j) ⊎ (j1 ≡ j) = omega (same.1) in
+        elim cases [ inl less ↦ inl (inr (same.0, less)) | inr eq ↦ inr (same.0, eq) ]
+    ]
+
+pub before_le : (l1 j1 l j : ℕ) → Before l1 j1 l j → l1 ≤ l
+before_le l1 j1 l j before = elim before [ inl shorter ↦ omega (shorter) | inr same ↦ omega (same.0) ]
+
+-- Codewords grow along the order of the pairs, and the earlier is no prefix of the later.
+pub pair_order : (lens : List ℕ) (l1 j1 l j : ℕ) → Before l1 j1 l j → 1 ≤ l1 → j1 < count lens l1
+    → (first_code lens l1 + j1 + 1) * 2 ^ (l - l1) ≤ first_code lens l + j
+pair_order lens l1 j1 l j before some lt =
+    elim before [
+      inl shorter ↦
+        let k = 2 ^ (l - l1) in
+        let from = first_code_from lens l1 l shorter in
+        let grow : (first_code lens l1 + j1 + 1) * k ≤ used lens l1 * k =
+            mul-le-mul_right k (omega (first_code_used lens l1 some, lt)) in
+        omega (from, grow)
+    | inr same ↦
+        let e0 : l - l1 ≡ 0 = omega (same.0) in
+        let one : 2 ^ (l - l1) ≡ 1 = ap (λ x. 2 ^ x) e0 in
+        omega (ap (λ x. (first_code lens l1 + j1 + 1) * x) one, ap (first_code lens) same.0, same.1)
+    ]
+
+pub key_apart : (lens : List ℕ) (l1 j1 l j : ℕ) → Complete lens → Before l1 j1 l j → 1 ≤ l1 → j1 < count lens l1
+    → l ≤ 15 → j < count lens l
+    → rev_bits l (first_code lens l + j) % 2 ^ l1 ≢ rev_bits l1 (first_code lens l1 + j1)
+key_apart lens l1 j1 l j full before some lt short more same =
+    let cw1 = first_code lens l1 + j1 in
+    let cw = first_code lens l + j in
+    let le = before_le l1 j1 l j before in
+    let e : l ≡ l1 + (l - l1) = omega (le) in
+    let small1 : cw1 < 2 ^ l1 = cw_lt lens full l1 j1 some (omega (le, short)) lt in
+    let small : cw < 2 ^ l = cw_lt lens full l j (omega (le, some)) short more in
+    let order = pair_order lens l1 j1 l j before some lt in
+    let above : cw1 + 1 ≤ cw / 2 ^ (l - l1) = (le-div_iff_mul-le (two-pow-pos (l - l1))).1 order in
+    rev_apart l1 (l - l1) cw1 cw small1 (subst (λ x. cw < 2 ^ x) e small) (omega (above))
+      (ap (λ x. rev_bits x cw % 2 ^ l1) (sym e) ∙ same)
+
+pub mod_step : (x k l1 l : ℕ) → l1 ≤ l → (x + k * 2 ^ l) % 2 ^ l1 ≡ x % 2 ^ l1
+mod_step x k l1 l le =
+    let e : k * 2 ^ l ≡ k * 2 ^ (l - l1) * 2 ^ l1 = omega (ap (λ y. k * y) (pow_from l1 l le)) in
+    ap (λ y. (x + y) % 2 ^ l1) e ∙ add-mul-mod_self_right x (k * 2 ^ (l - l1)) (2 ^ l1)
+
+-- An index that ends in `key` is one of those that `ReplicateValue` writes.
+pub step_index : (i key t l : ℕ) → i % 2 ^ l ≡ key → i < t * 2 ^ l → (k : ℕ) × (k < t) × (i ≡ key + k * 2 ^ l)
+step_index i key t l ends small =
+    (i / 2 ^ l, (div-lt_iff_lt-mul (two-pow-pos l)).1 small, omega (mod-add-div' i (2 ^ l), ends))
+
+pub rev_inj : (n a b : ℕ) → a < 2 ^ n → b < 2 ^ n → rev_bits n a ≡ rev_bits n b → a ≡ b
+rev_inj n a b sa sb same = sym (rev_bits_rev_bits n a sa) ∙ ap (rev_bits n) same ∙ rev_bits_rev_bits n b sb
+
+-- The entries at the indexes for which `D` holds are the same in both tables.
+abbrev pub Kept : (ℕ → ℕ) → (ℕ → ℕ) → (ℕ → ℕ) → (ℕ → ℕ) → (ℕ → Type 0) → Type 0
+Kept B V B' V' D = (i : ℕ) → D i → (B' i ≡ B i) × (V' i ≡ V i)
+
+-- `ReplicateValue(&table[at], step, t * step, {b, v})`.
+abbrev pub Wrote : (ℕ → ℕ) → (ℕ → ℕ) → (ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Wrote B V B' V' at step t b v =
+    ((k : ℕ) → k < t → (B' (at + k * step) ≡ b) × (V' (at + k * step) ≡ v))
+    × Kept B V B' V' (λ i. (k : ℕ) → k < t → i ≢ at + k * step)
+
+-- The root entries of the pairs before `(l, j)` with lengths up to `root`. `S p` is `sorted[p]`.
+abbrev pub ShortDone : (ℕ → ℕ) → (ℕ → ℕ) → (ℕ → ℕ) → ℕ → List ℕ → ℕ → ℕ → Type 0
+ShortDone B V S root lens l j =
+    (l1 j1 : ℕ) → 1 ≤ l1 → l1 ≤ root → Before l1 j1 l j → j1 < count lens l1
+    → Short B V root l1 (rev_bits l1 (first_code lens l1 + j1)) (S (num_coded lens (l1 - 1) + j1))
+
+pub short_start : (B V S : ℕ → ℕ) (root : ℕ) (lens : List ℕ) → ShortDone B V S root lens 1 0
+short_start B V S root lens l1 j1 some le before lt = absurd (elim before [ inl a ↦ omega (a, some) | inr a ↦ omega (a.1) ])
+
+pub short_up : (B V S : ℕ → ℕ) (root : ℕ) (lens : List ℕ) (l : ℕ) → ShortDone B V S root lens l (count lens l)
+    → ShortDone B V S root lens (suc l) 0
+short_up B V S root lens l inv l1 j1 some le before lt =
+    let cases : (l1 < l) ⊎ (l1 ≡ l) = elim before [ inl a ↦ omega (a) | inr a ↦ absurd (omega (a.1)) ] in
+    elim cases [
+      inl shorter ↦ inv l1 j1 some le (inl shorter) lt
+    | inr same ↦ inv l1 j1 some le (inr (same, omega (lt, ap (count lens) same))) lt
+    ]
+
+pub short_kept : (B V B' V' S : ℕ → ℕ) (D : ℕ → Type 0) (root : ℕ) (lens : List ℕ) (l j : ℕ) → Kept B V B' V' D
+    → ((l1 j1 i : ℕ) → 1 ≤ l1 → l1 ≤ root → Before l1 j1 l j → j1 < count lens l1 → i < 2 ^ root
+          → i % 2 ^ l1 ≡ rev_bits l1 (first_code lens l1 + j1) → D i)
+    → ShortDone B V S root lens l j → ShortDone B' V' S root lens l j
+short_kept B V B' V' S D root lens l j kept safe inv l1 j1 some le before lt i small ends =
+    let same = kept i (safe l1 j1 i some le before lt small ends) in
+    let old = inv l1 j1 some le before lt i small ends in
+    (same.0 ∙ old.0, same.1 ∙ old.1)
+
+-- One turn of the loop that fills the root table.
+pub short_fill : (B V B' V' S : ℕ → ℕ) (root : ℕ) (lens : List ℕ) (l j t key v : ℕ) → Complete lens → 1 ≤ l
+    → l ≤ root → root ≤ 15 → j < count lens l → ShortDone B V S root lens l j → t * 2 ^ l ≡ 2 ^ root
+    → Wrote B V B' V' key (2 ^ l) t l v
+    → key ≡ rev_bits l (first_code lens l + j) → v ≡ S (num_coded lens (l - 1) + j)
+    → ShortDone B' V' S root lens l (suc j)
+short_fill B V B' V' S root lens l j t key v full some le small more inv whole wrote ke ve l1 j1 some1 le1 before lt1 =
+    elim (before_cases l1 j1 l j before) [
+      inl old ↦
+        (λ i below ends.
+          let apart = key_apart lens l1 j1 l j full old some1 lt1 (omega (le, small)) more in
+          let same = wrote.1 i (λ k lt hit.
+              apart (ap (λ x. x % 2 ^ l1) (sym ke) ∙ sym (mod_step key k l1 l (before_le l1 j1 l j old))
+                     ∙ ap (λ x. x % 2 ^ l1) (sym hit) ∙ ends)) in
+          let was = inv l1 j1 some1 le1 old lt1 i below ends in
+          (same.0 ∙ was.0, same.1 ∙ was.1))
+    | inr new ↦
+        subst (λ x. Short B' V' root x (rev_bits x (first_code lens x + j1)) (S (num_coded lens (x - 1) + j1)))
+          (sym new.0)
+          (subst (λ y. Short B' V' root l (rev_bits l (first_code lens l + y)) (S (num_coded lens (l - 1) + y)))
+            (sym new.1)
+            (λ i below ends.
+              let at = step_index i key t l (ends ∙ sym ke) (omega (below, whole)) in
+              let got = wrote.0 at.0 at.1 in
+              subst (λ x. (B' x ≡ l) × (V' x ≡ S (num_coded lens (l - 1) + j))) (sym at.2) (got.0, got.1 ∙ ve)))
+    ]
+
+-- ---- Second-level tables
+
+-- How deep a second-level table is: no codeword under its root index is longer.
+pub deep_go : (lens : List ℕ) (f : ℕ → ℕ) (root nxt : ℕ) (fuel l c left l2 j2 : ℕ) → fuel + l ≡ 15 → root < l
+    → c + f l ≡ used lens l → left + c ≡ (nxt + 1) * 2 ^ (l - root)
+    → ((k : ℕ) → l < k → k ≤ 15 → f k ≡ count lens k)
+    → l ≤ l2 → l2 ≤ 15 → first_code lens l2 + j2 < (nxt + 1) * 2 ^ (l2 - root)
+    → l2 ≤ ntbs_fn f fuel l left
+unfolding ntbs_fn
+deep_go lens f root nxt zero l c left l2 j2 sum deep h1 h2 h3 ge le inside = omega (sum, le)
+deep_go lens f root nxt (suc n) l c left l2 j2 sum deep h1 h2 h3 ge le inside =
+    let range = ntbs_fn_range f n (suc l) (2 * (left - f l)) in
+    let cases : (left ≤ f l) ⊎ (f l < left) = omega in
+    elim cases [
+      inl full ↦
+        let far : (l2 ≤ l) ⊎ (l < l2) = omega in
+        let here : l2 ≤ l =
+            elim far [
+              inl near ↦ near
+            | inr beyond ↦
+                let k = 2 ^ (l2 - l) in
+                let from = first_code_from lens l l2 beyond in
+                let grow : (c + left) * k ≤ (c + f l) * k = mul-le-mul_right k (omega (full)) in
+                let split : l2 - root ≡ (l - root) + (l2 - l) = omega (beyond, deep) in
+                let pw : 2 ^ (l2 - root) ≡ 2 ^ (l - root) * k = ap (λ x. 2 ^ x) split ∙ pow-add 2 (l - root) (l2 - l) in
+                let e1 : (c + f l) * k ≡ used lens l * k = ap (λ x. x * k) h1 in
+                let sum2 : c + left ≡ (nxt + 1) * 2 ^ (l - root) = omega (h2) in
+                let e2 : (c + left) * k ≡ (nxt + 1) * 2 ^ (l - root) * k = ap (λ x. x * k) sum2 in
+                let e3 : (nxt + 1) * 2 ^ (l2 - root) ≡ (nxt + 1) * (2 ^ (l - root) * k) = ap (λ x. (nxt + 1) * x) pw in
+                absurd (omega (from, grow, e1, e2, e3, inside))
+            ] in
+        grind (full, here)
+    | inr more ↦
+        let rest : l < l2 → l2 ≤ ntbs_fn f n (suc l) (2 * (left - f l)) = λ beyond.
+            deep_go lens f root nxt n (suc l) (2 * (c + f l)) (2 * (left - f l)) l2 j2 (omega (sum)) omega
+              (omega (h1, h3 (suc l) omega (omega (sum)), used_suc lens l))
+              (omega (h2, more, ap (λ x. (nxt + 1) * x) (pow_up root l omega)))
+              (λ k lt short. h3 k omega short) (omega (beyond)) le inside in
+        let far : (l2 ≡ l) ⊎ (l < l2) = omega (ge) in
+        elim far [
+          inl same ↦ grind (more, range.0, same)
+        | inr beyond ↦ grind (more, rest beyond)
+        ]
+    ]
+
+pub sub_deep : (lens : List ℕ) (root l j nxt l2 j2 : ℕ) → root < l → l ≤ 15 → j < count lens l
+    → first_code lens l + j ≡ nxt * 2 ^ (l - root)
+    → l ≤ l2 → l2 ≤ 15 → (first_code lens l2 + j2) / 2 ^ (l2 - root) ≡ nxt
+    → l2 ≤ sub_len lens root l j
+sub_deep lens root l j nxt l2 j2 deep short more is ge le pre =
+    let cw2 = first_code lens l2 + j2 in
+    let m2 = 2 ^ (l2 - root) in
+    let within : cw2 < cw2 / m2 * m2 + m2 = lt-div-mul-add (two-pow-pos (l2 - root)) in
+    let inside : cw2 < (nxt + 1) * m2 = omega (within, ap (λ x. x * m2) pre) in
+    let here : first_code lens l + j + rem lens l j l ≡ used lens l = grind (first_code_used lens l omega, more) in
+    deep_go lens (rem lens l j) root nxt (15 - l) l (first_code lens l + j) (2 ^ (l - root)) l2 j2 omega deep
+      here (omega (is)) (λ k lt short2. grind (lt)) ge le inside
+
+-- A pair longer than `root`: its entries, with its second-level table `2 ^ tb1` entries at `t1`,
+-- which is the open one (at `table`) or lies below it.
+abbrev pub LongOne : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+LongOne B V root l1 key1 v1 pre1 nxt table tb =
+    (t1 tb1 : ℕ) × LongAt B V root l1 key1 v1 t1 tb1 × (2 ^ root ≤ t1) × (pre1 < nxt)
+    × (pre1 + 1 < nxt → t1 + 2 ^ tb1 ≤ table) × (pre1 + 1 ≡ nxt → (t1 ≡ table) × (tb1 ≡ tb))
+
+abbrev pub LongDone : (ℕ → ℕ) → (ℕ → ℕ) → (ℕ → ℕ) → ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+LongDone B V S root lens l j nxt table tb =
+    (l1 j1 : ℕ) → root < l1 → Before l1 j1 l j → j1 < count lens l1
+    → LongOne B V root l1 (rev_bits l1 (first_code lens l1 + j1)) (S (num_coded lens (l1 - 1) + j1))
+        ((first_code lens l1 + j1) / 2 ^ (l1 - root)) nxt table tb
+
+-- The open second-level table: its root entry, and that it is deep enough for what is to come.
+abbrev pub Open : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Open B V root lens l j nxt table tb =
+    (B (rev_bits root (nxt - 1)) ≡ root + tb) × (rev_bits root (nxt - 1) + V (rev_bits root (nxt - 1)) ≡ table)
+    × (2 ^ root ≤ table)
+    × ((l2 j2 : ℕ) → From l j l2 j2 → l2 ≤ 15 → j2 < count lens l2
+          → (first_code lens l2 + j2) / 2 ^ (l2 - root) + 1 ≡ nxt → l2 ≤ root + tb)
+
+-- The table when `j` symbols of length `l > root` are done (filling pass).
+abbrev pub FillAt : (ℕ → ℕ) → (ℕ → ℕ) → (ℕ → ℕ) → List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+FillAt B V S lens root l j nxt table tb ts =
+    ShortDone B V S root lens (root + 1) 0
+    × LongDone B V S root lens l j nxt table tb
+    × (table + 2 ^ tb ≡ ts)
+    × (2 ^ root ≤ ts)
+    × (ts ≤ 2 ^ root + (nxt - used lens root) * 2 ^ (15 - root))
+    × (used lens root < nxt → Open B V root lens l j nxt table tb)
+
+pub long_kept : (B V B' V' : ℕ → ℕ) (D : ℕ → Type 0) (root l1 key1 v1 t1 tb1 : ℕ) → Kept B V B' V' D
+    → D (key1 % 2 ^ root)
+    → ((jj : ℕ) → jj < 2 ^ tb1 → jj % 2 ^ (l1 - root) ≡ key1 / 2 ^ root → D (t1 + jj))
+    → LongAt B V root l1 key1 v1 t1 tb1 → LongAt B' V' root l1 key1 v1 t1 tb1
+long_kept B V B' V' D root l1 key1 v1 t1 tb1 kept link rows at =
+    let lk = kept (key1 % 2 ^ root) link in
+    ( lk.0 ∙ at.0
+    , ap (λ x. key1 % 2 ^ root + x) lk.1 ∙ at.1
+    , at.2
+    , (λ jj small ends.
+        let r = kept (t1 + jj) (rows jj small ends) in
+        let o = at.3 jj small ends in
+        (r.0 ∙ o.0, r.1 ∙ o.1))
+    )
+
+pub fill_start : (B V S : ℕ → ℕ) (lens : List ℕ) (root : ℕ) → ShortDone B V S root lens (root + 1) 0
+    → FillAt B V S lens root (root + 1) 0 (used lens root) 0 root (2 ^ root)
+fill_start B V S lens root short =
+    ( short
+    , (λ l1 j1 deep before lt. absurd (elim before [ inl a ↦ omega (a, deep) | inr a ↦ omega (a.1) ]))
+    , omega
+    , omega
+    , omega
+    , (λ going. absurd (omega (going)))
+    )
+
+pub fill_up : (B V S : ℕ → ℕ) (lens : List ℕ) (root l nxt table tb ts : ℕ)
+    → FillAt B V S lens root l (count lens l) nxt table tb ts → FillAt B V S lens root (suc l) 0 nxt table tb ts
+fill_up B V S lens root l nxt table tb ts inv =
+    ( inv.0
+    , (λ l1 j1 deep before lt.
+        let cases : (l1 < l) ⊎ (l1 ≡ l) = elim before [ inl a ↦ omega (a) | inr a ↦ absurd (omega (a.1)) ] in
+        elim cases [
+          inl shorter ↦ inv.1 l1 j1 deep (inl shorter) lt
+        | inr same ↦ inv.1 l1 j1 deep (inr (same, omega (lt, ap (count lens) same))) lt
+        ])
+    , inv.2
+    , inv.3
+    , inv.4
+    , (λ going.
+        let op = inv.5 going in
+        ( op.0, op.1, op.2
+        , (λ l2 j2 from short lt pre.
+            op.3 l2 j2 (inl (elim from [ inl a ↦ omega (a) | inr a ↦ omega (a.0) ])) short lt pre)
+        ))
+    )
+
+pub low_reach : (root b u nxt low : ℕ) → LowIs root b u nxt low → u ≤ nxt
+low_reach root b u nxt low lows = elim lows [ inl fresh ↦ omega (fresh.0) | inr going ↦ omega (going.0) ]
+
+-- Opening a second-level table: the root entry at `lw` links to the `2 ^ tb'` entries at `ts`.
+pub fill_open : (B V B1 V1 S : ℕ → ℕ) (lens : List ℕ) (root l j nxt table tb ts lw tb' : ℕ) → Complete lens
+    → root < l → l ≤ 15 → j < count lens l → FillAt B V S lens root l j nxt table tb ts
+    → used lens root ≤ nxt → first_code lens l + j ≡ nxt * 2 ^ (l - root) → nxt < 2 ^ root
+    → lw ≡ rev_bits l (first_code lens l + j) % 2 ^ root → lw ≡ rev_bits root nxt
+    → Kept B V B1 V1 (λ i. i ≢ lw) → B1 lw ≡ root + tb' → lw + V1 lw ≡ ts
+    → root + tb' ≡ sub_len lens root l j
+    → FillAt B1 V1 S lens root l j (nxt + 1) ts tb' (ts + 2 ^ tb')
+fill_open B V B1 V1 S lens root l j nxt table tb ts lw tb' full deep short more inv reach first small lwe lwn kept
+        b1 v1 tbe =
+    let u = used lens root in
+    let p = 2 ^ (15 - root) in
+    let range = sub_len_range lens root l j short in
+    let lwlt : lw < 2 ^ root = omega (lwn, rev_bits_lt root nxt) in
+    let back : nxt + 1 - 1 ≡ nxt = omega in
+    let grow : (nxt + 1 - u) * p ≡ (nxt - u + 1) * p = ap (λ x. x * p) (omega (reach)) in
+    ( short_kept B V B1 V1 S (λ i. i ≢ lw) root lens (root + 1) 0 kept
+        (λ l1 j1 i some le before lt below ends hit.
+          key_apart lens l1 j1 l j full (inl (omega (le, deep))) some lt short more
+            (sym (mod_mod_two_pow (rev_bits l (first_code lens l + j)) l1 root le)
+             ∙ ap (λ x. x % 2 ^ l1) (sym lwe) ∙ ap (λ x. x % 2 ^ l1) (sym hit) ∙ ends))
+        inv.0
+    , (λ l1 j1 deep1 before lt.
+        let one = inv.1 l1 j1 deep1 before lt in
+        let t1 = one.0 in
+        let tb1 = one.1 in
+        let cw1 = first_code lens l1 + j1 in
+        let pre1 = cw1 / 2 ^ (l1 - root) in
+        let e : l1 ≡ root + (l1 - root) = omega (deep1) in
+        let low1 : rev_bits l1 cw1 % 2 ^ root ≡ rev_bits root pre1 =
+            ap (λ x. rev_bits x cw1 % 2 ^ root) e ∙ rev_low root (l1 - root) cw1 in
+        let cases : (pre1 + 1 < nxt) ⊎ (pre1 + 1 ≡ nxt) = omega (one.4) in
+        let under : t1 + 2 ^ tb1 ≤ ts =
+            elim cases [
+              inl far ↦ omega (one.5 far, inv.2)
+            | inr cur ↦ omega ((one.6 cur).0, ap (λ x. 2 ^ x) (one.6 cur).1, inv.2)
+            ] in
+        ( t1, tb1
+        , long_kept B V B1 V1 (λ i. i ≢ lw) root l1 (rev_bits l1 cw1) (S (num_coded lens (l1 - 1) + j1)) t1 tb1 kept
+            (λ hit. omega (rev_inj root pre1 nxt (omega (one.4, small)) small (sym low1 ∙ hit ∙ lwn), one.4))
+            (λ jj lt2 ends hit. omega (hit, one.3, lwlt))
+            one.2
+        , one.3
+        , omega (one.4)
+        , (λ far. under)
+        , (λ cur. absurd (omega (cur, one.4)))
+        ))
+    , refl
+    , omega (inv.3)
+    , omega (inv.4, grow, two-pow-le-two-pow tb' (15 - root) (omega (tbe, range.1)))
+    , (λ going.
+        ( ap B1 (ap (rev_bits root) back ∙ sym lwn) ∙ b1
+        , ap (λ x. x + V1 x) (ap (rev_bits root) back ∙ sym lwn) ∙ v1
+        , inv.3
+        , (λ l2 j2 from short2 lt2 pre.
+            omega (sub_deep lens root l j nxt l2 j2 deep short more first
+                (elim from [ inl a ↦ omega (a) | inr a ↦ omega (a.0) ]) short2 (omega (pre)), tbe))
+        ))
+    )
+
+-- Two codewords under one root index: the second-level keys are apart as well.
+pub frac_apart : (lens : List ℕ) (root l1 j1 l j : ℕ) → Complete lens → Before l1 j1 l j → root < l1
+    → j1 < count lens l1 → l ≤ 15 → j < count lens l
+    → (first_code lens l1 + j1) / 2 ^ (l1 - root) ≡ (first_code lens l + j) / 2 ^ (l - root)
+    → rev_bits (l - root) (first_code lens l + j) % 2 ^ (l1 - root) ≢ rev_bits l1 (first_code lens l1 + j1) / 2 ^ root
+frac_apart lens root l1 j1 l j full before deep1 lt short more same same2 =
+    let cw1 = first_code lens l1 + j1 in
+    let cw = first_code lens l + j in
+    let n1 = l1 - root in
+    let kk = l - l1 in
+    let m1 = 2 ^ n1 in
+    let mm = 2 ^ (l - root) in
+    let k = 2 ^ kk in
+    let le = before_le l1 j1 l j before in
+    let split : l - root ≡ n1 + kk = omega (le, deep1) in
+    let pw : mm ≡ m1 * k = ap (λ x. 2 ^ x) split ∙ pow-add 2 n1 kk in
+    let f1 = cw1 % m1 in
+    let f = cw % mm in
+    let p1 = cw1 / m1 in
+    let p = cw / mm in
+    let d1 : p1 * m1 + f1 ≡ cw1 = div-add-mod' cw1 m1 in
+    let d : p * mm + f ≡ cw = div-add-mod' cw mm in
+    let order = pair_order lens l1 j1 l j before (omega (deep1)) lt in
+    let e1 : (cw1 + 1) * k ≡ (p1 * m1 + f1 + 1) * k = ap (λ x. (x + 1) * k) (sym d1) in
+    let e2 : p * mm ≡ p * (m1 * k) = ap (λ x. p * x) pw in
+    let e3 : p1 * m1 * k ≡ p * m1 * k = ap (λ x. x * m1 * k) same in
+    let tight : (f1 + 1) * k ≤ f = omega (order, e1, e2, e3, d) in
+    let above : f1 + 1 ≤ f / k = (le-div_iff_mul-le (two-pow-pos kk)).1 tight in
+    let e : l1 ≡ root + n1 = omega (deep1) in
+    rev_apart n1 kk f1 f (mod-lt cw1 (two-pow-pos n1))
+      (subst (λ x. f < 2 ^ x) split (mod-lt cw (two-pow-pos (l - root)))) (omega (above))
+      ( ap (λ x. rev_bits x f % 2 ^ n1) (sym split)
+      ∙ ap (λ x. x % 2 ^ n1) (rev_bits_mod (l - root) cw)
+      ∙ same2
+      ∙ ap (λ x. rev_bits x cw1 / 2 ^ root) e
+      ∙ rev_high root n1 cw1
+      ∙ sym (rev_bits_mod n1 cw1) )
+
+-- A codeword goes into the open second-level table.
+pub fill_put : (B V B' V' S : ℕ → ℕ) (lens : List ℕ) (root l j nxt table tb ts t key v : ℕ) → Complete lens
+    → root < l → l ≤ 15 → j < count lens l → FillAt B V S lens root l j nxt table tb ts
+    → used lens root < nxt → (first_code lens l + j) / 2 ^ (l - root) + 1 ≡ nxt
+    → key ≡ rev_bits l (first_code lens l + j)
+    → Wrote B V B' V' (table + key / 2 ^ root) (2 ^ (l - root)) t (l - root) v → t * 2 ^ (l - root) ≡ 2 ^ tb
+    → v ≡ S (num_coded lens (l - 1) + j)
+    → FillAt B' V' S lens root l (suc j) nxt table tb ts
+fill_put B V B' V' S lens root l j nxt table tb ts t key v full deep short more inv going pre ke wrote whole ve =
+    let op = inv.5 going in
+    let cw = first_code lens l + j in
+    let m = 2 ^ (l - root) in
+    let hk = key / 2 ^ root in
+    let r = rev_bits root (nxt - 1) in
+    let e : l ≡ root + (l - root) = omega (deep) in
+    let lowr : rev_bits l cw % 2 ^ root ≡ r =
+        ap (λ x. rev_bits x cw % 2 ^ root) e ∙ rev_low root (l - root) cw ∙ ap (rev_bits root) (omega (pre)) in
+    let highk : hk ≡ rev_bits (l - root) cw =
+        ap (λ x. x / 2 ^ root) ke ∙ ap (λ x. rev_bits x cw / 2 ^ root) e ∙ rev_high root (l - root) cw in
+    let under : (i : ℕ) → i < table → (k : ℕ) → k < t → i ≢ table + hk + k * m = λ i lt k kt hit. omega (lt, hit) in
+    let kept_low : (i : ℕ) → i < 2 ^ root → (B' i ≡ B i) × (V' i ≡ V i) =
+        λ i lt. wrote.1 i (under i (omega (lt, op.2))) in
+    let link = kept_low r (rev_bits_lt root (nxt - 1)) in
+    ( short_kept B V B' V' S (λ i. (k : ℕ) → k < t → i ≢ table + hk + k * m) root lens (root + 1) 0 wrote.1
+        (λ l1 j1 i some le before lt below ends. under i (omega (below, op.2)))
+        inv.0
+    , (λ l1 j1 deep1 before lt.
+        elim (before_cases l1 j1 l j before) [
+          inl old ↦
+            let one = inv.1 l1 j1 deep1 old lt in
+            let t1 = one.0 in
+            let tb1 = one.1 in
+            let cw1 = first_code lens l1 + j1 in
+            let pre1 = cw1 / 2 ^ (l1 - root) in
+            let cases : (pre1 + 1 < nxt) ⊎ (pre1 + 1 ≡ nxt) = omega (one.4) in
+            ( t1, tb1
+            , long_kept B V B' V' (λ i. (k : ℕ) → k < t → i ≢ table + hk + k * m) root l1 (rev_bits l1 cw1)
+                (S (num_coded lens (l1 - 1) + j1)) t1 tb1 wrote.1
+                (under (rev_bits l1 cw1 % 2 ^ root) (omega (mod-lt (rev_bits l1 cw1) (two-pow-pos root), op.2)))
+                (λ jj lt2 ends.
+                  elim cases [
+                    inl far ↦ under (t1 + jj) (omega (one.5 far, lt2))
+                  | inr cur ↦
+                      (λ k kt hit.
+                        let here : hk + k * m ≡ jj = omega (hit, (one.6 cur).0) in
+                        frac_apart lens root l1 j1 l j full old deep1 lt short more (omega (cur, pre))
+                          ( ap (λ x. x % 2 ^ (l1 - root)) (sym highk)
+                          ∙ sym (mod_step hk k (l1 - root) (l - root) (omega (before_le l1 j1 l j old)))
+                          ∙ ap (λ x. x % 2 ^ (l1 - root)) here
+                          ∙ ends ))
+                  ])
+                one.2
+            , one.3, one.4, one.5, one.6
+            )
+        | inr new ↦
+            subst (λ x. LongOne B' V' root x (rev_bits x (first_code lens x + j1)) (S (num_coded lens (x - 1) + j1))
+                    ((first_code lens x + j1) / 2 ^ (x - root)) nxt table tb) (sym new.0)
+              (subst (λ y. LongOne B' V' root l (rev_bits l (first_code lens l + y)) (S (num_coded lens (l - 1) + y))
+                      ((first_code lens l + y) / 2 ^ (l - root)) nxt table tb) (sym new.1)
+                ( table, tb
+                , ( subst (λ x. B' x ≡ root + tb) (sym lowr) (link.0 ∙ op.0)
+                  , subst (λ x. x + V' x ≡ table) (sym lowr) (ap (λ y. r + y) link.1 ∙ op.1)
+                  , op.3 l j (inr (refl, omega)) short more pre
+                  , (λ jj lt2 ends.
+                      let at = step_index jj hk t (l - root) (ends ∙ ap (λ x. x / 2 ^ root) (sym ke)) (omega (lt2, whole)) in
+                      let got = wrote.0 at.0 at.1 in
+                      let idx : table + hk + at.0 * m ≡ table + jj = omega (at.2) in
+                      subst (λ x. (B' x ≡ l - root) × (V' x ≡ S (num_coded lens (l - 1) + j))) idx (got.0, got.1 ∙ ve))
+                  )
+                , op.2
+                , omega (pre)
+                , (λ far. absurd (omega (far, pre)))
+                , (λ cur. (refl, refl))
+                ))
+        ])
+    , inv.2
+    , inv.3
+    , inv.4
+    , (λ going2.
+        ( link.0 ∙ op.0
+        , ap (λ y. r + y) link.1 ∙ op.1
+        , op.2
+        , (λ l2 j2 from short2 lt2 pre2.
+            op.3 l2 j2 (elim from [ inl a ↦ inl a | inr a ↦ inr (a.0, omega (a.1)) ]) short2 lt2 pre2)
+        ))
+    )
+
+-- At the end the table holds the code.
+pub fill_end : (B V S : ℕ → ℕ) (lens : List ℕ) (root nxt table tb ts : ℕ) → Complete lens
+    → FillAt B V S lens root 16 0 nxt table tb ts
+    → ((s : ℕ) → s < length lens → 1 ≤ get_or lens s 0 → S (slot lens s) ≡ s)
+    → Decodes B V root lens
+fill_end B V S lens root nxt table tb ts full inv sorted =
+    ( (λ s only. absurd (omega (ap length only, full.5)))
+    , (λ two s some.
+        let l = get_or lens s 0 in
+        let cases : (s < length lens) ⊎ (length lens ≤ s) = omega in
+        let inside : s < length lens =
+            elim cases [ inl a ↦ a | inr b ↦ absurd (omega (get_or-eq_default lens 0 {n = s} b, some)) ] in
+        let j = rank lens l s in
+        let lt : j < count lens l = rank_lt_count lens s inside in
+        let cwe : codeword lens s ≡ first_code lens l + j = codeword_at lens l s inside refl in
+        let val : S (num_coded lens (l - 1) + j) ≡ s = ap S (sym (slot_is lens s l refl)) ∙ sorted s inside some in
+        ( (λ le.
+            subst (λ c. Short B V root l (rev_bits l c) s) (sym cwe)
+              (subst (λ x. Short B V root l (rev_bits l (first_code lens l + j)) x) val
+                (inv.0 l j some le (inl (omega (le))) lt)))
+        , (λ deep.
+            let one = inv.1 l j deep (inl (omega (full.0 s))) lt in
+            subst (λ c. Long B V root l (rev_bits l c) s) (sym cwe)
+              (subst (λ x. Long B V root l (rev_bits l (first_code lens l + j)) x) val
+                (long_at B V root l (rev_bits l (first_code lens l + j)) (S (num_coded lens (l - 1) + j)) one.0
+                  one.1 one.2)))
+        ))
+    )
+
+-- The offset of a second-level table fits the 16 bits of `HuffmanCode.value`.
+pub table_fits : (root nxt u ts : ℕ) → root ≤ 15 → nxt < 2 ^ root → ts ≤ 2 ^ root + (nxt - u) * 2 ^ (15 - root)
+    → ts < 2 ^ 16
+table_fits root nxt u ts small lt bound =
+    let p = 2 ^ (15 - root) in
+    let whole : 2 ^ 15 ≡ 2 ^ root * p = pow_from root 15 small in
+    let grow : (nxt - u) * p ≤ (2 ^ root - 1) * p = mul-le-mul_right p (omega (lt)) in
+    let one : 2 ^ root - 1 + 1 ≡ 2 ^ root = omega (two-pow-pos root) in
+    let e : (2 ^ root - 1 + 1) * p ≡ 2 ^ root * p = ap (λ x. x * p) one in
+    omega (bound, grow, e, whole, two-pow-pos (15 - root), two-pow-le-two-pow root 15 small)

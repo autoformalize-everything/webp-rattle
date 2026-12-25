@@ -1,0 +1,257 @@
+-- Walking the specification's chunk sequence (`ChunkSeq`, spec/specs/Container.antt) in step
+-- with the loop of `ParseOptionalChunks`. Nothing here cites the code.
+--
+-- * `seq_le`, `seq_cases`: a chunk sequence never runs backwards, and what its first step is.
+-- * `scan`: what the loop finds in a list of chunks: the first bitstream chunk, and the last
+--   'ALPH' chunk before it.
+-- * `scan_still`: on the chunks of the specification's extended still image, `scan` finds the
+--   layout's bitstream chunk and its alpha chunk.
+-- * `Walk`: the loop's state at a chunk boundary, and `walk_room`, `walk_found`,
+--   `walk_next_alph`, `walk_next_other`: one turn of the loop.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.webp_spec.specs.Bits use ALPH, ANIM, ANMF, ICCP, VP8, VP8L, VP8X, u32
+from Rattle.webp_spec.specs.Container use
+    Chunk, ChunkSeq, is_bitstream, is_recon, is_still_recon
+from Rattle.webp_spec.specs.Core use ForAll, filter, to_list
+from native.Bits use bit_and-bit_not-two-pow-sub-one
+from std.List use cons-ne-nil, head-eq_of_cons-eq, tail-eq_of_cons-eq
+from std.Option use none-ne-some, some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Chunk sequences
+
+-- The chunk whose header stands at `q`, as `ChunkSeq.cons` writes it.
+abbrev pub chunk_at : List ℕ → ℕ → Chunk
+chunk_at d q = record { tag = u32 d q; off = q + 8; size = u32 d (q + 4) }
+
+-- Where the chunk after the one at `q` starts: header, payload, and a padding byte if odd.
+abbrev pub next_at : List ℕ → ℕ → ℕ
+next_at d q = q + 8 + u32 d (q + 4) + u32 d (q + 4) % 2
+
+-- Lean `ChunkSeq.le` (`ChunkSeq-start_le` of spec/proofs/SpecUnique.antt, which a crate cannot
+-- import): a chunk sequence never runs backwards.
+pub seq_le : {d : List ℕ} {p stop : ℕ} {cs : List Chunk} → ChunkSeq d p stop cs → p ≤ stop
+seq_le (ChunkSeq.nil p) = omega
+seq_le (ChunkSeq.cons p stop cs h) = omega (seq_le h)
+
+-- The first step of a chunk sequence (the two cases of Lean's `cases h` in `parseChunks_iff`).
+pub seq_cases : {d : List ℕ} {p stop : ℕ} {cs : List Chunk} → ChunkSeq d p stop cs
+    → ((cs ≡ []) × (p ≡ stop))
+      ⊎ ((rest : List Chunk) × (cs ≡ chunk_at d p ∷ rest) × ChunkSeq d (next_at d p) stop rest)
+seq_cases (ChunkSeq.nil p) = inl (refl, refl)
+seq_cases (ChunkSeq.cons p stop cs h) = inr (cs, refl, h)
+
+-- A sequence that starts with a chunk: the chunk, and the sequence after it.
+pub seq_head : {d : List ℕ} {p stop : ℕ} {c : Chunk} {cs : List Chunk} → ChunkSeq d p stop (c ∷ cs)
+    → (c ≡ chunk_at d p) × ChunkSeq d (next_at d p) stop cs
+seq_head {d} {p} {stop} {c} {cs} h =
+    elim (seq_cases h) [
+      inl e ↦ absurd (cons-ne-nil c cs e.0)
+    | inr r ↦
+        ( head-eq_of_cons-eq r.1
+        , subst (λ l. ChunkSeq d (next_at d p) stop l) (sym (tail-eq_of_cons-eq r.1)) r.2 )
+    ]
+
+-- ---- What the loop of `ParseOptionalChunks` finds in a list of chunks
+
+-- The first bitstream chunk, with the last 'ALPH' chunk before it (`a` if there is none).
+abbrev pub scan : List Chunk → Option Chunk → Option (Option Chunk × Chunk)
+scan [] a = None
+scan (c ∷ cs) a = cond (is_bitstream c.tag) (Some (a, c)) (scan cs (cond (eqb c.tag ALPH) (Some c) a))
+
+-- The alpha chunk of a still image, or what was remembered before.
+abbrev pub or_before : Option Chunk → Option Chunk → Option Chunk
+or_before None a0 = a0
+or_before (Some a) a0 = Some a
+
+-- Tags, apart.
+pub bitstream_still : (c : Chunk) → is_bitstream c.tag ≡ true → is_still_recon c ≡ true
+bitstream_still c h = grind
+
+pub alph_still : (c : Chunk) → c.tag ≡ ALPH → is_still_recon c ≡ true
+alph_still c h = grind
+
+pub iccp_not_bitstream : (c : Chunk) → c.tag ≡ ICCP → is_bitstream c.tag ≡ false
+iccp_not_bitstream c h = grind
+
+pub iccp_not_alph : (c : Chunk) → c.tag ≡ ICCP → eqb c.tag ALPH ≡ false
+iccp_not_alph c h = grind
+
+pub alph_not_bitstream : (c : Chunk) → c.tag ≡ ALPH → is_bitstream c.tag ≡ false
+alph_not_bitstream c h = grind
+
+pub alph_is_alph : (c : Chunk) → c.tag ≡ ALPH → eqb c.tag ALPH ≡ true
+alph_is_alph c h = grind
+
+pub other_not_bitstream : (c : Chunk) → is_still_recon c ≡ false → is_bitstream c.tag ≡ false
+other_not_bitstream c h = grind
+
+pub other_not_alph : (c : Chunk) → is_still_recon c ≡ false → eqb c.tag ALPH ≡ false
+other_not_alph c h = grind
+
+-- The image data of a still image is not empty.
+still_not_empty : (iccps : List Chunk) (alph : Option Chunk) (bits : Chunk)
+    → [] ≢ iccps ++ (to_list alph ++ [ bits ])
+still_not_empty [] None bits e = cons-ne-nil bits [] (sym e)
+still_not_empty [] (Some a) bits e = cons-ne-nil a [ bits ] (sym e)
+still_not_empty (i ∷ iccps) alph bits e = cons-ne-nil i (iccps ++ (to_list alph ++ [ bits ])) (sym e)
+
+-- A chunk that is skipped: neither a bitstream chunk nor 'ALPH'.
+scan_skip : (c : Chunk) (cs : List Chunk) (a : Option Chunk)
+    → is_bitstream c.tag ≡ false → eqb c.tag ALPH ≡ false → scan (c ∷ cs) a ≡ scan cs a
+scan_skip c cs a nb na =
+    ap (λ t. cond t (Some (a, c)) (scan cs (cond (eqb c.tag ALPH) (Some c) a))) nb
+    ∙ ap (λ t. scan cs (cond t (Some c) a)) na
+
+-- The filter, at a chunk that it keeps and at one that it drops.
+filter_keep : (c : Chunk) (cs : List Chunk) → is_still_recon c ≡ true
+    → filter is_still_recon (c ∷ cs) ≡ c ∷ filter is_still_recon cs
+filter_keep c cs k = ap (λ t. cond t (c ∷ filter is_still_recon cs) (filter is_still_recon cs)) k
+
+filter_drop : (c : Chunk) (cs : List Chunk) → is_still_recon c ≡ false
+    → filter is_still_recon (c ∷ cs) ≡ filter is_still_recon cs
+filter_drop c cs k = ap (λ t. cond t (c ∷ filter is_still_recon cs) (filter is_still_recon cs)) k
+
+-- One chunk of `scan_still`: `ih` is the claim for the chunks after it.
+scan_step : (c : Chunk) (cs : List Chunk) (bits : Chunk) → is_bitstream bits.tag ≡ true
+    → ((iccps : List Chunk) (alph a0 : Option Chunk)
+        → filter is_still_recon cs ≡ iccps ++ (to_list alph ++ [ bits ])
+        → ForAll (λ c. c.tag ≡ ICCP) iccps → ((a : Chunk) → alph ≡ Some a → a.tag ≡ ALPH)
+        → scan cs a0 ≡ Some (or_before alph a0, bits))
+    → (t : Bool) → is_still_recon c ≡ t → (iccps : List Chunk) (alph a0 : Option Chunk)
+    → filter is_still_recon (c ∷ cs) ≡ iccps ++ (to_list alph ++ [ bits ])
+    → ForAll (λ c. c.tag ≡ ICCP) iccps → ((a : Chunk) → alph ≡ Some a → a.tag ≡ ALPH)
+    → scan (c ∷ cs) a0 ≡ Some (or_before alph a0, bits)
+scan_step c cs bits hb ih false k iccps alph a0 h hi ha =
+    scan_skip c cs a0 (other_not_bitstream c k) (other_not_alph c k)
+    ∙ ih iccps alph a0 (sym (filter_drop c cs k) ∙ h) hi ha
+scan_step c cs bits hb ih true k (i ∷ iccps) alph a0 h hi ha =
+    let kept : c ∷ filter is_still_recon cs ≡ i ∷ (iccps ++ (to_list alph ++ [ bits ])) =
+        sym (filter_keep c cs k) ∙ h in
+    let is_iccp : c.tag ≡ ICCP = ap (λ x. x.tag) (head-eq_of_cons-eq kept) ∙ hi.0 in
+    scan_skip c cs a0 (iccp_not_bitstream c is_iccp) (iccp_not_alph c is_iccp)
+    ∙ ih iccps alph a0 (tail-eq_of_cons-eq kept) hi.1 ha
+scan_step c cs bits hb ih true k [] None a0 h hi ha =
+    let kept : c ∷ filter is_still_recon cs ≡ [ bits ] = sym (filter_keep c cs k) ∙ h in
+    let same : c ≡ bits = head-eq_of_cons-eq kept in
+    let is_bits : is_bitstream c.tag ≡ true = ap (λ x. is_bitstream x.tag) same ∙ hb in
+    ap (λ t. cond t (Some (a0, c)) (scan cs (cond (eqb c.tag ALPH) (Some c) a0))) is_bits
+    ∙ ap (λ x. Some (a0, x)) same
+scan_step c cs bits hb ih true k [] (Some a) a0 h hi ha =
+    let kept : c ∷ filter is_still_recon cs ≡ a ∷ [ bits ] = sym (filter_keep c cs k) ∙ h in
+    let same : c ≡ a = head-eq_of_cons-eq kept in
+    let is_alph : c.tag ≡ ALPH = ap (λ x. x.tag) same ∙ ha a refl in
+    let rest : scan cs (Some c) ≡ Some (Some c, bits) =
+        ih [] None (Some c) (tail-eq_of_cons-eq kept) tt (λ x e. absurd (none-ne-some x e)) in
+    ap (λ t. cond t (Some (a0, c)) (scan cs (cond (eqb c.tag ALPH) (Some c) a0))) (alph_not_bitstream c is_alph)
+    ∙ ap (λ t. scan cs (cond t (Some c) a0)) (alph_is_alph c is_alph)
+    ∙ rest
+    ∙ ap (λ x. Some (Some x, bits)) same
+
+-- On the chunks after 'VP8X' of the specification's extended still image (`Demux.still`:
+-- metadata and unknown chunks anywhere, 'ICCP' chunks, an optional 'ALPH', the bitstream),
+-- the loop finds the layout's bitstream chunk and its alpha chunk.
+pub scan_still : (cs iccps : List Chunk) (alph : Option Chunk) (bits : Chunk) (a0 : Option Chunk)
+    → filter is_still_recon cs ≡ iccps ++ (to_list alph ++ [ bits ])
+    → ForAll (λ c. c.tag ≡ ICCP) iccps → ((a : Chunk) → alph ≡ Some a → a.tag ≡ ALPH)
+    → is_bitstream bits.tag ≡ true
+    → scan cs a0 ≡ Some (or_before alph a0, bits)
+scan_still [] iccps alph bits a0 h hi ha hb = absurd (still_not_empty iccps alph bits h)
+scan_still (c ∷ cs) iccps alph bits a0 h hi ha hb =
+    scan_step c cs bits hb (λ i al a h' hi' ha'. scan_still cs i al bits a h' hi' ha' hb)
+      (is_still_recon c) refl iccps alph a0 h hi ha
+
+-- ---- The loop's state at a chunk boundary
+
+-- The port's two variables for the remembered 'ALPH' chunk: the offset of its payload, or
+-- `None`, and its size, or 0.
+abbrev pub alpha_off : Option Chunk → Option ℕ
+alpha_off None = None
+alpha_off (Some a) = Some a.off
+
+abbrev pub alpha_len : Option Chunk → ℕ
+alpha_len None = 0
+alpha_len (Some a) = a.size
+
+-- The loop stands at `q`, a chunk boundary of a sequence that ends at `stop`; in the chunks
+-- from `q` on, with the 'ALPH' chunk remembered so far, it will find `alph` and `bits`; the
+-- two variables hold what is remembered; and `total`, the bytes counted from "WEBP" on, is at
+-- most `q - 8` (it is `q - 8` after a ten-byte 'VP8X' chunk).
+abbrev pub Walk : List ℕ → ℕ → ℕ → Option Chunk → Chunk → Option ℕ → ℕ → ℕ → Type 0
+Walk d stop q alph bits alpha asize total =
+    (cs : List Chunk) × (a : Option Chunk) × ChunkSeq d q stop cs × (scan cs a ≡ Some (alph, bits))
+    × (30 ≤ q) × (total + 8 ≤ q) × (alpha ≡ alpha_off a) × (asize ≡ alpha_len a)
+
+-- The chunk at `q` of a walk, and the sequence after it.
+walk_head : (d : List ℕ) (stop q : ℕ) (alph : Option Chunk) (bits : Chunk) (alpha : Option ℕ) (asize total : ℕ)
+    → Walk d stop q alph bits alpha asize total
+    → (rest : List Chunk) × (a : Option Chunk) × ChunkSeq d (next_at d q) stop rest
+      × (scan (chunk_at d q ∷ rest) a ≡ Some (alph, bits)) × (alpha ≡ alpha_off a) × (asize ≡ alpha_len a)
+walk_head d stop q alph bits alpha asize total w =
+    elim (seq_cases w.2) [
+      inl e ↦ absurd (none-ne-some (alph, bits) (sym (ap (λ l. scan l w.1) e.0) ∙ w.3))
+    | inr r ↦ (r.0, w.1, r.2, sym (ap (λ l. scan l w.1) r.1) ∙ w.3, w.6, w.7)
+    ]
+
+-- The chunk at `q` ends within the sequence.
+pub walk_room : (d : List ℕ) (stop q : ℕ) (alph : Option Chunk) (bits : Chunk) (alpha : Option ℕ) (asize total : ℕ)
+    → Walk d stop q alph bits alpha asize total → (next_at d q ≤ stop) × (30 ≤ q) × (total + 8 ≤ q)
+walk_room d stop q alph bits alpha asize total w =
+    (seq_le (walk_head d stop q alph bits alpha asize total w).2, w.4, w.5)
+
+-- At a bitstream chunk the loop stops: it is the layout's, and what is remembered is the
+-- layout's alpha chunk.
+pub walk_found : (d : List ℕ) (stop q : ℕ) (alph : Option Chunk) (bits : Chunk) (alpha : Option ℕ) (asize total : ℕ)
+    → Walk d stop q alph bits alpha asize total → is_bitstream (u32 d q) ≡ true
+    → (bits ≡ chunk_at d q) × (alpha ≡ alpha_off alph) × (asize ≡ alpha_len alph)
+walk_found d stop q alph bits alpha asize total w hb =
+    let h = walk_head d stop q alph bits alpha asize total w in
+    let c = chunk_at d q in
+    let found : Some (h.1, c) ≡ Some (alph, bits) =
+        sym (ap (λ t. cond t (Some (h.1, c)) (scan h.0 (cond (eqb (u32 d q) ALPH) (Some c) h.1))) hb) ∙ h.3 in
+    let pair : (h.1, c) ≡ (alph, bits) = some-injective (h.1, c) (alph, bits) found in
+    let same_a : h.1 ≡ alph = ap (λ x. x.0) pair in
+    ( sym (ap (λ x. x.1) pair)
+    , h.4 ∙ ap alpha_off same_a
+    , h.5 ∙ ap alpha_len same_a )
+
+-- Past an 'ALPH' chunk: it is remembered.
+pub walk_next_alph : (d : List ℕ) (stop q : ℕ) (alph : Option Chunk) (bits : Chunk) (alpha : Option ℕ) (asize total : ℕ)
+    → Walk d stop q alph bits alpha asize total → u32 d q ≡ ALPH
+    → (alpha' : Option ℕ) (asize' total' : ℕ) → alpha' ≡ Some (q + 8) → asize' ≡ u32 d (q + 4)
+    → total' + 8 ≤ next_at d q
+    → Walk d stop (next_at d q) alph bits alpha' asize' total'
+walk_next_alph d stop q alph bits alpha asize total w e alpha' asize' total' ea es et =
+    let h = walk_head d stop q alph bits alpha asize total w in
+    let c = chunk_at d q in
+    let sc : scan h.0 (Some c) ≡ Some (alph, bits) =
+        sym (ap (λ t. scan h.0 (cond t (Some c) h.1)) (alph_is_alph c e))
+        ∙ sym (ap (λ t. cond t (Some (h.1, c)) (scan h.0 (cond (eqb (u32 d q) ALPH) (Some c) h.1))) (alph_not_bitstream c e))
+        ∙ h.3 in
+    (h.0, Some c, h.2, sc, omega (w.4), et, ea, es)
+
+-- Past any other chunk: nothing changes.
+pub walk_next_other : (d : List ℕ) (stop q : ℕ) (alph : Option Chunk) (bits : Chunk) (alpha : Option ℕ) (asize total : ℕ)
+    → Walk d stop q alph bits alpha asize total → is_bitstream (u32 d q) ≡ false → eqb (u32 d q) ALPH ≡ false
+    → (alpha' : Option ℕ) (asize' total' : ℕ) → alpha' ≡ alpha → asize' ≡ asize
+    → total' + 8 ≤ next_at d q
+    → Walk d stop (next_at d q) alph bits alpha' asize' total'
+walk_next_other d stop q alph bits alpha asize total w nb na alpha' asize' total' ea es et =
+    let h = walk_head d stop q alph bits alpha asize total w in
+    let c = chunk_at d q in
+    let sc : scan h.0 h.1 ≡ Some (alph, bits) =
+        sym (ap (λ t. scan h.0 (cond t (Some c) h.1)) na)
+        ∙ sym (ap (λ t. cond t (Some (h.1, c)) (scan h.0 (cond (eqb (u32 d q) ALPH) (Some c) h.1))) nb)
+        ∙ h.3 in
+    (h.0, h.1, h.2, sc, omega (w.4), et, ea ∙ h.4, es ∙ h.5)
+
+-- `(CHUNK_HEADER_SIZE + chunk_size + 1) & ~1`, in a `u32`: the chunk's size in the file.
+pub disk_size : (n : ℕ) → n ≤ 4294967286 → bit_and (8 + n + 1) 4294967294 ≡ 8 + n + n % 2
+disk_size n small =
+    let fits : 8 + n + 1 < 2 ^ 32 = omega in
+    bit_and-bit_not-two-pow-sub-one 32 1 (8 + n + 1) fits ∙ omega

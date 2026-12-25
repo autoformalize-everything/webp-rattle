@@ -1,0 +1,192 @@
+-- The alpha plane of the specification (`Alpha.antt`, RFC 9649 §2.7.1.2), pixel by pixel.
+-- Translations of webp-lean/WebP/Proofs/Alpha.lean: `predictor_congr`, `value_eq`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.webp_spec.specs.Alpha use clip, predictor, unfilter, value, value_fuel
+from Rattle.webp_spec.specs.Bits use byte
+from Rattle.webp_spec.specs.Core use if◌then◌else◌, of_fn, range_from
+from Rattle.dsp_lossless.specs.Bands use upto
+from native.List use get_or
+from native.Nat use
+    div-add-mod', div-eq_of_lt, mod-eq_of_lt, mod-lt, mul-add-div_right, mul-add-mod_self_right, mul-le-mul_right
+from std.List use map
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- The predictor of pixel `(x, y)`, by cases (Figure 11)
+
+-- The pixel at `y * w + x` is in column `x` of row `y`.
+pub cell_of : (w y x : ℕ) → x < w → ((y * w + x) % w ≡ x) × ((y * w + x) / w ≡ y)
+cell_of w y x lt =
+    let wide : 0 < w = omega (lt) in
+    ( mul-add-mod_self_right y w x ∙ mod-eq_of_lt lt
+    , mul-add-div_right wide y x ∙ omega (div-eq_of_lt lt)
+    )
+
+-- "the top-left value at location (0, 0) uses 0"
+pub predictor_first : (m w : ℕ) (get : ℕ → ℕ) → 0 < w → predictor m w get 0 ≡ 0
+unfolding predictor
+predictor_first m w get wide = grind (cell_of w 0 0 wide)
+
+-- Method 0: no filtering.
+pub predictor_none : (w : ℕ) (get : ℕ → ℕ) (i : ℕ) → predictor 0 w get i ≡ 0
+unfolding predictor
+predictor_none w get i = grind
+
+-- The top row but its first pixel, methods 1 to 3: the pixel on the left.
+pub predictor_top : (m w : ℕ) (get : ℕ → ℕ) (x : ℕ) → 1 ≤ m → 1 ≤ x → x < w
+    → predictor m w get (0 * w + x) ≡ get (0 * w + x - 1)
+unfolding predictor
+predictor_top m w get x used later lt = grind (cell_of w 0 x lt)
+
+-- The left column but its first pixel, methods 1 to 3: the pixel above.
+pub predictor_left : (m w : ℕ) (get : ℕ → ℕ) (y : ℕ) → 1 ≤ m → 1 ≤ y → 0 < w
+    → predictor m w get (y * w + 0) ≡ get (y * w + 0 - w)
+unfolding predictor
+predictor_left m w get y used later wide = grind (cell_of w y 0 wide)
+
+-- Elsewhere. Method 1 (horizontal): the pixel on the left.
+pub predictor_h : (w : ℕ) (get : ℕ → ℕ) (y x : ℕ) → 1 ≤ x → x < w
+    → predictor 1 w get (y * w + x) ≡ get (y * w + x - 1)
+unfolding predictor
+predictor_h w get y x later lt = grind (cell_of w y x lt)
+
+-- Method 2 (vertical): the pixel above.
+pub predictor_v : (w : ℕ) (get : ℕ → ℕ) (y x : ℕ) → 1 ≤ y → x < w
+    → predictor 2 w get (y * w + x) ≡ get (y * w + x - w)
+unfolding predictor
+predictor_v w get y x later lt = grind (cell_of w y x lt)
+
+-- Method 3 (gradient): `clip(A + B - C)`.
+pub predictor_g : (m w : ℕ) (get : ℕ → ℕ) (y x : ℕ) → 3 ≤ m → 1 ≤ y → 1 ≤ x → x < w
+    → predictor m w get (y * w + x)
+      ≡ clip (pos (get (y * w + x - 1)) +ℤ pos (get (y * w + x - w)) -ℤ pos (get (y * w + x - w - 1)))
+unfolding predictor
+predictor_g m w get y x used later_y later_x lt = grind (cell_of w y x lt)
+
+-- ---- Lean `Alpha.predictor_congr`: the predictor of pixel `i` reads only pixels before `i`
+
+clip_cong : (a b c a' b' c' : ℕ) → a ≡ a' → b ≡ b' → c ≡ c'
+    → clip (pos a +ℤ pos b -ℤ pos c) ≡ clip (pos a' +ℤ pos b' -ℤ pos c')
+clip_cong a b c a' b' c' ea eb ec = rw (ea, eb, ec) refl
+
+cell_congr : (m w : ℕ) (get get' : ℕ → ℕ) (y x : ℕ) → x < w
+    → ((j : ℕ) → j < y * w + x → get j ≡ get' j)
+    → predictor m w get (y * w + x) ≡ predictor m w get' (y * w + x)
+cell_congr m w get get' y x xlt agree =
+    let i = y * w + x in
+    let wide : 0 < w = omega (xlt) in
+    let cases : (m ≡ 0) ⊎ ((1 ≤ m) × (y ≡ 0) × (x ≡ 0)) ⊎ ((1 ≤ m) × (y ≡ 0) × (1 ≤ x))
+                ⊎ ((1 ≤ m) × (1 ≤ y) × (x ≡ 0)) ⊎ ((1 ≤ m) × (1 ≤ y) × (1 ≤ x)) = omega in
+    elim cases [
+      inl none ↦
+        subst (λ t. predictor t w get i ≡ predictor t w get' i) (sym none)
+          (predictor_none w get i ∙ sym (predictor_none w get' i))
+    | inr r1 ↦ elim r1 [
+        inl c ↦
+          let e0 : 0 ≡ y * w + x = omega (c.2, ap (λ t. t * w) c.1) in
+          subst (λ t. predictor m w get t ≡ predictor m w get' t) e0
+            (predictor_first m w get wide ∙ sym (predictor_first m w get' wide))
+      | inr r2 ↦ elim r2 [
+          inl c ↦
+            subst (λ t. predictor m w get (t * w + x) ≡ predictor m w get' (t * w + x)) (sym c.1)
+              (predictor_top m w get x c.0 c.2 xlt
+               ∙ agree (0 * w + x - 1) (omega (c.2, ap (λ t. t * w) c.1))
+               ∙ sym (predictor_top m w get' x c.0 c.2 xlt))
+        | inr r3 ↦
+            let rows : 1 * w ≤ y * w = mul-le-mul_right w (elim r3 [ inl c ↦ c.1 | inr c ↦ c.1 ]) in
+            elim r3 [
+              inl c ↦
+                subst (λ t. predictor m w get (y * w + t) ≡ predictor m w get' (y * w + t)) (sym c.2)
+                  (predictor_left m w get y c.0 c.1 wide
+                   ∙ agree (y * w + 0 - w) (omega (rows, c.2, wide))
+                   ∙ sym (predictor_left m w get' y c.0 c.1 wide))
+            | inr c ↦
+                let method : (m ≡ 1) ⊎ (m ≡ 2) ⊎ (3 ≤ m) = omega (c.0) in
+                elim method [
+                  inl h ↦
+                    subst (λ t. predictor t w get i ≡ predictor t w get' i) (sym h)
+                      (predictor_h w get y x c.2 xlt ∙ agree (i - 1) (omega (c.2))
+                       ∙ sym (predictor_h w get' y x c.2 xlt))
+                | inr r4 ↦ elim r4 [
+                    inl v ↦
+                      subst (λ t. predictor t w get i ≡ predictor t w get' i) (sym v)
+                        (predictor_v w get y x c.1 xlt ∙ agree (i - w) (omega (rows, wide))
+                         ∙ sym (predictor_v w get' y x c.1 xlt))
+                  | inr g ↦
+                      predictor_g m w get y x g c.1 c.2 xlt
+                      ∙ clip_cong _ _ _ _ _ _ (agree (i - 1) (omega (c.2))) (agree (i - w) (omega (rows, wide)))
+                          (agree (i - w - 1) (omega (rows, wide)))
+                      ∙ sym (predictor_g m w get' y x g c.1 c.2 xlt)
+                  ]
+                ]
+            ]
+        ]
+      ]
+    ]
+
+pub predictor_congr : (m w : ℕ) (get get' : ℕ → ℕ) (i : ℕ) → 0 < w
+    → ((j : ℕ) → j < i → get j ≡ get' j)
+    → predictor m w get i ≡ predictor m w get' i
+predictor_congr m w get get' i wide agree =
+    let whole : i / w * w + i % w ≡ i = div-add-mod' i w in
+    subst (λ t. ((j : ℕ) → j < t → get j ≡ get' j) → predictor m w get t ≡ predictor m w get' t) whole
+      (cell_congr m w get get' (i / w) (i % w) (mod-lt i wide)) agree
+
+-- ---- Lean `Alpha.value_eq`: the value of a pixel does not depend on the fuel, and is the
+-- equation of §2.7.1.2, `alpha = (predictor + X) % 256`, over the values themselves
+
+value_stable : (m w : ℕ) (raw : List ℕ) → 0 < w → (i : ℕ) → (fuel : ℕ) → i < fuel
+    → value_fuel fuel m w raw i ≡ value_fuel (suc i) m w raw i
+unfolding value_fuel
+value_stable m w raw wide i =
+    upto (λ k. (fuel : ℕ) → k < fuel → value_fuel fuel m w raw k ≡ value_fuel (suc k) m w raw k)
+      (λ k before fuel lt.
+        let f = fuel - 1 in
+        let e : suc f ≡ fuel = omega (lt) in
+        let same : predictor m w (λ j. if ltb j k then value_fuel f m w raw j else 0) k
+                   ≡ predictor m w (λ j. if ltb j k then value_fuel k m w raw j else 0) k =
+            predictor_congr m w _ _ k wide
+              (λ j jlt. ap (λ v. if ltb j k then v else 0)
+                          (before j jlt f (omega (jlt, lt)) ∙ sym (before j jlt k jlt))) in
+        subst (λ t. value_fuel t m w raw k ≡ value_fuel (suc k) m w raw k) e
+          (ap (λ p. (p + byte raw k) % 256) same))
+      (i + 1) i omega
+
+if_lt : (j i a : ℕ) → j < i → (if ltb j i then a else 0) ≡ a
+if_lt j i a lt = grind
+
+pub value_is : (m w : ℕ) (raw : List ℕ) (i : ℕ) → 0 < w
+    → value m w raw i ≡ (predictor m w (value m w raw) i + byte raw i) % 256
+unfolding value_fuel
+value_is m w raw i wide =
+    ap (λ p. (p + byte raw i) % 256)
+      (predictor_congr m w (λ j. if ltb j i then value_fuel i m w raw j else 0) (value m w raw) i wide
+        (λ j jlt. if_lt j i (value_fuel i m w raw j) jlt ∙ value_stable m w raw wide j i jlt))
+
+pub value_small : (m w : ℕ) (raw : List ℕ) (i : ℕ) → value m w raw i < 256
+unfolding value_fuel
+value_small m w raw i = omega
+
+-- ---- Lean `Alpha.unfilter`: the plane holds the values
+
+of_fn_at : (f : ℕ → ℕ) (n lo i : ℕ) → i < n → get_or (map f (range_from lo n)) i 0 ≡ f (lo + i)
+of_fn_at f zero lo i lt = absurd (omega (lt))
+of_fn_at f (suc n) lo zero lt =
+    let e : lo ≡ lo + 0 = omega in
+    ap f e
+of_fn_at f (suc n) lo (suc i) lt =
+    let e : suc lo + i ≡ lo + suc i = omega in
+    of_fn_at f n (suc lo) i (omega (lt)) ∙ ap f e
+
+pub unfilter_at : (m w h : ℕ) (raw : List ℕ) (i : ℕ) → i < w * h
+    → get_or (unfilter m w h raw) i 0 ≡ value m w raw i
+unfolding unfilter
+unfilter_at m w h raw i lt =
+    let start : 0 + i ≡ i = omega in
+    of_fn_at (λ k. value m w raw k % 256) (w * h) 0 i lt
+    ∙ ap (λ t. value m w raw t % 256) start
+    ∙ omega (value_small m w raw i)

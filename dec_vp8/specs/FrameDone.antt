@@ -1,0 +1,253 @@
+-- From `ParseFrame`'s contract to the frame theorem: the decoders of each row, what they have in
+-- common, and the theorem for the whole frame with the hypotheses that are left.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from Rattle.dec_common.types use VP8Io
+from std.Path use ap, subst, sym, transport, ◌∙◌
+from Rattle.dec_vp8.specs.Frame use
+    FrameRun, Long, RowBuilt, RowClosed, RowParsed, RowRun, Shape, WholeFrame, RowShown, caches, frame_agrees, shape_of
+from Rattle.dec_vp8.specs.FrameRows use ParsesFrame, ParsesOnly, RanRows, RowTurn
+from Rattle.dec_vp8.specs.FrameStep use FilterKind, Layout
+from Rattle.dec_vp8.specs.LoopRow use HandsRow, PutsRel, extra_rows
+from Rattle.dec_vp8.specs.SpecFrames use coeffs_at_row, mbi_at, seen_at
+from Rattle.dec_vp8.specs.TokenLaws use bool_cases
+from Rattle.dec_vp8.specs.WorkBuffer use KeptRow, ProcessesRow, TypedRow, row_begun
+from Rattle.dec_vp8.types use vp8i_dec-VP8Decoder as VP8Decoder
+from Rattle.webp_spec_vp8.specs.Basics use if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.BoolDecoder use Prims
+from Rattle.webp_spec_vp8.specs.Dixie use Headers
+from Rattle.webp_spec_vp8.specs.Predict use geom_of_mbs
+
+abbrev pub next_row : (e : VP8Decoder) → VP8Decoder
+next_row e = record e { mb_y = e.mb_y + 1 }
+
+-- What the rows `0 .. k - 1` hand to the hooks, `M r` being the decoder when row `r` is finished.
+abbrev pub Handing : {S : Type 0} (Puts : PutsRel S) (M : ℕ → VP8Decoder) (k : ℕ) (io0 io : VP8Io) (h0 h : S) → Type 0
+Handing Puts M zero io0 io h0 h = (io ≡ io0) × (h ≡ h0)
+Handing {S} Puts M (suc k) io0 io h0 h =
+    (ip : VP8Io) × (hp : S) × Handing Puts M k io0 ip h0 hp × HandsRow Puts (M k) ip io hp h true
+
+pub handing_same : {S : Type 0} (Puts : PutsRel S) (M M' : ℕ → VP8Decoder) (k : ℕ) (io0 io : VP8Io) (h0 h : S)
+    → ((r : ℕ) → r < k → M' r ≡ M r) → Handing Puts M k io0 io h0 h → Handing Puts M' k io0 io h0 h
+handing_same Puts M M' zero io0 io h0 h same w = w
+handing_same Puts M M' (suc k) io0 io h0 h same (ip, hp, before, one) =
+    ( ip, hp, handing_same Puts M M' k io0 ip h0 hp (λ r lt. same r (omega (lt))) before
+    , subst (λ m. HandsRow Puts m ip io hp h true) (sym (same k omega)) one )
+
+-- The turns of `ParseFrame` as three sequences: `D r` before `VP8ProcessRow` of row `r`, `M r` after
+-- its `ReconstructRow`, `E r` after it. They are fixed by `d0` but for the fields that the parser writes.
+pub record Runs {S : Type 0} (Puts : PutsRel S) (k : ℕ) (d0 d : VP8Decoder) (io0 io : VP8Io) (h0 h : S) (D M E : ℕ → VP8Decoder) : Type 0 where
+  -- row `r` as a turn of the loop, from the decoder `p` that the rows before have left
+  pub turn : (r : ℕ) → r < k
+      → (p : VP8Decoder) × (q : VP8Decoder) × (ip : VP8Io) × (iq : VP8Io) × (hp : S) × (hq : S)
+        × RanRows Puts r d0 p io0 ip h0 hp × (t : RowTurn Puts p q ip iq hp hq) × (D r ≡ t.a)
+  -- the calls of `io->put`
+  pub hands : Handing Puts M k io0 io h0 h
+  pub first : 0 < k → ParsesOnly (record d0 { mb_y = 0 }) (D 0)
+  pub run : (r : ℕ) → r < k → RowRun (D r) (M r) (E r)
+  pub next : (r : ℕ) → suc r < k → ParsesOnly (next_row (E r)) (D (suc r))
+  pub last : (r : ℕ) → suc r ≡ k → d ≡ next_row (E r)
+
+abbrev pub put_last : (k : ℕ) (f : ℕ → VP8Decoder) (x : VP8Decoder) → ℕ → VP8Decoder
+put_last k f x r = if eqb r k then x else f r
+
+pub at_last : (k : ℕ) (f : ℕ → VP8Decoder) (x : VP8Decoder) (r : ℕ) → r ≡ k → put_last k f x r ≡ x
+at_last k f x r e = let on : eqb r k ≡ true = grind (e) in simp (on) refl
+pub at_early : (k : ℕ) (f : ℕ → VP8Decoder) (x : VP8Decoder) (r : ℕ) → r < k → put_last k f x r ≡ f r
+at_early k f x r lt = let off : eqb r k ≡ false = grind (lt) in simp (off) refl
+
+pub runs_of : {S : Type 0} (Puts : PutsRel S) (k : ℕ) (d0 d : VP8Decoder) (io0 io : VP8Io) (h0 h : S) → RanRows Puts k d0 d io0 io h0 h
+    → (D : ℕ → VP8Decoder) × (M : ℕ → VP8Decoder) × (E : ℕ → VP8Decoder) × Runs Puts k d0 d io0 io h0 h D M E
+runs_of Puts zero d0 d io0 io h0 h is =
+    ( (λ r. d0), (λ r. d0), (λ r. d0)
+    , record {
+        turn = λ r lt. absurd (omega (lt)); hands = (is.1, is.2);
+        first = λ lt. absurd (omega (lt)); run = λ r lt. absurd (omega (lt)); next = λ r lt. absurd (omega (lt));
+        last = λ r e. absurd (omega (e));
+      } )
+runs_of Puts (suc k) d0 d io0 io h0 h (p, ip, hp, before, turn) =
+    let b = runs_of Puts k d0 p io0 ip h0 hp before in
+    let D' : ℕ → VP8Decoder = b.0 in
+    let M' : ℕ → VP8Decoder = b.1 in
+    let E' : ℕ → VP8Decoder = b.2 in
+    let R : Runs Puts k d0 p io0 ip h0 hp D' M' E' = b.3 in
+    let m : VP8Decoder = turn.process.0 in
+    let D : ℕ → VP8Decoder = put_last k D' turn.a in
+    let M : ℕ → VP8Decoder = put_last k M' m in
+    let E : ℕ → VP8Decoder = put_last k E' turn.e in
+    ( D, M, E
+    , record {
+        turn = λ r lt.
+          (let ways : (r ≡ k) ⊎ (r < k) = omega (lt) in
+           elim ways [
+             inl e ↦ (p, d, ip, io, hp, h, subst (λ k. RanRows Puts k d0 p io0 ip h0 hp) (sym e) before, turn, at_last k D' turn.a r e)
+           | inr early ↦ (let w = R.turn r early in (w.0, w.1, w.2, w.3, w.4, w.5, w.6, w.7, at_early k D' turn.a r early ∙ w.8)) ]);
+        hands =
+          ( ip, hp, handing_same Puts M' M k io0 ip h0 hp (λ r lt. at_early k M' m r lt) R.hands
+          , subst (λ m. HandsRow Puts m ip io hp h true) (sym (at_last k M' m k refl)) turn.process.5 );
+        first = λ lt.
+          (let ways : (0 ≡ k) ⊎ (0 < k) = omega in
+           elim ways [
+             inl none ↦
+               subst (ParsesOnly (record d0 { mb_y = 0 })) (sym (at_last k D' turn.a 0 none))
+                 (subst (λ p. ParsesOnly p turn.a) (subst (λ k. RanRows Puts k d0 p io0 ip h0 hp) (sym none) before).0 turn.parses)
+           | inr some ↦ subst (ParsesOnly (record d0 { mb_y = 0 })) (sym (at_early k D' turn.a 0 some)) (R.first some) ]);
+        run = λ r lt.
+          (let ways : (r ≡ k) ⊎ (r < k) = omega (lt) in
+           elim ways [
+             inl e ↦
+               transport (λ i. RowRun (sym (at_last k D' turn.a r e) i) (sym (at_last k M' m r e) i) (sym (at_last k E' turn.e r e) i))
+                 (turn.process.1, turn.process.2, turn.process.3, turn.process.4)
+           | inr early ↦
+               transport (λ i. RowRun (sym (at_early k D' turn.a r early) i) (sym (at_early k M' m r early) i) (sym (at_early k E' turn.e r early) i))
+                 (R.run r early) ]);
+        next = λ r lt.
+          (let early : r < k = omega (lt) in
+           let ways : (suc r ≡ k) ⊎ (suc r < k) = omega (lt) in
+           elim ways [
+             inl e ↦
+               transport (λ i. ParsesOnly (next_row (sym (at_early k E' turn.e r early) i)) (sym (at_last k D' turn.a (suc r) e) i))
+                 (subst (λ p. ParsesOnly p turn.a) (R.last r e) turn.parses)
+           | inr lt' ↦
+               transport (λ i. ParsesOnly (next_row (sym (at_early k E' turn.e r early) i)) (sym (at_early k D' turn.a (suc r) lt') i)) (R.next r lt') ]);
+        last = λ r e.
+          (let at : r ≡ k = omega (e) in turn.next ∙ ap next_row (sym (at_last k E' turn.e r at)));
+      } )
+
+-- ---- What no row changes
+
+pub record Constant (G : Shape) (r : ℕ) (d : VP8Decoder) : Type 0 where
+  pub shape : shape_of d ≡ G
+  pub whole : WholeFrame d
+  pub at : d.mb_y ≡ r
+
+pub parse_keeps : (G : Shape) (r : ℕ) (p a : VP8Decoder) → ParsesOnly p a → Constant G r p → Constant G r a
+parse_keeps G r p a is c =
+    subst (Constant G r) (sym is)
+      (record {
+        shape = c.shape; at = c.at;
+        whole = record {
+          left = c.whole.left; top = c.whole.top; right = c.whole.right; bottom = c.whole.bottom; slots = c.whole.slots;
+        };
+      })
+
+pub process_keeps : (G : Shape) (r : ℕ) (a m e : VP8Decoder) → RowRun a m e → Constant G r a → Constant G (suc r) (next_row e)
+process_keeps G r a m e run c =
+    let cm : Constant G r m =
+        subst (Constant G r) (sym run.1)
+          (record {
+            shape = c.shape; at = c.at;
+            whole = record {
+              left = c.whole.left; top = c.whole.top; right = c.whole.right; bottom = c.whole.bottom; slots = c.whole.slots;
+            };
+          }) in
+    subst (λ e. Constant G (suc r) (next_row e)) (sym (run.3 (inr refl)))
+      (record {
+        shape = cm.shape; at = omega (cm.at);
+        whole = record {
+          left = cm.whole.left; top = cm.whole.top; right = cm.whole.right; bottom = cm.whole.bottom; slots = cm.whole.slots;
+        };
+      })
+
+-- ---- The frame
+
+-- What the frame theorem asks of the first `got` rows: `ReconstructRow` in each, `FinishRow` in all but the last.
+pub record Ran (got : ℕ) (d0 : VP8Decoder) (D M E : ℕ → VP8Decoder) : Type 0 where
+  pub first : ParsesOnly (record d0 { mb_y = 0 }) (D 0)
+  pub run : (r : ℕ) → r < got → RowBuilt (D r) (M r)
+  pub ends : (r : ℕ) → suc r < got → RowClosed (M r) (E r)
+  pub next : (r : ℕ) → suc r < got → ParsesOnly (next_row (E r)) (D (suc r))
+  pub typed : (r : ℕ) → r < got → TypedRow (D r)
+
+pub ran_of : {S : Type 0} (Puts : PutsRel S) (k : ℕ) (d0 d : VP8Decoder) (io0 io : VP8Io) (h0 h : S) (D M E : ℕ → VP8Decoder) → 0 < k
+    → Runs Puts k d0 d io0 io h0 h D M E → Ran k d0 D M E
+ran_of Puts k d0 d io0 io h0 h D M E some R =
+    record {
+      first = R.first some;
+      run = λ r lt. (let w = R.run r lt in (w.0, w.1));
+      ends = λ r lt. (let w = R.run r (omega (lt)) in (w.2, w.3));
+      next = R.next;
+      typed = λ r lt. (let w = R.turn r lt in subst TypedRow (sym w.8) w.7.typed);
+    }
+
+-- What is left to ask, beside `ParseFrame`'s contract, of the decoder `d0` before the loop and of
+-- the decoders of the rows.
+pub record Given (Q : Prims) (bytes : List ℕ) (H : Headers) (n h got id s us oy ou ov filter_type : ℕ) (d0 : VP8Decoder) (D : ℕ → VP8Decoder)
+    : Type 0 where
+  pub some : 0 < got
+  pub le : got ≤ h
+  pub counts : (r : ℕ) → r < h → length (mbi_at Q bytes H n h r) ≡ n
+  -- `VP8InitFrame` and `VP8EnterCritical`
+  pub shape : shape_of d0 ≡ record { n = n; h = h; id = id; s = s; us = us; oy = oy; ou = ou; ov = ov; filter_type = filter_type }
+  pub whole : WholeFrame d0
+  pub layout : Layout (geom_of_mbs n) n id s us oy ou ov (extra_rows filter_type)
+  pub cache_y : oy + id * 16 * s + 16 * s ≤ length d0.cache_y
+  pub cache_u : ou + id * 8 * us + 8 * us ≤ length d0.cache_u
+  pub cache_v : ov + id * 8 * us + 8 * us ≤ length d0.cache_v
+  -- the headers
+  pub kind : FilterKind H.lf filter_type
+  -- `AllocateMemory`
+  pub long : Long d0
+  -- the parser against the specification's, in every row
+  pub parsed : (r : ℕ) → r < got
+      → RowParsed H.seg H.lf (D r) r (mbi_at Q bytes H n h r) (coeffs_at_row Q bytes H n h r) (seen_at Q bytes H n h r)
+
+pub frame_run : (Q : Prims) (bytes : List ℕ) (H : Headers) (n h got id s us oy ou ov filter_type : ℕ) (d0 : VP8Decoder)
+    (D M E : ℕ → VP8Decoder) → Ran got d0 D M E → Given Q bytes H n h got id s us oy ou ov filter_type d0 D
+    → FrameRun Q bytes H n h got id s us oy ou ov filter_type D M E
+frame_run Q bytes H n h got id s us oy ou ov filter_type d0 D M E R g =
+    record {
+      shape = λ r lt. (constant r lt).shape;
+      some = g.some; le = g.le; counts = g.counts;
+      run = R.run; ends = R.ends;
+      at_row = λ r lt. (constant r lt).at;
+      whole = λ r lt. (constant r lt).whole;
+      typed = R.typed;
+      long = transport (λ i. (832 ≤ length (sym R.first i).yuv_b) × ((sym R.first i).mb_w ≤ length (sym R.first i).yuv_t)) g.long;
+      parsed = g.parsed;
+      between = λ r lt. (ap caches (R.next r lt), ap (λ d. d.yuv_t) (R.next r lt), ap (λ d. d.yuv_b) (R.next r lt));
+      layout = g.layout;
+      kind = g.kind;
+      cache_y = omega (g.cache_y, ap (λ d. length d.cache_y) R.first);
+      cache_u = omega (g.cache_u, ap (λ d. length d.cache_u) R.first);
+      cache_v = omega (g.cache_v, ap (λ d. length d.cache_v) R.first);
+    }
+  where
+    G : Shape
+    G = record { n = n; h = h; id = id; s = s; us = us; oy = oy; ou = ou; ov = ov; filter_type = filter_type }
+    constant : (r : ℕ) → r < got → Constant G r (D r)
+    constant zero lt =
+        parse_keeps G 0 (record d0 { mb_y = 0 }) (D 0) R.first
+          (record {
+            shape = g.shape; at = refl;
+            whole = record {
+              left = g.whole.left; top = g.whole.top; right = g.whole.right; bottom = g.whole.bottom; slots = g.whole.slots;
+            };
+          })
+    constant (suc r) lt =
+        parse_keeps G (suc r) (next_row (E r)) (D (suc r)) (R.next r lt)
+          (process_keeps G r (D r) (M r) (E r) (let a = R.run r (omega (lt)) in let b = R.ends r lt in (a.0, a.1, b.0, b.1)) (constant r (omega (lt))))
+
+-- **The frame.** When `ParseFrame` has given true, its turns are `D`, `M`, `E` (`Runs`), and for
+-- every specification side for which the rest holds (`Given`), what each row hands to `io->put` is the
+-- frame of `decode_rows_with libwebp_quirks` (`RowShown`, Frame.antt).
+pub frame_done : {S : Type 0} (Puts : PutsRel S) (d0 d : VP8Decoder) (io0 io : VP8Io) (h0 h9 : S) → ParsesFrame Puts d0 d io0 io h0 h9 true → WholeFrame d0
+    → (D : ℕ → VP8Decoder) × (M : ℕ → VP8Decoder) × (E : ℕ → VP8Decoder) × Runs Puts d0.mb_h d0 d io0 io h0 h9 D M E
+      × ((Q : Prims) (bytes : List ℕ) (H : Headers) (n h id s us oy ou ov filter_type : ℕ)
+          → Given Q bytes H n h h id s us oy ou ov filter_type d0 D
+          → (F : FrameRun Q bytes H n h h id s us oy ou ov filter_type D M E)
+            × ((r : ℕ) → r < h → RowShown Q bytes H n h h id s us oy ou ov filter_type D M E F r))
+frame_done Puts d0 d io0 io h0 h9 port whole =
+    let b = runs_of Puts d0.mb_h d0 d io0 io h0 h9 (subst (λ k. RanRows Puts k d0 d io0 io h0 h9) whole.bottom (port refl)) in
+    ( b.0, b.1, b.2, b.3
+    , (λ Q bytes H n h id s us oy ou ov filter_type given.
+        let F = frame_run Q bytes H n h h id s us oy ou ov filter_type d0 b.0 b.1 b.2
+                  (ran_of Puts h d0 d io0 io h0 h9 b.0 b.1 b.2 given.some (subst (λ k. Runs Puts k d0 d io0 io h0 h9 b.0 b.1 b.2) (ap (λ z. z.h) given.shape) b.3))
+                  given in
+        (F, frame_agrees Q bytes H n h h id s us oy ou ov filter_type b.0 b.1 b.2 F)) )

@@ -1,0 +1,458 @@
+-- The shortcuts of a group, from the port's facts at the end of the group's loop to `Shortcuts`
+-- over the held tables; and what they give against the specification (P10b; notes/P10b.md, C).
+
+from Rattle.dec_vp8l.specs.Shortcut use
+    Entry, EntryOf, Fill, Reds, Scan, Shortcuts, Window, arb_of, decode_lt, entry_decode, firsts, idx1, idx2, idx3,
+    lit_green, packed_argb, packed_word, shl32, sum_to, top_ge, top_len, tops, trivial_at, window_cut, window_shift
+from Rattle.dec_vp8l.specs.Symbol use CodeAt, decode_span
+from Rattle.dec_vp8l.specs.Tables use
+    GroupHeld, HeldAt, Keeps, SameTrees, TreesAt, Updated, code_held, updated_one, updated_two
+from Rattle.webp_spec.specs.Lossless use argb
+from Rattle.webp_spec.specs.Prefix use Code, build
+from Rattle.utils_vp8l.specs.Huffman use bits_at, value_at
+from Rattle.utils_vp8l.types use huffman_utils-HTreeGroup as HTreeGroup
+from Rattle.utils_vp8l.types use huffman_utils-HTreeRef as HTreeRef
+from Rattle.utils_vp8l.types use huffman_utils-HuffmanCode as HuffmanCode
+from Rattle.utils_vp8l.types use huffman_utils-HuffmanCode32 as HuffmanCode32
+from Rattle.utils_vp8l.types use huffman_utils-HuffmanTables as HuffmanTables
+from Rattle.webp_spec.specs.Lossless use Group
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_same
+from native.Nat use div-le_self
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use get_elem?, get_or, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- The stores into `htree_groups[group_index]` after the loop over the five codes
+
+-- The group value `v` now at `gi` has `Q`.
+abbrev pub Kept : ℕ → List HTreeGroup → List HTreeGroup → HTreeGroup → (HTreeGroup → Type 0) → Type 0
+Kept gi G G' e0 Q = (v : HTreeGroup) × Updated gi G G' e0 v × Q v
+
+pub kept_one : (gi : ℕ) (G G' Rold Rnew : List HTreeGroup) (e v : HTreeGroup) (Q : HTreeGroup → Type 0)
+    → Rold ≡ G → get_elem? Rold gi ≡ Some e → Rnew ≡ set Rold gi v → Rnew ≡ G' → Q v → Kept gi G G' e Q
+kept_one gi G G' Rold Rnew e v Q before at stored after q =
+    (v, updated_one gi G G' Rold Rnew e v before at stored after, q)
+
+pub kept_two : (gi : ℕ) (G0 G1 G2 Rold Rnew : List HTreeGroup) (e0 e1 v1 : HTreeGroup)
+    (Q Q' : HTreeGroup → Type 0) → Kept gi G0 G1 e0 Q
+    → Rold ≡ G1 → get_elem? Rold gi ≡ Some e1 → Rnew ≡ set Rold gi v1 → Rnew ≡ G2 → (Q e1 → Q' v1)
+    → Kept gi G0 G2 e0 Q'
+kept_two gi G0 G1 G2 Rold Rnew e0 e1 v1 Q Q' first before at stored after step =
+    let two = updated_two gi G0 G1 G2 e0 first.0 e1 v1 first.1
+        (updated_one gi G1 G2 Rold Rnew e1 v1 before at stored after) in
+    (v1, two.1, step (subst Q (sym two.0) first.2))
+
+pub kept_as : (gi : ℕ) (G G1 G2 : List HTreeGroup) (e : HTreeGroup) (Q : HTreeGroup → Type 0)
+    → Kept gi G G1 e Q → G2 ≡ G1 → Kept gi G G2 e Q
+kept_as gi G G1 G2 e Q kept same = subst (λ x. Kept gi G x e Q) (sym same) kept
+
+pub kept_more : (gi : ℕ) (G G' : List HTreeGroup) (e : HTreeGroup) (Q Q' : HTreeGroup → Type 0)
+    → Kept gi G G' e Q → ((v : HTreeGroup) → Q v → Q' v) → Kept gi G G' e Q'
+kept_more gi G G' e Q Q' kept more = (kept.0, kept.1, more kept.0 kept.2)
+
+-- The element read back at `gi` is that value.
+pub kept_at : (gi : ℕ) (G G' R : List HTreeGroup) (e x : HTreeGroup) (Q : HTreeGroup → Type 0)
+    → (kept : Kept gi G G' e Q) → R ≡ G' → get_elem? R gi ≡ Some x → x ≡ kept.0
+kept_at gi G G' R e x Q kept same at =
+    let here : get_elem? G' gi ≡ Some kept.0 =
+        ap (λ l. get_elem? l gi) kept.1.1 ∙ at_set_same G gi kept.0 (at_bound G gi kept.1.0) in
+    cc (sym at ∙ ap (λ l. get_elem? l gi) same ∙ here)
+
+-- The fields as the stores leave them, stage by stage.
+abbrev pub F1 : HTreeGroup → Bool → HTreeGroup → Type 0
+F1 e0 triv v = (v.htrees ≡ e0.htrees) × (v.is_trivial_literal ≡ triv)
+
+abbrev pub F2 : HTreeGroup → Bool → HTreeGroup → Type 0
+F2 e0 triv v = (v.htrees ≡ e0.htrees) × (v.is_trivial_literal ≡ triv) × (v.is_trivial_code ≡ false)
+
+abbrev pub F3 : HTreeGroup → Bool → Bool → ℕ → HTreeGroup → Type 0
+F3 e0 triv code arb v =
+    (v.htrees ≡ e0.htrees) × (v.is_trivial_literal ≡ triv) × (v.is_trivial_code ≡ code) × (v.literal_arb ≡ arb)
+
+-- The first entries of the four codes of a literal, and the two fields computed from them.
+abbrev pub LitCodes : HuffmanTables → List HTreeRef → ℕ → Bool → ℕ → Type 0
+LitCodes t htrees total code arb =
+    (r0 : HTreeRef) × (r1 : HTreeRef) × (r2 : HTreeRef) × (r3 : HTreeRef)
+    × (get_elem? htrees 0 ≡ Some r0) × (get_elem? htrees 1 ≡ Some r1) × (get_elem? htrees 2 ≡ Some r2)
+    × (get_elem? htrees 3 ≡ Some r3)
+    × (h0 : HuffmanCode) × (h1 : HuffmanCode) × (h2 : HuffmanCode) × (h3 : HuffmanCode)
+    × CodeAt t r0 0 h0 × CodeAt t r1 0 h1 × CodeAt t r2 0 h2 × CodeAt t r3 0 h3
+    × (((total ≡ 0) × (h0.value < 256) × (code ≡ true)
+        × (arb ≡ bit_or (bit_or (bit_or (shl32 h3.value 24) (shl32 h1.value 16)) h2.value) (shl32 h0.value 8)))
+       ⊎ (((1 ≤ total) ⊎ (256 ≤ h0.value)) × (code ≡ false)
+          × (arb ≡ bit_or (bit_or (shl32 h3.value 24) (shl32 h1.value 16)) h2.value)))
+
+-- `is_trivial_literal`, `is_trivial_code` and `literal_arb` after the `if (is_trivial_literal)` block.
+abbrev pub LitOf : HuffmanTables → List HTreeRef → Bool → ℕ → Bool → Bool → ℕ → Type 0
+LitOf t htrees triv total lit code arb =
+    (lit ≡ triv)
+    × (((triv ≡ false) × (code ≡ false)) ⊎ ((triv ≡ true) × LitCodes t htrees total code arb))
+
+abbrev pub Lit : HuffmanTables → List HTreeRef → Bool → ℕ → HTreeGroup → Type 0
+Lit t htrees triv total v = LitOf t htrees triv total v.is_trivial_literal v.is_trivial_code v.literal_arb
+
+abbrev pub FL : HTreeGroup → HuffmanTables → List HTreeRef → Bool → ℕ → HTreeGroup → Type 0
+FL e0 t htrees triv total v = (v.htrees ≡ e0.htrees) × Lit t htrees triv total v
+
+abbrev pub FP : HTreeGroup → HuffmanTables → List HTreeRef → Bool → ℕ → HTreeGroup → Type 0
+FP e0 t htrees triv total v = (v.htrees ≡ e0.htrees) × Lit t htrees triv total v × (v.packed_table ≡ [])
+
+abbrev pub FB : HTreeGroup → HuffmanTables → HuffmanTables → List HTreeRef → Bool → ℕ → HTreeGroup → Type 0
+FB e0 t tn htrees triv total v =
+    (v.htrees ≡ e0.htrees) × Lit t htrees triv total v × (v.is_trivial_code ≡ false)
+    × Fill tn v.htrees v.packed_table 64
+
+pub lit_same : (t : HuffmanTables) (htrees : List HTreeRef) (triv : Bool) (total : ℕ) (old new : HTreeGroup)
+    → SameTrees old new → Lit t htrees triv total old → Lit t htrees triv total new
+lit_same t htrees triv total old new same lit =
+    subst (λ x. LitOf t htrees triv total x new.is_trivial_code new.literal_arb) (sym same.1)
+      (subst (λ x. LitOf t htrees triv total old.is_trivial_literal x new.literal_arb) (sym same.3)
+        (subst (λ x. LitOf t htrees triv total old.is_trivial_literal old.is_trivial_code x) (sym same.2) lit))
+
+-- ---- From the port's facts to `Shortcuts`
+
+tree_first : (d : List ℕ) (t : HuffmanTables) (htrees : List HTreeRef) (hg0 : HTreeGroup) (g : Group) (j : ℕ)
+    (L : ℕ → List ℕ) (P : ℕ → List HuffmanCode) → TreesAt d t htrees hg0 g j L P
+    → (k : ℕ) (r : HTreeRef) (h : HuffmanCode) → k < j → get_elem? htrees k ≡ Some r → CodeAt t r 0 h
+    → (bits_at (P k) 0 ≡ h.bits) × (value_at (P k) 0 ≡ h.value)
+tree_first d t htrees hg0 g j L P tr k r h lt get code =
+    let x = tr k lt in
+    let r_is : r ≡ x.0 = cc (sym get ∙ x.1) in
+    code_held t x.0 0 h (L k) (P k) (subst (λ y. CodeAt t y 0 h) r_is code) x.3 (omega (x.3.2.0))
+
+tree_code : (d : List ℕ) (t tn : HuffmanTables) (htrees : List HTreeRef) (hg0 : HTreeGroup) (g : Group) (j : ℕ)
+    (L : ℕ → List ℕ) (P : ℕ → List HuffmanCode) (hs : List HTreeRef) → TreesAt d t htrees hg0 g j L P
+    → Keeps t tn → hs ≡ hg0.htrees
+    → (k i i' : ℕ) (r : HTreeRef) (h : HuffmanCode) → k < j → get_elem? hs k ≡ Some r → CodeAt tn r i h
+    → i ≡ i' → i' < 64 → (bits_at (P k) i' ≡ h.bits) × (value_at (P k) i' ≡ h.value)
+tree_code d t tn htrees hg0 g j L P hs tr keeps same k i i' r h lt get code idx small =
+    let x = tr k lt in
+    let r_is : r ≡ x.0 = cc (sym get ∙ ap (λ l. get_elem? l k) same ∙ x.2) in
+    let held = keeps x.0 (L k) (P k) x.3 in
+    code_held tn x.0 i' h (L k) (P k)
+      (subst (λ y. CodeAt tn y i' h) r_is (subst (λ y. CodeAt tn r y h) idx code)) held (omega (held.2.0, small))
+
+-- A packed entry, over the held tables.
+pub entry_model : (d : List ℕ) (t tn : HuffmanTables) (htrees : List HTreeRef) (hg0 : HTreeGroup) (g : Group)
+    (j : ℕ) (L : ℕ → List ℕ) (P : ℕ → List HuffmanCode) (hs : List HTreeRef) → TreesAt d t htrees hg0 g j L P
+    → Keeps t tn → hs ≡ hg0.htrees → 4 ≤ j → (c : ℕ) (e : HuffmanCode32) → c < 64 → Entry tn hs c e
+    → EntryOf P c e
+entry_model d t tn htrees hg0 g j L P hs tr keeps same four c e small en =
+    let tc = tree_code d t tn htrees hg0 g j L P hs tr keeps same in
+    let f0 = tc 0 c c en.0 en.2 (omega (four)) en.1 en.3 refl small in
+    elim en.4 [
+      inl a ↦ inl (omega (a.0, f0.1), omega (a.1, f0.0), a.2 ∙ sym f0.1)
+    | inr b ↦
+        let rd = b.1 in
+        let i1 : c / 2 ^ en.2.bits ≡ idx1 P c = ap (λ n. c / 2 ^ n) (sym f0.0) in
+        let s1 : idx1 P c < 64 = omega (div-le_self c (2 ^ bits_at (P 0) c), small) in
+        let f1 = tc 1 (c / 2 ^ en.2.bits) (idx1 P c) rd.0 rd.6 (omega (four)) rd.3 rd.9 i1 s1 in
+        let i2 : c / 2 ^ en.2.bits / 2 ^ rd.6.bits ≡ idx2 P c =
+            ap (λ x. x / 2 ^ rd.6.bits) i1 ∙ ap (λ n. idx1 P c / 2 ^ n) (sym f1.0) in
+        let s2 : idx2 P c < 64 = omega (div-le_self (idx1 P c) (2 ^ bits_at (P 1) (idx1 P c)), s1) in
+        let f2 = tc 2 (c / 2 ^ en.2.bits / 2 ^ rd.6.bits) (idx2 P c) rd.1 rd.7 (omega (four)) rd.4 rd.10 i2 s2 in
+        let i3 : c / 2 ^ en.2.bits / 2 ^ rd.6.bits / 2 ^ rd.7.bits ≡ idx3 P c =
+            ap (λ x. x / 2 ^ rd.7.bits) i2 ∙ ap (λ n. idx2 P c / 2 ^ n) (sym f2.0) in
+        let s3 : idx3 P c < 64 = omega (div-le_self (idx2 P c) (2 ^ bits_at (P 2) (idx2 P c)), s2) in
+        let f3 = tc 3 (c / 2 ^ en.2.bits / 2 ^ rd.6.bits / 2 ^ rd.7.bits) (idx3 P c) rd.2 rd.8 (omega (four)) rd.5
+            rd.11 i3 s3 in
+        inr ( omega (b.0, f0.1), omega (rd.12, f0.0, f1.0, f2.0, f3.0)
+            , rd.13
+              ∙ ap (λ v. packed_word v rd.6.value rd.7.value rd.8.value) (sym f0.1)
+              ∙ ap (λ v. packed_word (value_at (P 0) c) v rd.7.value rd.8.value) (sym f1.1)
+              ∙ ap (λ v. packed_word (value_at (P 0) c) (value_at (P 1) (idx1 P c)) v rd.8.value) (sym f2.1)
+              ∙ ap (λ v. packed_word (value_at (P 0) c) (value_at (P 1) (idx1 P c)) (value_at (P 2) (idx2 P c)) v)
+                  (sym f3.1) )
+    ]
+
+-- The group's shortcuts, from what the port stored in it.
+pub shortcuts_of : (d : List ℕ) (t tn : HuffmanTables) (htrees : List HTreeRef) (hg0 hg' : HTreeGroup) (g : Group)
+    (j : ℕ) (triv : Bool) (total maxb : ℕ) (L : ℕ → List ℕ) (P : ℕ → List HuffmanCode)
+    → 5 ≤ j → j ≤ 5 → hg'.htrees ≡ hg0.htrees → Lit t htrees triv total hg'
+    → (((hg'.packed_table ≡ []) × ((hg'.is_trivial_code ≡ true) ⊎ (6 ≤ maxb)))
+       ⊎ ((hg'.is_trivial_code ≡ false) × (maxb < 6) × Fill tn hg'.htrees hg'.packed_table 64))
+    → TreesAt d t htrees hg0 g j L P → Scan L P j triv total maxb → Keeps t tn
+    → Shortcuts hg' L P
+shortcuts_of d t tn htrees hg0 hg' g j triv total maxb L P over under same lit pk tr scan keeps =
+    let five : j ≡ 5 = omega (over, under) in
+    let total_is : total ≡ sum_to (firsts P) 5 = subst (λ x. total ≡ sum_to (firsts P) x) five scan.3 in
+    let maxb_is : maxb ≡ sum_to (tops L) 5 = subst (λ x. maxb ≡ sum_to (tops L) x) five scan.4 in
+    let tf = tree_first d t htrees hg0 g j L P tr in
+    ( (λ k a b. scan.0 k (omega (b, over)) a)
+    , (λ e k a b. scan.1 (sym lit.0 ∙ e) k (omega (b, over)) a b)
+    , (λ e. let w = scan.2 (sym lit.0 ∙ e) in (w.0, w.2, w.3, w.4))
+    , (λ e.
+        elim lit.1 [
+          inl off ↦ absurd (cc (sym off.1 ∙ e))
+        | inr on ↦
+            let c = on.1 in
+            let f0 = tf 0 c.0 c.8 (omega (over)) c.4 c.12 in
+            let f1 = tf 1 c.1 c.9 (omega (over)) c.5 c.13 in
+            let f2 = tf 2 c.2 c.10 (omega (over)) c.6 c.14 in
+            let f3 = tf 3 c.3 c.11 (omega (over)) c.7 c.15 in
+            elim c.16 [
+              inl tc ↦
+                ( lit.0 ∙ on.0, omega (total_is, tc.0), omega (tc.1, f0.1)
+                , tc.3
+                  ∙ ap (λ v. bit_or (bit_or (bit_or (shl32 v 24) (shl32 c.9.value 16)) c.10.value) (shl32 c.8.value 8)) (sym f3.1)
+                  ∙ ap (λ v. bit_or (bit_or (bit_or (shl32 (value_at (P 3) 0) 24) (shl32 v 16)) c.10.value) (shl32 c.8.value 8)) (sym f1.1)
+                  ∙ ap (λ v. bit_or (bit_or (bit_or (shl32 (value_at (P 3) 0) 24) (shl32 (value_at (P 1) 0) 16)) v) (shl32 c.8.value 8)) (sym f2.1)
+                  ∙ ap (λ v. bit_or (arb_of P) (shl32 v 8)) (sym f0.1) )
+            | inr nc ↦ absurd (cc (sym nc.1 ∙ e))
+            ]
+        ])
+    , (λ e.
+        elim lit.1 [
+          inl off ↦ (inl (lit.0 ∙ off.0), (λ tl. absurd (cc (sym tl ∙ lit.0 ∙ off.0))))
+        | inr on ↦
+            let c = on.1 in
+            let f0 = tf 0 c.0 c.8 (omega (over)) c.4 c.12 in
+            let f1 = tf 1 c.1 c.9 (omega (over)) c.5 c.13 in
+            let f2 = tf 2 c.2 c.10 (omega (over)) c.6 c.14 in
+            let f3 = tf 3 c.3 c.11 (omega (over)) c.7 c.15 in
+            elim c.16 [
+              inl tc ↦ absurd (cc (sym tc.2 ∙ e))
+            | inr nc ↦
+                ( elim nc.0 [ inl a ↦ inr (inl (omega (a, total_is))) | inr b ↦ inr (inr (omega (b, f0.1))) ]
+                , (λ tl.
+                    nc.2
+                    ∙ ap (λ v. bit_or (bit_or (shl32 v 24) (shl32 c.9.value 16)) c.10.value) (sym f3.1)
+                    ∙ ap (λ v. bit_or (bit_or (shl32 (value_at (P 3) 0) 24) (shl32 v 16)) c.10.value) (sym f1.1)
+                    ∙ ap (λ v. bit_or (bit_or (shl32 (value_at (P 3) 0) 24) (shl32 (value_at (P 1) 0) 16)) v) (sym f2.1)) )
+            ]
+        ])
+    , (λ which.
+        elim pk [
+          inl none ↦ none.0
+        | inr some ↦
+            elim which [ inl a ↦ absurd (cc (sym some.0 ∙ a)) | inr b ↦ absurd (omega (b, some.1, maxb_is)) ]
+        ])
+    , (λ f small.
+        elim pk [
+          inl none ↦
+            elim none.1 [ inl a ↦ absurd (cc (sym a ∙ f)) | inr b ↦ absurd (omega (b, small, maxb_is)) ]
+        | inr some ↦
+            ( some.2.0
+            , (λ c lt.
+                let en = some.2.1 c lt in
+                ( en.0, en.1
+                , entry_model d t tn htrees hg0 g j L P hg'.htrees tr keeps same (omega (over)) c en.0 lt en.2 )) )
+        ]) )
+
+-- ---- The shortcuts against the specification
+
+bool_cases : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+bool_cases true = inl refl
+bool_cases false = inr refl
+
+firsts_five : (P : ℕ → List HuffmanCode)
+    → sum_to (firsts P) 5 ≡ firsts P 0 + firsts P 1 + firsts P 2 + firsts P 3 + firsts P 4
+unfolding sum_to
+firsts_five P = omega
+
+tops_five : (L : ℕ → List ℕ)
+    → sum_to (tops L) 5 ≡ top_len (L 0) + top_len (L 1) + top_len (L 2) + top_len (L 3)
+unfolding sum_to
+tops_five L = omega
+
+span_top : (d lens : List ℕ) (code : Code) → build d lens ≡ Some code → (at s q : ℕ)
+    → code.decode at ≡ Some (s, q) → (at ≤ q) × (q - at ≤ top_len lens)
+span_top d lens code built at s q decoded =
+    let sp = decode_span d lens code built at s q decoded in
+    (sp.0, elim sp.3 [ inl same ↦ omega (same) | inr len ↦ omega (len, top_ge lens s) ])
+
+window_as : (d : List ℕ) (p p' x x' n n' : ℕ) → Window d p x n → p ≡ p' → x ≡ x' → n ≡ n' → Window d p' x' n'
+window_as d p p' x x' n n' win ep ex en =
+    subst (λ v. Window d p' x' v) en (subst (λ v. Window d p' v n) ex (subst (λ v. Window d v x n) ep win))
+
+-- `is_trivial_code`: the specification decodes the same literal at any position and reads no
+-- bit; `literal_arb` is its pixel. (The port stores `literal_arb` and reads nothing.)
+pub trivial_code_spec : (d : List ℕ) (tables : HuffmanTables) (hg : HTreeGroup) (g : Group)
+    → GroupHeld d tables hg g → hg.is_trivial_code ≡ true
+    → (gv : ℕ) × (rv : ℕ) × (bv : ℕ) × (av : ℕ) × (gv < 256)
+      × ((at : ℕ) → (g.green.decode at ≡ Some (gv, at)) × (g.red.decode at ≡ Some (rv, at))
+           × (g.blue.decode at ≡ Some (bv, at)) × (g.alpha.decode at ≡ Some (av, at)))
+      × (hg.literal_arb ≡ argb av rv gv bv)
+trivial_code_spec d tables hg g held e =
+    let L = held.0 in
+    let P = held.1 in
+    let sc = held.3 in
+    let tc = sc.3 e in
+    let sum = firsts_five P in
+    let z0 : firsts P 0 ≡ 0 = omega (sum, tc.1) in
+    let z1 : firsts P 1 ≡ 0 = omega (sum, tc.1) in
+    let z2 : firsts P 2 ≡ 0 = omega (sum, tc.1) in
+    let z3 : firsts P 3 ≡ 0 = omega (sum, tc.1) in
+    let k0 = held.2 0 omega in
+    let k1 = held.2 1 omega in
+    let k2 = held.2 2 omega in
+    let k3 = held.2 3 omega in
+    let t0 = trivial_at (bits_at (P 0)) (value_at (P 0)) 8 d (L 0) g.green k0.3 k0.2.2.1 z0 in
+    let t1 = trivial_at (bits_at (P 1)) (value_at (P 1)) 8 d (L 1) g.red k1.3 k1.2.2.1 z1 in
+    let t2 = trivial_at (bits_at (P 2)) (value_at (P 2)) 8 d (L 2) g.blue k2.3 k2.2.2.1 z2 in
+    let t3 = trivial_at (bits_at (P 3)) (value_at (P 3)) 8 d (L 3) g.alpha k3.3 k3.2.2.1 z3 in
+    let r_lt : value_at (P 1) 0 < 256 = omega (t1.0, sc.0 1 omega omega) in
+    let b_lt : value_at (P 2) 0 < 256 = omega (t2.0, sc.0 2 omega omega) in
+    let a_lt : value_at (P 3) 0 < 256 = omega (t3.0, sc.0 3 omega omega) in
+    ( value_at (P 0) 0, value_at (P 1) 0, value_at (P 2) 0, value_at (P 3) 0, tc.2
+    , (λ at. (t0.1 at, t1.1 at, t2.1 at, t3.1 at))
+    , tc.3 ∙ lit_green (value_at (P 3) 0) (value_at (P 1) 0) (value_at (P 0) 0) (value_at (P 2) 0) a_lt r_lt tc.2 b_lt )
+
+-- `is_trivial_literal`: red, blue and alpha are decoded at any position without a bit, and
+-- `literal_arb | (green << 8)` is the pixel of the green symbol `s`.
+pub trivial_literal_spec : (d : List ℕ) (tables : HuffmanTables) (hg : HTreeGroup) (g : Group)
+    → GroupHeld d tables hg g → hg.is_trivial_literal ≡ true → hg.is_trivial_code ≡ false
+    → (rv : ℕ) × (bv : ℕ) × (av : ℕ)
+      × ((at : ℕ) → (g.red.decode at ≡ Some (rv, at)) × (g.blue.decode at ≡ Some (bv, at))
+           × (g.alpha.decode at ≡ Some (av, at)))
+      × ((s : ℕ) → s < 256 → bit_or hg.literal_arb (shl32 s 8) ≡ argb av rv s bv)
+trivial_literal_spec d tables hg g held e f =
+    let L = held.0 in
+    let P = held.1 in
+    let sc = held.3 in
+    let k1 = held.2 1 omega in
+    let k2 = held.2 2 omega in
+    let k3 = held.2 3 omega in
+    let t1 = trivial_at (bits_at (P 1)) (value_at (P 1)) 8 d (L 1) g.red k1.3 k1.2.2.1 (sc.1 e 1 omega omega) in
+    let t2 = trivial_at (bits_at (P 2)) (value_at (P 2)) 8 d (L 2) g.blue k2.3 k2.2.2.1 (sc.1 e 2 omega omega) in
+    let t3 = trivial_at (bits_at (P 3)) (value_at (P 3)) 8 d (L 3) g.alpha k3.3 k3.2.2.1 (sc.1 e 3 omega omega) in
+    let r_lt : value_at (P 1) 0 < 256 = omega (t1.0, sc.0 1 omega omega) in
+    let b_lt : value_at (P 2) 0 < 256 = omega (t2.0, sc.0 2 omega omega) in
+    let a_lt : value_at (P 3) 0 < 256 = omega (t3.0, sc.0 3 omega omega) in
+    let arb = (sc.4 f).1 e in
+    ( value_at (P 1) 0, value_at (P 2) 0, value_at (P 3) 0
+    , (λ at. (t1.1 at, t2.1 at, t3.1 at))
+    , (λ s lt.
+        ap (λ x. bit_or x (shl32 s 8)) arb
+        ∙ lit_green (value_at (P 3) 0) (value_at (P 1) 0) s (value_at (P 2) 0) a_lt r_lt lt b_lt) )
+
+-- The packed table: its entry at the low six bits `c` of a window `w` whose low bits are the
+-- stream's. Where the specification decodes the green symbol `s`: if `s` is no literal the
+-- entry is marked (`bits ≥ 256`) and gives `s` and its length; if it is a literal, and red, blue
+-- and alpha are decoded after it, the entry gives the pixel and the length of the four.
+pub packed_spec : (d : List ℕ) (tables : HuffmanTables) (hg : HTreeGroup) (g : Group)
+    → GroupHeld d tables hg g → (c : ℕ) (e : HuffmanCode32) → get_elem? hg.packed_table c ≡ Some e
+    → (at w s q1 : ℕ) → c ≡ w % 2 ^ 6 → g.green.decode at ≡ Some (s, q1)
+    → (256 ≤ s → Window d at w (q1 - at) → (e.bits ≡ q1 - at + 256) × (e.value ≡ s))
+      × (s < 256 → (r q2 b q3 a q4 : ℕ) → g.red.decode q1 ≡ Some (r, q2) → g.blue.decode q2 ≡ Some (b, q3)
+         → g.alpha.decode q3 ≡ Some (a, q4) → Window d at w (q4 - at)
+         → (at ≤ q4) × (e.bits ≡ q4 - at) × (e.bits < 256) × (e.value ≡ argb a r s b))
+packed_spec d tables hg g held c e got at w s q1 c_is dec0 =
+    let L = held.0 in
+    let P = held.1 in
+    let sc = held.3 in
+    let k0 = held.2 0 omega in
+    let k1 = held.2 1 omega in
+    let k2 = held.2 2 omega in
+    let k3 = held.2 3 omega in
+    let full : hg.packed_table ≢ [] = λ none. absurd (cc (sym got ∙ ap (λ l. get_elem? l c) none)) in
+    let code_no : hg.is_trivial_code ≡ false =
+        elim (bool_cases hg.is_trivial_code) [ inl a ↦ absurd (full (sc.5 (inl a))) | inr b ↦ b ] in
+    let side : (6 ≤ sum_to (tops L) 5) ⊎ (sum_to (tops L) 5 < 6) = omega in
+    let few : sum_to (tops L) 5 < 6 = elim side [ inl a ↦ absurd (full (sc.5 (inr a))) | inr b ↦ b ] in
+    let table = sc.6 code_no few in
+    let c_lt : c < 64 = omega (at_bound hg.packed_table c got, table.0) in
+    let en = table.1 c c_lt in
+    let e_is : e ≡ en.0 = cc (sym got ∙ en.1) in
+    let model : EntryOf P c e = subst (λ x. EntryOf P c x) (sym e_is) en.2 in
+    let tf = tops_five L in
+    let sp0 = span_top d (L 0) g.green k0.3 at s q1 dec0 in
+    let cut : (n : ℕ) → n ≤ 6 → Window d at w n → Window d at c n =
+        λ n le win. subst (λ x. Window d at x n) (sym c_is) (window_cut d at w n 6 win le) in
+    let first : (n : ℕ) → q1 - at ≤ n → n ≤ 6 → Window d at w n
+        → (bits_at (P 0) c ≡ q1 - at) × (value_at (P 0) c ≡ s) =
+        λ n le six win.
+          let found = entry_decode (bits_at (P 0)) (value_at (P 0)) 8 d (L 0) g.green k0.3 k0.2.2.1 at s q1 c dec0
+              (omega (c_lt)) (omega (top_ge (L 0) s, tf, few)) (cut n six win (q1 - at) le) in
+          (found.0, found.1) in
+    ( (λ big win.
+        let f0 = first (q1 - at) omega (omega (sp0.1, tf, few)) win in
+        elim model [
+          inl a ↦ (omega (a.1, f0.0), a.2 ∙ f0.1)
+        | inr b ↦ absurd (omega (b.0, f0.1, big))
+        ])
+    , (λ lit r q2 b q3 a q4 dec1 dec2 dec3 win.
+        let sp1 = span_top d (L 1) g.red k1.3 q1 r q2 dec1 in
+        let sp2 = span_top d (L 2) g.blue k2.3 q2 b q3 dec2 in
+        let sp3 = span_top d (L 3) g.alpha k3.3 q3 a q4 dec3 in
+        let n = q4 - at in
+        let n_le : n ≤ 5 = omega (sp0.0, sp0.1, sp1.0, sp1.1, sp2.0, sp2.1, sp3.0, sp3.1, tf, few) in
+        let f0 = first n (omega (sp0.0, sp1.0, sp2.0, sp3.0)) (omega (n_le)) win in
+        let W0 = cut n (omega (n_le)) win in
+        let W1 : Window d q1 (idx1 P c) (q4 - q1) =
+            window_as d (at + (q1 - at)) q1 (c / 2 ^ (q1 - at)) (idx1 P c) (n - (q1 - at)) (q4 - q1)
+              (window_shift d at c n (q1 - at) W0 (omega (sp0.0, sp1.0, sp2.0, sp3.0)))
+              (omega (sp0.0)) (ap (λ k. c / 2 ^ k) (sym f0.0)) (omega (sp0.0, sp1.0, sp2.0, sp3.0)) in
+        let s1 : idx1 P c < 64 = omega (div-le_self c (2 ^ bits_at (P 0) c), c_lt) in
+        let f1 = entry_decode (bits_at (P 1)) (value_at (P 1)) 8 d (L 1) g.red k1.3 k1.2.2.1 q1 r q2 (idx1 P c) dec1
+            (omega (s1)) (omega (top_ge (L 1) r, tf, few)) (W1 (q2 - q1) (omega (sp1.0, sp2.0, sp3.0))) in
+        let W2 : Window d q2 (idx2 P c) (q4 - q2) =
+            window_as d (q1 + (q2 - q1)) q2 (idx1 P c / 2 ^ (q2 - q1)) (idx2 P c) (q4 - q1 - (q2 - q1)) (q4 - q2)
+              (window_shift d q1 (idx1 P c) (q4 - q1) (q2 - q1) W1 (omega (sp1.0, sp2.0, sp3.0)))
+              (omega (sp1.0)) (ap (λ k. idx1 P c / 2 ^ k) (sym f1.0)) (omega (sp1.0, sp2.0, sp3.0)) in
+        let s2 : idx2 P c < 64 = omega (div-le_self (idx1 P c) (2 ^ bits_at (P 1) (idx1 P c)), s1) in
+        let f2 = entry_decode (bits_at (P 2)) (value_at (P 2)) 8 d (L 2) g.blue k2.3 k2.2.2.1 q2 b q3 (idx2 P c) dec2
+            (omega (s2)) (omega (top_ge (L 2) b, tf, few)) (W2 (q3 - q2) (omega (sp2.0, sp3.0))) in
+        let W3 : Window d q3 (idx3 P c) (q4 - q3) =
+            window_as d (q2 + (q3 - q2)) q3 (idx2 P c / 2 ^ (q3 - q2)) (idx3 P c) (q4 - q2 - (q3 - q2)) (q4 - q3)
+              (window_shift d q2 (idx2 P c) (q4 - q2) (q3 - q2) W2 (omega (sp2.0, sp3.0)))
+              (omega (sp2.0)) (ap (λ k. idx2 P c / 2 ^ k) (sym f2.0)) (omega (sp2.0, sp3.0)) in
+        let s3 : idx3 P c < 64 = omega (div-le_self (idx2 P c) (2 ^ bits_at (P 2) (idx2 P c)), s2) in
+        let f3 = entry_decode (bits_at (P 3)) (value_at (P 3)) 8 d (L 3) g.alpha k3.3 k3.2.2.1 q3 a q4 (idx3 P c) dec3
+            (omega (s3)) (omega (top_ge (L 3) a, tf, few)) (W3 (q4 - q3) omega) in
+        let r_lt : r < 256 = omega (decode_lt d (L 1) g.red k1.3 q1 r q2 dec1, sc.0 1 omega omega) in
+        let b_lt : b < 256 = omega (decode_lt d (L 2) g.blue k2.3 q2 b q3 dec2, sc.0 2 omega omega) in
+        let a_lt : a < 256 = omega (decode_lt d (L 3) g.alpha k3.3 q3 a q4 dec3, sc.0 3 omega omega) in
+        elim model [
+          inl x ↦ absurd (omega (x.0, f0.1, lit))
+        | inr x ↦
+            let bits : e.bits ≡ q4 - at =
+                omega (x.1, f0.0, f1.0, f2.0, f3.0, sp0.0, sp1.0, sp2.0, sp3.0) in
+            ( omega (sp0.0, sp1.0, sp2.0, sp3.0), bits, omega (bits, n_le)
+            , x.2
+              ∙ ap (λ v. packed_word v (value_at (P 1) (idx1 P c)) (value_at (P 2) (idx2 P c)) (value_at (P 3) (idx3 P c))) f0.1
+              ∙ ap (λ v. packed_word s v (value_at (P 2) (idx2 P c)) (value_at (P 3) (idx3 P c))) f1.1
+              ∙ ap (λ v. packed_word s r v (value_at (P 3) (idx3 P c))) f2.1
+              ∙ ap (λ v. packed_word s r b v) f3.1
+              ∙ packed_argb a r s b a_lt r_lt lit b_lt )
+        ]) )
+
+-- The four codewords of a literal, where the group has a packed table: at most 5 bits in all,
+-- and inside the data unless they are empty.
+pub packed_span : (d : List ℕ) (tables : HuffmanTables) (hg : HTreeGroup) (g : Group)
+    → GroupHeld d tables hg g → hg.packed_table ≢ []
+    → (at s q1 r q2 b q3 a q4 : ℕ) → g.green.decode at ≡ Some (s, q1) → g.red.decode q1 ≡ Some (r, q2)
+    → g.blue.decode q2 ≡ Some (b, q3) → g.alpha.decode q3 ≡ Some (a, q4)
+    → (at ≤ q4) × (q4 - at ≤ 5) × ((q4 ≡ at) ⊎ (q4 ≤ 8 * length d))
+packed_span d tables hg g held full at s q1 r q2 b q3 a q4 dec0 dec1 dec2 dec3 =
+    let L = held.0 in
+    let sc = held.3 in
+    let k0 = held.2 0 omega in
+    let k1 = held.2 1 omega in
+    let k2 = held.2 2 omega in
+    let k3 = held.2 3 omega in
+    let side : (6 ≤ sum_to (tops L) 5) ⊎ (sum_to (tops L) 5 < 6) = omega in
+    let few : sum_to (tops L) 5 < 6 = elim side [ inl x ↦ absurd (full (sc.5 (inr x))) | inr x ↦ x ] in
+    let tf = tops_five L in
+    let t0 = span_top d (L 0) g.green k0.3 at s q1 dec0 in
+    let t1 = span_top d (L 1) g.red k1.3 q1 r q2 dec1 in
+    let t2 = span_top d (L 2) g.blue k2.3 q2 b q3 dec2 in
+    let t3 = span_top d (L 3) g.alpha k3.3 q3 a q4 dec3 in
+    let s0 = decode_span d (L 0) g.green k0.3 at s q1 dec0 in
+    let s1 = decode_span d (L 1) g.red k1.3 q1 r q2 dec1 in
+    let s2 = decode_span d (L 2) g.blue k2.3 q2 b q3 dec2 in
+    let s3 = decode_span d (L 3) g.alpha k3.3 q3 a q4 dec3 in
+    let on : (p p' : ℕ) → (p ≡ at) ⊎ (p ≤ 8 * length d) → (p' ≡ p) ⊎ (p' ≤ 8 * length d)
+        → (p' ≡ at) ⊎ (p' ≤ 8 * length d) =
+        λ p p' before next.
+          elim next [
+            inr in_ ↦ inr in_
+          | inl same ↦ elim before [ inl x ↦ inl (same ∙ x) | inr x ↦ inr (omega (same, x)) ]
+          ] in
+    ( omega (t0.0, t1.0, t2.0, t3.0)
+    , omega (t0.0, t0.1, t1.0, t1.1, t2.0, t2.1, t3.0, t3.1, tf, few)
+    , on q3 q4 (on q2 q3 (on q1 q2 s0.2 s1.2) s2.2) s3.2 )

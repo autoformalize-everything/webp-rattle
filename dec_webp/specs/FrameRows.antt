@@ -1,0 +1,234 @@
+-- The rows of the specification's picture `frame_to_rgba f`, one call of the upsampler at a time:
+-- row 0 is what the first call writes, the rows `2n + 1` and `2n + 2` are what the call `n + 1` of the
+-- loop writes, and the last row of an even height is what the last call writes; no later call touches
+-- them. With `PixelRows.antt` this holds of the same calls on any buffer.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.dec_webp.specs.PixelRows use
+    Agree, AgreeRows, Off, OffRows, Room, rows_agree, rows_length, rows_off
+from Rattle.dsp_yuv.specs.Frames use BottomOf, RowOf, RowsOf, line_pair_rows
+from Rattle.dsp_yuv.specs.Order use
+    blank, fancy_after, fancy_even, fancy_first, fancy_last, fancy_next, fancy_odd, fancy_start, row_of_drop
+from Rattle.dsp_yuv.specs.Upsample use upsample_rows
+from Rattle.webp_spec_vp8.specs.Frame use Frame
+from Rattle.webp_spec_vp8.specs.ToRGBA use frame_to_rgba, rd_plane, upsample_line_pair
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-replicate, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The byte at which row `r` of a picture of `4 * width` bytes a row starts.
+abbrev pub at_row : Frame → ℕ → ℕ
+at_row f r = 4 * (r * f.width)
+
+abbrev pub uv_width : Frame → ℕ
+uv_width f = (f.width + 1) / 2
+
+row_le : (a b w : ℕ) → a ≤ b → a * w ≤ b * w
+row_le a b w le = grind (le)
+
+-- ---- A call of the specification, on the frame's own rows
+
+abbrev own_bottom : Frame → Option ℕ → Option (List ℕ)
+own_bottom f None = None
+own_bottom f (Some b) = Some (drop (b * f.width) f.y)
+
+abbrev own_bd : Frame → Option ℕ → ℕ
+own_bd f None = 0
+own_bd f (Some b) = at_row f b
+
+own_rows : (f : Frame) (ty : ℕ) (by : Option ℕ) (tu cu : ℕ) → 1 ≤ f.width
+    → RowsOf f ty by tu cu (drop (ty * f.width) f.y) (own_bottom f by) (drop (tu * uv_width f) f.u)
+        (drop (tu * uv_width f) f.v) (drop (cu * uv_width f) f.u) (drop (cu * uv_width f) f.v) (at_row f ty)
+        (own_bd f by)
+own_rows f ty None tu cu wide =
+    ( wide, row_of_drop f.y (ty * f.width) f.width, row_of_drop f.u (tu * uv_width f) (uv_width f)
+    , row_of_drop f.v (tu * uv_width f) (uv_width f), row_of_drop f.u (cu * uv_width f) (uv_width f)
+    , row_of_drop f.v (cu * uv_width f) (uv_width f), refl, tt )
+own_rows f ty (Some b) tu cu wide =
+    ( wide, row_of_drop f.y (ty * f.width) f.width, row_of_drop f.u (tu * uv_width f) (uv_width f)
+    , row_of_drop f.v (tu * uv_width f) (uv_width f), row_of_drop f.u (cu * uv_width f) (uv_width f)
+    , row_of_drop f.v (cu * uv_width f) (uv_width f), refl, (row_of_drop f.y (b * f.width) f.width, refl) )
+
+spec_call : (f : Frame) (out : List ℕ) (ty : ℕ) (by : Option ℕ) (tu cu : ℕ) → 1 ≤ f.width
+    → upsample_line_pair f out ty by tu cu
+      ≡ upsample_rows (drop (ty * f.width) f.y) (own_bottom f by) (drop (tu * uv_width f) f.u)
+          (drop (tu * uv_width f) f.v) (drop (cu * uv_width f) f.u) (drop (cu * uv_width f) f.v) out (at_row f ty)
+          (own_bd f by) f.width
+spec_call f out ty by tu cu wide =
+    line_pair_rows f out ty by tu cu (drop (ty * f.width) f.y) (own_bottom f by) (drop (tu * uv_width f) f.u)
+      (drop (tu * uv_width f) f.v) (drop (cu * uv_width f) f.u) (drop (cu * uv_width f) f.v) (at_row f ty)
+      (own_bd f by) (own_rows f ty by tu cu wide)
+
+pub spec_length : (f : Frame) (out : List ℕ) (ty : ℕ) (by : Option ℕ) (tu cu : ℕ) → 1 ≤ f.width
+    → length (upsample_line_pair f out ty by tu cu) ≡ length out
+spec_length f out ty by tu cu wide =
+    ap (λ l. length l) (spec_call f out ty by tu cu wide)
+    ∙ rows_length (drop (ty * f.width) f.y) (own_bottom f by) (drop (tu * uv_width f) f.u)
+        (drop (tu * uv_width f) f.v) (drop (cu * uv_width f) f.u) (drop (cu * uv_width f) f.v) out (at_row f ty)
+        (own_bd f by) f.width
+
+-- A call leaves the bytes before its rows alone.
+spec_before : (f : Frame) (out : List ℕ) (ty : ℕ) (by : Option ℕ) (tu cu k : ℕ) → 1 ≤ f.width → k < at_row f ty
+    → ((b : ℕ) → by ≡ Some b → k < at_row f b)
+    → get_or (upsample_line_pair f out ty by tu cu) k 0 ≡ get_or out k 0
+spec_before f out ty None tu cu k wide lt low =
+    ap (λ l. get_or l k 0) (spec_call f out ty None tu cu wide)
+    ∙ rows_off (drop (ty * f.width) f.y) None (drop (tu * uv_width f) f.u) (drop (tu * uv_width f) f.v)
+        (drop (cu * uv_width f) f.u) (drop (cu * uv_width f) f.v) out (at_row f ty) 0 f.width k wide (inl lt)
+spec_before f out ty (Some b) tu cu k wide lt low =
+    ap (λ l. get_or l k 0) (spec_call f out ty (Some b) tu cu wide)
+    ∙ rows_off (drop (ty * f.width) f.y) (Some (drop (b * f.width) f.y)) (drop (tu * uv_width f) f.u)
+        (drop (tu * uv_width f) f.v) (drop (cu * uv_width f) f.u) (drop (cu * uv_width f) f.v) out (at_row f ty)
+        (at_row f b) f.width k wide (inl lt, inl (low b refl))
+
+-- ---- The picture between the calls
+
+pub after_length : (f : Frame) (n : ℕ) → 1 ≤ f.width → length (fancy_after f n) ≡ 4 * f.width * f.height
+after_length f zero wide =
+    ap (λ l. length l) (fancy_start f) ∙ spec_length f (blank f) 0 None 0 0 wide
+    ∙ length-replicate {A = ℕ} (4 * f.width * f.height) 0
+after_length f (suc n) wide =
+    ap (λ l. length l) (fancy_next f n)
+    ∙ spec_length f (fancy_after f n) (2 * n + 1) (Some (2 * n + 2)) n (n + 1) wide
+    ∙ after_length f n wide
+
+-- The rows `0 .. 2n` do not change after the call `n`.
+after_more : (f : Frame) (n m k : ℕ) → 1 ≤ f.width → k < at_row f (2 * n + 1)
+    → get_or (fancy_after f (m + n)) k 0 ≡ get_or (fancy_after f n) k 0
+after_more f n zero k wide lt = let e : 0 + n ≡ n = omega in ap (λ m. get_or (fancy_after f m) k 0) e
+after_more f n (suc m) k wide lt =
+    let e : suc m + n ≡ suc (m + n) = omega in
+    let top : (2 * n + 1) * f.width ≤ (2 * (m + n) + 1) * f.width = row_le (2 * n + 1) (2 * (m + n) + 1) f.width omega in
+    let low : (2 * n + 1) * f.width ≤ (2 * (m + n) + 2) * f.width = row_le (2 * n + 1) (2 * (m + n) + 2) f.width omega in
+    ap (λ m. get_or (fancy_after f m) k 0) e
+    ∙ ap (λ l. get_or l k 0) (fancy_next f (m + n))
+    ∙ spec_before f (fancy_after f (m + n)) (2 * (m + n) + 1) (Some (2 * (m + n) + 2)) (m + n) (m + n + 1) k wide
+        (omega only (lt, top))
+        (λ b eb. subst (λ o. elim o as (λ _. Type 0) [ None ↦ ⊤ | Some b ↦ k < at_row f b ]) eb (omega only (lt, low)))
+    ∙ after_more f n m k wide lt
+
+-- **The rows `0 .. 2n` of the specification's picture are there after the call `n`.**
+pub picture_after : (f : Frame) (n k : ℕ) → 1 ≤ f.width → 2 * n < f.height → k < at_row f (2 * n + 1)
+    → get_or (frame_to_rgba f) k 0 ≡ get_or (fancy_after f n) k 0
+picture_after f n k wide high lt =
+    let cases : (f.height % 2 ≡ 1) ⊎ (f.height % 2 ≡ 0) = omega in
+    elim cases [
+      inl odd ↦
+        let e : f.height / 2 ≡ f.height / 2 - n + n = omega only (high, odd) in
+        ap (λ l. get_or l k 0) (fancy_odd f wide odd ∙ ap (λ m. fancy_after f m) e)
+        ∙ after_more f n (f.height / 2 - n) k wide lt
+    | inr even ↦
+        let e : f.height / 2 - 1 ≡ f.height / 2 - 1 - n + n = omega only (high, even) in
+        let room : (2 * n + 1) * f.width ≤ (f.height - 1) * f.width =
+            row_le (2 * n + 1) (f.height - 1) f.width (omega only (high, even)) in
+        ap (λ l. get_or l k 0) (fancy_even f wide (omega only (high)) even)
+        ∙ spec_before f (fancy_after f (f.height / 2 - 1)) (f.height - 1) None (f.height / 2 - 1) (f.height / 2 - 1) k
+            wide (omega only (lt, room)) (λ b eb. absurd (none_some b eb))
+        ∙ ap (λ m. get_or (fancy_after f m) k 0) e
+        ∙ after_more f n (f.height / 2 - 1 - n) k wide lt
+    ]
+  where
+    none_some : (b : ℕ) → None ≡ Some b → ⊥
+    none_some b e = cc only (e)
+
+pub picture_length : (f : Frame) → 1 ≤ f.width → 1 ≤ f.height → length (frame_to_rgba f) ≡ 4 * f.width * f.height
+picture_length f wide high =
+    let cases : (f.height % 2 ≡ 1) ⊎ (f.height % 2 ≡ 0) = omega in
+    elim cases [
+      inl odd ↦ ap (λ l. length l) (fancy_odd f wide odd) ∙ after_length f (f.height / 2) wide
+    | inr even ↦
+        ap (λ l. length l) (fancy_even f wide high even)
+        ∙ spec_length f (fancy_after f (f.height / 2 - 1)) (f.height - 1) None (f.height / 2 - 1) (f.height / 2 - 1)
+            wide
+        ∙ after_length f (f.height / 2 - 1) wide
+    ]
+
+-- ---- The port's calls
+
+-- The room of the specification's own picture for the rows of a call.
+row_room : (f : Frame) (r : ℕ) (out : List ℕ) → length out ≡ 4 * f.width * f.height → r < f.height
+    → at_row f r + 4 * f.width ≤ length out
+row_room f r out len lt =
+    let more : (r + 1) * f.width ≤ f.height * f.width = row_le (r + 1) f.height f.width (omega only (lt)) in
+    let split : (r + 1) * f.width ≡ r * f.width + f.width = grind in
+    let turn : 4 * f.width * f.height ≡ 4 * (f.height * f.width) = grind in
+    omega only (more, split, turn, len)
+
+-- **The first call**: `ys` is luma row 0 and `us`, `vs` are chroma row 0, all read twice.
+pub first_rows : (f : Frame) (ys us vs old : List ℕ) (td bd : ℕ) → 1 ≤ f.width → 1 ≤ f.height
+    → RowOf f.y (0 * f.width) f.width ys → RowOf f.u (0 * uv_width f) (uv_width f) us
+    → RowOf f.v (0 * uv_width f) (uv_width f) vs → td + 4 * f.width ≤ length old
+    → Agree (upsample_rows ys None us vs us vs old td bd f.width) (frame_to_rgba f) td (at_row f 0) (4 * f.width)
+first_rows f ys us vs old td bd wide high ry ru rv room i lt =
+    let w = f.width in
+    let blank_len : length (blank f) ≡ 4 * w * f.height = length-replicate {A = ℕ} (4 * w * f.height) 0 in
+    let both =
+        rows_agree ys None us vs us vs old (blank f) td bd (at_row f 0) 0 w wide room
+          (row_room f 0 (blank f) blank_len high) in
+    let spec : upsample_line_pair f (blank f) 0 None 0 0 ≡ upsample_rows ys None us vs us vs (blank f) (at_row f 0) 0 w =
+        line_pair_rows f (blank f) 0 None 0 0 ys None us vs us vs (at_row f 0) 0 (wide, ry, ru, rv, ru, rv, refl, tt) in
+    let here : at_row f 0 + i < at_row f (2 * 0 + 1) = grind only (lt) in
+    both.0 i lt
+    ∙ sym (ap (λ l. get_or l (at_row f 0 + i) 0) (fancy_start f ∙ spec))
+    ∙ sym (picture_after f 0 (at_row f 0 + i) wide high here)
+
+-- **The call `n + 1` of the loop**: the luma rows `2n + 1` and `2n + 2`, the chroma rows `n` and `n + 1`.
+pub pair_rows : (f : Frame) (n : ℕ) (ys yb us vs uc vc old : List ℕ) (td bd : ℕ) → 1 ≤ f.width
+    → 2 * n + 2 < f.height
+    → RowOf f.y ((2 * n + 1) * f.width) f.width ys → RowOf f.y ((2 * n + 2) * f.width) f.width yb
+    → RowOf f.u (n * uv_width f) (uv_width f) us → RowOf f.v (n * uv_width f) (uv_width f) vs
+    → RowOf f.u ((n + 1) * uv_width f) (uv_width f) uc → RowOf f.v ((n + 1) * uv_width f) (uv_width f) vc
+    → td + 4 * f.width ≤ bd → bd + 4 * f.width ≤ length old
+    → Agree (upsample_rows ys (Some yb) us vs uc vc old td bd f.width) (frame_to_rgba f) td (at_row f (2 * n + 1))
+        (4 * f.width)
+      × Agree (upsample_rows ys (Some yb) us vs uc vc old td bd f.width) (frame_to_rgba f) bd
+          (at_row f (2 * n + 2)) (4 * f.width)
+pair_rows f n ys yb us vs uc vc old td bd wide high ry rb ru rv ruc rvc apart room =
+    let w = f.width in
+    let prev = fancy_after f n in
+    let plen : length prev ≡ 4 * w * f.height = after_length f n wide in
+    let next : (2 * n + 2) * w ≡ (2 * n + 1) * w + w = grind in
+    let next2 : (2 * suc n + 1) * w ≡ (2 * n + 2) * w + w = grind in
+    let both =
+        rows_agree ys (Some yb) us vs uc vc old prev td bd (at_row f (2 * n + 1)) (at_row f (2 * n + 2)) w wide
+          (apart, room) (omega only (next), row_room f (2 * n + 2) prev plen high) in
+    let spec :
+        fancy_after f (suc n)
+          ≡ upsample_rows ys (Some yb) us vs uc vc prev (at_row f (2 * n + 1)) (at_row f (2 * n + 2)) w =
+        fancy_next f n
+        ∙ line_pair_rows f prev (2 * n + 1) (Some (2 * n + 2)) n (n + 1) ys (Some yb) us vs uc vc
+            (at_row f (2 * n + 1)) (at_row f (2 * n + 2)) (wide, ry, ru, rv, ruc, rvc, refl, (rb, refl)) in
+    let fits : 2 * suc n < f.height = omega only (high) in
+    ( (λ i lt.
+        both.0.0 i lt
+        ∙ sym (ap (λ l. get_or l (at_row f (2 * n + 1) + i) 0) spec)
+        ∙ sym (picture_after f (suc n) (at_row f (2 * n + 1) + i) wide fits (omega only (lt, next, next2))))
+    , (λ i lt.
+        both.0.1 i lt
+        ∙ sym (ap (λ l. get_or l (at_row f (2 * n + 2) + i) 0) spec)
+        ∙ sym (picture_after f (suc n) (at_row f (2 * n + 2) + i) wide fits (omega only (lt, next, next2)))) )
+
+-- **The last call**, for an even height: the last luma row, and the last chroma row twice.
+pub last_rows : (f : Frame) (ys us vs old : List ℕ) (td bd : ℕ) → 1 ≤ f.width → 1 ≤ f.height → f.height % 2 ≡ 0
+    → RowOf f.y ((f.height - 1) * f.width) f.width ys
+    → RowOf f.u ((f.height / 2 - 1) * uv_width f) (uv_width f) us
+    → RowOf f.v ((f.height / 2 - 1) * uv_width f) (uv_width f) vs → td + 4 * f.width ≤ length old
+    → Agree (upsample_rows ys None us vs us vs old td bd f.width) (frame_to_rgba f) td (at_row f (f.height - 1))
+        (4 * f.width)
+last_rows f ys us vs old td bd wide high even ry ru rv room i lt =
+    let w = f.width in
+    let c = f.height / 2 - 1 in
+    let prev = fancy_after f c in
+    let both =
+        rows_agree ys None us vs us vs old prev td bd (at_row f (f.height - 1)) 0 w wide room
+          (row_room f (f.height - 1) prev (after_length f c wide) (omega only (high))) in
+    let spec :
+        upsample_line_pair f prev (f.height - 1) None c c
+          ≡ upsample_rows ys None us vs us vs prev (at_row f (f.height - 1)) 0 w =
+        line_pair_rows f prev (f.height - 1) None c c ys None us vs us vs (at_row f (f.height - 1)) 0
+          (wide, ry, ru, rv, ru, rv, refl, tt) in
+    both.0 i lt ∙ sym (ap (λ l. get_or l (at_row f (f.height - 1) + i) 0) (fancy_even f wide high even ∙ spec))

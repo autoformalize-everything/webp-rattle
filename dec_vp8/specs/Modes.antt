@@ -1,0 +1,1574 @@
+-- The intra modes: libwebp's numbers and the specification's, and the mode trees that
+-- `ParseIntraMode` hardcodes against `read_tree` over the tables (spec_vp8/specs/ModeMV.antt).
+
+from Rattle.webp_spec_vp8.specs.Basics use bool_to_nat, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.BoolDecoder use
+    BoolDecoder, BoolM, bool_get, get, pure, read_tree, read_tree_go, spec_prims, ◌>>=◌
+from Rattle.webp_spec_vp8.specs.BoolDecoder use for_count_m
+from Rattle.webp_spec_vp8.specs.Header use EntropyHdr, SegmentHdr
+from Rattle.webp_spec_vp8.specs.ModeMV use
+    MbInfo, above_block_mode, decode_kf_mb_mode, left_block_mode, mb_info_zero, modemv_process_row, read_segment_id
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_other, at_set_same
+from Rattle.dec_vp8.types use vp8i_dec-VP8MBData as VP8MBData
+from Rattle.webp_spec_vp8.specs.Tables use
+    b_mode_tree, kf_b_mode_probs, kf_uv_mode_probs, kf_y_mode_probs, kf_y_mode_tree, uv_mode_tree
+from Rattle.utils_vp8.specs use GetsBit
+from Rattle.dec_vp8.specs.Room use
+    Keeps, Reads, Rel, Spent, gets_open, gets_shut, keeps_bind, keeps_for, keeps_get, keeps_if, keeps_tree, open_or_shut,
+    reads_bind, reads_map, reads_pure
+from Rattle.dec_vp8.specs.TokenLaws use bool_cases
+from Rattle.dec_vp8.specs.Proba use count_snoc
+from Rattle.dec_vp8.specs.Quant use below, below_at, still_open
+from Rattle.dec_vp8.specs.Reading use flag_off, flag_on
+from Rattle.dsp_dec.specs.Clip use eqb_ℤ_true
+from RattleIntegers.Integer use eqb_ℤ, ltb_ℤ, neg_ℤ, negsuc, positive_part
+from RattleIntegers.Proofs.Integer use integers
+from Rattle.utils_vp8.types use bit_reader_utils-VP8BitReader as VP8BitReader
+from Rattle.dec_vp8.types use tables-K_Y_MODES_INTRA4 as K_Y_MODES_INTRA4
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- The numbers
+
+-- libwebp's 4x4 mode as the specification's: 4 `B_RD_PRED`, 5 `B_VR_PRED`, 6 `B_LD_PRED` are 5, 6, 4.
+abbrev pub sub_mode : ℕ → ℕ
+sub_mode m = cond (eqb m 4) 5 (cond (eqb m 5) 6 (cond (eqb m 6) 4 m))
+
+-- libwebp's 16x16 or chroma mode (0 DC, 1 TM, 2 V, 3 H) as the specification's (0 DC, 1 V, 2 H, 3 TM).
+abbrev pub big_mode : ℕ → ℕ
+big_mode m = cond (eqb m 1) 3 (cond (eqb m 2) 1 (cond (eqb m 3) 2 m))
+
+-- ---- A bit at a probability
+
+pub reads_get : (a b : VP8BitReader) (p r : ℕ) → p ≤ 255 → GetsBit a p b r
+    → Reads (get spec_prims p) a b (not (eqb r 0))
+unfolding spec_prims
+reads_get a b p r small g =
+    ( g.0, g.1
+    , (λ d rel open_.
+        let h = gets_open a b p r g d rel small open_ in
+        (bit_of (bool_get d p).0 r h.0, h.1))
+    , (λ d rel start_ shut. gets_shut a b p r g d rel small start_ shut) )
+  where
+    bit_of : (x : Bool) (n : ℕ) → n ≡ bool_to_nat x → not (eqb n 0) ≡ x
+    bit_of true n is = ap (λ t. not (eqb t 0)) is
+    bit_of false n is = ap (λ t. not (eqb t 0)) is
+
+-- A bit, then what the port does on its value: `r` is 0, or it is not.
+pub reads_branch : {A : Type 0} (f : Bool → BoolM A) (a b c : VP8BitReader) (p r : ℕ) (v : A) → ((t : Bool) → Keeps (f t)) → p ≤ 255
+    → GetsBit a p b r → ((r ≢ 0) × Reads (f true) b c v) ⊎ ((r ≡ 0) × Reads (f false) b c v)
+    → Reads (get spec_prims p >>= f) a c v
+reads_branch f a b c p r v keeps small g ways =
+    reads_bind (get spec_prims p) f a b c (not (eqb r 0)) v keeps (reads_get a b p r small g)
+      (elim ways [
+        inl w ↦ subst (λ t. Reads (f t) b c v) (sym (flag_on r w.0)) w.1
+      | inr w ↦ subst (λ t. Reads (f t) b c v) (sym (flag_off r w.0)) w.1
+      ])
+
+-- The same action, written another way.
+pub reads_eq : {A : Type 0} (m n : BoolM A) (a b : VP8BitReader) (v : A) → ((d : BoolDecoder) → m d ≡ n d)
+    → Reads n a b v → Reads m a b v
+reads_eq m n a b v same r =
+    (r.0, r.1, (λ d rel open_. subst (λ x. (v ≡ x.0) × Rel b x.1) (sym (same d)) (r.2 d rel open_)),
+      (λ d rel start_ shut. subst (λ x. Spent x.1) (sym (same d)) (r.3 d rel start_ shut)))
+
+-- ---- The two hardcoded trees
+
+abbrev pub y_tree : BoolM ℕ
+y_tree =
+    get spec_prims 145 >>= λ b.
+    if b then
+      (get spec_prims 156 >>= λ c.
+        if c then (get spec_prims 128 >>= λ e. pure (if e then 3 else 2))
+        else (get spec_prims 163 >>= λ e. pure (if e then 1 else 0)))
+    else pure 4
+
+abbrev pub uv_tree : BoolM ℕ
+uv_tree =
+    get spec_prims 142 >>= λ b.
+    if b then
+      (get spec_prims 114 >>= λ c.
+        if c then (get spec_prims 183 >>= λ e. pure (if e then 3 else 2)) else pure 1)
+    else pure 0
+
+-- One turn of `read_tree_go`.
+abbrev turn : (t : List ℤ) (probs : List ℕ) (off f i : ℕ) (r : Bool × BoolDecoder) → ℕ × BoolDecoder
+turn t probs off f i r =
+    (if ltb_ℤ (pos 0) (get_or t (i + bool_to_nat r.0) (pos 0)) then
+       read_tree_go spec_prims t probs off f (positive_part (get_or t (i + bool_to_nat r.0) (pos 0)))
+     else pure (positive_part (neg_ℤ (get_or t (i + bool_to_nat r.0) (pos 0))))) r.1
+
+pub y_tree_is : (d : BoolDecoder) → read_tree spec_prims kf_y_mode_tree kf_y_mode_probs 0 d ≡ y_tree d
+unfolding read_tree read_tree_go kf_y_mode_tree kf_y_mode_probs spec_prims
+y_tree_is d = one (bool_get d 145)
+  where
+    three : (r : Bool × BoolDecoder) → turn kf_y_mode_tree kf_y_mode_probs 0 5 6 r ≡ pure (if r.0 then 3 else 2) r.1
+    three (true, e) = refl
+    three (false, e) = refl
+    four : (r : Bool × BoolDecoder) → turn kf_y_mode_tree kf_y_mode_probs 0 5 4 r ≡ pure (if r.0 then 1 else 0) r.1
+    four (true, e) = refl
+    four (false, e) = refl
+    two : (r : Bool × BoolDecoder) → turn kf_y_mode_tree kf_y_mode_probs 0 6 2 r
+        ≡ (if r.0 then (get spec_prims 128 >>= λ e. pure (if e then 3 else 2))
+           else (get spec_prims 163 >>= λ e. pure (if e then 1 else 0))) r.1
+    two (true, e) = three (bool_get e 128)
+    two (false, e) = four (bool_get e 163)
+    one : (r : Bool × BoolDecoder) → turn kf_y_mode_tree kf_y_mode_probs 0 7 0 r
+        ≡ (if r.0 then
+             (get spec_prims 156 >>= λ c.
+               if c then (get spec_prims 128 >>= λ e. pure (if e then 3 else 2))
+               else (get spec_prims 163 >>= λ e. pure (if e then 1 else 0)))
+           else pure 4) r.1
+    one (true, e) = two (bool_get e 156)
+    one (false, e) = refl
+
+pub uv_tree_is : (d : BoolDecoder) → read_tree spec_prims uv_mode_tree kf_uv_mode_probs 0 d ≡ uv_tree d
+unfolding read_tree read_tree_go uv_mode_tree kf_uv_mode_probs spec_prims
+uv_tree_is d = one (bool_get d 142)
+  where
+    three : (r : Bool × BoolDecoder) → turn uv_mode_tree kf_uv_mode_probs 0 3 4 r ≡ pure (if r.0 then 3 else 2) r.1
+    three (true, e) = refl
+    three (false, e) = refl
+    two : (r : Bool × BoolDecoder) → turn uv_mode_tree kf_uv_mode_probs 0 4 2 r
+        ≡ (if r.0 then (get spec_prims 183 >>= λ e. pure (if e then 3 else 2)) else pure 1) r.1
+    two (true, e) = three (bool_get e 183)
+    two (false, e) = refl
+    one : (r : Bool × BoolDecoder) → turn uv_mode_tree kf_uv_mode_probs 0 5 0 r
+        ≡ (if r.0 then
+             (get spec_prims 114 >>= λ c.
+               if c then (get spec_prims 183 >>= λ e. pure (if e then 3 else 2)) else pure 1)
+           else pure 0) r.1
+    one (true, e) = two (bool_get e 114)
+    one (false, e) = refl
+
+-- ---- The 4x4 tree
+
+-- `prob` is the row of nine probabilities of the specification's table at `off`.
+abbrev pub ProbRow : (prob : List ℕ) (off : ℕ) → Type 0
+ProbRow prob off = (n v : ℕ) → n < 9 → get_elem? prob n ≡ Some v → (v ≡ get_or kf_b_mode_probs (off + n) 0) × (v ≤ 255)
+
+abbrev pub b_tree : (off : ℕ) → BoolM ℕ
+b_tree off = read_tree spec_prims b_mode_tree kf_b_mode_probs off
+
+-- What is left of `read_tree` at libwebp's `i`: the node `i`, or the leaf `-i`.
+abbrev pub at_node : (off f : ℕ) (i : ℤ) → BoolM ℕ
+at_node off f i =
+    if ltb_ℤ (pos 0) i then read_tree_go spec_prims b_mode_tree kf_b_mode_probs off f (2 * positive_part i)
+    else pure (sub_mode (positive_part (neg_ℤ i)))
+
+-- libwebp's `i` in the loop of the generic tree parsing: what is left of `src`, which began at `start`.
+-- For `TreeInv` that is the whole mode, for `ModeLoop` the rest of it after its first bit.
+abbrev pub TreeFrom : (src : ℕ → BoolM ℕ) (start cur : VP8BitReader) (prob : List ℕ) (i : ℤ) → Type 0
+TreeFrom src start cur prob i =
+    (i ≤ℤ pos 8) × (positive_part (neg_ℤ i) ≤ 9) × (cur.buf.now ≡ start.buf.now) × (start.eof ≡ true → cur.eof ≡ true)
+    × ((off : ℕ) → ProbRow prob off → (d : BoolDecoder) → Rel start d → cur.eof ≡ false
+        → (dc : BoolDecoder) × (f : ℕ) × Rel cur dc × (ltb_ℤ (pos 0) i ≡ true → 18 ≤ f + positive_part i)
+          × (src off d ≡ at_node off f i dc))
+    × ((off : ℕ) → ProbRow prob off → (d : BoolDecoder) → Rel start d → start.eof ≡ false → cur.eof ≡ true
+        → Spent (src off d).1)
+
+abbrev pub TreeInv : (start cur : VP8BitReader) (prob : List ℕ) (i : ℤ) → Type 0
+TreeInv = TreeFrom b_tree
+
+-- The loop only sees the reader `b0` after the first bit, where `i` was `i0`.
+abbrev pub ModeLoop : (b0 cur : VP8BitReader) (prob : List ℕ) (i0 i : ℤ) → Type 0
+ModeLoop b0 cur prob i0 i =
+    (f0 : ℕ) → (ltb_ℤ (pos 0) i0 ≡ true → 18 ≤ f0 + positive_part i0) → TreeFrom (λ off. at_node off f0 i0) b0 cur prob i
+
+-- An entry `j` of `K_Y_MODES_INTRA4` and the entry `s` of `b_mode_tree` at the same place, under
+-- the node `n`: both are nodes, `s` twice `j` and after `n`, or both are leaves of one mode.
+abbrev agree : (j s : ℤ) (n : ℕ) → Bool
+agree j s n =
+    (if ltb_ℤ (pos 0) j then ltb_ℤ (pos 0) s && eqb (positive_part s) (2 * positive_part j) && ltb n (positive_part j)
+     else not (ltb_ℤ (pos 0) s) && eqb (positive_part (neg_ℤ s)) (sub_mode (positive_part (neg_ℤ j))))
+    && leb (positive_part j) 8 && leb (positive_part (neg_ℤ j)) 9
+
+abbrev tree_ok : (m : ℕ) → Bool
+tree_ok m = agree (get_or K_Y_MODES_INTRA4 m (pos 0)) (get_or b_mode_tree m (pos 0)) (m / 2)
+
+trees : below tree_ok 18 ≡ true
+unfolding below b_mode_tree
+trees = refl
+
+-- What `read_tree_go` does with the entry `s`.
+abbrev at_entry : (off f : ℕ) (s : ℤ) → BoolM ℕ
+at_entry off f s =
+    if ltb_ℤ (pos 0) s then read_tree_go spec_prims b_mode_tree kf_b_mode_probs off f (positive_part s)
+    else pure (positive_part (neg_ℤ s))
+
+entry_same : (off f n : ℕ) (j s : ℤ) (d : BoolDecoder) → agree j s n ≡ true → 18 ≤ suc f + n
+    → (ltb_ℤ (pos 0) j ≡ true → 18 ≤ f + positive_part j) × (positive_part j ≤ 8) × (positive_part (neg_ℤ j) ≤ 9)
+      × (at_entry off f s d ≡ at_node off f j d)
+entry_same off f n j s d ok fuel = go (ltb_ℤ (pos 0) j) refl
+  where
+    go : (b : Bool) → ltb_ℤ (pos 0) j ≡ b
+        → (ltb_ℤ (pos 0) j ≡ true → 18 ≤ f + positive_part j) × (positive_part j ≤ 8) × (positive_part (neg_ℤ j) ≤ 9)
+          × (at_entry off f s d ≡ at_node off f j d)
+    go true is =
+        let s_is : ltb_ℤ (pos 0) s ≡ true = grind only (ok, is) in
+        let twice : positive_part s ≡ 2 * positive_part j = grind only (ok, is) in
+        let after : n < positive_part j = grind only (ok, is) in
+        ( (λ _. omega (fuel, after)), grind only (ok), grind only (ok)
+        , ap (λ b. (if b then read_tree_go spec_prims b_mode_tree kf_b_mode_probs off f (positive_part s)
+                    else pure (positive_part (neg_ℤ s))) d) s_is
+          ∙ ap (λ k. read_tree_go spec_prims b_mode_tree kf_b_mode_probs off f k d) twice
+          ∙ sym (ap (λ b. (if b then read_tree_go spec_prims b_mode_tree kf_b_mode_probs off f (2 * positive_part j)
+                    else pure (sub_mode (positive_part (neg_ℤ j)))) d) is) )
+    go false is =
+        let s_is : ltb_ℤ (pos 0) s ≡ false = grind only (ok, is) in
+        let leaf : positive_part (neg_ℤ s) ≡ sub_mode (positive_part (neg_ℤ j)) = grind only (ok, is) in
+        ( (λ t. absurd (grind only (is, t))), grind only (ok), grind only (ok)
+        , ap (λ b. (if b then read_tree_go spec_prims b_mode_tree kf_b_mode_probs off f (positive_part s)
+                    else pure (positive_part (neg_ℤ s))) d) s_is
+          ∙ ap (λ k. pure k d) leaf
+          ∙ sym (ap (λ b. (if b then read_tree_go spec_prims b_mode_tree kf_b_mode_probs off f (2 * positive_part j)
+                    else pure (sub_mode (positive_part (neg_ℤ j)))) d) is) )
+
+-- ---- The loop of the generic tree parsing
+
+turn_keeps : (off f i : ℕ) (r : Bool × BoolDecoder) → Spent r.1 → Spent (turn b_mode_tree kf_b_mode_probs off f i r).1
+turn_keeps off f i r s =
+    let j = get_or b_mode_tree (i + bool_to_nat r.0) (pos 0) in
+    keeps_if (ltb_ℤ (pos 0) j) (read_tree_go spec_prims b_mode_tree kf_b_mode_probs off f (positive_part j))
+      (pure (positive_part (neg_ℤ j))) (keeps_tree b_mode_tree kf_b_mode_probs off f (positive_part j)) (λ e x. x) r.1 s
+
+-- One bit under the node `n`.
+bit_step : (src : ℕ → BoolM ℕ) (start cur cur' : VP8BitReader) (prob : List ℕ) (n p r : ℕ) (j : ℤ) → n ≤ 8
+    → get_elem? prob n ≡ Some p → GetsBit cur p cur' r → get_elem? K_Y_MODES_INTRA4 (2 * n + r) ≡ Some j
+    → cur.buf.now ≡ start.buf.now → (start.eof ≡ true → cur.eof ≡ true)
+    → ((off : ℕ) → ProbRow prob off → (d : BoolDecoder) → Rel start d → cur.eof ≡ false
+        → (dc : BoolDecoder) × (f : ℕ) × Rel cur dc × (18 ≤ suc f + n)
+          × (src off d ≡ read_tree_go spec_prims b_mode_tree kf_b_mode_probs off (suc f) (2 * n) dc))
+    → ((off : ℕ) → ProbRow prob off → (d : BoolDecoder) → Rel start d → start.eof ≡ false → cur.eof ≡ true
+        → Spent (src off d).1)
+    → TreeFrom src start cur' prob j
+unfolding read_tree_go spec_prims
+bit_step src start cur cur' prob n p r j small p_at g j_at buf_is mono sem ends =
+    let r_le : r ≤ 1 = g.2 in
+    let j_is : j ≡ get_or K_Y_MODES_INTRA4 (2 * n + r) (pos 0) = 
+        some_inj (sym j_at ∙ get_elem?-eq-get_or K_Y_MODES_INTRA4 (pos 0) (at_bound K_Y_MODES_INTRA4 (2 * n + r) j_at)) in
+    let half : (2 * n + r) / 2 ≡ n = omega (r_le) in
+    let s : ℤ = get_or b_mode_tree (2 * n + r) (pos 0) in
+    let ok : agree j s n ≡ true =
+        subst (λ x. agree x s n ≡ true) (sym j_is)
+          (subst (λ h. agree (get_or K_Y_MODES_INTRA4 (2 * n + r) (pos 0)) s h ≡ true) half
+            (below_at tree_ok 18 (2 * n + r) trees (omega (small, r_le)))) in
+    ( le8 j (agree_small j s n ok).0, (agree_small j s n ok).1, g.0 ∙ buf_is, (λ e. g.1 (mono e))
+    , (λ off row d rel open_.
+        let h = sem off row d rel (still_open cur cur' g.1 open_) in
+        let dc = h.0 in
+        let f = h.1 in
+        let p_row = row n p (omega (small)) p_at in
+        let bit = gets_open cur cur' p r g dc h.2 p_row.1 open_ in
+        let same = entry_same off f n j s (bool_get dc p).1 ok h.3 in
+        let node : 2 * n / 2 ^ 1 ≡ n = omega in
+        let prob_is : get_or kf_b_mode_probs (off + 2 * n / 2 ^ 1) 0 ≡ p =
+            ap (λ k. get_or kf_b_mode_probs (off + k) 0) node ∙ sym p_row.0 in
+        ( (bool_get dc p).1, f, bit.1, same.0
+        , h.4
+          ∙ ap (λ q. turn b_mode_tree kf_b_mode_probs off f (2 * n) (bool_get dc q)) prob_is
+          ∙ ap (λ t. at_entry off f (get_or b_mode_tree (2 * n + t) (pos 0)) (bool_get dc p).1) (sym bit.0)
+          ∙ same.3 ))
+    , (λ off row d rel start_ shut.
+        elim (open_or_shut cur.eof) [
+          inl gone ↦ ends off row d rel start_ gone
+        | inr still ↦
+            (let h = sem off row d rel still in
+             let p_row = row n p (omega (small)) p_at in
+             let node : 2 * n / 2 ^ 1 ≡ n = omega in
+             let prob_is : get_or kf_b_mode_probs (off + 2 * n / 2 ^ 1) 0 ≡ p =
+                 ap (λ k. get_or kf_b_mode_probs (off + k) 0) node ∙ sym p_row.0 in
+             subst (λ (t : ℕ × BoolDecoder). Spent t.1)
+               (sym (h.4 ∙ ap (λ q. turn b_mode_tree kf_b_mode_probs off h.1 (2 * n) (bool_get h.0 q)) prob_is))
+               (turn_keeps off h.1 (2 * n) (bool_get h.0 p) (gets_shut cur cur' p r g h.0 h.2 p_row.1 still shut)))
+        ]) )
+  where
+    some_inj : {A : Type 0} {x y : A} → Some x ≡ Some y → x ≡ y
+    some_inj e = grind (e)
+    le8 : (i : ℤ) → positive_part i ≤ 8 → i ≤ℤ pos 8
+    le8 (pos k) h = omega (h)
+    le8 (negsuc k) h = omega
+    agree_small : (i t : ℤ) (m : ℕ) → agree i t m ≡ true → (positive_part i ≤ 8) × (positive_part (neg_ℤ i) ≤ 9)
+    agree_small i t m ok = (grind only (ok), grind only (ok))
+
+-- The first bit of a mode.
+pub tree_start : (start cur : VP8BitReader) (prob : List ℕ) (p r : ℕ) (j : ℤ) → get_elem? prob 0 ≡ Some p
+    → GetsBit start p cur r → get_elem? K_Y_MODES_INTRA4 r ≡ Some j → TreeInv start cur prob j
+unfolding read_tree b_mode_tree
+tree_start start cur prob p r j p_at g j_at =
+    bit_step b_tree start start cur prob 0 p r j omega p_at g (ap (get_elem? K_Y_MODES_INTRA4) (zero_add r) ∙ j_at) refl (λ e. e)
+      (λ off row d rel open_. (d, 17, rel, omega, refl))
+      (λ off row d rel start_ shut. absurd (grind (start_, shut)))
+  where
+    zero_add : (k : ℕ) → 2 * 0 + k ≡ k
+    zero_add k = omega
+
+-- One bit more: `n` is libwebp's `i`, a node.
+pub tree_next : (src : ℕ → BoolM ℕ) (start cur cur' : VP8BitReader) (prob : List ℕ) (i : ℤ) (n p r : ℕ) (j : ℤ) → i ≡ pos n → 1 ≤ n
+    → TreeFrom src start cur prob i → get_elem? prob n ≡ Some p → GetsBit cur p cur' r
+    → get_elem? K_Y_MODES_INTRA4 (2 * n + r) ≡ Some j → TreeFrom src start cur' prob j
+tree_next src start cur cur' prob i n p r j i_is some inv p_at g j_at =
+    let here = subst (λ t. TreeFrom src start cur prob t) i_is inv in
+    bit_step src start cur cur' prob n p r j (omega (here.0)) p_at g j_at here.2 here.3
+      (λ off row d rel open_.
+        let h = here.4 off row d rel open_ in
+        let node : ltb_ℤ (pos 0) (pos n) ≡ true = grind (some) in
+        let fuel : 18 ≤ h.1 + n = h.3 node in
+        let g_is : h.1 ≡ suc (h.1 - 1) = omega (fuel, here.0) in
+        ( h.0, h.1 - 1, h.2, omega (fuel, here.0)
+        , h.4
+          ∙ ap (λ b. (if b then read_tree_go spec_prims b_mode_tree kf_b_mode_probs off h.1 (2 * n)
+                      else pure (sub_mode (positive_part (neg_ℤ (pos n))))) h.0) node
+          ∙ ap (λ f. read_tree_go spec_prims b_mode_tree kf_b_mode_probs off f (2 * n) h.0) g_is ))
+      here.5
+
+pub loop_start : (start b0 : VP8BitReader) (prob : List ℕ) (i : ℤ) → TreeInv start b0 prob i → ModeLoop b0 b0 prob i i
+loop_start start b0 prob i inv f0 fuel =
+    (inv.0, inv.1, refl, (λ e. e), (λ off row d rel open_. (d, f0, rel, fuel, refl)), (λ off row d rel start_ shut. absurd (grind (start_, shut))))
+
+pub tree_join : (start b0 cur : VP8BitReader) (prob : List ℕ) (i0 i : ℤ) → TreeInv start b0 prob i0
+    → ModeLoop b0 cur prob i0 i → TreeInv start cur prob i
+tree_join start b0 cur prob i0 i inv loop =
+    let any = loop 18 (λ _. omega) in
+    ( any.0, any.1, any.2 ∙ inv.2, (λ e. any.3 (inv.3 e))
+    , (λ off row d rel open_.
+        let h = inv.4 off row d rel (still_open b0 cur any.3 open_) in
+        let k = (loop h.1 h.3).4 off row h.0 h.2 open_ in
+        (k.0, k.1, k.2, k.3, h.4 ∙ k.4))
+    , (λ off row d rel start_ shut.
+        elim (open_or_shut b0.eof) [
+          inl gone ↦ inv.5 off row d rel start_ gone
+        | inr still ↦
+            (let h = inv.4 off row d rel still in
+             subst (λ (t : ℕ × BoolDecoder). Spent t.1) (sym h.4) ((loop h.1 h.3).5 off row h.0 h.2 still shut))
+        ]) )
+
+-- At a leaf: the mode is read.
+pub tree_end : (start cur : VP8BitReader) (prob : List ℕ) (i : ℤ) (off : ℕ) → i ≤ℤ pos 0 → TreeInv start cur prob i
+    → ProbRow prob off → Reads (b_tree off) start cur (sub_mode (positive_part (neg_ℤ i)))
+tree_end start cur prob i off leaf inv row =
+    ( inv.2, inv.3
+    , (λ d rel open_.
+        let h = inv.4 off row d rel open_ in
+        let no_node : ltb_ℤ (pos 0) i ≡ false = grind (leaf) in
+        let is : b_tree off d ≡ pure (sub_mode (positive_part (neg_ℤ i))) h.0 =
+            h.4 ∙ ap (λ b. (if b then read_tree_go spec_prims b_mode_tree kf_b_mode_probs off h.1 (2 * positive_part i)
+                            else pure (sub_mode (positive_part (neg_ℤ i)))) h.0) no_node in
+        subst (λ x. (sub_mode (positive_part (neg_ℤ i)) ≡ x.0) × Rel cur x.1) (sym is) (refl, h.2))
+    , (λ d rel start_ shut. inv.5 off row d rel start_ shut) )
+
+-- ---- The table of the 4x4 modes' probabilities
+
+-- libwebp's flattened table `T` at its modes `a` (above), `l` (left) is the specification's at theirs.
+abbrev pub row_ok : (T : List ℕ) (k : ℕ) → Bool
+row_ok T k =
+    eqb (get_or T k 256) (get_or kf_b_mode_probs ((sub_mode (k / 90) * 10 + sub_mode (k / 9 % 10)) * 9 + k % 9) 0)
+    && leb (get_or T k 256) 255
+
+-- ---- The context
+
+-- `K` modes of libwebp from `at` on are the specification's context modes.
+abbrev pub TopRel : (above : MbInfo) (t : List ℕ) (top : ℕ) → Type 0
+TopRel above t top = (k : ℕ) → k < 4 → sub_mode (get_or t (top + k) 0) ≡ above_block_mode [] above k
+
+abbrev pub LeftRel : (left : MbInfo) (l : List ℕ) → Type 0
+LeftRel left l = (k : ℕ) → k < 4 → sub_mode (get_or l k 0) ≡ left_block_mode [] left (4 * k)
+
+-- The specification's turn for the sub-block `i`.
+abbrev pub sub_turn : (above left : MbInfo) → ℕ → List ℕ → BoolM (List ℕ)
+sub_turn above left = λ i modes.
+    read_tree spec_prims b_mode_tree kf_b_mode_probs
+      ((above_block_mode modes above i * 10 + left_block_mode modes left i) * 9)
+    >>= λ b. pure (set modes i b)
+
+-- The sub-blocks `0 .. n` read.
+abbrev pub subs_at : (above left : MbInfo) (m0 : List ℕ) (n : ℕ) (d : BoolDecoder) → List ℕ × BoolDecoder
+subs_at above left m0 n d = for_count_m n 0 m0 (sub_turn above left) d
+
+keeps_sub : (above left : MbInfo) (i : ℕ) (modes : List ℕ) → Keeps (sub_turn above left i modes)
+unfolding read_tree
+keeps_sub above left i modes d s =
+    keeps_b ((above_block_mode modes above i * 10 + left_block_mode modes left i) * 9) d s
+  where
+    keeps_b : (off : ℕ) → Keeps (read_tree spec_prims b_mode_tree kf_b_mode_probs off)
+    keeps_b off = keeps_tree b_mode_tree kf_b_mode_probs off (length b_mode_tree) 0
+
+-- What libwebp has, `y` rows and `x` sub-blocks of the next read: `t` is `intra_t`, `l` `intra_l`,
+-- `modes` the specification's.
+abbrev pub SubRel : (above left : MbInfo) (top y x : ℕ) (t l im modes : List ℕ) → Type 0
+SubRel above left top y x t l im modes =
+    (length modes ≡ 16)
+    × ((k : ℕ) → k < x → sub_mode (get_or t (top + k) 0) ≡ get_or modes (4 * y + k) 0)
+    × ((k : ℕ) → x ≤ k → k < 4 → sub_mode (get_or t (top + k) 0) ≡ above_block_mode modes above (4 * y + k))
+    × ((k : ℕ) → k < y → sub_mode (get_or l k 0) ≡ get_or modes (4 * k + 3) 0)
+    × ((k : ℕ) → y ≤ k → k < 4 → sub_mode (get_or l k 0) ≡ left_block_mode [] left (4 * k))
+    × ((k : ℕ) → k < 4 * y → sub_mode (get_or im k 0) ≡ get_or modes k 0)
+
+-- Only `intra_t[top .. top + 4]` changes.
+abbrev pub OnlyTop : (t0 t : List ℕ) (top : ℕ) → Type 0
+OnlyTop t0 t top =
+    (length t ≡ length t0) × ((k : ℕ) → (k < top) ⊎ (top + 4 ≤ k) → get_or t k 0 ≡ get_or t0 k 0)
+
+-- Before the row `y`; `start` is the reader before the first sub-block, `t0`, `l0` the context there.
+abbrev pub RowInv : (start cur : VP8BitReader) (t0 l0 : List ℕ) (top y : ℕ) (t l im : List ℕ) → Type 0
+RowInv start cur t0 l0 top y t l im =
+    (y ≤ 4) × (cur.buf.now ≡ start.buf.now) × (start.eof ≡ true → cur.eof ≡ true) × OnlyTop t0 t top
+    × (length l ≡ length l0) × (length im ≡ 16)
+    × ((above left : MbInfo) (m0 : List ℕ) (d : BoolDecoder) → length m0 ≡ 16 → TopRel above t0 top → LeftRel left l0
+        → Rel start d → cur.eof ≡ false
+        → Rel cur (subs_at above left m0 (4 * y) d).1
+          × SubRel above left top y 0 t l im (subs_at above left m0 (4 * y) d).0)
+    × ((above left : MbInfo) (m0 : List ℕ) (d : BoolDecoder) → length m0 ≡ 16 → TopRel above t0 top → LeftRel left l0
+        → Rel start d → start.eof ≡ false → cur.eof ≡ true → Spent (subs_at above left m0 (4 * y) d).1)
+
+-- Before the sub-block `x` of the row `y`; `m` is the mode to its left. `start` and `t0` are the
+-- reader and `intra_t` before the row.
+abbrev pub ColInv : (start cur : VP8BitReader) (t0 l im : List ℕ) (top y x : ℕ) (m : ℤ) (t : List ℕ) → Type 0
+ColInv start cur t0 l im top y x m t =
+    (x ≤ 4) × (cur.buf.now ≡ start.buf.now) × (start.eof ≡ true → cur.eof ≡ true) × OnlyTop t0 t top
+    × (m ≡ pos (positive_part m)) × (1 ≤ x → positive_part m ≤ 9)
+    × ((above left : MbInfo) (modes : List ℕ) (d : BoolDecoder) → SubRel above left top y 0 t0 l im modes
+        → Rel start d → cur.eof ≡ false
+        → Rel cur (for_count_m x (4 * y) modes (sub_turn above left) d).1
+          × SubRel above left top y x t l im (for_count_m x (4 * y) modes (sub_turn above left) d).0
+          × (x ≡ 0 → sub_mode (positive_part m) ≡ left_block_mode [] left (4 * y))
+          × (1 ≤ x → sub_mode (positive_part m)
+              ≡ get_or (for_count_m x (4 * y) modes (sub_turn above left) d).0 (4 * y + x - 1) 0))
+    × ((above left : MbInfo) (modes : List ℕ) (d : BoolDecoder) → SubRel above left top y 0 t0 l im modes
+        → Rel start d → start.eof ≡ false → cur.eof ≡ true → Spent (for_count_m x (4 * y) modes (sub_turn above left) d).1)
+
+-- Copying the row's modes to `imodes`.
+abbrev pub CopyInv : (t : List ℕ) (top at_ k : ℕ) (im0 im : List ℕ) → Type 0
+CopyInv t top at_ k im0 im =
+    (k ≤ 4) × (length im ≡ length im0)
+    × ((j : ℕ) → j < k → get_or im (at_ + j) 0 ≡ get_or t (top + j) 0)
+    × ((j : ℕ) → j < at_ → get_or im j 0 ≡ get_or im0 j 0)
+
+-- The loop that gives a 16x16 mode to the context, `i` places done.
+abbrev pub BigInv : (t0 l0 : List ℕ) (top m i : ℕ) (t l : List ℕ) → Type 0
+BigInv t0 l0 top m i t l =
+    (i ≤ 4) × OnlyTop t0 t top × (length l ≡ length l0)
+    × ((k : ℕ) → k < i → (get_or t (top + k) 0 ≡ m) × (get_or l k 0 ≡ m))
+
+-- ---- The macroblock
+
+-- The specification's macroblock header: the body of the loop of `modemv_process_row`, which
+-- starts from `mb_info_zero`.
+abbrev pub mb_header : (seg : SegmentHdr) (ent : EntropyHdr) (left above : MbInfo) → BoolM MbInfo
+mb_header seg ent left above =
+    (if seg.update_map then
+      (read_segment_id spec_prims seg >>= λ id. pure (record mb_info_zero { segment_id = id }))
+     else pure mb_info_zero) >>= λ this.
+    (if ent.coeff_skip_enabled then
+      (get spec_prims ent.coeff_skip_prob >>= λ skip. pure (record this { skip_coeff = skip }))
+     else pure this) >>= λ this.
+    decode_kf_mb_mode spec_prims (if not seg.update_map then record this { segment_id = 0 } else this) left above
+
+-- libwebp's block is the specification's `mb_info`. Without `use_skip_proba`, libwebp leaves
+-- `skip` alone and does not read it (`VP8DecodeMB`).
+abbrev pub SameMode : (use_skip : Bool) (b : VP8MBData) (mb : MbInfo) → Type 0
+SameMode use_skip b mb =
+    (b.segment ≡ mb.segment_id) × (cond use_skip b.skip false ≡ mb.skip_coeff) × (b.is_i4x4 ≡ eqb mb.y_mode 4)
+    × (b.is_i4x4 ≡ false → big_mode (get_or b.imodes 0 0) ≡ mb.y_mode)
+    × (b.is_i4x4 ≡ true → (k : ℕ) → k < 16 → sub_mode (get_or b.imodes k 0) ≡ get_or mb.modes k 0)
+    × (big_mode b.uvmode ≡ mb.uv_mode)
+
+-- The frame header's values that `ParseIntraMode` reads.
+abbrev pub SameModeHdr : (upd : Bool) (segs : List ℕ) (use_skip : Bool) (skip_p : ℕ) (seg : SegmentHdr)
+    (ent : EntropyHdr) → Type 0
+SameModeHdr upd segs use_skip skip_p seg ent =
+    (upd ≡ seg.update_map) × (seg.update_map ≡ true → segs ≡ seg.tree_probs) × (use_skip ≡ ent.coeff_skip_enabled)
+    × (ent.coeff_skip_enabled ≡ true → skip_p ≡ ent.coeff_skip_prob)
+
+-- `ParseIntraMode(dec, mb_x)`: where the reader is not at `eof` after it, libwebp has read the
+-- specification's macroblock header, and leaves the context for the macroblocks below and to the right.
+-- The last clause: where `eof` was set by it, the specification's partition is used up after the header.
+abbrev pub ParsesMode : (br0 : VP8BitReader) (t0 l0 : List ℕ) (mbs0 : List VP8MBData) (mb_x : ℕ) (upd : Bool)
+    (segs : List ℕ) (use_skip : Bool) (skip_p : ℕ) (br' : VP8BitReader) (t' l' : List ℕ) (mbs' : List VP8MBData)
+    → Type 0
+ParsesMode br0 t0 l0 mbs0 mb_x upd segs use_skip skip_p br' t' l' mbs' =
+    (br'.buf.now ≡ br0.buf.now) × (br0.eof ≡ true → br'.eof ≡ true) × OnlyTop t0 t' (4 * mb_x) × (length l' ≡ length l0)
+    × (b : VP8MBData) × (mbs' ≡ set mbs0 mb_x b) × (mb_x < length mbs0)
+    × ((seg : SegmentHdr) (ent : EntropyHdr) (above left : MbInfo) (d : BoolDecoder)
+        → SameModeHdr upd segs use_skip skip_p seg ent → TopRel above t0 (4 * mb_x) → LeftRel left l0
+        → Rel br0 d → br'.eof ≡ false
+        → Rel br' (mb_header seg ent left above d).1
+          × SameMode use_skip b (mb_header seg ent left above d).0
+          × TopRel (mb_header seg ent left above d).0 t' (4 * mb_x)
+          × LeftRel (mb_header seg ent left above d).0 l')
+    × ((seg : SegmentHdr) (ent : EntropyHdr) (above left : MbInfo) (d : BoolDecoder)
+        → SameModeHdr upd segs use_skip skip_p seg ent → TopRel above t0 (4 * mb_x) → LeftRel left l0
+        → Rel br0 d → br0.eof ≡ false → br'.eof ≡ true → Spent (mb_header seg ent left above d).1)
+
+-- ---- Lists and contexts
+
+get_set_same : (l : List ℕ) (i v : ℕ) → i < length l → get_or (set l i v) i 0 ≡ v
+get_set_same [] i v lt = absurd (omega (lt))
+get_set_same (x ∷ l) zero v lt = refl
+get_set_same (x ∷ l) (suc i) v lt = get_set_same l i v (omega (lt))
+
+get_set_other : (l : List ℕ) (i j v : ℕ) → j ≢ i → get_or (set l i v) j 0 ≡ get_or l j 0
+get_set_other [] i j v ne = refl
+get_set_other (x ∷ l) zero zero v ne = absurd (ne refl)
+get_set_other (x ∷ l) zero (suc j) v ne = refl
+get_set_other (x ∷ l) (suc i) zero v ne = refl
+get_set_other (x ∷ l) (suc i) (suc j) v ne = get_set_other l i j v (λ e. ne (ap (λ k. suc k) e))
+
+len_set : (l : List ℕ) (i v : ℕ) → length (set l i v) ≡ length l
+len_set l i v = grind (lengths)
+
+-- `get_or` at a place that `get_elem?` finds.
+pub get_is : (l : List ℕ) (i v : ℕ) → get_elem? l i ≡ Some v → get_or l i 0 ≡ v
+get_is l i v at_ = some_inj (sym (get_elem?-eq-get_or l 0 (at_bound l i at_)) ∙ at_)
+  where
+    some_inj : {x y : ℕ} → Some x ≡ Some y → x ≡ y
+    some_inj e = grind (e)
+
+-- Above the first row of sub-blocks, the macroblock's own modes do not count; below it, only they do.
+above_out : (m m' : List ℕ) (above : MbInfo) (b : ℕ) → b < 4 → above_block_mode m above b ≡ above_block_mode m' above b
+unfolding above_block_mode
+above_out m m' above zero lt = refl
+above_out m m' above (suc zero) lt = refl
+above_out m m' above (suc (suc zero)) lt = refl
+above_out m m' above (suc (suc (suc zero))) lt = refl
+above_out m m' above (suc (suc (suc (suc b)))) lt = absurd (omega (lt))
+
+above_in : (m : List ℕ) (above : MbInfo) (b : ℕ) → above_block_mode m above (4 + b) ≡ get_or m b 0
+unfolding above_block_mode
+above_in m above b =
+    let out : ltb (4 + b) 4 ≡ false = grind only in
+    let same : 4 + b - 4 ≡ b = omega in
+    ap (λ c. if c then
+          (if eqb above.y_mode 0 then 0
+          else if eqb above.y_mode 1 then 2
+          else if eqb above.y_mode 2 then 3
+          else if eqb above.y_mode 3 then 1
+          else if eqb above.y_mode 4 then get_or above.modes (4 + b + 12) 0
+          else 0)
+        else get_or m (4 + b - 4) 0) out
+    ∙ ap (λ i. get_or m i 0) same
+
+above_set : (m : List ℕ) (above : MbInfo) (b i v : ℕ) → b < 4 + i
+    → above_block_mode (set m i v) above b ≡ above_block_mode m above b
+above_set m above b i v lt =
+    elim (near b) [
+      inl out ↦ above_out (set m i v) m above b out
+    | inr in_ ↦
+        let b_is : b ≡ 4 + (b - 4) = omega (in_) in
+        ap (above_block_mode (set m i v) above) b_is ∙ above_in (set m i v) above (b - 4)
+        ∙ get_set_other m i (b - 4) v (omega (lt, in_)) ∙ sym (above_in m above (b - 4))
+        ∙ ap (above_block_mode m above) (sym b_is)
+    ]
+  where
+    near : (k : ℕ) → (k < 4) ⊎ (4 ≤ k)
+    near k = omega
+
+-- The column of a sub-block.
+columns : below (λ b. eqb (bit_and b 3) (b % 4)) 16 ≡ true
+unfolding below
+columns = refl
+
+left_edge : (m m' : List ℕ) (left : MbInfo) (y : ℕ) → y < 4
+    → left_block_mode m left (4 * y) ≡ left_block_mode m' left (4 * y)
+unfolding left_block_mode
+left_edge m m' left zero lt = refl
+left_edge m m' left (suc zero) lt = refl
+left_edge m m' left (suc (suc zero)) lt = refl
+left_edge m m' left (suc (suc (suc zero))) lt = refl
+left_edge m m' left (suc (suc (suc (suc y)))) lt = absurd (omega (lt))
+
+left_in : (m : List ℕ) (left : MbInfo) (b : ℕ) → b < 16 → b % 4 ≢ 0 → left_block_mode m left b ≡ get_or m (b - 1) 0
+unfolding left_block_mode
+left_in m left b lt inside =
+    let col : bit_and b 3 ≡ b % 4 = grind (below_at (λ b. eqb (bit_and b 3) (b % 4)) 16 b columns lt) in
+    let no : eqb (bit_and b 3) 0 ≡ false = grind (col, inside) in
+    ap (λ c. if c then
+          (if eqb left.y_mode 0 then 0
+          else if eqb left.y_mode 1 then 2
+          else if eqb left.y_mode 2 then 3
+          else if eqb left.y_mode 3 then 1
+          else if eqb left.y_mode 4 then get_or left.modes (b + 3) 0
+          else 0)
+        else get_or m (b - 1) 0) no
+
+-- The specification's loop in two parts.
+count_split : {S : Type 0} (a b i : ℕ) (s : S) (f : ℕ → S → BoolM S) (d : BoolDecoder)
+    → for_count_m (a + b) i s f d ≡ for_count_m b (i + a) (for_count_m a i s f d).0 f (for_count_m a i s f d).1
+unfolding for_count_m
+count_split zero b i s f d =
+    let n : 0 + b ≡ b = omega in
+    let j : i ≡ i + 0 = omega in
+    ap (λ k. for_count_m k i s f d) n ∙ ap (λ k. for_count_m b k s f d) j
+count_split (suc a) b i s f d =
+    let n : suc a + b ≡ suc (a + b) = omega in
+    let j : suc i + a ≡ i + suc a = omega in
+    ap (λ k. for_count_m k i s f d) n ∙ count_split a b (suc i) (f i s d).0 f (f i s d).1
+    ∙ ap (λ k. for_count_m b k (for_count_m a (suc i) (f i s d).0 f (f i s d).1).0 f
+          (for_count_m a (suc i) (f i s d).0 f (f i s d).1).1) j
+
+-- ---- The sub-blocks
+
+only_refl : (t : List ℕ) (top : ℕ) → OnlyTop t t top
+only_refl t top = (refl, (λ k out. refl))
+
+only_set : (t0 t : List ℕ) (top x v : ℕ) → x < 4 → OnlyTop t0 t top → OnlyTop t0 (set t (top + x) v) top
+only_set t0 t top x v lt o =
+    ( len_set t (top + x) v ∙ o.0
+    , (λ k out.
+        let ne : k ≢ top + x = elim out [ inl l ↦ omega (l) | inr g ↦ omega (g, lt) ] in
+        get_set_other t (top + x) k v ne ∙ o.1 k out) )
+
+only_trans : (a b c : List ℕ) (top : ℕ) → OnlyTop a b top → OnlyTop b c top → OnlyTop a c top
+only_trans a b c top p q = (q.0 ∙ p.0, (λ k out. q.1 k out ∙ p.1 k out))
+
+-- One sub-block more.
+sub_next : (above left : MbInfo) (top y x v : ℕ) (t l im modes : List ℕ) → y < 4 → x < 4 → top + x < length t
+    → SubRel above left top y x t l im modes
+    → SubRel above left top y (x + 1) (set t (top + x) v) l im (set modes (4 * y + x) (sub_mode v))
+sub_next above left top y x v t l im modes y_lt x_lt inside r =
+    let at_ = 4 * y + x in
+    let w = sub_mode v in
+    ( len_set modes at_ w ∙ r.0
+    , (λ k lt.
+        elim (last k x lt) [
+          inl old ↦
+            ap sub_mode (get_set_other t (top + x) (top + k) v (omega (old))) ∙ r.1 k old
+            ∙ sym (get_set_other modes at_ (4 * y + k) w (omega (old)))
+        | inr now ↦
+            let a : top + k ≡ top + x = omega (now) in
+            let b : 4 * y + k ≡ at_ = omega (now) in
+            ap (λ j. sub_mode (get_or (set t (top + x) v) j 0)) a
+            ∙ ap sub_mode (get_set_same t (top + x) v inside)
+            ∙ sym (get_set_same modes at_ w (omega (r.0, y_lt, x_lt)))
+            ∙ ap (λ j. get_or (set modes at_ w) j 0) (sym b)
+        ])
+    , (λ k ge lt.
+        ap sub_mode (get_set_other t (top + x) (top + k) v (omega (ge))) ∙ r.2 k (omega (ge)) lt
+        ∙ sym (above_set modes above (4 * y + k) at_ w (omega (lt))))
+    , (λ k lt. r.3 k lt ∙ sym (get_set_other modes at_ (4 * k + 3) w (omega (lt))))
+    , r.4
+    , (λ k lt. r.5 k lt ∙ sym (get_set_other modes at_ k w (omega (lt)))) )
+  where
+    last : (k n : ℕ) → k < n + 1 → (k < n) ⊎ (k ≡ n)
+    last k n lt = omega (lt)
+
+pub col_start : (start : VP8BitReader) (t l im : List ℕ) (top y v : ℕ) → y < 4 → get_elem? l y ≡ Some v
+    → ColInv start start t l im top y 0 (pos v) t
+unfolding for_count_m
+col_start start t l im top y v lt v_at =
+    ( omega, refl, (λ e. e), only_refl t top, refl, (λ one. absurd (omega (one)))
+    , (λ above left modes d rel row open_.
+        ( row, rel
+        , (λ _. ap sub_mode (sym (get_is l y v v_at)) ∙ rel.4 y omega lt)
+        , (λ one. absurd (omega (one))) ))
+    , (λ above left modes d rel row start_ shut. absurd (grind (start_, shut))) )
+
+-- The mode `i` (a leaf) read for the sub-block `x`.
+pub col_next : (start cur cur' : VP8BitReader) (t0 l im : List ℕ) (top y x x' : ℕ) (m m' : ℤ) (t t' prob : List ℕ) (i : ℤ)
+    → y < 4 → x < 4 → top + x < length t → ColInv start cur t0 l im top y x m t
+    → ProbRow prob ((sub_mode (get_or t (top + x) 0) * 10 + sub_mode (positive_part m)) * 9)
+    → TreeInv cur cur' prob i → i ≤ℤ pos 0 → m' ≡ neg_ℤ i → x' ≡ x + 1
+    → t' ≡ set t (top + x) (positive_part m') → ColInv start cur' t0 l im top y x' m' t'
+col_next start cur cur' t0 l im top y x x' m m' t t' prob i y_lt x_lt inside inv row tree leaf m_is x_is t_is =
+    subst (λ z. ColInv start cur' t0 l im top y z m' t') (sym x_is)
+      (subst (λ z. ColInv start cur' t0 l im top y (x + 1) m' z) (sym t_is)
+        (subst (λ z. ColInv start cur' t0 l im top y (x + 1) z (set t (top + x) (positive_part z))) (sym m_is)
+          ( omega (x_lt), tree.2 ∙ inv.1, (λ e. tree.3 (inv.2 e))
+          , only_set t0 t top x v x_lt inv.3, whole i leaf, (λ _. tree.1)
+          , (λ above left modes d rel row0 open_.
+              let before = inv.6 above left modes d rel row0 (still_open cur cur' tree.3 open_) in
+              let r = for_count_m x (4 * y) modes (sub_turn above left) d in
+              let up : sub_mode (get_or t (top + x) 0) ≡ above_block_mode r.0 above (4 * y + x) =
+                  before.1.2 x omega x_lt in
+              let side : sub_mode (positive_part m) ≡ left_block_mode r.0 left (4 * y + x) =
+                  elim (first x) [
+                    inl z ↦
+                      let e : 4 * y ≡ 4 * y + x = omega (z) in
+                      before.2 z ∙ left_edge [] r.0 left y y_lt ∙ ap (left_block_mode r.0 left) e
+                  | inr one ↦
+                      before.3 one ∙ sym (left_in r.0 left (4 * y + x) (omega (y_lt, x_lt)) (omega (one, x_lt)))
+                  ] in
+              let off_is : (sub_mode (get_or t (top + x) 0) * 10 + sub_mode (positive_part m)) * 9
+                  ≡ (above_block_mode r.0 above (4 * y + x) * 10 + left_block_mode r.0 left (4 * y + x)) * 9 =
+                  ap (λ a. (a * 10 + sub_mode (positive_part m)) * 9) up
+                  ∙ ap (λ a. (above_block_mode r.0 above (4 * y + x) * 10 + a) * 9) side in
+              let read = tree_end cur cur' prob i
+                  ((above_block_mode r.0 above (4 * y + x) * 10 + left_block_mode r.0 left (4 * y + x)) * 9) leaf tree
+                  (subst (λ o. ProbRow prob o) off_is row) in
+              let h = read.2 r.1 before.0 open_ in
+              let one_more : x + 1 ≡ suc x = omega in
+              let turn_is : for_count_m (x + 1) (4 * y) modes (sub_turn above left) d
+                  ≡ sub_turn above left (4 * y + x) r.0 r.1 =
+                  ap (λ k. for_count_m k (4 * y) modes (sub_turn above left) d) one_more
+                  ∙ count_snoc x (4 * y) modes (sub_turn above left) d in
+              let last_at : 4 * y + (x + 1) - 1 ≡ 4 * y + x = omega in
+              subst (λ z. Rel cur' z.1 × SubRel above left top y (x + 1) (set t (top + x) v) l im z.0
+                          × (x + 1 ≡ 0 → sub_mode v ≡ left_block_mode [] left (4 * y))
+                          × (1 ≤ x + 1 → sub_mode v ≡ get_or z.0 (4 * y + (x + 1) - 1) 0))
+                (sym turn_is)
+                ( h.1
+                , subst (λ w. SubRel above left top y (x + 1) (set t (top + x) v) l im (set r.0 (4 * y + x) w)) h.0
+                    (sub_next above left top y x v t l im r.0 y_lt x_lt inside before.1)
+                , (λ z. absurd (omega (z)))
+                , (λ _.
+                    h.0
+                    ∙ sym (get_set_same r.0 (4 * y + x)
+                        (b_tree ((above_block_mode r.0 above (4 * y + x) * 10 + left_block_mode r.0 left (4 * y + x)) * 9) r.1).0
+                        (omega (before.1.0, y_lt, x_lt)))
+                    ∙ ap (λ k. get_or (set r.0 (4 * y + x)
+                        (b_tree ((above_block_mode r.0 above (4 * y + x) * 10 + left_block_mode r.0 left (4 * y + x)) * 9) r.1).0) k 0)
+                        (sym last_at)) ))
+          , (λ above left modes d rel row0 start_ shut.
+              let r = for_count_m x (4 * y) modes (sub_turn above left) d in
+              let one_more : x + 1 ≡ suc x = omega in
+              let turn_is : for_count_m (x + 1) (4 * y) modes (sub_turn above left) d
+                  ≡ sub_turn above left (4 * y + x) r.0 r.1 =
+                  ap (λ k. for_count_m k (4 * y) modes (sub_turn above left) d) one_more
+                  ∙ count_snoc x (4 * y) modes (sub_turn above left) d in
+              subst (λ (z : List ℕ × BoolDecoder). Spent z.1) (sym turn_is)
+                (elim (open_or_shut cur.eof) [
+                  inl gone ↦ keeps_sub above left (4 * y + x) r.0 r.1 (inv.7 above left modes d rel row0 start_ gone)
+                | inr still ↦
+                    (let before = inv.6 above left modes d rel row0 still in
+                     let up : sub_mode (get_or t (top + x) 0) ≡ above_block_mode r.0 above (4 * y + x) =
+                         before.1.2 x omega x_lt in
+                     let side : sub_mode (positive_part m) ≡ left_block_mode r.0 left (4 * y + x) =
+                         elim (first x) [
+                           inl z ↦
+                             let e : 4 * y ≡ 4 * y + x = omega (z) in
+                             before.2 z ∙ left_edge [] r.0 left y y_lt ∙ ap (left_block_mode r.0 left) e
+                         | inr one ↦
+                             before.3 one ∙ sym (left_in r.0 left (4 * y + x) (omega (y_lt, x_lt)) (omega (one, x_lt)))
+                         ] in
+                     let off_is : (sub_mode (get_or t (top + x) 0) * 10 + sub_mode (positive_part m)) * 9
+                         ≡ (above_block_mode r.0 above (4 * y + x) * 10 + left_block_mode r.0 left (4 * y + x)) * 9 =
+                         ap (λ a. (a * 10 + sub_mode (positive_part m)) * 9) up
+                         ∙ ap (λ a. (above_block_mode r.0 above (4 * y + x) * 10 + a) * 9) side in
+                     let read = tree_end cur cur' prob i
+                         ((above_block_mode r.0 above (4 * y + x) * 10 + left_block_mode r.0 left (4 * y + x)) * 9) leaf tree
+                         (subst (λ o. ProbRow prob o) off_is row) in
+                     read.3 r.1 before.0 still shut)
+                ]))) ))
+  where
+    v : ℕ
+    v = positive_part (neg_ℤ i)
+    first : (k : ℕ) → (k ≡ 0) ⊎ (1 ≤ k)
+    first k = omega
+    whole : (j : ℤ) → j ≤ℤ pos 0 → neg_ℤ j ≡ pos (positive_part (neg_ℤ j))
+    whole (pos zero) le = refl
+    whole (pos (suc n)) le = absurd (grind (le))
+    whole (negsuc n) le = refl
+
+pub copy_start : (t im : List ℕ) (top at_ : ℕ) → CopyInv t top at_ 0 im im
+copy_start t im top at_ = (omega, refl, (λ j lt. absurd (omega (lt))), (λ j lt. refl))
+
+pub copy_next : (t : List ℕ) (top at_ k k' v : ℕ) (im0 im im' : List ℕ) → k < 4 → at_ + k < length im
+    → CopyInv t top at_ k im0 im → get_elem? t (top + k) ≡ Some v → im' ≡ set im (at_ + k) v → k' ≡ k + 1
+    → CopyInv t top at_ k' im0 im'
+copy_next t top at_ k k' v im0 im im' lt inside inv v_at im_is k_is =
+    subst (λ z. CopyInv t top at_ k' im0 z) (sym im_is)
+      ( omega (k_is, lt), len_set im (at_ + k) v ∙ inv.1
+      , (λ j j_lt.
+          elim (last j (omega (j_lt, k_is))) [
+            inl old ↦ get_set_other im (at_ + k) (at_ + j) v (omega (old)) ∙ inv.2 j old
+          | inr now ↦
+              let a : at_ + j ≡ at_ + k = omega (now) in
+              let b : top + k ≡ top + j = omega (now) in
+              ap (λ i. get_or (set im (at_ + k) v) i 0) a ∙ get_set_same im (at_ + k) v inside
+              ∙ sym (get_is t (top + k) v v_at) ∙ ap (λ i. get_or t i 0) b
+          ])
+      , (λ j j_lt. get_set_other im (at_ + k) j v (omega (j_lt)) ∙ inv.3 j j_lt) )
+  where
+    last : (j : ℕ) → j < k + 1 → (j < k) ⊎ (j ≡ k)
+    last j h = omega (h)
+
+pub row_start : (start : VP8BitReader) (t l im : List ℕ) (top : ℕ) → length im ≡ 16 → RowInv start start t l top 0 t l im
+unfolding for_count_m
+row_start start t l im top len =
+    ( omega, refl, (λ e. e), only_refl t top, refl, len
+    , (λ above left m0 d m0_len ups lefts rel open_.
+        ( rel
+        , ( m0_len, (λ k lt. absurd (omega (lt)))
+          , (λ k _ lt.
+              let z : k ≡ 4 * 0 + k = omega in
+              ups k lt ∙ above_out [] m0 above k lt ∙ ap (above_block_mode m0 above) z)
+          , (λ k lt. absurd (omega (lt))), (λ k _ lt. lefts k lt), (λ k lt. absurd (omega (lt))) ) ))
+    , (λ above left m0 d m0_len ups lefts rel start_ shut. absurd (grind (start_, shut))) )
+
+-- A row done: `at_` is libwebp's `modes`.
+pub row_next : (start mid cur : VP8BitReader) (t0 l0 t t' l l' im im' : List ℕ) (top at_ y y' x k : ℕ) (m : ℤ)
+    → y < 4 → y < length l → at_ ≡ 4 * y → RowInv start mid t0 l0 top y t l im
+    → ColInv mid cur t l im top y x m t' → 4 ≤ x → CopyInv t' top at_ k im im' → 4 ≤ k
+    → l' ≡ set l y (positive_part m) → y' ≡ y + 1 → RowInv start cur t0 l0 top y' t' l' im'
+row_next start mid cur t0 l0 t t' l l' im im' top at_ y y' x k m y_lt inside at_is inv col x_done copy k_done l_is y_is =
+    subst (λ z. RowInv start cur t0 l0 top z t' l' im') (sym y_is)
+      (subst (λ z. RowInv start cur t0 l0 top (y + 1) t' z im') (sym l_is)
+        ( omega (y_lt), col.1 ∙ inv.1, (λ e. col.2 (inv.2 e)), only_trans t0 t t' top inv.3 col.3
+        , len_set l y v ∙ inv.4, copy.1 ∙ inv.5
+        , (λ above left m0 d m0_len ups lefts rel open_.
+            let before = inv.6 above left m0 d m0_len ups lefts rel (still_open mid cur col.2 open_) in
+            let r = subs_at above left m0 (4 * y) d in
+            let after = subst (λ n.
+                Rel cur (for_count_m n (4 * y) r.0 (sub_turn above left) r.1).1
+                × SubRel above left top y n t' l im (for_count_m n (4 * y) r.0 (sub_turn above left) r.1).0
+                × (1 ≤ n → sub_mode v ≡ get_or (for_count_m n (4 * y) r.0 (sub_turn above left) r.1).0 (4 * y + n - 1) 0))
+                x_is (let a = col.6 above left r.0 r.1 before.1 before.0 open_ in (a.0, a.1, a.3)) in
+            let n_is : 4 * (y + 1) ≡ 4 * y + 4 = omega in
+            let split : subs_at above left m0 (4 * (y + 1)) d ≡ for_count_m 4 (4 * y) r.0 (sub_turn above left) r.1 =
+                ap (λ n. subs_at above left m0 n d) n_is ∙ count_split (4 * y) 4 0 m0 (sub_turn above left) d
+                ∙ ap (λ i. for_count_m 4 i r.0 (sub_turn above left) r.1) zero_plus in
+            subst (λ z. Rel cur z.1 × SubRel above left top (y + 1) 0 t' (set l y v) im' z.0) (sym split)
+              (after.0, turn_row above left (for_count_m 4 (4 * y) r.0 (sub_turn above left) r.1).0 after.1 (after.2 omega)))
+        , (λ above left m0 d m0_len ups lefts rel start_ shut.
+            let r = subs_at above left m0 (4 * y) d in
+            let n_is : 4 * (y + 1) ≡ 4 * y + 4 = omega in
+            let split : subs_at above left m0 (4 * (y + 1)) d ≡ for_count_m 4 (4 * y) r.0 (sub_turn above left) r.1 =
+                ap (λ n. subs_at above left m0 n d) n_is ∙ count_split (4 * y) 4 0 m0 (sub_turn above left) d
+                ∙ ap (λ i. for_count_m 4 i r.0 (sub_turn above left) r.1) zero_plus in
+            subst (λ (z : List ℕ × BoolDecoder). Spent z.1) (sym split)
+              (elim (open_or_shut mid.eof) [
+                inl gone ↦
+                  keeps_for (sub_turn above left) (keeps_sub above left) 4 (4 * y) r.0 r.1
+                    (inv.7 above left m0 d m0_len ups lefts rel start_ gone)
+              | inr still ↦
+                  (let before = inv.6 above left m0 d m0_len ups lefts rel still in
+                   subst (λ n. Spent (for_count_m n (4 * y) r.0 (sub_turn above left) r.1).1) x_is
+                     (col.7 above left r.0 r.1 before.1 before.0 still shut))
+              ])) ))
+  where
+    v : ℕ
+    v = positive_part m
+    x_is : x ≡ 4
+    x_is = omega (col.0, x_done)
+    zero_plus : 0 + 4 * y ≡ 4 * y
+    zero_plus = omega
+    last : (j n : ℕ) → j < n + 1 → (j < n) ⊎ (j ≡ n)
+    last j n h = omega (h)
+    near : (j : ℕ) → (j < 4 * y) ⊎ (4 * y ≤ j)
+    near j = omega
+    turn_row : (above left : MbInfo) (modes : List ℕ) → SubRel above left top y 4 t' l im modes
+        → sub_mode v ≡ get_or modes (4 * y + 4 - 1) 0 → SubRel above left top (y + 1) 0 t' (set l y v) im' modes
+    turn_row above left modes r right =
+        ( r.0, (λ j lt. absurd (omega (lt)))
+        , (λ j _ lt.
+            let b : 4 + (4 * y + j) ≡ 4 * (y + 1) + j = omega in
+            r.1 j lt ∙ sym (above_in modes above (4 * y + j)) ∙ ap (above_block_mode modes above) b)
+        , (λ j lt.
+            elim (last j y lt) [
+              inl old ↦ ap sub_mode (get_set_other l y j v (omega (old))) ∙ r.3 j old
+            | inr now ↦
+                let e : 4 * y + 4 - 1 ≡ 4 * j + 3 = omega (now) in
+                ap (λ i. sub_mode (get_or (set l y v) i 0)) now ∙ ap sub_mode (get_set_same l y v inside) ∙ right
+                ∙ ap (λ i. get_or modes i 0) e
+            ])
+        , (λ j ge lt. ap sub_mode (get_set_other l y j v (omega (ge))) ∙ r.4 j (omega (ge)) lt)
+        , (λ j lt.
+            elim (near j) [
+              inl old ↦ ap sub_mode (copy.3 j (omega (old, at_is))) ∙ r.5 j old
+            | inr new ↦
+                let a : j ≡ at_ + (j - 4 * y) = omega (new, at_is) in
+                let b : 4 * y + (j - 4 * y) ≡ j = omega (new) in
+                ap (λ i. sub_mode (get_or im' i 0)) a
+                ∙ ap sub_mode (copy.2 (j - 4 * y) (omega (lt, new, k_done)))
+                ∙ r.1 (j - 4 * y) (omega (lt, new)) ∙ ap (λ i. get_or modes i 0) b
+            ]) )
+
+-- ---- The macroblock header in parts
+
+abbrev pub this_seg : (g : ℕ) → MbInfo
+this_seg g = record mb_info_zero { segment_id = g }
+
+abbrev pub this_skip : (g : ℕ) (s : Bool) → MbInfo
+this_skip g s = record mb_info_zero { segment_id = g; skip_coeff = s }
+
+abbrev pub this_mode : (g : ℕ) (s : Bool) (y uv : ℕ) (ms : List ℕ) → MbInfo
+this_mode g s y uv ms =
+    record mb_info_zero { segment_id = g; skip_coeff = s; y_mode = y; uv_mode = uv; modes = ms }
+
+abbrev seg_part : (seg : SegmentHdr) → BoolM MbInfo
+seg_part seg =
+    if seg.update_map then
+      (read_segment_id spec_prims seg >>= λ id. pure (record mb_info_zero { segment_id = id }))
+    else pure mb_info_zero
+
+abbrev skip_part : (ent : EntropyHdr) (this : MbInfo) → BoolM MbInfo
+skip_part ent this =
+    if ent.coeff_skip_enabled then
+      (get spec_prims ent.coeff_skip_prob >>= λ skip. pure (record this { skip_coeff = skip }))
+    else pure this
+
+abbrev kf_part : (seg : SegmentHdr) (left above this : MbInfo) → BoolM MbInfo
+kf_part seg left above this =
+    decode_kf_mb_mode spec_prims (if not seg.update_map then record this { segment_id = 0 } else this) left above
+
+-- The luma modes: `y_mode` and the sixteen modes.
+abbrev pub luma : (above left : MbInfo) (m0 : List ℕ) → BoolM (ℕ × List ℕ)
+luma above left m0 =
+    read_tree spec_prims kf_y_mode_tree kf_y_mode_probs 0 >>= λ y.
+    (if eqb y 4 then for_count_m 16 0 m0 (sub_turn above left) else pure m0) >>= λ ms.
+    pure {A = ℕ × List ℕ} (y, ms)
+
+keeps_luma_rest : (above left : MbInfo) (m0 : List ℕ) (y : ℕ)
+    → Keeps ((if eqb y 4 then for_count_m 16 0 m0 (sub_turn above left) else pure m0) >>= λ ms. pure {A = ℕ × List ℕ} (y, ms))
+keeps_luma_rest above left m0 y d s =
+    keeps_if (eqb y 4) (for_count_m 16 0 m0 (sub_turn above left)) (pure m0)
+      (keeps_for (sub_turn above left) (keeps_sub above left) 16 0 m0) (λ e x. x) d s
+
+keeps_read : (t : List ℤ) (probs : List ℕ) → Keeps (read_tree spec_prims t probs 0)
+unfolding read_tree
+keeps_read t probs = keeps_tree t probs 0 (length t) 0
+
+keeps_luma : (above left : MbInfo) (m0 : List ℕ) → Keeps (luma above left m0)
+keeps_luma above left m0 d s =
+    let r = read_tree spec_prims kf_y_mode_tree kf_y_mode_probs 0 d in
+    keeps_luma_rest above left m0 r.0 r.1 (keeps_read kf_y_mode_tree kf_y_mode_probs d s)
+
+keeps_skip : (ent : EntropyHdr) (this : MbInfo) → Keeps (skip_part ent this)
+keeps_skip ent this =
+    keeps_if ent.coeff_skip_enabled (get spec_prims ent.coeff_skip_prob >>= λ skip. pure (record this { skip_coeff = skip })) (pure this)
+      (keeps_get ent.coeff_skip_prob) (λ e x. x)
+
+kf_is : (prev left above : MbInfo) (d : BoolDecoder)
+    → decode_kf_mb_mode spec_prims prev left above d
+      ≡ (luma above left prev.modes >>= λ r. read_tree spec_prims uv_mode_tree kf_uv_mode_probs 0 >>= λ uv.
+          pure (record prev { y_mode = r.0; uv_mode = uv; modes = r.1 })) d
+unfolding decode_kf_mb_mode
+kf_is prev left above d = refl
+
+keeps_kf : (prev left above : MbInfo) → Keeps (decode_kf_mb_mode spec_prims prev left above)
+keeps_kf prev left above d s =
+    let r = luma above left prev.modes d in
+    subst (λ (z : MbInfo × BoolDecoder). Spent z.1) (sym (kf_is prev left above d))
+      (keeps_read uv_mode_tree kf_uv_mode_probs r.1 (keeps_luma above left prev.modes d s))
+
+keeps_part : (seg : SegmentHdr) (left above this : MbInfo) → Keeps (kf_part seg left above this)
+keeps_part seg left above this = keeps_kf (if not seg.update_map then record this { segment_id = 0 } else this) left above
+
+keeps_header : (seg : SegmentHdr) (ent : EntropyHdr) (left above : MbInfo) → Keeps (mb_header seg ent left above)
+unfolding read_segment_id
+keeps_header seg ent left above d s =
+    let seg_kept : Keeps (seg_part seg) =
+        keeps_if seg.update_map
+          (read_segment_id spec_prims seg >>= λ id. pure (record mb_info_zero { segment_id = id })) (pure mb_info_zero)
+          (λ e x.
+            (let b = get spec_prims (get_or seg.tree_probs 0 0) e in
+             keeps_if b.0 (get spec_prims (get_or seg.tree_probs 2 0) >>= λ c. pure (2 + bool_to_nat c))
+               (get spec_prims (get_or seg.tree_probs 1 0) >>= λ c. pure (bool_to_nat c))
+               (keeps_get (get_or seg.tree_probs 2 0)) (keeps_get (get_or seg.tree_probs 1 0)) b.1
+               (keeps_get (get_or seg.tree_probs 0 0) e x)))
+          (λ e x. x) in
+    let a = seg_part seg d in
+    let b = skip_part ent a.0 a.1 in
+    keeps_part seg left above b.0 b.1 (keeps_skip ent a.0 a.1 (seg_kept d s))
+
+-- `segment`: `g` in libwebp.
+abbrev pub SegRead : (upd : Bool) (segs : List ℕ) (a b : VP8BitReader) (g : ℕ) → Type 0
+SegRead upd segs a b g =
+    (b.buf.now ≡ a.buf.now) × (a.eof ≡ true → b.eof ≡ true)
+    × ((seg : SegmentHdr) → upd ≡ seg.update_map → (seg.update_map ≡ true → segs ≡ seg.tree_probs)
+        → Reads (seg_part seg) a b (this_seg g) × (seg.update_map ≡ false → g ≡ 0))
+
+pub seg_none : (upd : Bool) (segs : List ℕ) (a : VP8BitReader) → upd ≡ false → SegRead upd segs a a 0
+unfolding mb_info_zero
+seg_none upd segs a off =
+    ( refl, (λ e. e)
+    , (λ seg same probs.
+        let no : seg.update_map ≡ false = sym same ∙ off in
+        ( subst (λ b. Reads (if b then
+              (read_segment_id spec_prims seg >>= λ id. pure (record mb_info_zero { segment_id = id }))
+              else pure mb_info_zero) a a (this_seg 0)) (sym no) (reads_pure (this_seg 0) a)
+        , (λ _. refl) )) )
+
+pub seg_some : (upd : Bool) (segs : List ℕ) (a b c : VP8BitReader) (p0 p1 r s g : ℕ) → upd ≡ true
+    → get_elem? segs 0 ≡ Some p0 → p0 < 2 ^ 8 → p1 < 2 ^ 8 → GetsBit a p0 b r → GetsBit b p1 c s
+    → ((r ≡ 0) × (get_elem? segs 1 ≡ Some p1) × (g ≡ s % 2 ^ 8))
+      ⊎ ((r ≢ 0) × (get_elem? segs 2 ≡ Some p1) × (g ≡ s % 2 ^ 8 + 2))
+    → SegRead upd segs a c g
+unfolding read_segment_id
+seg_some upd segs a b c p0 p1 r s g on p0_at p0_lt p1_lt g0 g1 ways =
+    ( g1.0 ∙ g0.0, (λ e. g1.1 (g0.1 e))
+    , (λ seg same probs.
+        let is : seg.update_map ≡ true = sym same ∙ on in
+        let table = probs is in
+        let a0 : p0 ≡ get_or seg.tree_probs 0 0 = sym (get_is segs 0 p0 p0_at) ∙ ap (λ l. get_or l 0 0) table in
+        let id : Reads (read_segment_id spec_prims seg) a c g =
+            subst (λ p. Reads (get spec_prims p >>= λ b.
+                if b then (get spec_prims (get_or seg.tree_probs 2 0) >>= λ c. pure (2 + bool_to_nat c))
+                else (get spec_prims (get_or seg.tree_probs 1 0) >>= λ c. pure (bool_to_nat c))) a c g) a0
+              (reads_branch
+                (λ b. if b then (get spec_prims (get_or seg.tree_probs 2 0) >>= λ c. pure (2 + bool_to_nat c))
+                  else (get spec_prims (get_or seg.tree_probs 1 0) >>= λ c. pure (bool_to_nat c)))
+                a b c p0 r g
+                (λ t. keeps_if t (get spec_prims (get_or seg.tree_probs 2 0) >>= λ c. pure (2 + bool_to_nat c))
+                        (get spec_prims (get_or seg.tree_probs 1 0) >>= λ c. pure (bool_to_nat c))
+                        (keeps_get (get_or seg.tree_probs 2 0)) (keeps_get (get_or seg.tree_probs 1 0)))
+                (omega (p0_lt)) g0
+                (elim ways [
+                  inl w ↦
+                    let a1 : p1 ≡ get_or seg.tree_probs 1 0 =
+                        sym (get_is segs 1 p1 w.1) ∙ ap (λ l. get_or l 1 0) table in
+                    inr ( w.0
+                        , subst (λ p. Reads (get spec_prims p >>= λ c. pure (bool_to_nat c)) b c g) a1
+                            (subst (λ v. Reads (get spec_prims p1 >>= λ c. pure (bool_to_nat c)) b c v)
+                              (low s g1.2 ∙ sym w.2)
+                              (reads_map (get spec_prims p1) bool_to_nat b c (not (eqb s 0))
+                                (reads_get b c p1 s (omega (p1_lt)) g1))) )
+                | inr w ↦
+                    let a1 : p1 ≡ get_or seg.tree_probs 2 0 =
+                        sym (get_is segs 2 p1 w.1) ∙ ap (λ l. get_or l 2 0) table in
+                    inl ( w.0
+                        , subst (λ p. Reads (get spec_prims p >>= λ c. pure (2 + bool_to_nat c)) b c g) a1
+                            (subst (λ v. Reads (get spec_prims p1 >>= λ c. pure (2 + bool_to_nat c)) b c v)
+                              (high s g1.2 ∙ sym w.2)
+                              (reads_map (get spec_prims p1) (λ c. 2 + bool_to_nat c) b c (not (eqb s 0))
+                                (reads_get b c p1 s (omega (p1_lt)) g1))) )
+                ])) in
+        ( subst (λ b. Reads (if b then
+              (read_segment_id spec_prims seg >>= λ id. pure (record mb_info_zero { segment_id = id }))
+              else pure mb_info_zero) a c (this_seg g)) (sym is)
+            (reads_map (read_segment_id spec_prims seg) (λ id. record mb_info_zero { segment_id = id }) a c g id)
+        , (λ no. absurd (grind (is, no))) )) )
+  where
+    low : (n : ℕ) → n ≤ 1 → bool_to_nat (not (eqb n 0)) ≡ n % 2 ^ 8
+    low zero le = refl
+    low (suc zero) le = refl
+    low (suc (suc n)) le = absurd (omega (le))
+    high : (n : ℕ) → n ≤ 1 → 2 + bool_to_nat (not (eqb n 0)) ≡ n % 2 ^ 8 + 2
+    high zero le = refl
+    high (suc zero) le = refl
+    high (suc (suc n)) le = absurd (omega (le))
+
+-- `skip`: `s` in libwebp.
+abbrev pub SkipRead : (use_skip : Bool) (skip_p : ℕ) (a b : VP8BitReader) (s : Bool) → Type 0
+SkipRead use_skip skip_p a b s =
+    (b.buf.now ≡ a.buf.now) × (a.eof ≡ true → b.eof ≡ true)
+    × ((ent : EntropyHdr) (g : ℕ) → use_skip ≡ ent.coeff_skip_enabled
+        → (ent.coeff_skip_enabled ≡ true → skip_p ≡ ent.coeff_skip_prob)
+        → Reads (skip_part ent (this_seg g)) a b (this_skip g (cond use_skip s false)))
+
+pub skip_none : (use_skip : Bool) (skip_p : ℕ) (a : VP8BitReader) (s : Bool) → use_skip ≡ false
+    → SkipRead use_skip skip_p a a s
+unfolding mb_info_zero
+skip_none use_skip skip_p a s off =
+    ( refl, (λ e. e)
+    , (λ ent g same prob.
+        let no : ent.coeff_skip_enabled ≡ false = sym same ∙ off in
+        subst (λ u. Reads (skip_part ent (this_seg g)) a a (this_skip g (cond u s false))) (sym off)
+          (subst (λ b. Reads (if b then
+              (get spec_prims ent.coeff_skip_prob >>= λ skip. pure (record (this_seg g) { skip_coeff = skip }))
+              else pure (this_seg g)) a a (this_skip g false)) (sym no) (reads_pure (this_seg g) a))) )
+
+pub skip_some : (use_skip : Bool) (skip_p : ℕ) (a b : VP8BitReader) (r : ℕ) (s : Bool) → use_skip ≡ true
+    → skip_p < 2 ^ 8 → GetsBit a skip_p b r → s ≡ not (eqb r 0) → SkipRead use_skip skip_p a b s
+unfolding mb_info_zero
+skip_some use_skip skip_p a b r s on small got s_is =
+    ( got.0, got.1
+    , (λ ent g same prob.
+        let is : ent.coeff_skip_enabled ≡ true = sym same ∙ on in
+        subst (λ u. Reads (skip_part ent (this_seg g)) a b (this_skip g (cond u s false))) (sym on)
+          (subst (λ t. Reads (skip_part ent (this_seg g)) a b (this_skip g t)) (sym s_is)
+            (subst (λ c. Reads (if c then
+                (get spec_prims ent.coeff_skip_prob >>= λ skip. pure (record (this_seg g) { skip_coeff = skip }))
+                else pure (this_seg g)) a b (this_skip g (not (eqb r 0)))) (sym is)
+              (subst (λ p. Reads (get spec_prims p >>= λ skip. pure (record (this_seg g) { skip_coeff = skip })) a b
+                  (this_skip g (not (eqb r 0)))) (prob is)
+                (reads_map (get spec_prims skip_p) (λ skip. record (this_seg g) { skip_coeff = skip }) a b
+                  (not (eqb r 0)) (reads_get a b skip_p r (omega (small)) got)))))) )
+
+-- The luma modes and the context they leave, for `y_mode = y` and `modes = ms`.
+abbrev pub LumaRel : (i4 : Bool) (im t l : List ℕ) (top y : ℕ) (ms : List ℕ) → Type 0
+LumaRel i4 im t l top y ms =
+    (i4 ≡ eqb y 4) × (i4 ≡ false → big_mode (get_or im 0 0) ≡ y)
+    × (i4 ≡ true → (k : ℕ) → k < 16 → sub_mode (get_or im k 0) ≡ get_or ms k 0)
+    × ((g : ℕ) (s : Bool) (uv : ℕ) → TopRel (this_mode g s y uv ms) t top × LeftRel (this_mode g s y uv ms) l)
+
+abbrev pub LumaRead : (a b : VP8BitReader) (t0 l0 : List ℕ) (top : ℕ) (i4 : Bool) (im t l : List ℕ) → Type 0
+LumaRead a b t0 l0 top i4 im t l =
+    (b.buf.now ≡ a.buf.now) × (a.eof ≡ true → b.eof ≡ true) × OnlyTop t0 t top × (length l ≡ length l0)
+    × ((above left : MbInfo) (m0 : List ℕ) (d : BoolDecoder) → length m0 ≡ 16 → TopRel above t0 top → LeftRel left l0
+        → Rel a d → b.eof ≡ false
+        → Rel b (luma above left m0 d).1
+          × LumaRel i4 im t l top (luma above left m0 d).0.0 (luma above left m0 d).0.1)
+    × ((above left : MbInfo) (m0 : List ℕ) (d : BoolDecoder) → length m0 ≡ 16 → TopRel above t0 top → LeftRel left l0
+        → Rel a d → a.eof ≡ false → b.eof ≡ true → Spent (luma above left m0 d).1)
+
+-- A 16x16 mode `a` of libwebp as context.
+big_top : (a k : ℕ) (ms : List ℕ) (uv g : ℕ) (s : Bool) → a < 4 → k < 4
+    → sub_mode a ≡ above_block_mode [] (this_mode g s (big_mode a) uv ms) k
+unfolding above_block_mode mb_info_zero
+big_top zero zero ms uv g s a_lt k_lt = refl
+big_top zero (suc zero) ms uv g s a_lt k_lt = refl
+big_top zero (suc (suc zero)) ms uv g s a_lt k_lt = refl
+big_top zero (suc (suc (suc zero))) ms uv g s a_lt k_lt = refl
+big_top (suc zero) zero ms uv g s a_lt k_lt = refl
+big_top (suc zero) (suc zero) ms uv g s a_lt k_lt = refl
+big_top (suc zero) (suc (suc zero)) ms uv g s a_lt k_lt = refl
+big_top (suc zero) (suc (suc (suc zero))) ms uv g s a_lt k_lt = refl
+big_top (suc (suc zero)) zero ms uv g s a_lt k_lt = refl
+big_top (suc (suc zero)) (suc zero) ms uv g s a_lt k_lt = refl
+big_top (suc (suc zero)) (suc (suc zero)) ms uv g s a_lt k_lt = refl
+big_top (suc (suc zero)) (suc (suc (suc zero))) ms uv g s a_lt k_lt = refl
+big_top (suc (suc (suc zero))) zero ms uv g s a_lt k_lt = refl
+big_top (suc (suc (suc zero))) (suc zero) ms uv g s a_lt k_lt = refl
+big_top (suc (suc (suc zero))) (suc (suc zero)) ms uv g s a_lt k_lt = refl
+big_top (suc (suc (suc zero))) (suc (suc (suc zero))) ms uv g s a_lt k_lt = refl
+big_top (suc (suc (suc (suc a)))) k ms uv g s a_lt k_lt = absurd (omega (a_lt))
+big_top zero (suc (suc (suc (suc k)))) ms uv g s a_lt k_lt = absurd (omega (k_lt))
+big_top (suc zero) (suc (suc (suc (suc k)))) ms uv g s a_lt k_lt = absurd (omega (k_lt))
+big_top (suc (suc zero)) (suc (suc (suc (suc k)))) ms uv g s a_lt k_lt = absurd (omega (k_lt))
+big_top (suc (suc (suc zero))) (suc (suc (suc (suc k)))) ms uv g s a_lt k_lt = absurd (omega (k_lt))
+
+big_left : (a k : ℕ) (ms : List ℕ) (uv g : ℕ) (s : Bool) → a < 4 → k < 4
+    → sub_mode a ≡ left_block_mode [] (this_mode g s (big_mode a) uv ms) (4 * k)
+unfolding left_block_mode mb_info_zero
+big_left zero zero ms uv g s a_lt k_lt = refl
+big_left zero (suc zero) ms uv g s a_lt k_lt = refl
+big_left zero (suc (suc zero)) ms uv g s a_lt k_lt = refl
+big_left zero (suc (suc (suc zero))) ms uv g s a_lt k_lt = refl
+big_left (suc zero) zero ms uv g s a_lt k_lt = refl
+big_left (suc zero) (suc zero) ms uv g s a_lt k_lt = refl
+big_left (suc zero) (suc (suc zero)) ms uv g s a_lt k_lt = refl
+big_left (suc zero) (suc (suc (suc zero))) ms uv g s a_lt k_lt = refl
+big_left (suc (suc zero)) zero ms uv g s a_lt k_lt = refl
+big_left (suc (suc zero)) (suc zero) ms uv g s a_lt k_lt = refl
+big_left (suc (suc zero)) (suc (suc zero)) ms uv g s a_lt k_lt = refl
+big_left (suc (suc zero)) (suc (suc (suc zero))) ms uv g s a_lt k_lt = refl
+big_left (suc (suc (suc zero))) zero ms uv g s a_lt k_lt = refl
+big_left (suc (suc (suc zero))) (suc zero) ms uv g s a_lt k_lt = refl
+big_left (suc (suc (suc zero))) (suc (suc zero)) ms uv g s a_lt k_lt = refl
+big_left (suc (suc (suc zero))) (suc (suc (suc zero))) ms uv g s a_lt k_lt = refl
+big_left (suc (suc (suc (suc a)))) k ms uv g s a_lt k_lt = absurd (omega (a_lt))
+big_left zero (suc (suc (suc (suc k)))) ms uv g s a_lt k_lt = absurd (omega (k_lt))
+big_left (suc zero) (suc (suc (suc (suc k)))) ms uv g s a_lt k_lt = absurd (omega (k_lt))
+big_left (suc (suc zero)) (suc (suc (suc (suc k)))) ms uv g s a_lt k_lt = absurd (omega (k_lt))
+big_left (suc (suc (suc zero))) (suc (suc (suc (suc k)))) ms uv g s a_lt k_lt = absurd (omega (k_lt))
+
+big_small : (a : ℕ) → a < 4 → eqb (big_mode a) 4 ≡ false
+big_small zero lt = refl
+big_small (suc zero) lt = refl
+big_small (suc (suc zero)) lt = refl
+big_small (suc (suc (suc zero))) lt = refl
+big_small (suc (suc (suc (suc a)))) lt = absurd (omega (lt))
+
+pub luma_big : (a b : VP8BitReader) (t0 l0 t l im0 im : List ℕ) (top i m : ℕ) (i4 : Bool) → Reads y_tree a b (big_mode m)
+    → m < 4 → BigInv t0 l0 top m i t l → 4 ≤ i → i4 ≡ false → 0 < length im0 → im ≡ set im0 0 m
+    → LumaRead a b t0 l0 top i4 im t l
+luma_big a b t0 l0 t l im0 im top i m i4 read m_lt inv done i4_is some im_is =
+    ( read.0, read.1, inv.1, inv.2
+    , (λ above left m0 d m0_len ups lefts rel open_.
+        let h = (reads_eq (read_tree spec_prims kf_y_mode_tree kf_y_mode_probs 0) y_tree a b (big_mode m) y_tree_is
+            read).2 d rel open_ in
+        subst (λ y. (r1 : BoolDecoder) → Rel b r1
+              → Rel b ((if eqb y 4 then for_count_m 16 0 m0 (sub_turn above left) else pure m0) r1).1
+                × LumaRel i4 im t l top y ((if eqb y 4 then for_count_m 16 0 m0 (sub_turn above left) else pure m0) r1).0)
+          h.0
+          (λ r1 rel1.
+            subst (λ c. Rel b ((if c then for_count_m 16 0 m0 (sub_turn above left) else pure m0) r1).1
+                × LumaRel i4 im t l top (big_mode m)
+                    ((if c then for_count_m 16 0 m0 (sub_turn above left) else pure m0) r1).0)
+              (sym (big_small m m_lt))
+              ( rel1
+              , ( i4_is ∙ sym (big_small m m_lt)
+                , (λ _. ap big_mode (ap (λ z. get_or z 0 0) im_is ∙ get_set_same im0 0 m some))
+                , (λ on. absurd (grind (on, i4_is)))
+                , (λ g s uv.
+                    ( (λ k lt. ap sub_mode (inv.3 k (omega (lt, done))).0 ∙ big_top m k m0 uv g s m_lt lt)
+                    , (λ k lt. ap sub_mode (inv.3 k (omega (lt, done))).1 ∙ big_left m k m0 uv g s m_lt lt) )) ) ))
+          (read_tree spec_prims kf_y_mode_tree kf_y_mode_probs 0 d).1 h.1)
+    , (λ above left m0 d m0_len ups lefts rel start_ shut.
+        let r = read_tree spec_prims kf_y_mode_tree kf_y_mode_probs 0 d in
+        keeps_luma_rest above left m0 r.0 r.1
+          ((reads_eq (read_tree spec_prims kf_y_mode_tree kf_y_mode_probs 0) y_tree a b (big_mode m) y_tree_is
+              read).3 d rel start_ shut)) )
+
+sub_top : (k : ℕ) (ms : List ℕ) (above : MbInfo) (uv g : ℕ) (s : Bool) → k < 4
+    → above_block_mode ms above (4 * 4 + k) ≡ above_block_mode [] (this_mode g s 4 uv ms) k
+unfolding above_block_mode mb_info_zero
+sub_top zero ms above uv g s lt = refl
+sub_top (suc zero) ms above uv g s lt = refl
+sub_top (suc (suc zero)) ms above uv g s lt = refl
+sub_top (suc (suc (suc zero))) ms above uv g s lt = refl
+sub_top (suc (suc (suc (suc k)))) ms above uv g s lt = absurd (omega (lt))
+
+sub_left : (k : ℕ) (ms : List ℕ) (uv g : ℕ) (s : Bool) → k < 4
+    → get_or ms (4 * k + 3) 0 ≡ left_block_mode [] (this_mode g s 4 uv ms) (4 * k)
+unfolding left_block_mode mb_info_zero
+sub_left zero ms uv g s lt = refl
+sub_left (suc zero) ms uv g s lt = refl
+sub_left (suc (suc zero)) ms uv g s lt = refl
+sub_left (suc (suc (suc zero))) ms uv g s lt = refl
+sub_left (suc (suc (suc (suc k)))) ms uv g s lt = absurd (omega (lt))
+
+pub luma_subs : (a b c : VP8BitReader) (t0 l0 t l im : List ℕ) (top y r : ℕ) (i4 : Bool) → GetsBit a 145 b r → r ≡ 0
+    → RowInv b c t0 l0 top y t l im → 4 ≤ y → i4 ≡ true → LumaRead a c t0 l0 top i4 im t l
+luma_subs a b c t0 l0 t l im top y r i4 got off inv done i4_is =
+    ( inv.1 ∙ got.0, (λ e. inv.2 (got.1 e)), inv.3, inv.4
+    , (λ above left m0 d m0_len ups lefts rel open_.
+        let h = first.2 d rel (still_open b c inv.2 open_) in
+        let r1 = (read_tree spec_prims kf_y_mode_tree kf_y_mode_probs 0 d).1 in
+        let all : 4 * y ≡ 16 = omega (inv.0, done) in
+        let y_is : y ≡ 4 = omega (inv.0, done) in
+        let rows = inv.6 above left m0 r1 m0_len ups lefts h.1 open_ in
+        let rows4 = subst (λ n. Rel c (subs_at above left m0 (4 * n) r1).1
+            × SubRel above left top n 0 t l im (subs_at above left m0 (4 * n) r1).0) y_is rows in
+        subst (λ y. Rel c ((if eqb y 4 then for_count_m 16 0 m0 (sub_turn above left) else pure m0) r1).1
+            × LumaRel i4 im t l top y ((if eqb y 4 then for_count_m 16 0 m0 (sub_turn above left) else pure m0) r1).0)
+          h.0
+          ( rows4.0
+          , ( i4_is, (λ no. absurd (grind (no, i4_is))), (λ _ k lt. rows4.1.5 k lt)
+            , (λ g s uv.
+                ( (λ k lt. rows4.1.2 k omega lt ∙ sub_top k (subs_at above left m0 16 r1).0 above uv g s lt)
+                , (λ k lt. rows4.1.3 k lt ∙ sub_left k (subs_at above left m0 16 r1).0 uv g s lt) )) ) ))
+    , (λ above left m0 d m0_len ups lefts rel start_ shut.
+        let r1 = read_tree spec_prims kf_y_mode_tree kf_y_mode_probs 0 d in
+        elim (open_or_shut b.eof) [
+          inl gone ↦ keeps_luma_rest above left m0 r1.0 r1.1 (first.3 d rel start_ gone)
+        | inr still ↦
+            (let h = first.2 d rel still in
+             let y_is : y ≡ 4 = omega (inv.0, done) in
+             subst (λ y. Spent ((if eqb y 4 then for_count_m 16 0 m0 (sub_turn above left) else pure m0) r1.1).1) h.0
+               (subst (λ n. Spent (subs_at above left m0 (4 * n) r1.1).1) y_is
+                 (inv.7 above left m0 r1.1 m0_len ups lefts h.1 still shut)))
+        ]) )
+  where
+    first : Reads (read_tree spec_prims kf_y_mode_tree kf_y_mode_probs 0) a b 4
+    first =
+        reads_eq (read_tree spec_prims kf_y_mode_tree kf_y_mode_probs 0) y_tree a b 4 y_tree_is
+          (reads_branch {A = ℕ} (λ b.
+              if b then
+                (get spec_prims 156 >>= λ c.
+                  if c then (get spec_prims 128 >>= λ e. pure (if e then 3 else 2))
+                  else (get spec_prims 163 >>= λ e. pure (if e then 1 else 0)))
+              else pure 4) a b b 145 r 4 rest omega got (inr (off, reads_pure 4 b)))
+      where
+        rest : (t : Bool) → Keeps {A = ℕ} (if t then
+            (get spec_prims 156 >>= λ c.
+              if c then (get spec_prims 128 >>= λ e. pure (if e then 3 else 2))
+              else (get spec_prims 163 >>= λ e. pure (if e then 1 else 0)))
+            else pure 4)
+        rest true d s = either (get spec_prims 156 d).0 (get spec_prims 156 d).1 (keeps_get 156 d s)
+          where
+            either : (c : Bool) → Keeps {A = ℕ} (if c then (get spec_prims 128 >>= λ e. pure (if e then 3 else 2))
+                else (get spec_prims 163 >>= λ e. pure (if e then 1 else 0)))
+            either true = keeps_get 128
+            either false = keeps_get 163
+        rest false d s = s
+
+-- The whole macroblock header.
+pub mode_done : (a b c e f : VP8BitReader) (t0 l0 t l : List ℕ) (mbs0 mbs : List VP8MBData) (mb_x top : ℕ) (upd : Bool)
+    (segs : List ℕ) (use_skip : Bool) (skip_p : ℕ) (bl : VP8MBData)
+    → top ≡ 4 * mb_x → SegRead upd segs a b bl.segment → SkipRead use_skip skip_p b c bl.skip
+    → LumaRead c e t0 l0 top bl.is_i4x4 bl.imodes t l → Reads uv_tree e f (big_mode bl.uvmode)
+    → mbs ≡ set mbs0 mb_x bl → mb_x < length mbs0
+    → ParsesMode a t0 l0 mbs0 mb_x upd segs use_skip skip_p f t l mbs
+unfolding mb_info_zero replicate
+mode_done a b c e f t0 l0 t l mbs0 mbs mb_x top upd segs use_skip skip_p bl top_is sg sk lu uv mbs_is inside =
+    ( uv.0 ∙ lu.0 ∙ sk.0 ∙ sg.0, (λ x. uv.1 (lu.1 (sk.1 (sg.1 x))))
+    , subst (λ n. OnlyTop t0 t n) top_is lu.2, lu.3, bl, mbs_is, inside
+    , (λ seg ent above left d hdr ups lefts rel open_.
+        let o_e = still_open e f uv.1 open_ in
+        let o_c = still_open c e lu.1 o_e in
+        let o_b = still_open b c sk.1 o_c in
+        let g = bl.segment in
+        let s : Bool = cond use_skip bl.skip false in
+        let one = sg.2 seg hdr.0 hdr.1 in
+        let h1 = one.0.2 d rel o_b in
+        let d1 = (seg_part seg d).1 in
+        let h2 = (sk.2 ent g hdr.2 hdr.3).2 d1 h1.1 o_c in
+        let d2 = (skip_part ent (this_seg g) d1).1 in
+        let prev : (if not seg.update_map then record (this_skip g s) { segment_id = 0 } else this_skip g s) ≡ this_skip g s =
+            elim (bool_cases seg.update_map) [
+              inl on ↦
+                ap (λ x. if not x then record (this_skip g s) { segment_id = 0 } else this_skip g s) on
+            | inr off ↦
+                ap (λ x. if not x then record (this_skip g s) { segment_id = 0 } else this_skip g s) off
+                ∙ ap (λ i. this_skip i s) (sym (one.1 off))
+            ] in
+        let ups' = subst (λ n. TopRel above t0 n) (sym top_is) ups in
+        let h3 = lu.4 above left (replicate 16 0) d2 refl ups' lefts h2.1 o_e in
+        let r = luma above left (replicate 16 0) d2 in
+        let h4 = (reads_eq (read_tree spec_prims uv_mode_tree kf_uv_mode_probs 0) uv_tree e f (big_mode bl.uvmode) uv_tree_is
+            uv).2 r.1 h3.0 open_ in
+        let u = read_tree spec_prims uv_mode_tree kf_uv_mode_probs 0 r.1 in
+        let ctx = h3.1.3 g s u.0 in
+        let last : Good (this_mode g s r.0.0 u.0 r.0.1, u.1) =
+            ( h4.1, (refl, refl, h3.1.0, h3.1.1, h3.1.2, h4.0)
+            , subst (λ n. TopRel (this_mode g s r.0.0 u.0 r.0.1) t n) top_is ctx.0, ctx.1 ) in
+        let kf : Good (decode_kf_mb_mode spec_prims (this_skip g s) left above d2) =
+            subst Good (sym (kf_is (this_skip g s) left above d2)) last in
+        let k3 : Good (kf_part seg left above (this_skip g s) d2) =
+            subst (λ p. Good (decode_kf_mb_mode spec_prims p left above d2)) (sym prev) kf in
+        let k2 : Good ((skip_part ent (this_seg g) >>= kf_part seg left above) d1) =
+            subst (λ x. Good (kf_part seg left above x d2)) h2.0 k3 in
+        subst (λ x. Good ((skip_part ent x >>= kf_part seg left above) d1)) h1.0 k2)
+    , (λ seg ent above left d hdr ups lefts rel start_ shut.
+        let g = bl.segment in
+        let s : Bool = cond use_skip bl.skip false in
+        let one = sg.2 seg hdr.0 hdr.1 in
+        let sd = seg_part seg d in
+        let d1 = sd.1 in
+        elim (open_or_shut b.eof) [
+          inl b_gone ↦
+            (let w = skip_part ent sd.0 d1 in
+             keeps_part seg left above w.0 w.1 (keeps_skip ent sd.0 d1 (one.0.3 d rel start_ b_gone)))
+        | inr o_b ↦
+            (let h1 = one.0.2 d rel o_b in
+             let sk' = sk.2 ent g hdr.2 hdr.3 in
+             let w = skip_part ent (this_seg g) d1 in
+             let d2 = w.1 in
+             subst (λ x. Spent ((skip_part ent x >>= kf_part seg left above) d1).1) h1.0
+               (elim (open_or_shut c.eof) [
+                 inl c_gone ↦ keeps_part seg left above w.0 d2 (sk'.3 d1 h1.1 o_b c_gone)
+               | inr o_c ↦
+                   (let h2 = sk'.2 d1 h1.1 o_c in
+                    let prev : (if not seg.update_map then record (this_skip g s) { segment_id = 0 } else this_skip g s) ≡ this_skip g s =
+                        elim (bool_cases seg.update_map) [
+                          inl on ↦
+                            ap (λ x. if not x then record (this_skip g s) { segment_id = 0 } else this_skip g s) on
+                        | inr off ↦
+                            ap (λ x. if not x then record (this_skip g s) { segment_id = 0 } else this_skip g s) off
+                            ∙ ap (λ i. this_skip i s) (sym (one.1 off))
+                        ] in
+                    let ups' = subst (λ n. TopRel above t0 n) (sym top_is) ups in
+                    let r = luma above left (replicate 16 0) d2 in
+                    let last : Spent (read_tree spec_prims uv_mode_tree kf_uv_mode_probs 0 r.1).1 =
+                        elim (open_or_shut e.eof) [
+                          inl e_gone ↦
+                            keeps_read uv_mode_tree kf_uv_mode_probs r.1 (lu.5 above left (replicate 16 0) d2 refl ups' lefts h2.1 o_c e_gone)
+                        | inr o_e ↦
+                            (let h3 = lu.4 above left (replicate 16 0) d2 refl ups' lefts h2.1 o_e in
+                             (reads_eq (read_tree spec_prims uv_mode_tree kf_uv_mode_probs 0) uv_tree e f (big_mode bl.uvmode) uv_tree_is
+                               uv).3 r.1 h3.0 o_e shut)
+                        ] in
+                    let kf : Spent (decode_kf_mb_mode spec_prims (this_skip g s) left above d2).1 =
+                        subst (λ (z : MbInfo × BoolDecoder). Spent z.1) (sym (kf_is (this_skip g s) left above d2)) last in
+                    let k3 : Spent (kf_part seg left above (this_skip g s) d2).1 =
+                        subst (λ p. Spent (decode_kf_mb_mode spec_prims p left above d2).1) (sym prev) kf in
+                    subst (λ x. Spent (kf_part seg left above x d2).1) h2.0 k3)
+               ]))
+        ]) )
+  where
+    Good : MbInfo × BoolDecoder → Type 0
+    Good z = Rel f z.1 × SameMode use_skip bl z.0 × TopRel z.0 t (4 * mb_x) × LeftRel z.0 l
+
+-- ---- The loop over the context of a 16x16 mode
+
+pub big_start : (t l : List ℕ) (top m : ℕ) → BigInv t l top m 0 t l
+big_start t l top m = (omega, only_refl t top, refl, (λ k lt. absurd (omega (lt))))
+
+pub big_next : (t0 l0 t l t' l' : List ℕ) (top m i i' : ℕ) → i < 4 → top + i < length t → i < length l
+    → BigInv t0 l0 top m i t l → t' ≡ set t (top + i) m → l' ≡ set l i m → i' ≡ i + 1 → BigInv t0 l0 top m i' t' l'
+big_next t0 l0 t l t' l' top m i i' lt t_in l_in inv t_is l_is i_is =
+    subst (λ z. BigInv t0 l0 top m i' z l') (sym t_is)
+      (subst (λ z. BigInv t0 l0 top m i' (set t (top + i) m) z) (sym l_is)
+        ( omega (i_is, lt), only_set t0 t top i m lt inv.1, len_set l i m ∙ inv.2
+        , (λ k k_lt.
+            elim (last k (omega (k_lt, i_is))) [
+              inl old ↦
+                let h = inv.3 k old in
+                ( get_set_other t (top + i) (top + k) m (omega (old)) ∙ h.0
+                , get_set_other l i k m (omega (old)) ∙ h.1 )
+            | inr now ↦
+                let a : top + k ≡ top + i = omega (now) in
+                ( ap (λ j. get_or (set t (top + i) m) j 0) a ∙ get_set_same t (top + i) m t_in
+                , ap (λ j. get_or (set l i m) j 0) now ∙ get_set_same l i m l_in )
+            ]) ))
+  where
+    last : (k : ℕ) → k < i + 1 → (k < i) ⊎ (k ≡ i)
+    last k h = omega (h)
+
+-- ---- A row of macroblocks
+
+-- The specification's turn for the macroblock `col`, as in `modemv_process_row`.
+abbrev pub mb_turn : (seg : SegmentHdr) (ent : EntropyHdr) (above : List MbInfo) → ℕ → List MbInfo × MbInfo
+    → BoolM (List MbInfo × MbInfo)
+mb_turn seg ent above = λ col st.
+    mb_header seg ent st.1 (get_or above col mb_info_zero) >>= λ this.
+    pure {A = List MbInfo × MbInfo} (st.0 ++ [ this ], this)
+
+abbrev pub mbs_at : (seg : SegmentHdr) (ent : EntropyHdr) (above : List MbInfo) (n : ℕ) (d : BoolDecoder)
+    → (List MbInfo × MbInfo) × BoolDecoder
+mbs_at seg ent above n d = for_count_m {S = List MbInfo × MbInfo} n 0 ([], mb_info_zero) (mb_turn seg ent above) d
+
+pub row_is : (seg : SegmentHdr) (ent : EntropyHdr) (above : List MbInfo) (n : ℕ) (d : BoolDecoder)
+    → modemv_process_row spec_prims seg ent above n d
+      ≡ ((mbs_at seg ent above (n - 0) d).0.0, (mbs_at seg ent above (n - 0) d).1)
+unfolding modemv_process_row
+row_is seg ent above n d = refl
+
+pub keeps_mode_row : (seg : SegmentHdr) (ent : EntropyHdr) (above : List MbInfo) (n : ℕ) → Keeps (modemv_process_row spec_prims seg ent above n)
+keeps_mode_row seg ent above n d s =
+    subst (λ z. Spent z.1) (sym (row_is seg ent above n d))
+      (keeps_for (mb_turn seg ent above) (λ i st. keeps_header seg ent st.1 (get_or above i mb_info_zero)) (n - 0) 0 ([], mb_info_zero) d s)
+
+-- The contexts `t` of the macroblocks `a .. b` are those that `row` leaves below itself.
+abbrev pub TopsRel : (row : List MbInfo) (t : List ℕ) (a b : ℕ) → Type 0
+TopsRel row t a b = (c : ℕ) → a ≤ c → c < b → TopRel (get_or row c mb_info_zero) t (4 * c)
+
+abbrev pub SameModes : (use_skip : Bool) (mbs : List VP8MBData) (row : List MbInfo) (n : ℕ) → Type 0
+SameModes use_skip mbs row n =
+    (c : ℕ) (b : VP8MBData) → c < n → get_elem? mbs c ≡ Some b → SameMode use_skip b (get_or row c mb_info_zero)
+
+-- Before the macroblock `n` of `w`.
+abbrev pub MbsInv : (br0 : VP8BitReader) (t0 l0 : List ℕ) (mbs0 : List VP8MBData) (w : ℕ) (upd : Bool) (segs : List ℕ)
+    (use_skip : Bool) (skip_p : ℕ) (br : VP8BitReader) (t l : List ℕ) (mbs : List VP8MBData) (n : ℕ) → Type 0
+MbsInv br0 t0 l0 mbs0 w upd segs use_skip skip_p br t l mbs n =
+    (n ≤ w) × (br.buf.now ≡ br0.buf.now) × (br0.eof ≡ true → br.eof ≡ true) × (length t ≡ length t0)
+    × (length l ≡ length l0) × (length mbs ≡ length mbs0)
+    × ((seg : SegmentHdr) (ent : EntropyHdr) (above : List MbInfo) (d : BoolDecoder)
+        → SameModeHdr upd segs use_skip skip_p seg ent → TopsRel above t0 0 w → LeftRel mb_info_zero l0
+        → Rel br0 d → br.eof ≡ false
+        → Rel br (mbs_at seg ent above n d).1
+          × (length (mbs_at seg ent above n d).0.0 ≡ n)
+          × SameModes use_skip mbs (mbs_at seg ent above n d).0.0 n
+          × TopsRel (mbs_at seg ent above n d).0.0 t 0 n
+          × TopsRel above t n w
+          × LeftRel (mbs_at seg ent above n d).0.1 l)
+    × ((seg : SegmentHdr) (ent : EntropyHdr) (above : List MbInfo) (d : BoolDecoder)
+        → SameModeHdr upd segs use_skip skip_p seg ent → TopsRel above t0 0 w → LeftRel mb_info_zero l0
+        → Rel br0 d → br0.eof ≡ false → br.eof ≡ true → Spent (mbs_at seg ent above n d).1)
+
+-- `VP8ParseIntraModeRow(br, dec)`: `t0` is the context that the row `above` left (zeros above the
+-- first row), `l0` is zero (`VP8InitScanline`). The result says whether the reader is at `eof`; where
+-- it is not, libwebp has read the specification's row and leaves the context for the next one; where the
+-- row has set `eof`, the specification's partition is used up after the row.
+abbrev pub ParsesModeRow : (br0 : VP8BitReader) (t0 l0 : List ℕ) (mbs0 : List VP8MBData) (w : ℕ) (upd : Bool)
+    (segs : List ℕ) (use_skip : Bool) (skip_p : ℕ) (br' : VP8BitReader) (t' : List ℕ) (mbs' : List VP8MBData)
+    (result : Bool) → Type 0
+ParsesModeRow br0 t0 l0 mbs0 w upd segs use_skip skip_p br' t' mbs' result =
+    (br'.buf.now ≡ br0.buf.now) × (br0.eof ≡ true → br'.eof ≡ true) × (result ≡ not br'.eof)
+    × (length t' ≡ length t0) × (length mbs' ≡ length mbs0)
+    × ((seg : SegmentHdr) (ent : EntropyHdr) (above : List MbInfo) (d : BoolDecoder)
+        → SameModeHdr upd segs use_skip skip_p seg ent → TopsRel above t0 0 w → LeftRel mb_info_zero l0
+        → Rel br0 d → br'.eof ≡ false
+        → Rel br' (modemv_process_row spec_prims seg ent above w d).1
+          × (length (modemv_process_row spec_prims seg ent above w d).0 ≡ w)
+          × SameModes use_skip mbs' (modemv_process_row spec_prims seg ent above w d).0 w
+          × TopsRel (modemv_process_row spec_prims seg ent above w d).0 t' 0 w)
+    × ((seg : SegmentHdr) (ent : EntropyHdr) (above : List MbInfo) (d : BoolDecoder)
+        → SameModeHdr upd segs use_skip skip_p seg ent → TopsRel above t0 0 w → LeftRel mb_info_zero l0
+        → Rel br0 d → br0.eof ≡ false → br'.eof ≡ true → Spent (modemv_process_row spec_prims seg ent above w d).1)
+
+pub app_old : {A : Type 0} (xs : List A) (x z : A) (c : ℕ) → c < length xs → get_or (xs ++ [ x ]) c z ≡ get_or xs c z
+app_old [] x z c lt = absurd (omega (lt))
+app_old (y ∷ xs) x z zero lt = refl
+app_old (y ∷ xs) x z (suc c) lt = app_old xs x z c (omega (lt))
+
+pub app_new : {A : Type 0} (xs : List A) (x z : A) (c : ℕ) → c ≡ length xs → get_or (xs ++ [ x ]) c z ≡ x
+app_new [] x z zero is = refl
+app_new [] x z (suc c) is = absurd (omega (is))
+app_new (y ∷ xs) x z zero is = absurd (omega (is))
+app_new (y ∷ xs) x z (suc c) is = app_new xs x z c (omega (is))
+
+app_len : {A : Type 0} (xs : List A) (x : A) → length (xs ++ [ x ]) ≡ suc (length xs)
+app_len [] x = refl
+app_len (y ∷ xs) x = ap (λ n. suc n) (app_len xs x)
+
+pub mbs_start : (br : VP8BitReader) (t l : List ℕ) (mbs : List VP8MBData) (w : ℕ) (upd : Bool) (segs : List ℕ)
+    (use_skip : Bool) (skip_p : ℕ) → MbsInv br t l mbs w upd segs use_skip skip_p br t l mbs 0
+unfolding for_count_m
+mbs_start br t l mbs w upd segs use_skip skip_p =
+    ( omega, refl, (λ e. e), refl, refl, refl
+    , (λ seg ent above d hdr ups lefts rel open_.
+        ( rel, refl, (λ c b lt _. absurd (omega (lt))), (λ c _ lt. absurd (omega (lt))), ups, lefts ))
+    , (λ seg ent above d hdr ups lefts rel start_ shut. absurd (grind (start_, shut))) )
+
+pub mbs_next : (br0 : VP8BitReader) (t0 l0 : List ℕ) (mbs0 : List VP8MBData) (w : ℕ) (upd : Bool) (segs : List ℕ)
+    (use_skip : Bool) (skip_p : ℕ) (br br' : VP8BitReader) (t t' l l' : List ℕ) (mbs mbs' : List VP8MBData) (n n' : ℕ)
+    → MbsInv br0 t0 l0 mbs0 w upd segs use_skip skip_p br t l mbs n → n < w → n' ≡ n + 1
+    → ParsesMode br t l mbs n upd segs use_skip skip_p br' t' l' mbs'
+    → MbsInv br0 t0 l0 mbs0 w upd segs use_skip skip_p br' t' l' mbs' n'
+mbs_next br0 t0 l0 mbs0 w upd segs use_skip skip_p br br' t t' l l' mbs mbs' n n' inv lt n_is one =
+    let b = one.4 in
+    let mbs_is = one.5 in
+    let inside = one.6 in
+    subst (λ m. MbsInv br0 t0 l0 mbs0 w upd segs use_skip skip_p br' t' l' mbs' m) (sym (n_is ∙ plus n))
+      ( omega (lt), one.0 ∙ inv.1, (λ e. one.1 (inv.2 e)), one.2.0 ∙ inv.3, one.3 ∙ inv.4
+      , ap (λ m. length m) mbs_is ∙ set_len mbs n b ∙ inv.5
+      , (λ seg ent above d hdr ups lefts rel open_.
+          let h = inv.6 seg ent above d hdr ups lefts rel (still_open br br' one.1 open_) in
+          let st = mbs_at seg ent above n d in
+          let up = get_or above n mb_info_zero in
+          let k = one.7 seg ent up st.0.1 st.1 hdr (h.4 n omega lt) h.5 h.0 open_ in
+          let this = (mb_header seg ent st.0.1 up st.1).0 in
+          subst (λ z. Rel br' z.1 × (length z.0.0 ≡ suc n) × SameModes use_skip mbs' z.0.0 (suc n)
+                      × TopsRel z.0.0 t' 0 (suc n) × TopsRel above t' (suc n) w × LeftRel z.0.1 l')
+            (sym (count_snoc n 0 ([], mb_info_zero) (mb_turn seg ent above) d
+              ∙ ap (λ i. mb_turn seg ent above i st.0 st.1) (from_zero n)))
+            ( k.0, app_len st.0.0 this ∙ ap (λ m. suc m) h.1
+            , (λ c e c_lt e_at.
+                let e_at' : get_elem? (set mbs n b) c ≡ Some e = ap (λ m. get_elem? m c) (sym mbs_is) ∙ e_at in
+                elim (last c n c_lt) [
+                  inl old ↦
+                    subst (λ z. SameMode use_skip e z) (sym (app_old st.0.0 this mb_info_zero c (omega (old, h.1))))
+                      (h.2 c e old (sym (at_set_other mbs n c b (omega (old))) ∙ e_at'))
+                | inr now ↦
+                    let e_is : b ≡ e =
+                        some_inj (sym (at_set_same mbs n b inside) ∙ ap (get_elem? (set mbs n b)) (sym now) ∙ e_at') in
+                    subst (λ z. SameMode use_skip e z) (sym (app_new st.0.0 this mb_info_zero c (omega (now, h.1))))
+                      (subst (λ z. SameMode use_skip z this) e_is k.1)
+                ])
+            , (λ c _ c_lt.
+                elim (last c n c_lt) [
+                  inl old ↦
+                    subst (λ z. TopRel z t' (4 * c)) (sym (app_old st.0.0 this mb_info_zero c (omega (old, h.1))))
+                      (moved (get_or st.0.0 c mb_info_zero) c (omega (old)) (h.3 c omega old))
+                | inr now ↦
+                    subst (λ z. TopRel z t' (4 * c)) (sym (app_new st.0.0 this mb_info_zero c (omega (now, h.1))))
+                      (subst (λ i. TopRel this t' (4 * i)) (sym now) k.2)
+                ])
+            , (λ c ge c_lt. moved (get_or above c mb_info_zero) c (omega (ge)) (h.4 c (omega (ge)) c_lt))
+            , k.3 ))
+      , (λ seg ent above d hdr ups lefts rel start_ shut.
+          let st = mbs_at seg ent above n d in
+          let up = get_or above n mb_info_zero in
+          subst (λ (z : (List MbInfo × MbInfo) × BoolDecoder). Spent z.1)
+            (sym (count_snoc n 0 ([], mb_info_zero) (mb_turn seg ent above) d
+              ∙ ap (λ i. mb_turn seg ent above i st.0 st.1) (from_zero n)))
+            (elim (open_or_shut br.eof) [
+              inl gone ↦ keeps_header seg ent st.0.1 up st.1 (inv.7 seg ent above d hdr ups lefts rel start_ gone)
+            | inr still ↦
+                (let h = inv.6 seg ent above d hdr ups lefts rel still in
+                 one.8 seg ent up st.0.1 st.1 hdr (h.4 n omega lt) h.5 h.0 still shut)
+            ])) )
+  where
+    from_zero : (k : ℕ) → 0 + k ≡ k
+    from_zero k = omega
+    plus : (k : ℕ) → k + 1 ≡ suc k
+    plus k = omega
+    last : (k m : ℕ) → k < suc m → (k < m) ⊎ (k ≡ m)
+    last k m h = omega (h)
+    some_inj : {x y : VP8MBData} → Some x ≡ Some y → x ≡ y
+    some_inj e = grind (e)
+    set_len : (m : List VP8MBData) (i : ℕ) (v : VP8MBData) → length (set m i v) ≡ length m
+    set_len m i v = grind (lengths)
+    moved : (mb : MbInfo) (c : ℕ) → c ≢ n → TopRel mb t (4 * c) → TopRel mb t' (4 * c)
+    moved mb c ne top k k_lt =
+        let out : (4 * c + k < 4 * n) ⊎ (4 * n + 4 ≤ 4 * c + k) = omega (ne, k_lt) in
+        ap sub_mode (one.2.1 (4 * c + k) out) ∙ top k k_lt
+
+pub mbs_done : (br0 : VP8BitReader) (t0 l0 : List ℕ) (mbs0 : List VP8MBData) (w : ℕ) (upd : Bool) (segs : List ℕ)
+    (use_skip : Bool) (skip_p : ℕ) (br : VP8BitReader) (t l : List ℕ) (mbs : List VP8MBData) (n : ℕ)
+    → MbsInv br0 t0 l0 mbs0 w upd segs use_skip skip_p br t l mbs n → w ≤ n
+    → ParsesModeRow br0 t0 l0 mbs0 w upd segs use_skip skip_p br t mbs (not br.eof)
+mbs_done br0 t0 l0 mbs0 w upd segs use_skip skip_p br t l mbs n inv done =
+    let n_is : n ≡ w - 0 = omega (inv.0, done) in
+    let w_is : w - 0 ≡ w = omega in
+    ( inv.1, inv.2, refl, inv.3, inv.5
+    , (λ seg ent above d hdr ups lefts rel open_.
+        let h = inv.6 seg ent above d hdr ups lefts rel open_ in
+        let all = subst (λ m. Rel br (mbs_at seg ent above m d).1 × (length (mbs_at seg ent above m d).0.0 ≡ m)
+              × SameModes use_skip mbs (mbs_at seg ent above m d).0.0 m × TopsRel (mbs_at seg ent above m d).0.0 t 0 m)
+            n_is (h.0, h.1, h.2, h.3) in
+        subst (λ z. Rel br z.1 × (length z.0 ≡ w) × SameModes use_skip mbs z.0 w × TopsRel z.0 t 0 w)
+          (sym (row_is seg ent above w d))
+          ( all.0, all.1 ∙ w_is, (λ c b lt. all.2 c b (omega (lt))), (λ c ge lt. all.3 c ge (omega (lt))) ))
+    , (λ seg ent above d hdr ups lefts rel start_ shut.
+        subst (λ z. Spent z.1) (sym (row_is seg ent above w d))
+          (subst (λ m. Spent (mbs_at seg ent above m d).1) n_is (inv.7 seg ent above d hdr ups lefts rel start_ shut))) )

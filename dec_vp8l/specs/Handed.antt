@@ -1,0 +1,66 @@
+-- `VP8DecompressAlphaRows` for an ALPH chunk of either method, as the output stage reads it: the rows that a call gives,
+-- sliced at the offset that it returns (P18; notes/P18.md, C).
+
+from Rattle.dec_common.types use VP8Io
+from Rattle.dec_vp8l.specs.CodedPlane use CodedChunk, CodedRows, CodedState
+from Rattle.dec_vp8l.specs.RawPlane use RawChunk, RawRows, RawState, RowsAt, plane_of
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use [], ◌∷◌
+from Rattle.dec_vp8l.types use alpha_dec-AlphaState as State
+from Rattle.webp_spec.specs.Bits use byte
+from RattleGenerated.Prelude use
+    List, None, Option, Some, drop, false, inl, inr, refl, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use get_or
+from std.Path use ap, ◌∙◌
+
+-- NAMED HYPOTHESES on the chunk: those of the method that it names. Each half has `decode_with … dat w h ≡ Some plane`.
+abbrev pub AlphaChunk : (dat : List ℕ) → (w h : ℕ) → (plane : List ℕ) → Type 0
+AlphaChunk dat w h plane = RawChunk dat w h plane ⊎ CodedChunk dat w h plane
+
+-- The rows below `row` were asked for.
+abbrev pub AlphaBetween : State → (dat : List ℕ) → VP8Io → (row : ℕ) → Type 0
+AlphaBetween st dat io row = (byte dat 0 % 4 ≡ 0 → RawState st dat io row) × (byte dat 0 % 4 ≡ 1 → CodedState st dat io row)
+
+-- `rows` holds rows `first .. first + n` of `plane`, `w` samples each, without gaps: `Band rows plane w w first n` of
+-- dec_webp/specs/Emit.antt (its `rd_plane a i` is `get_or a i 0`).
+abbrev pub AlphaBand : (rows plane : List ℕ) → (w first n : ℕ) → Type 0
+AlphaBand rows plane w first n =
+    (r x : ℕ) → r < n → x < w → get_or rows (r * w + x) 0 ≡ get_or plane ((first + r) * w + x) 0
+
+-- The state before the first call (`AlphaState::new`).
+pub alpha_first : (st : State) (dat : List ℕ) (io : VP8Io) → st.is_alpha_decoded ≡ false → st.alph_dec ≡ None
+    → st.is_allocated ≡ false → AlphaBetween st dat io 0
+alpha_first st dat io open_ none free = ((λ m. (open_, inl (none, free, refl))), (λ m. (open_, inl (none, free, refl))))
+
+drop_get : (n : ℕ) (a : List ℕ) (k : ℕ) → get_or (drop n a) k 0 ≡ get_or a (k + n) 0
+drop_get zero a k =
+    let same : k ≡ k + 0 = omega in
+    ap (λ i. get_or a i 0) same
+drop_get (suc n) [] k = refl
+drop_get (suc n) (x ∷ a) k =
+    let next : suc (k + n) ≡ k + suc n = omega in
+    drop_get n a k ∙ ap (λ i. get_or (x ∷ a) i 0) next
+
+pub band_at : (plane : List ℕ) (w row num : ℕ) (buf : List ℕ) (pos : ℕ) → RowsAt plane w row num buf pos
+    → AlphaBand (drop pos buf) plane w row num
+band_at plane w row num buf pos rows r x r_lt x_lt =
+    let same : row + r - row ≡ r = omega in
+    let place : r * w + x + pos ≡ pos + (row + r - row) * w + x = omega (ap (λ y. y * w) same) in
+    drop_get pos buf (r * w + x) ∙ ap (λ i. get_or buf i 0) place ∙ rows (row + r) x omega (omega (r_lt)) x_lt
+
+-- What a call gives, from the two clauses of `vp8_decompress_alpha_rows`.
+pub alpha_handed : (old new : State) (dat : List ℕ) (io : VP8Io) (row num : ℕ) (result : Option ℕ) (plane : List ℕ)
+    → RawRows old dat io row num new result → CodedRows old dat io row num new result
+    → AlphaChunk dat io.width io.height plane → io.crop_top ≡ 0 → io.crop_bottom ≡ io.height
+    → AlphaBetween old dat io row → 1 ≤ num → num ≤ 64 → row + num ≤ io.height
+    → (pos : ℕ) × (result ≡ Some pos) × AlphaBand (drop pos (plane_of new)) plane io.width row num
+      × (row + num < io.height → AlphaBetween new dat io (row + num))
+      × (io.height ≤ row + num → new.is_alpha_decoded ≡ true)
+alpha_handed old new dat io row num result plane raw coded (inl G) top bottom at some few inside =
+    let R = raw plane G bottom (at.0 G.2) some few inside in
+    ( R.0, R.1, band_at plane io.width row num (plane_of new) R.0 R.2
+    , (λ more. ((λ m. R.3 more), (λ m. absurd (omega (m, G.2))))), R.4 )
+alpha_handed old new dat io row num result plane raw coded (inr G) top bottom at some few inside =
+    let R = coded plane G top bottom (at.1 G.1) some few inside in
+    ( R.0, R.1, band_at plane io.width row num (plane_of new) R.0 R.2
+    , (λ more. ((λ m. absurd (omega (m, G.1))), (λ m. R.3 more))), R.4 )

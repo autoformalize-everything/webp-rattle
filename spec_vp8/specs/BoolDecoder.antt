@@ -1,0 +1,198 @@
+-- The boolean entropy decoder (RFC 6386 §7, reference source §20.2 `bool_decoder.h`).
+-- Translated from webp-lean/WebP/Spec/VP8/BoolDecoder.lean.
+--
+-- A literal transcription of the reference decoder's `struct bool_decoder`, `init_bool_decoder`,
+-- `bool_get`, `bool_get_bit`, `bool_get_uint`, `bool_get_int`, `bool_maybe_get_int` and
+-- `bool_read_tree`.
+--
+-- C types are modelled exactly: `range` and `value` are `unsigned int` (32 bits, so `value <<= 1`
+-- wraps modulo 2 ^ 32; **[interp]** `unsigned int` is taken to be 32 bits wide, as on every
+-- platform the reference decoder is built for); the input pointer is an index `pos` into the
+-- buffer, and `input_len` is the number of bytes left. As in the reference code, reading past the
+-- end of a partition is *not* an error: no more bytes are shifted in (i.e. zeros are read).
+--
+-- The rest of the decoder is written against an abstract `Prims` record holding `bool_get`.
+--
+-- Rendering: `UInt32` is `ℕ` with `% 2 ^ 32` written at every operation that can wrap (`a - b` is
+-- `(a + 2 ^ 32 - b) % 2 ^ 32`); the state monad `BoolM` is a function type with `>>=` and `pure`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, [], bit_or, eqb, false, leb, length, ltb, not, pos, true, ℕ, ℤ, ◌%◌, ◌*◌, ◌+◌, ◌-◌,
+    ◌/◌, ◌^◌, ◌∷◌
+from RattleIntegers.Integer use ltb_ℤ, neg_ℤ
+from Rattle.webp_spec_vp8.specs.Basics use basics_computes, bool_to_nat, to_nat, if◌then◌else◌
+from native.List use get_or
+
+-- Lean `byteAt`: `buf[i]`, or `0` out of bounds (all reads of the reference decoder are in
+-- bounds; the default only makes the function total).
+abbrev pub byte_at : List ℕ → ℕ → ℕ
+byte_at buf i = get_or buf i 0
+
+-- Lean `BoolDecoder`: `struct bool_decoder` (§20.2).
+pub record BoolDecoder : Type 0 where
+  -- the buffer `input` points into
+  pub input : List ℕ
+  -- `input`: index of the next compressed data byte
+  pub pos : ℕ
+  -- `input_len`: number of bytes left
+  pub input_len : ℕ
+  -- `range`: identical to the encoder's range (a `UInt32`)
+  pub range : ℕ
+  -- `value`: contains at least 8 significant bits (a `UInt32`)
+  pub value : ℕ
+  -- `bit_count`: number of bits shifted out of `value`, at most 7
+  pub bit_count : ℕ
+
+-- Lean `initBoolDecoder`: `init_bool_decoder(d, start_partition, sz)` for the partition
+-- `buf[start, start + sz)`.
+unfoldable pub init_bool_decoder : List ℕ → (start sz : ℕ) → BoolDecoder
+init_bool_decoder buf start sz =
+    if leb 2 sz then
+      (record {
+        input = buf;
+        pos = start + 2;
+        input_len = sz - 2;
+        range = 255;
+        value = bit_or (byte_at buf start * 2 ^ 8 % 2 ^ 32) (byte_at buf (start + 1));
+        bit_count = 0;
+      })
+    else
+      -- `input = NULL`, `input_len = 0`
+      record { input = buf; pos = 0; input_len = 0; range = 255; value = 0; bit_count = 0 }
+
+-- Lean `shiftOnce`: one iteration of the normalization loop of `bool_get`:
+--   d->value <<= 1; d->range <<= 1;
+--   if (++d->bit_count == 8) { d->bit_count = 0;
+--     if (d->input_len) { d->value |= *d->input++; d->input_len--; } }
+unfoldable pub shift_once : BoolDecoder → BoolDecoder
+shift_once d =
+    let d : BoolDecoder =
+      record d {
+        value = d.value * 2 ^ 1 % 2 ^ 32;
+        range = d.range * 2 ^ 1 % 2 ^ 32;
+        bit_count = d.bit_count + 1;
+      } in
+    if eqb d.bit_count 8 then
+      (let d : BoolDecoder = record d { bit_count = 0 } in
+        if not (eqb d.input_len 0) then
+          record d {
+            value = bit_or d.value (byte_at d.input d.pos);
+            pos = d.pos + 1;
+            input_len = d.input_len - 1;
+          }
+        else d)
+    else d
+
+-- Lean `normalize`: `while (d->range < 128) { ... }`, with fuel. After the decision of
+-- `bool_get` the range is at least 1, so the loop body runs at most 7 times: the fuel `8` used
+-- by `bool_get` never runs out.
+unfoldable pub normalize : ℕ → BoolDecoder → BoolDecoder
+normalize zero d = d
+normalize (suc n) d = if ltb d.range 128 then normalize n (shift_once d) else d
+
+-- Lean `boolGet`: `bool_get(d, probability)` (§7.3, §20.2): decode one bool whose probability
+-- of being `0` is `probability / 256`.
+unfoldable pub bool_get : BoolDecoder → (probability : ℕ) → Bool × BoolDecoder
+bool_get d probability =
+    let split : ℕ =
+      (1 + ((d.range + 2 ^ 32 - 1) % 2 ^ 32) * (probability % 2 ^ 32) % 2 ^ 32 / 2 ^ 8) % 2 ^ 32 in
+    let SPLIT : ℕ = split * 2 ^ 8 % 2 ^ 32 in
+    if leb SPLIT d.value then
+      -- encoded a one
+      (true,
+        normalize 8
+          (record d {
+            range = (d.range + 2 ^ 32 - split) % 2 ^ 32;
+            value = (d.value + 2 ^ 32 - SPLIT) % 2 ^ 32;
+          }))
+    else
+      -- encoded a zero
+      (false, normalize 8 (record d { range = split }))
+
+-- Lean `Prims`: the primitive operations the decoder is written against.
+pub record Prims : Type 0 where
+  -- `bool_get`
+  pub bool_get : BoolDecoder → ℕ → Bool × BoolDecoder
+
+-- Lean `specPrims`: the reference primitives.
+unfoldable pub spec_prims : Prims
+spec_prims = record { bool_get = bool_get }
+
+-- Lean `BoolM`: a computation reading from a boolean decoder (`StateM BoolDecoder`).
+abbrev pub BoolM : Type 0 → Type 0
+BoolM A = BoolDecoder → A × BoolDecoder
+
+-- The monad's `>>=` and `pure`, which Lean's `do` uses.
+mod _ {A B : Type 0} where
+  infixl 10 ◌>>=◌
+  abbrev pub ◌>>=◌ : BoolM A → (A → BoolM B) → BoolM B
+  m >>= f = λ d. let r = m d in f r.0 r.1
+
+abbrev pub pure : {A : Type 0} → A → BoolM A
+pure x = λ d. (x, d)
+
+-- `for_count_m n i s f`: `n` turns of `s ← f j s`, for `j = i, i + 1, ..`.
+unfoldable pub for_count_m : {S : Type 0} → (n i : ℕ) → S → (ℕ → S → BoolM S) → BoolM S
+for_count_m zero i s f = pure s
+for_count_m (suc n) i s f = f i s >>= λ t. for_count_m n (suc i) t f
+
+-- Lean `for i in [a:b] do ..` in `BoolM`, from the state `s`.
+abbrev pub for_range_m : {S : Type 0} → (a b : ℕ) → S → (ℕ → S → BoolM S) → BoolM S
+for_range_m a b s f = for_count_m (b - a) a s f
+
+-- Lean `for x in xs do ..` in `BoolM`, from the state `s`.
+unfoldable pub for_each_m : {A S : Type 0} → List A → S → (A → S → BoolM S) → BoolM S
+for_each_m [] s f = pure s
+for_each_m (x ∷ xs) s f = f x s >>= λ t. for_each_m xs t f
+
+mod _ (P : Prims) where
+  -- Lean `get`: `bool_get(bool, probability)` as a `BoolM` action.
+  abbrev pub get : (probability : ℕ) → BoolM Bool
+  get probability = λ d. P.bool_get d probability
+
+  -- Lean `getBit`: `bool_get_bit`: a bool with probability 1/2.
+  abbrev pub get_bit : BoolM Bool
+  get_bit = get 128
+
+  -- Lean `getUint`: `bool_get_uint(br, bits)`: `bits` bits, most significant first.
+  unfoldable pub get_uint : (bits : ℕ) → BoolM ℕ
+  get_uint bits =
+      for_range_m 0 bits 0 λ k z. do
+        let bit = bits - 1 - k
+        b ← get_bit
+        pure (bit_or z (bool_to_nat b * 2 ^ bit))
+
+  -- Lean `getInt`: `bool_get_int(br, bits)`: magnitude (`bits` bits), then a sign bit.
+  unfoldable pub get_int : (bits : ℕ) → BoolM ℤ
+  get_int bits = do
+    z ← get_uint bits
+    s ← get_bit
+    pure (if s then neg_ℤ (pos z) else pos z)
+
+  -- Lean `maybeGetInt`: `bool_maybe_get_int(br, bits)`: a flag, then (if set)
+  -- `bool_get_int(br, bits)`.
+  unfoldable pub maybe_get_int : (bits : ℕ) → BoolM ℤ
+  maybe_get_int bits = do
+    b ← get_bit
+    if b then get_int bits else pure (pos 0)
+
+  -- Lean `readTree.go`: the loop of `read_tree`, on fuel; `i` is the tree index.
+  unfoldable pub read_tree_go : (t : List ℤ) (probs : List ℕ) (p_off : ℕ) → (fuel i : ℕ) → BoolM ℕ
+  read_tree_go t probs p_off zero i = pure 0
+  read_tree_go t probs p_off (suc fuel) i = do
+    b ← get (get_or probs (p_off + i / 2 ^ 1) 0)
+    let j = get_or t (i + bool_to_nat b) (pos 0)
+    if ltb_ℤ (pos 0) j then read_tree_go t probs p_off fuel (to_nat j) else pure (to_nat (neg_ℤ j))
+
+  -- Lean `readTree`: `bool_read_tree(bool, t, p)` (§8.1):
+  --   while ((i = t[i + bool_get(bool, p[i>>1])]) > 0); return -i;
+  -- the probabilities are `probs[p_off + i/2]`. Leaves are stored negated (`-0 = 0` is a leaf
+  -- too). The fuel `length t` is never exhausted for the RFC's trees, whose internal links
+  -- always point forward: `i` grows at every turn and stays below `length t`.
+  unfoldable pub read_tree : (t : List ℤ) (probs : List ℕ) (p_off : ℕ) → BoolM ℕ
+  read_tree t probs p_off = read_tree_go t probs p_off (length t) 0
+
+pub unfolding bool_decoder_computes =
+    (basics_computes, init_bool_decoder, shift_once, normalize, bool_get, spec_prims, for_count_m,
+      for_each_m, get_uint, get_int, maybe_get_int, read_tree_go, read_tree)

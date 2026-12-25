@@ -1,0 +1,163 @@
+-- The frame header's end of the first partition: where a read of the header finds no bits, the specification's
+-- decoder has no byte left (`Dry`), and this stays so to the end of the header. A read of the header asks for at
+-- most 9 bits at once, and a decoder has taken in two bytes more than it has used; so at the read that sets
+-- libwebp's `eof` it has nothing left to take in, although the contracts of `VP8GetValue` and
+-- `VP8GetSignedValue` do not say at which of their bits `eof` was set.
+
+from Rattle.webp_spec_vp8.specs.Basics use if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.BoolDecoder use
+    BoolDecoder, BoolM, bool_get, for_count_m, get, get_bit, get_int, get_uint, maybe_get_int, normalize, pure, shift_once, spec_prims, ◌>>=◌
+from Rattle.utils_vp8.types use bit_reader_utils-VP8BitReader as VP8BitReader
+from Rattle.utils_vp8.specs use
+    Fresh, GetsBit, GetsOne, GetsSignedValue, GetsValue, Rel, Within, fresh_of_input, loaded, position, rel_open_within
+from Rattle.dec_vp8.specs.Steady use Steady, st_bind, st_for, st_get, st_if, st_int, st_maybe, st_uint
+from Prim.Native.Nat use suc, zero
+from std.Path use ap, subst, sym, ◌∙◌
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+-- No byte is left to take in. (`pos` is 0 only for a partition of at most one byte, see Room.antt.)
+abbrev pub Dry : BoolDecoder → Type 0
+Dry d = (d.pos ≢ 0) × (d.input_len ≡ 0)
+
+dry_shift : (d : BoolDecoder) → Dry d → Dry (shift_once d)
+unfolding shift_once
+dry_shift d s = grind
+
+dry_if : (b : Bool) (x y : BoolDecoder) → Dry x → Dry y → Dry (if b then x else y)
+dry_if true x y a b = a
+dry_if false x y a b = b
+
+dry_normal : (n : ℕ) (d : BoolDecoder) → Dry d → Dry (normalize n d)
+unfolding normalize
+dry_normal zero d s = s
+dry_normal (suc n) d s =
+    dry_if (ltb d.range 128) (normalize n (shift_once d)) d (dry_normal n (shift_once d) (dry_shift d s)) s
+
+abbrev which : Bool → BoolDecoder → BoolDecoder → Bool × BoolDecoder
+which b x y = if b then (true, x) else (false, y)
+
+pair_if : (b : Bool) (x y : BoolDecoder) → Dry x → Dry y → Dry (which b x y).1
+pair_if true x y a b = a
+pair_if false x y a b = b
+
+pub dry_get : (p : ℕ) (d : BoolDecoder) → Dry d → Dry (bool_get d p).1
+unfolding bool_get
+dry_get p d s = pair_if _ _ _ (dry_normal 8 _ s) (dry_normal 8 _ s)
+
+-- `m` reads on: what has no byte left stays so.
+abbrev pub Stays : {A : Type 0} → BoolM A → Type 0
+Stays m = (d : BoolDecoder) → Dry d → Dry (m d).1
+
+pub stays_pure : {A : Type 0} (x : A) → Stays (pure x)
+stays_pure x d q = q
+
+pub stays_bind : {A B : Type 0} (m : BoolM A) (f : A → BoolM B) → Stays m → ((x : A) → Stays (f x)) → Stays (m >>= f)
+stays_bind m f a b d q = b (m d).0 (m d).1 (a d q)
+
+pub stays_map : {A B : Type 0} (m : BoolM A) (g : A → B) → Stays m → Stays (m >>= λ x. pure (g x))
+stays_map m g a d q = a d q
+
+pub stays_if : {A : Type 0} (b : Bool) (x y : BoolM A) → Stays x → Stays y → Stays (if b then x else y)
+stays_if b x y s t = st_if Dry dry_get b x y s t
+
+pub stays_for : {S : Type 0} (f : ℕ → S → BoolM S) → ((i : ℕ) (s : S) → Stays (f i s)) → (n i : ℕ) (s : S) → Stays (for_count_m n i s f)
+stays_for f k n i s = st_for Dry dry_get f k n i s
+
+pub stays_get : (p : ℕ) → Stays (get spec_prims p)
+stays_get p = st_get Dry dry_get p
+
+pub stays_bit : Stays (get_bit spec_prims)
+stays_bit = st_get Dry dry_get 128
+
+pub stays_uint : (n : ℕ) → Stays (get_uint spec_prims n)
+stays_uint n = st_uint Dry dry_get n
+
+pub stays_int : (n : ℕ) → Stays (get_int spec_prims n)
+stays_int n = st_int Dry dry_get n
+
+pub stays_maybe : (n : ℕ) → Stays (maybe_get_int spec_prims n)
+stays_maybe n = st_maybe Dry dry_get n
+
+-- ---- Where `eof` is set
+
+-- A reader with at most 16 bits left before it: the specification's decoder has taken them in.
+dry_of : (br : VP8BitReader) (d : BoolDecoder) → Rel br d → br.eof ≡ false → length br.buf.now ≢ 1
+    → 8 * length br.buf.now ≤ position br + 16 → Dry d
+dry_of br d rel open_ one over =
+    elim rel [
+      inl on ↦
+        (let f = on.1.5.4 in
+         let l_is : loaded br ≡ br.pos = ap (λ b. br.pos + cond b 1 0) open_ ∙ omega in
+         let two : 2 ≤ length br.buf.now = omega (f.0, f.1, l_is, on.1.2, on.1.6) in
+         (omega (f.4, two), omega (f.5, over)))
+    | inr idle ↦ absurd (one idle.1.3)
+    ]
+
+pub not_both : (b : Bool) → b ≡ false → b ≡ true → ⊥
+not_both true f t = grind (f)
+not_both false f t = grind (t)
+
+pub dry_value : (old new : VP8BitReader) (n r : ℕ) → GetsValue old n new r → n ≤ 8 → (d : BoolDecoder) → Rel old d
+    → old.eof ≡ false → new.eof ≡ true → Dry d
+dry_value old new n r g small d rel open_ shut =
+    let room : (position old + n + 7 ≤ 8 * length old.buf.now) ⊎ (8 * length old.buf.now < position old + n + 7) = omega in
+    elim room [
+      inl in_ ↦ absurd (not_both new.eof ((g.3 d rel (inr (omega (in_)))).5 open_ in_) shut)
+    | inr over ↦ dry_of old d rel open_ (λ one. not_both new.eof (g.4 one ∙ open_) shut) (omega (over, small))
+    ]
+
+pub dry_one : (old new : VP8BitReader) (r : ℕ) → GetsOne old new r → (d : BoolDecoder) → Rel old d
+    → old.eof ≡ false → new.eof ≡ true → Dry d
+dry_one old new r g d rel open_ shut =
+    let room : (position old + 8 ≤ 8 * length old.buf.now) ⊎ (8 * length old.buf.now < position old + 8) = omega in
+    elim room [
+      inl in_ ↦ absurd (not_both new.eof ((g.3 d rel (inr (omega (in_)))).5 open_ in_) shut)
+    | inr over ↦ dry_of old d rel open_ (λ one. not_both new.eof (g.4 one ∙ open_) shut) (omega (over))
+    ]
+
+pub dry_signed : (old new : VP8BitReader) (n : ℕ) (r : ℤ) → GetsSignedValue old n new r → n ≤ 8 → (d : BoolDecoder) → Rel old d
+    → old.eof ≡ false → new.eof ≡ true → Dry d
+dry_signed old new n r g small d rel open_ shut =
+    let room : (position old + n + 8 ≤ 8 * length old.buf.now) ⊎ (8 * length old.buf.now < position old + n + 8) = omega in
+    elim room [
+      inl in_ ↦ absurd (not_both new.eof ((g.2 d rel (omega (small)) (inr (omega (in_)))).5 open_ in_) shut)
+    | inr over ↦ dry_of old d rel open_ (λ one. not_both new.eof (g.3 one ∙ open_) shut) (omega (over, small))
+    ]
+
+pub dry_bit : (old new : VP8BitReader) (p r : ℕ) → GetsBit old p new r → p ≤ 255 → (d : BoolDecoder) → Rel old d
+    → old.eof ≡ false → new.eof ≡ true → Dry d
+dry_bit old new p r g small d rel open_ shut =
+    let room : (position old + 8 ≤ 8 * length old.buf.now) ⊎ (8 * length old.buf.now < position old + 8) = omega in
+    elim room [
+      inl in_ ↦ absurd (not_both new.eof ((g.3 d rel small (rel_open_within old d rel open_)).6.1 (open_, in_)) shut)
+    | inr over ↦ dry_of old d rel open_ (λ one. not_both new.eof (g.4 one ∙ open_) shut) (omega (over))
+    ]
+
+-- ---- One step after the other
+
+-- The reader goes from `a` to `b` as the decoder goes from `d` to `e`.
+abbrev pub Goes : (a b : VP8BitReader) (d e : BoolDecoder) → Type 0
+Goes a b d e = (a.eof ≡ true → b.eof ≡ true) × (Rel a d → (b.eof ≡ false → Rel b e) × (a.eof ≡ false → b.eof ≡ true → Dry e))
+
+pub open_or_shut : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+open_or_shut true = inl refl
+open_or_shut false = inr refl
+
+pub goes_then : (a b c : VP8BitReader) (d e f : BoolDecoder) → (Dry e → Dry f) → Goes a b d e → Goes b c e f → Goes a c d f
+goes_then a b c d e f keeps p q =
+    ( (λ shut. q.0 (p.0 shut))
+    , λ rel.
+        let h = p.1 rel in
+        ( (λ open_.
+            elim (open_or_shut b.eof) [
+              inl shut ↦ absurd (not_both c.eof open_ (q.0 shut))
+            | inr still ↦ (q.1 (h.0 still)).0 open_
+            ])
+        , (λ open_ shut.
+            elim (open_or_shut b.eof) [
+              inl gone ↦ keeps (h.1 open_ gone)
+            | inr still ↦ (q.1 (h.0 still)).1 still shut
+            ]) ) )

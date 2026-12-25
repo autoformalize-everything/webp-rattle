@@ -1,0 +1,139 @@
+-- `VP8LConvertFromBGRA` to MODE_RGBA: the bytes of the pixels, as the specification's `argb_to_rgba` orders them
+-- (P18; notes/P18.md, B).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, cond, eqb, inl, inr, length, ltb, refl, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌,
+    ◌≤◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other, at_set_same
+from native.List use get_elem?, get_or, length-set, set
+from native.Bits use bit_and-two-pow-sub-one
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.dsp_lossless.specs.Rows use at_get_or
+
+-- Byte `j` of pixel `p` in the order r, g, b, a: the body of the specification's `argb_to_rgba`.
+abbrev pub rgba_of : (p j : ℕ) → ℕ
+rgba_of p j =
+    cond (eqb j 0) (p / 2 ^ 16 % 256)
+      (cond (eqb j 1) (p / 2 ^ 8 % 256) (cond (eqb j 2) (p % 256) (p / 2 ^ 24 % 256)))
+
+-- The `n` pixels of `src` from `sp` are in `new` from `dp`, four bytes each; the other bytes are those of `old`.
+abbrev pub Converted : (src : List ℕ) → (sp n dp : ℕ) → (old new : List ℕ) → Type 0
+Converted src sp n dp old new =
+    (length new ≡ length old)
+    × ((k : ℕ) → (k < dp) ⊎ (dp + n * 4 ≤ k) → get_elem? new k ≡ get_elem? old k)
+    × ((k : ℕ) → k < n * 4 → get_elem? new (dp + k) ≡ Some (rgba_of (get_or src (sp + k / 4) 0) (k % 4)))
+
+pub converted_none : (src : List ℕ) (sp dp : ℕ) (old : List ℕ) → Converted src sp 0 dp old old
+converted_none src sp dp old = (refl, (λ k out. refl), (λ k lt. absurd (omega (lt))))
+
+-- One more pixel: the four stores of the loop.
+pub converted_pixel : (src : List ℕ) (sp m dp : ℕ) (old cur : List ℕ) (p b0 b1 b2 b3 : ℕ) → Converted src sp m dp old cur
+    → get_or src (sp + m) 0 ≡ p → dp + m * 4 + 3 < length cur
+    → b0 ≡ rgba_of p 0 → b1 ≡ rgba_of p 1 → b2 ≡ rgba_of p 2 → b3 ≡ rgba_of p 3
+    → Converted src sp (m + 1) dp old
+        (set (set (set (set cur (dp + m * 4) b0) (dp + m * 4 + 1) b1) (dp + m * 4 + 1 + 1) b2) (dp + m * 4 + 1 + 1 + 1) b3)
+converted_pixel src sp m dp old cur p b0 b1 b2 b3 held p_is room e0 e1 e2 e3 =
+    let at = dp + m * 4 in
+    let c1 = set cur at b0 in
+    let c2 = set c1 (at + 1) b1 in
+    let c3 = set c2 (at + 1 + 1) b2 in
+    let l1 : length c1 ≡ length cur = length-set cur at b0 in
+    let l2 : length c2 ≡ length cur = length-set c1 (at + 1) b1 ∙ l1 in
+    let l3 : length c3 ≡ length cur = length-set c2 (at + 1 + 1) b2 ∙ l2 in
+    let new = set c3 (at + 1 + 1 + 1) b3 in
+    let other : (k : ℕ) → (k < at) ⊎ (at + 4 ≤ k) → get_elem? new k ≡ get_elem? cur k = λ k out.
+        at_set_other c3 (at + 1 + 1 + 1) k b3 (λ e. elim out [ inl a ↦ omega (e, a) | inr a ↦ omega (e, a) ])
+        ∙ at_set_other c2 (at + 1 + 1) k b2 (λ e. elim out [ inl a ↦ omega (e, a) | inr a ↦ omega (e, a) ])
+        ∙ at_set_other c1 (at + 1) k b1 (λ e. elim out [ inl a ↦ omega (e, a) | inr a ↦ omega (e, a) ])
+        ∙ at_set_other cur at k b0 (λ e. elim out [ inl a ↦ omega (e, a) | inr a ↦ omega (e, a) ]) in
+    let here : (j : ℕ) → j < 4 → get_elem? new (at + j) ≡ Some (rgba_of p j) = λ j lt.
+        (let cases : (j ≡ 0) ⊎ ((j ≡ 1) ⊎ ((j ≡ 2) ⊎ (j ≡ 3))) = omega (lt) in
+         elim cases [
+           inl z ↦
+             let i : at + j ≡ at = omega (z) in
+             ap (λ x. get_elem? new x) i ∙ at_set_other c3 (at + 1 + 1 + 1) at b3 omega
+             ∙ at_set_other c2 (at + 1 + 1) at b2 omega ∙ at_set_other c1 (at + 1) at b1 omega
+             ∙ at_set_same cur at b0 (omega (room)) ∙ ap (λ x. Some x) e0 ∙ ap (λ x. Some (rgba_of p x)) (sym z)
+         | inr more ↦
+             elim more [
+               inl z ↦
+                 let i : at + j ≡ at + 1 = omega (z) in
+                 ap (λ x. get_elem? new x) i ∙ at_set_other c3 (at + 1 + 1 + 1) (at + 1) b3 omega
+                 ∙ at_set_other c2 (at + 1 + 1) (at + 1) b2 omega ∙ at_set_same c1 (at + 1) b1 (omega (room, l1))
+                 ∙ ap (λ x. Some x) e1 ∙ ap (λ x. Some (rgba_of p x)) (sym z)
+             | inr two ↦
+                 elim two [
+                   inl z ↦
+                     let i : at + j ≡ at + 1 + 1 = omega (z) in
+                     ap (λ x. get_elem? new x) i ∙ at_set_other c3 (at + 1 + 1 + 1) (at + 1 + 1) b3 omega
+                     ∙ at_set_same c2 (at + 1 + 1) b2 (omega (room, l2)) ∙ ap (λ x. Some x) e2
+                     ∙ ap (λ x. Some (rgba_of p x)) (sym z)
+                 | inr z ↦
+                     let i : at + j ≡ at + 1 + 1 + 1 = omega (z) in
+                     ap (λ x. get_elem? new x) i ∙ at_set_same c3 (at + 1 + 1 + 1) b3 (omega (room, l3))
+                     ∙ ap (λ x. Some x) e3 ∙ ap (λ x. Some (rgba_of p x)) (sym z)
+                 ]
+             ]
+         ]) in
+    ( length-set c3 (at + 1 + 1 + 1) b3 ∙ l3 ∙ held.0
+    , (λ k out.
+        other k (elim out [ inl a ↦ inl (omega (a)) | inr a ↦ inr (omega (a)) ])
+        ∙ held.1 k (elim out [ inl a ↦ inl a | inr a ↦ inr (omega (a)) ]))
+    , (λ k lt.
+        let cases : (k < m * 4) ⊎ (m * 4 ≤ k) = omega in
+        elim cases [
+          inl before ↦ other (dp + k) (inl (omega (before))) ∙ held.2 k before
+        | inr after ↦
+            let j = k - m * 4 in
+            let i : dp + k ≡ at + j = omega (after) in
+            let q : m ≡ k / 4 = omega (after, lt) in
+            let r : j ≡ k % 4 = omega (after, lt) in
+            ap (λ x. get_elem? new x) i ∙ here j (omega (lt, after)) ∙ ap (λ x. Some (rgba_of p x)) r
+            ∙ ap (λ x. Some (rgba_of x (k % 4))) (sym p_is)
+            ∙ ap (λ x. Some (rgba_of (get_or src (sp + x) 0) (k % 4))) q
+        ]) )
+
+-- `n` pixels from `sp`, then `n'` from there on.
+pub converted_more : (src : List ℕ) (sp n n' dp : ℕ) (old mid new : List ℕ) → Converted src sp n dp old mid
+    → Converted src (sp + n) n' (dp + n * 4) mid new → Converted src sp (n + n') dp old new
+converted_more src sp n n' dp old mid new first second =
+    ( second.0 ∙ first.0
+    , (λ k out.
+        second.1 k (elim out [ inl a ↦ inl (omega (a)) | inr a ↦ inr (omega (a)) ])
+        ∙ first.1 k (elim out [ inl a ↦ inl a | inr a ↦ inr (omega (a)) ]))
+    , (λ k lt.
+        let cases : (k < n * 4) ⊎ (n * 4 ≤ k) = omega in
+        elim cases [
+          inl before ↦ second.1 (dp + k) (inl (omega (before))) ∙ first.2 k before
+        | inr after ↦
+            let j = k - n * 4 in
+            let i : dp + k ≡ dp + n * 4 + j = omega (after) in
+            let q : sp + n + j / 4 ≡ sp + k / 4 = omega (after) in
+            let r : j % 4 ≡ k % 4 = omega (after) in
+            ap (λ x. get_elem? new x) i ∙ second.2 j (omega (lt, after))
+            ∙ ap (λ x. Some (rgba_of (get_or src x 0) (j % 4))) q ∙ ap (λ x. Some (rgba_of (get_or src (sp + k / 4) 0) x)) r
+        ]) )
+
+-- The same, with the positions as the loop counts them.
+pub converted_turn : (src : List ℕ) (sp m dp : ℕ) (old cur : List ℕ) (p b0 b1 b2 b3 i0 i1 i2 i3 : ℕ)
+    → Converted src sp m dp old cur → get_elem? src (sp + m) ≡ Some p → i3 < length cur
+    → i0 ≡ dp + m * 4 → i1 ≡ i0 + 1 → i2 ≡ i1 + 1 → i3 ≡ i2 + 1
+    → b0 ≡ rgba_of p 0 → b1 ≡ rgba_of p 1 → b2 ≡ rgba_of p 2 → b3 ≡ rgba_of p 3
+    → Converted src sp (m + 1) dp old (set (set (set (set cur i0 b0) i1 b1) i2 b2) i3 b3)
+converted_turn src sp m dp old cur p b0 b1 b2 b3 i0 i1 i2 i3 held read room j0 j1 j2 j3 e0 e1 e2 e3 =
+    let one = converted_pixel src sp m dp old cur p b0 b1 b2 b3 held (at_get_or src (sp + m) p read)
+        (omega (room, j0, j1, j2, j3)) e0 e1 e2 e3 in
+    let k1 : i1 ≡ dp + m * 4 + 1 = j1 ∙ ap (λ x. x + 1) j0 in
+    let k2 : i2 ≡ dp + m * 4 + 1 + 1 = j2 ∙ ap (λ x. x + 1) k1 in
+    let k3 : i3 ≡ dp + m * 4 + 1 + 1 + 1 = j3 ∙ ap (λ x. x + 1) k2 in
+    subst (λ x. Converted src sp (m + 1) dp old x)
+      (sym (ap (λ x. set (set (set (set cur x b0) i1 b1) i2 b2) i3 b3) j0
+            ∙ ap (λ x. set (set (set (set cur (dp + m * 4) b0) x b1) i2 b2) i3 b3) k1
+            ∙ ap (λ x. set (set (set (set cur (dp + m * 4) b0) (dp + m * 4 + 1) b1) x b2) i3 b3) k2
+            ∙ ap (λ x. set (set (set (set cur (dp + m * 4) b0) (dp + m * 4 + 1) b1) (dp + m * 4 + 1 + 1) b2) x b3) k3))
+      one
+
+-- `(p >> s) & 0xff`, stored in a byte.
+pub low_byte : (x : ℕ) → bit_and x 255 % 2 ^ 8 ≡ x % 256
+low_byte x = omega (bit_and-two-pow-sub-one 8 x)

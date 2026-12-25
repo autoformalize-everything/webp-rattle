@@ -1,0 +1,245 @@
+-- `VP8DecodeMB`: the filter strengths it stores for the macroblock, against the specification's test
+-- for the inner edges, and what it leaves alone.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.utils_vp8.types use bit_reader_utils-VP8BitReader as VP8BitReader
+from Rattle.webp_spec_vp8.specs.Header use LoopFilterHdr, SegmentHdr
+from Rattle.webp_spec_vp8.specs.ModeMV use B_PRED, MbInfo
+from Rattle.webp_spec_vp8.specs.LoopFilter use FilterParams, calculate_filter_parameters
+from Rattle.webp_spec_vp8.specs.Quirks use lib_block_coded, lib_coded, lib_spread
+from Rattle.webp_spec_vp8.specs.Basics use if◌then◌else◌
+from Rattle.dec_vp8.specs.Codes use Coded, Loud, Summary, any_same, flag_is, skip_reads
+from RattleIntegers.Integer use eqb_ℤ
+from native.Bits use test_bit_def
+from native.List use get_or-take
+from Rattle.dec_vp8.specs.Residuals use ParsesResiduals, info_end, some_same
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_other, at_set_same
+from native.List use length-set
+from Rattle.dec_vp8.specs.Modes use SameMode
+from Rattle.dec_vp8.specs.Strength use HoldsLimits, LevelInRange, Strengths
+from Rattle.dec_vp8.specs.TokenLaws use bool_cases
+from Rattle.dec_vp8.types use
+    vp8i_dec-VP8BandProbas as VP8BandProbas, vp8i_dec-VP8FInfo as VP8FInfo, vp8i_dec-VP8MB as VP8MB,
+    vp8i_dec-VP8Decoder as VP8Decoder, vp8i_dec-VP8MBData as VP8MBData, vp8i_dec-VP8QuantMatrix as VP8QuantMatrix
+
+-- No block of the macroblock has a coefficient: what `VP8DecodeMB` calls `skip`.
+abbrev pub Quiet : VP8MBData → Bool
+Quiet blk = eqb (bit_or blk.non_zero_y blk.non_zero_uv) 0
+
+-- The flag returned says that no block has a coefficient.
+abbrev pub SaysQuiet : (data' : List VP8MBData) (mb_x : ℕ) (result : Bool) → Type 0
+SaysQuiet data' mb_x result = (blk' : VP8MBData) → get_elem? data' mb_x ≡ Some blk' → result ≡ Quiet blk'
+
+-- Parsing the residuals of macroblock `mb_x` writes the coefficients, their codes and `dither` of
+-- its `VP8MBData`, and nothing else in `dec.mb_data`.
+abbrev pub ParsesKeep : (data0 : List VP8MBData) (mb_x : ℕ) (data' : List VP8MBData) → Type 0
+ParsesKeep data0 mb_x data' =
+    (blk blk' : VP8MBData) → get_elem? data0 mb_x ≡ Some blk → get_elem? data' mb_x ≡ Some blk'
+    → (data' ≡ set data0 mb_x blk')
+      × (blk' ≡ record blk {
+          coeffs = blk'.coeffs; non_zero_y = blk'.non_zero_y; non_zero_uv = blk'.non_zero_uv; dither = blk'.dither; })
+
+-- The entry of `dec->fstrengths` for the macroblock, with its inner edges filtered also where a
+-- block has coefficients.
+abbrev pub StoresFilter : (filter_type : ℕ) (tab : List (List VP8FInfo)) (f_info0 : List VP8FInfo) (mb_x : ℕ)
+    (data' : List VP8MBData) (f_info' : List VP8FInfo) → Type 0
+StoresFilter filter_type tab f_info0 mb_x data' f_info' =
+    (filter_type ≡ 0 → f_info' ≡ f_info0)
+    × (filter_type ≢ 0 → (blk' : VP8MBData) (row : List VP8FInfo) (entry : VP8FInfo)
+        → get_elem? data' mb_x ≡ Some blk' → get_elem? tab blk'.segment ≡ Some row
+        → get_elem? row (cond blk'.is_i4x4 1 0) ≡ Some entry
+        → f_info' ≡ set f_info0 mb_x (record entry { f_inner = entry.f_inner || not (Quiet blk') }))
+
+-- The context after a macroblock without coefficients: the flag of the Y2 block stays if it has none.
+abbrev pub without : (i4 : Bool) (m : VP8MB) → VP8MB
+without i4 m = record { nz = 0; nz_dc = cond i4 m.nz_dc 0 }
+
+-- Besides the reader `token_br` and the entries 0 and `mb` of `mb_info`, nothing changes in the two.
+abbrev pub MbOthers : (parts0 : List VP8BitReader) (info0 : List VP8MB) (mb token_br : ℕ) (parts' : List VP8BitReader)
+    (info' : List VP8MB) → Type 0
+MbOthers parts0 info0 mb token_br parts' info' =
+    (length parts' ≡ length parts0) × ((j : ℕ) → j ≢ token_br → get_elem? parts' j ≡ get_elem? parts0 j)
+    × (length info' ≡ length info0) × ((j : ℕ) → j ≢ 0 → j ≢ mb → get_elem? info' j ≡ get_elem? info0 j)
+
+-- The entries that the hypotheses of `ParsesResiduals` name are there.
+abbrev pub MbFound : (parts0 : List VP8BitReader) (data0 : List VP8MBData) (mb_x : ℕ) (info0 : List VP8MB) (mb token_br : ℕ) → Type 0
+MbFound parts0 data0 mb_x info0 mb token_br =
+    ((br : VP8BitReader) × (get_elem? parts0 token_br ≡ Some br)) × ((blk : VP8MBData) × (get_elem? data0 mb_x ≡ Some blk))
+    × ((lm : VP8MB) × (get_elem? info0 0 ≡ Some lm)) × ((am : VP8MB) × (get_elem? info0 mb ≡ Some am))
+
+abbrev pub FindsMatrix : (data0 : List VP8MBData) (mb_x : ℕ) (dqm : List VP8QuantMatrix) → Type 0
+FindsMatrix data0 mb_x dqm =
+    (blk : VP8MBData) → get_elem? data0 mb_x ≡ Some blk → (q : VP8QuantMatrix) × (get_elem? dqm blk.segment ≡ Some q)
+
+abbrev pub MatrixUnlessSkip : (use_skip : Bool) (data0 : List VP8MBData) (mb_x : ℕ) (dqm : List VP8QuantMatrix) → Type 0
+MatrixUnlessSkip use_skip data0 mb_x dqm =
+    (blk : VP8MBData) → get_elem? data0 mb_x ≡ Some blk → cond use_skip blk.skip false ≡ false
+    → (q : VP8QuantMatrix) × (get_elem? dqm blk.segment ≡ Some q)
+
+abbrev pub FindsStrength : (data0 : List VP8MBData) (mb_x : ℕ) (tab : List (List VP8FInfo)) → Type 0
+FindsStrength data0 mb_x tab =
+    (blk : VP8MBData) → get_elem? data0 mb_x ≡ Some blk
+    → (row : List VP8FInfo) × (entry : VP8FInfo) × (get_elem? tab blk.segment ≡ Some row)
+      × (get_elem? row (cond blk.is_i4x4 1 0) ≡ Some entry)
+
+-- `int16_t coeffs_[384]`: a fact of the type.
+abbrev pub SizedCoeffs : (data' : List VP8MBData) (mb_x : ℕ) → Type 0
+SizedCoeffs data' mb_x = (blk' : VP8MBData) → get_elem? data' mb_x ≡ Some blk' → length blk'.coeffs ≡ 384
+
+-- `!token_br->eof`.
+abbrev pub StillOpen : (parts' : List VP8BitReader) (token_br : ℕ) (result : Bool) → Type 0
+StillOpen parts' token_br result = (br' : VP8BitReader) → get_elem? parts' token_br ≡ Some br' → result ≡ not br'.eof
+
+-- `VP8InitScanline`.
+abbrev pub scanline_begun : VP8Decoder → VP8Decoder
+scanline_begun d =
+    record d { mb_info = set d.mb_info 0 (record { nz = 0; nz_dc = 0 }); intra_l = [ 0, 0, 0, 0 ]; mb_x = 0 }
+
+-- The residuals: read by `ParseResiduals`, unless the mode header says there are none; then every
+-- block's code is 0.
+abbrev pub DecodesMb : (use_skip : Bool) (parts0 : List VP8BitReader) (bands : List (List VP8BandProbas))
+    (bands_ptr : List (List ℕ)) (data0 : List VP8MBData) (mb_x : ℕ) (dqm : List VP8QuantMatrix) (info0 : List VP8MB)
+    (token_br : ℕ) (parts' : List VP8BitReader) (data' : List VP8MBData) (info' : List VP8MB) → Type 0
+DecodesMb use_skip parts0 bands bands_ptr data0 mb_x dqm info0 token_br parts' data' info' =
+    (blk : VP8MBData) → get_elem? data0 mb_x ≡ Some blk
+    → (cond use_skip blk.skip false ≡ false
+        → (r : Bool) × ParsesResiduals parts0 bands bands_ptr data0 mb_x dqm info0 (mb_x + 1) token_br parts' data' info' r)
+      × (cond use_skip blk.skip false ≡ true
+        → (parts' ≡ parts0)
+          × (data' ≡ set data0 mb_x (record blk { non_zero_y = 0; non_zero_uv = 0; dither = 0; }))
+          × ((lm am : VP8MB) → get_elem? info0 0 ≡ Some lm → get_elem? info0 (mb_x + 1) ≡ Some am
+              → (get_elem? info' 0 ≡ Some (without blk.is_i4x4 lm)) × (get_elem? info' (mb_x + 1) ≡ Some (without blk.is_i4x4 am))))
+
+-- What the filter's entry says of the specification's macroblock: `filter_row_normal` filters the
+-- inner edges where `eob_mask` is not 0 or the mode is `B_PRED`.
+pub entry_filters : (seg : SegmentHdr) (lf : LoopFilterHdr) (tab : List (List VP8FInfo)) (blk' : VP8MBData) (mbi : MbInfo)
+    (row : List VP8FInfo) (entry : VP8FInfo)
+    → Strengths seg lf tab → get_elem? tab blk'.segment ≡ Some row → get_elem? row (cond blk'.is_i4x4 1 0) ≡ Some entry
+    → blk'.segment < 4 → mbi.segment_id ≡ blk'.segment → eqb mbi.y_mode B_PRED ≡ blk'.is_i4x4
+    → LevelInRange seg lf blk'.segment
+    → Summary blk'.coeffs blk'.non_zero_y blk'.non_zero_uv mbi.eob_mask → Loud blk'.coeffs mbi.eob_mask
+    → let info : VP8FInfo = record entry { f_inner = entry.f_inner || not (Quiet blk') } in
+      let fp : FilterParams = calculate_filter_parameters seg lf mbi in
+      (info.f_inner ≡ (not (eqb mbi.eob_mask 0) || eqb mbi.y_mode B_PRED))
+      × HoldsLimits fp.edge_limit fp.interior_limit fp.hev_threshold info
+entry_filters seg lf tab blk' mbi row entry holds at_row at_entry small is_s is_i4 fits sum loud =
+    let kind : cond blk'.is_i4x4 1 0 < 2 = grind in
+    let i4 : eqb mbi.y_mode B_PRED ≡ not (eqb (cond blk'.is_i4x4 1 0) 0) =
+        is_i4 ∙ elim (bool_cases blk'.is_i4x4) [ inl t ↦ grind (t) | inr f ↦ grind (f) ] in
+    let h = holds blk'.segment (cond blk'.is_i4x4 1 0) row entry mbi small kind at_row at_entry is_s i4 fits in
+    let quiet : Quiet blk' ≡ eqb mbi.eob_mask 0 =
+        (skip_reads blk'.coeffs blk'.non_zero_y blk'.non_zero_uv mbi.eob_mask (Quiet blk') sum refl).2 loud in
+    ( grind (h.0, i4, quiet), h.1 )
+
+-- ---- Against the specification with libwebp's inner edges (spec_vp8/specs/Quirks.antt)
+
+-- The coefficients that the port stored, against the 400 of the specification: what `coeffs_plain`
+-- and `coeffs_fixup` (Residuals.antt) give for a macroblock that `ParseResiduals` read. For a
+-- macroblock with a Y2 block this is where the hypothesis `WalshFits` is needed.
+abbrev pub StoresCoeffs : (m : MbInfo) (T C : List ℤ) → Type 0
+StoresCoeffs m T C = C ≡ take 384 (lib_spread m T)
+
+-- `!skip` of `VP8DecodeMB` is the quirk's `lib_coded`. No hypothesis on the coefficients' values.
+pub coded_is : (m : MbInfo) (T : List ℤ) (blk' : VP8MBData) → StoresCoeffs m T blk'.coeffs
+    → Summary blk'.coeffs blk'.non_zero_y blk'.non_zero_uv m.eob_mask → not (Quiet blk') ≡ lib_coded m T
+unfolding lib_coded
+coded_is m T blk' stored sum =
+    let C : List ℤ = blk'.coeffs in
+    let one : (i : ℕ) → i < 24 → Coded C m.eob_mask i ≡ lib_block_coded m.eob_mask (lib_spread m T) i =
+        λ i lt.
+          let at : get_or C (16 * i) (pos 0) ≡ get_or (lib_spread m T) (16 * i) (pos 0) =
+              ap (λ l. get_or l (16 * i) (pos 0)) stored
+              ∙ get_or-take 384 (lib_spread m T) (16 * i) (pos 0) (omega lt) in
+          λ h. test_bit_def m.eob_mask i h || not (eqb_ℤ (at h) (pos 0)) in
+    flag_is C blk'.non_zero_y blk'.non_zero_uv m.eob_mask sum
+    ∙ any_same 24 (Coded C m.eob_mask) (lib_block_coded m.eob_mask (lib_spread m T)) one
+
+-- The macroblock as the specification's loop filter sees it under `libwebp_quirks`.
+abbrev pub lib_seen : (m : MbInfo) (T : List ℤ) → MbInfo
+lib_seen m T = record m { eob_mask = if lib_coded m T then 1 else 0 }
+
+-- What the port stores for the loop filter are the specification's parameters of the macroblock
+-- as `libwebp_quirks` shows it, and its test for the inner edges. `Loud` is not needed.
+pub entry_filters_lib : (seg : SegmentHdr) (lf : LoopFilterHdr) (tab : List (List VP8FInfo)) (blk' : VP8MBData) (m : MbInfo)
+    (T : List ℤ) (row : List VP8FInfo) (entry : VP8FInfo)
+    → Strengths seg lf tab → get_elem? tab blk'.segment ≡ Some row → get_elem? row (cond blk'.is_i4x4 1 0) ≡ Some entry
+    → blk'.segment < 4 → m.segment_id ≡ blk'.segment → eqb m.y_mode B_PRED ≡ blk'.is_i4x4
+    → LevelInRange seg lf blk'.segment → StoresCoeffs m T blk'.coeffs
+    → Summary blk'.coeffs blk'.non_zero_y blk'.non_zero_uv m.eob_mask
+    → let info : VP8FInfo = record entry { f_inner = entry.f_inner || not (Quiet blk') } in
+      let m' : MbInfo = lib_seen m T in
+      let fp : FilterParams = calculate_filter_parameters seg lf m' in
+      (info.f_inner ≡ (not (eqb m'.eob_mask 0) || eqb m'.y_mode B_PRED))
+      × HoldsLimits fp.edge_limit fp.interior_limit fp.hev_threshold info
+entry_filters_lib seg lf tab blk' m T row entry holds at_row at_entry small is_s is_i4 fits stored sum =
+    let kind : cond blk'.is_i4x4 1 0 < 2 = grind in
+    let i4 : eqb m.y_mode B_PRED ≡ not (eqb (cond blk'.is_i4x4 1 0) 0) =
+        is_i4 ∙ elim (bool_cases blk'.is_i4x4) [ inl t ↦ grind (t) | inr f ↦ grind (f) ] in
+    let h = holds blk'.segment (cond blk'.is_i4x4 1 0) row entry (lib_seen m T) small kind at_row at_entry is_s i4 fits in
+    let flag : not (Quiet blk') ≡ lib_coded m T = coded_is m T blk' stored sum in
+    let seen : not (eqb (if lib_coded m T then 1 else 0) 0) ≡ lib_coded m T =
+        elim (bool_cases (lib_coded m T)) [ inl t ↦ grind (t) | inr f ↦ grind (f) ] in
+    ( grind (h.0, i4, flag, seen), h.1 )
+
+-- ---- The answers' steps
+
+-- Entries other than 0 and `mb` are the same.
+abbrev pub SameBut : (mb : ℕ) (a b : List VP8MB) → Type 0
+SameBut mb a b = (length b ≡ length a) × ((j : ℕ) → j ≢ 0 → j ≢ mb → get_elem? b j ≡ get_elem? a j)
+
+-- One write through a `&mut`.
+pub but_set : (mb i : ℕ) (a prev new lent back : List VP8MB) (v : VP8MB) → (i ≡ 0) ⊎ (i ≡ mb) → SameBut mb a prev
+    → lent ≡ prev → back ≡ new → back ≡ set lent i v → SameBut mb a new
+but_set mb i a prev new lent back v which same e1 e2 e3 =
+    let is : new ≡ set prev i v = sym e2 ∙ e3 ∙ ap (λ l. set l i v) e1 in
+    subst (SameBut mb a) (sym is)
+      ( length-set prev i v ∙ same.0
+      , (λ j n0 nm.
+          at_set_other prev i j v (λ e. elim which [ inl z ↦ n0 (e ∙ z) | inr m ↦ nm (e ∙ m) ]) ∙ same.1 j n0 nm) )
+
+pub one_set : {A : Type 0} (l : List A) (i : ℕ) (v : A)
+    → (length (set l i v) ≡ length l) × ((j : ℕ) → j ≢ i → get_elem? (set l i v) j ≡ get_elem? l j)
+one_set l i v = (length-set l i v, (λ j ne. at_set_other l i j v ne))
+
+-- The two entries of a macroblock without coefficients, as `VP8DecodeMB` writes them.
+pub cleared_two : (info info1 info2 : List VP8MB) (mb : ℕ) (lm am e2 e3 : VP8MB) → mb ≢ 0
+    → get_elem? info 0 ≡ Some lm → get_elem? info mb ≡ Some am → get_elem? info mb ≡ Some e2
+    → info1 ≡ set info mb (record { nz = 0; nz_dc = e2.nz_dc }) → get_elem? info1 0 ≡ Some e3
+    → info2 ≡ set info1 0 (record { nz = 0; nz_dc = e3.nz_dc })
+    → (get_elem? info2 0 ≡ Some (without true lm)) × (get_elem? info2 mb ≡ Some (without true am))
+cleared_two info info1 info2 mb lm am e2 e3 ne at0 atm at2 is1 at3 is2 =
+    let f = info_end info info1 info2 mb lm am e2 e3 (without true e2) (without true e3) ne at0 atm at2 is1 at3 is2 in
+    (f.0 ∙ ap (λ m. Some (without true m)) f.3, f.1 ∙ ap (λ m. Some (without true m)) f.2)
+
+pub cleared_four : (info info1 info2 info3 info4 : List VP8MB) (mb : ℕ) (lm am e2 e3 e4 e5 : VP8MB) → mb ≢ 0
+    → get_elem? info 0 ≡ Some lm → get_elem? info mb ≡ Some am → get_elem? info mb ≡ Some e2
+    → info1 ≡ set info mb (record { nz = 0; nz_dc = e2.nz_dc }) → get_elem? info1 0 ≡ Some e3
+    → info2 ≡ set info1 0 (record { nz = 0; nz_dc = e3.nz_dc })
+    → get_elem? info2 mb ≡ Some e4 → info3 ≡ set info2 mb (record { nz = e4.nz; nz_dc = 0 })
+    → get_elem? info3 0 ≡ Some e5 → info4 ≡ set info3 0 (record { nz = e5.nz; nz_dc = 0 })
+    → (get_elem? info4 0 ≡ Some (without false lm)) × (get_elem? info4 mb ≡ Some (without false am))
+cleared_four info info1 info2 info3 info4 mb lm am e2 e3 e4 e5 ne at0 atm at2 is1 at3 is2 at4 is3 at5 is4 =
+    let f = cleared_two info info1 info2 mb lm am e2 e3 ne at0 atm at2 is1 at3 is2 in
+    let g = info_end info2 info3 info4 mb (without true lm) (without true am) e4 e5 (record { nz = e4.nz; nz_dc = 0 })
+              (record { nz = e5.nz; nz_dc = 0 }) ne f.0 f.1 at4 is3 at5 is4 in
+    (g.0 ∙ ap (λ m. Some (record { nz = m.nz; nz_dc = 0 })) g.3, g.1 ∙ ap (λ m. Some (record { nz = m.nz; nz_dc = 0 })) g.2)
+
+pub keep_set : (data0 data' : List VP8MBData) (mb_x : ℕ) (ev new : VP8MBData)
+    → get_elem? data0 mb_x ≡ Some ev → data' ≡ set data0 mb_x new
+    → new ≡ record ev { coeffs = new.coeffs; non_zero_y = new.non_zero_y; non_zero_uv = new.non_zero_uv; dither = new.dither; }
+    → ParsesKeep data0 mb_x data'
+keep_set data0 data' mb_x ev new at_ev is same blk blk' at_blk at_blk' =
+    let e1 : ev ≡ blk = some_same (get_elem? data0 mb_x) ev blk at_ev at_blk in
+    let e2 : new ≡ blk' =
+        some_same (get_elem? data' mb_x) new blk' (ap (λ l. get_elem? l mb_x) is ∙ at_set_same data0 mb_x new (at_bound data0 mb_x at_ev))
+          at_blk' in
+    ( is ∙ ap (set data0 mb_x) e2
+    , sym e2 ∙ same
+      ∙ (λ i. record (e1 i) { coeffs = (e2 i).coeffs; non_zero_y = (e2 i).non_zero_y; non_zero_uv = (e2 i).non_zero_uv; dither = (e2 i).dither; }) )

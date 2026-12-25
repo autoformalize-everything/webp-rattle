@@ -1,0 +1,288 @@
+-- The first half of libwebp's `BuildHuffmanTable`: the histogram of code lengths, the offsets, and
+-- the counting sort of the symbols by (length, symbol).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, leb, length, ltb, refl, true, ℕ, ◌%◌,
+    ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other, at_set_same, same_or_not
+from Rattle.webp_lemmas.specs.BitLaws use byte_at
+from Rattle.webp_lemmas.specs.PrefixBuild use build_cases
+from Rattle.webp_lemmas.specs.PrefixKraft use
+    coded_count, count_le_used, kraft_complete, num_coded, num_coded_is, num_coded_suc, num_coded_zero
+from Rattle.webp_lemmas.specs.PrefixLaws use
+    count_eq_rank, fr_len_mono, rank, rank_lt_count, rank_strict, rank_suc, rank_zero
+from Rattle.webp_spec.specs.Prefix use Code, build, coded, count, kraft
+from native.Bits use two-pow-pos
+from native.List use
+    get_elem?, get_or, get_or-eq_default, get_or-replicate, get_or-set-ne, get_or-set_same, length-replicate,
+    length-set, replicate, set
+from std.Path use ap, sym, ◌∙◌
+
+-- ---- The histogram
+
+-- After `i` symbols: none is longer than 15, and `count[l]` is the number of those of length `l`.
+abbrev pub Counted : List ℕ → List ℕ → ℕ → Type 0
+Counted lens cnt i =
+    (length cnt ≡ 16) × ((t : ℕ) → t < i → get_or lens t 0 ≤ 15)
+    × ((l : ℕ) → l ≤ 15 → get_or cnt l 0 ≡ rank lens l i)
+
+pub counted_start : (lens : List ℕ) → Counted lens (replicate 16 0) 0
+counted_start lens =
+    ( length-replicate 16 0
+    , (λ t lt. absurd omega)
+    , (λ l le. get_or-replicate 0 0 16 omega ∙ sym (rank_zero lens l))
+    )
+
+pub counted_step : (lens cnt : List ℕ) (i c v : ℕ) → Counted lens cnt i → get_or lens i 0 ≡ c → c ≤ 15
+    → get_elem? cnt c ≡ Some v → Counted lens (set cnt c (v + 1)) (suc i)
+counted_step lens cnt i c v inv here short at =
+    let old : get_or cnt c 0 ≡ v = byte_at cnt c v at in
+    ( length-set cnt c (v + 1) ∙ inv.0
+    , (λ t lt.
+        let cases : (t < i) ⊎ (t ≡ i) = omega in
+        elim cases [
+          inl before ↦ inv.1 t before
+        | inr same ↦ omega (ap (λ x. get_or lens x 0) same, here)
+        ])
+    , (λ l le.
+        elim (same_or_not c l) [
+          inl same ↦
+            let hit : ◌≡◌ {A = ℕ} (cond (eqb (get_or lens i 0) l) 1 0) 1 = grind (here, same) in
+            sym (ap (λ x. get_or (set cnt c (v + 1)) x 0) same)
+            ∙ get_or-set_same cnt c (v + 1) 0 (omega (inv.0))
+            ∙ omega (old, ap (λ x. get_or cnt x 0) same, inv.2 l le, rank_suc lens l i, hit)
+        | inr other ↦
+            let miss : ◌≡◌ {A = ℕ} (cond (eqb (get_or lens i 0) l) 1 0) 0 = grind (here, other) in
+            get_or-set-ne cnt c l (v + 1) 0 other ∙ omega (inv.2 l le, rank_suc lens l i, miss)
+        ])
+    )
+
+pub counted_end : (lens cnt : List ℕ) → Counted lens cnt (length lens)
+    → ((s : ℕ) → get_or lens s 0 ≤ 15) × ((l : ℕ) → l ≤ 15 → get_or cnt l 0 ≡ count lens l)
+counted_end lens cnt inv =
+    ( (λ s.
+        let cases : (s < length lens) ⊎ (length lens ≤ s) = omega in
+        elim cases [
+          inl inside ↦ inv.1 s inside
+        | inr outside ↦ omega (get_or-eq_default lens 0 outside)
+        ])
+    , (λ l le. inv.2 l le ∙ sym (count_eq_rank lens l))
+    )
+
+-- ---- The offsets
+
+pub num_coded_mono : (lens : List ℕ) (a j : ℕ) → num_coded lens a ≤ num_coded lens (a + j)
+num_coded_mono lens a zero =
+    let same : a + 0 ≡ a = omega in
+    omega (ap (num_coded lens) same)
+num_coded_mono lens a (suc j) =
+    let next : a + suc j ≡ suc (a + j) = omega in
+    omega (num_coded_mono lens a j, num_coded_suc lens (a + j), ap (num_coded lens) next)
+
+pub num_coded_le : (lens : List ℕ) (a b : ℕ) → a ≤ b → num_coded lens a ≤ num_coded lens b
+num_coded_le lens a b le =
+    let split : a + (b - a) ≡ b = omega in
+    omega (num_coded_mono lens a (b - a), ap (num_coded lens) split)
+
+-- The symbols of length `l ≥ 1` are in the places from `num_coded (l - 1)` up to `num_coded l`.
+pub num_coded_at : (lens : List ℕ) (l : ℕ) → 1 ≤ l → num_coded lens l ≡ num_coded lens (l - 1) + count lens l
+num_coded_at lens zero some = absurd omega
+num_coded_at lens (suc k) some =
+    let same : suc k - 1 ≡ k = omega in
+    num_coded_suc lens k ∙ ap (λ x. num_coded lens x + count lens (suc k)) (sym same)
+
+-- `offset[k]` is the place of the first symbol of length `k`, for the lengths up to `len`.
+abbrev pub Offsets : List ℕ → List ℕ → ℕ → Type 0
+Offsets lens offset len =
+    (length offset ≡ 16) × (1 ≤ len)
+    × ((k : ℕ) → 1 ≤ k → k ≤ len → get_or offset k 0 ≡ num_coded lens (k - 1))
+
+pub offsets_start : (lens : List ℕ) → Offsets lens (set (replicate 16 0) 1 0) 1
+offsets_start lens =
+    ( length-set (replicate 16 0) 1 0 ∙ length-replicate 16 0
+    , omega
+    , (λ k some le.
+        let is : k ≡ 1 = omega in
+        let at : k - 1 ≡ 0 = omega in
+        ap (λ x. get_or (set (replicate 16 0) 1 0) x 0) is
+        ∙ get_or-set_same (replicate 16 0) 1 0 0 (omega (length-replicate {A = ℕ} 16 0))
+        ∙ sym (num_coded_zero lens)
+        ∙ ap (num_coded lens) (sym at))
+    )
+
+pub offsets_step : (lens offset : List ℕ) (len o c : ℕ) → Offsets lens offset len → len < 15
+    → get_elem? offset len ≡ Some o → c ≡ count lens len
+    → Offsets lens (set offset (len + 1) (o + c)) (len + 1)
+offsets_step lens offset len o c inv more at is =
+    let old : get_or offset len 0 ≡ o = byte_at offset len o at in
+    ( length-set offset (len + 1) (o + c) ∙ inv.0
+    , omega
+    , (λ k some le.
+        let cases : (k ≤ len) ⊎ (k ≡ len + 1) = omega in
+        elim cases [
+          inl before ↦
+            let other : len + 1 ≢ k = λ same. absurd omega in
+            get_or-set-ne offset (len + 1) k (o + c) 0 other ∙ inv.2 k some before
+        | inr same ↦
+            let at_len : k - 1 ≡ len = omega in
+            ap (λ x. get_or (set offset (len + 1) (o + c)) x 0) same
+            ∙ get_or-set_same offset (len + 1) (o + c) 0 (omega (inv.0))
+            ∙ omega (old, inv.2 len inv.1 omega, num_coded_at lens len inv.1, is)
+            ∙ ap (num_coded lens) (sym at_len)
+        ])
+    )
+
+-- ---- The counting sort
+
+-- The place of a coded symbol in the order by (length, symbol).
+unfoldable pub slot : List ℕ → ℕ → ℕ
+slot lens s = num_coded lens (get_or lens s 0 - 1) + rank lens (get_or lens s 0) s
+
+pub slot_is : (lens : List ℕ) (s l : ℕ) → get_or lens s 0 ≡ l → slot lens s ≡ num_coded lens (l - 1) + rank lens l s
+unfolding slot
+slot_is lens s l here = ap (λ x. num_coded lens (x - 1) + rank lens x s) here
+
+pub slot_range : (lens : List ℕ) (s : ℕ) → s < length lens → 1 ≤ get_or lens s 0
+    → (num_coded lens (get_or lens s 0 - 1) ≤ slot lens s) × (slot lens s < num_coded lens (get_or lens s 0))
+slot_range lens s inside some =
+    let l = get_or lens s 0 in
+    ( omega (slot_is lens s l refl)
+    , omega (slot_is lens s l refl, rank_lt_count lens s inside, num_coded_at lens l some)
+    )
+
+-- Two coded symbols have different places.
+pub slot_apart : (lens : List ℕ) (s i : ℕ) → s < i → i < length lens → 1 ≤ get_or lens s 0
+    → 1 ≤ get_or lens i 0 → slot lens s ≢ slot lens i
+slot_apart lens s i lt inside some1 some2 same =
+    let l1 = get_or lens s 0 in
+    let l2 = get_or lens i 0 in
+    let r1 = slot_range lens s omega some1 in
+    let r2 = slot_range lens i inside some2 in
+    let cases : (l1 < l2) ⊎ ((l1 ≡ l2) ⊎ (l2 < l1)) = omega in
+    elim cases [
+      inl shorter ↦ absurd (omega (r1.1, r2.0, num_coded_le lens l1 (l2 - 1) omega, same))
+    | inr rest ↦
+        elim rest [
+          inl equal ↦
+            absurd (omega (slot_is lens s l1 refl, slot_is lens i l1 (sym equal), rank_strict lens l1 s i lt refl, same))
+        | inr longer ↦ absurd (omega (r2.1, r1.0, num_coded_le lens l2 (l1 - 1) omega, same))
+        ]
+    ]
+
+-- Every place is below the number of coded symbols.
+pub slot_lt_total : (lens : List ℕ) (s : ℕ) → s < length lens → 1 ≤ get_or lens s 0 → get_or lens s 0 ≤ 15
+    → slot lens s < num_coded lens 15
+slot_lt_total lens s inside some short =
+    omega ((slot_range lens s inside some).1, num_coded_le lens (get_or lens s 0) 15 short)
+
+-- `offset[l]` is the place of the next symbol of length `l`, when `i` symbols are placed.
+abbrev pub Sorting : List ℕ → List ℕ → ℕ → Type 0
+Sorting lens offset i =
+    (length offset ≡ 16)
+    × ((l : ℕ) → 1 ≤ l → l ≤ 15 → get_or offset l 0 ≡ num_coded lens (l - 1) + rank lens l i)
+
+-- `sorted[]` holds the coded symbols below `i`, each at its place.
+abbrev pub SortedTo : List ℕ → List ℕ → ℕ → Type 0
+SortedTo lens srt i = (s : ℕ) → s < i → 1 ≤ get_or lens s 0 → get_elem? srt (slot lens s) ≡ Some s
+
+pub sorting_start : (lens offset : List ℕ) → Offsets lens offset 15 → Sorting lens offset 0
+sorting_start lens offset inv =
+    (inv.0, (λ l some le. omega (inv.2 l some le, rank_zero lens l)))
+
+pub sorted_start : (lens srt : List ℕ) → SortedTo lens srt 0
+sorted_start lens srt s lt some = absurd omega
+
+-- A symbol of length 0 is not placed.
+pub sorting_skip : (lens offset : List ℕ) (i : ℕ) → Sorting lens offset i → get_or lens i 0 ≡ 0
+    → Sorting lens offset (suc i)
+sorting_skip lens offset i inv none =
+    ( inv.0
+    , (λ l some le.
+        let miss : ◌≡◌ {A = ℕ} (cond (eqb (get_or lens i 0) l) 1 0) 0 = grind (none, some) in
+        omega (inv.1 l some le, rank_suc lens l i, miss))
+    )
+
+pub sorted_skip : (lens srt : List ℕ) (i : ℕ) → SortedTo lens srt i → get_or lens i 0 ≡ 0
+    → SortedTo lens srt (suc i)
+sorted_skip lens srt i inv none s lt some =
+    let cases : (s < i) ⊎ (s ≡ i) = omega in
+    elim cases [
+      inl before ↦ inv s before some
+    | inr same ↦ absurd (omega (ap (λ x. get_or lens x 0) same, none, some))
+    ]
+
+-- A coded symbol goes to `offset[l]`, which is its place, and the offset moves on.
+pub sorting_step : (lens offset : List ℕ) (i l o : ℕ) → Sorting lens offset i → get_or lens i 0 ≡ l → 1 ≤ l
+    → l ≤ 15 → get_elem? offset l ≡ Some o
+    → (o ≡ slot lens i) × Sorting lens (set offset l (o + 1)) (suc i)
+sorting_step lens offset i l o inv here some short at =
+    let old : get_or offset l 0 ≡ o = byte_at offset l o at in
+    ( omega (old, inv.1 l some short, slot_is lens i l here)
+    , ( length-set offset l (o + 1) ∙ inv.0
+    , (λ k some_k short_k.
+        elim (same_or_not l k) [
+          inl same ↦
+            let hit : ◌≡◌ {A = ℕ} (cond (eqb (get_or lens i 0) k) 1 0) 1 = grind (here, same) in
+            sym (ap (λ x. get_or (set offset l (o + 1)) x 0) same)
+            ∙ get_or-set_same offset l (o + 1) 0 (omega (inv.0))
+            ∙ omega (old, inv.1 l some short, rank_suc lens k i, hit, ap (λ x. num_coded lens (x - 1) + rank lens x i) same)
+        | inr other ↦
+            let miss : ◌≡◌ {A = ℕ} (cond (eqb (get_or lens i 0) k) 1 0) 0 = grind (here, other) in
+            get_or-set-ne offset l k (o + 1) 0 other ∙ omega (inv.1 k some_k short_k, rank_suc lens k i, miss)
+        ]))
+    )
+
+pub sorted_step : (lens srt : List ℕ) (i : ℕ) → SortedTo lens srt i → i < length lens → 1 ≤ get_or lens i 0
+    → slot lens i < length srt → SortedTo lens (set srt (slot lens i) i) (suc i)
+sorted_step lens srt i inv inside some room s lt some_s =
+    let cases : (s < i) ⊎ (s ≡ i) = omega in
+    elim cases [
+      inl before ↦
+        at_set_other srt (slot lens i) (slot lens s) i (slot_apart lens s i before inside some_s some)
+        ∙ inv s before some_s
+    | inr same ↦
+        ap (λ x. get_elem? (set srt (slot lens i) i) (slot lens x)) same
+        ∙ at_set_same srt (slot lens i) i room
+        ∙ ap Some (sym same)
+    ]
+
+pub sorting_end : (lens offset : List ℕ) → Sorting lens offset (length lens) → (l : ℕ) → 1 ≤ l → l ≤ 15
+    → get_or offset l 0 ≡ num_coded lens l
+sorting_end lens offset inv l some short =
+    omega (inv.1 l some short, count_eq_rank lens l, num_coded_at lens l some)
+
+-- ---- What the specification accepts
+
+-- The code lengths that `build` accepts: none above 15, and one coded symbol or a complete code.
+abbrev pub Accepts : List ℕ → Type 0
+Accepts lens =
+    ((s : ℕ) → get_or lens s 0 ≤ 15)
+    × (((s : ℕ) × (coded lens ≡ [ s ])) ⊎ ((2 ≤ length (coded lens)) × (kraft lens ≡ 2 ^ 15)))
+
+pub build_accepts : (d lens : List ℕ) (code : Code) → build d lens ≡ Some code → Accepts lens
+build_accepts d lens code built =
+    let cases = build_cases d lens code built in
+    ( cases.0
+    , elim cases.1 [
+        inl one ↦ inl (one.0, one.1)
+      | inr many ↦ inr (many.0, many.1)
+      ]
+    )
+
+pub accepts_total : (lens : List ℕ) → Accepts lens → 1 ≤ num_coded lens 15
+accepts_total lens ok =
+    let total = num_coded_is lens ok.0 in
+    elim ok.1 [
+      inl one ↦ omega (total, ap length one.1)
+    | inr many ↦ omega (total, many.0)
+    ]
+
+-- libwebp's early test `count[len] > (1 << len)` does not fire.
+pub accepts_count : (lens : List ℕ) → Accepts lens → (l : ℕ) → 1 ≤ l → l ≤ 15 → count lens l ≤ 2 ^ l
+accepts_count lens ok l some short =
+    elim ok.1 [
+      inl one ↦
+        omega (num_coded_is lens ok.0, ap length one.1, num_coded_at lens l some, num_coded_le lens l 15 short, two-pow-pos l)
+    | inr many ↦ omega (count_le_used lens l some, (kraft_complete lens ok.0 many.1).1 l short)
+    ]

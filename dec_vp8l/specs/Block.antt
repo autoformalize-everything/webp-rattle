@@ -1,0 +1,681 @@
+-- `CopyBlock32b`, `CopyBlock8b` and their pattern copies (`CopySmallPattern32b`,
+-- `CopySmallPattern8b`, `Rotate8b`) against the specification's `copy_pixels`: the overlapping
+-- copy of a backward reference, element `dst + i` gets element `dst + i - dist`, in order.
+
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_other, at_set_same, same_or_not
+from Rattle.dsp_lossless.specs.PixelLaws use join, mask8
+from Rattle.core.specs.Sequences.Slice.Bound use Bound, Excluded, Included, end_index, first_index
+from Rattle.dsp_lossless.specs.Unfilter use CopyPart, copy_within_moved
+from Rattle.webp_spec.specs.Lossless use cache_insert, copy_pixels
+from native.Bits use bit_and-two-pow-sub-one, bit_or_comm
+from native.List use get_elem?-eq-get_or, get_elem?-eq-none, get_or-set-ne, get_or-set_same, length-set
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use get_elem?, get_or, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- The effect of a copy
+
+-- The `n` elements from `dst` were copied from `dist` before, in order (each from the list as it
+-- is after the copies before it); nothing else changed.
+abbrev pub Copied : ℕ → ℕ → ℕ → List ℕ → List ℕ → Type 0
+Copied dist n dst old new =
+    (length new ≡ length old)
+    × ((k : ℕ) → (k < dst) ⊎ (dst + n ≤ k) → get_elem? new k ≡ get_elem? old k)
+    × ((i : ℕ) → i < n → get_elem? new (dst + i) ≡ get_elem? new (dst + i - dist))
+
+-- ---- Patterns
+
+-- The `m` elements from `dst` hold the pattern `E`; nothing else changed.
+abbrev pub Patterned : (ℕ → ℕ) → ℕ → ℕ → List ℕ → List ℕ → Type 0
+Patterned E dst m old cur =
+    (length cur ≡ length old)
+    × ((k : ℕ) → (k < dst) ⊎ (dst + m ≤ k) → get_elem? cur k ≡ get_elem? old k)
+    × ((k : ℕ) → k < m → get_elem? cur (dst + k) ≡ Some (E k))
+
+-- The pattern `E` has period `dist`, and its first period is what the list holds at `src`.
+abbrev pub Periodic : (ℕ → ℕ) → ℕ → ℕ → List ℕ → Type 0
+Periodic E dist src old =
+    ((k : ℕ) → E (k + dist) ≡ E k) × ((k : ℕ) → k < dist → get_elem? old (src + k) ≡ Some (E k))
+
+-- The pattern of `CopySmallPattern32b`: the two halves of a `uint64_t`, in turn.
+abbrev pub pair_of : ℕ → ℕ → ℕ
+pair_of pattern k = cond (eqb (k % 2) 0) (pattern % 2 ^ 32) (pattern / 2 ^ 32)
+
+-- The pattern of `CopySmallPattern8b`: the four bytes of a `uint32_t`, in turn.
+abbrev pub byte_of : ℕ → ℕ → ℕ
+byte_of pattern k = pattern / 2 ^ (8 * (k % 4)) % 256
+
+-- `Rotate8b`.
+abbrev pub rotated : ℕ → ℕ
+rotated v = v % 256 * 2 ^ 24 + v / 256
+
+-- ---- Patterns, in general
+
+pub patterned_none : (E : ℕ → ℕ) (dst : ℕ) (old : List ℕ) → Patterned E dst 0 old old
+patterned_none E dst old = (refl, (λ k out. refl), (λ k lt. absurd (omega (lt))))
+
+-- A stretch after another, the pattern going on.
+pub patterned_join : (E E' : ℕ → ℕ) (dst a b : ℕ) (old mid cur : List ℕ) → Patterned E dst a old mid
+    → Patterned E' (dst + a) b mid cur → ((k : ℕ) → E' k ≡ E (a + k)) → Patterned E dst (a + b) old cur
+patterned_join E E' dst a b old mid cur first second shifted =
+    ( second.0 ∙ first.0
+    , (λ k out.
+        elim out [
+          inl below ↦ second.1 k (inl (omega (below))) ∙ first.1 k (inl below)
+        | inr above ↦ second.1 k (inr (omega (above))) ∙ first.1 k (inr (omega (above)))
+        ])
+    , (λ k lt.
+        let cases : (k < a) ⊎ (a ≤ k) = omega in
+        elim cases [
+          inl early ↦ second.1 (dst + k) (inl (omega (early))) ∙ first.2 k early
+        | inr late ↦
+            let at : dst + k ≡ dst + a + (k - a) = omega (late) in
+            let back : a + (k - a) ≡ k = omega (late) in
+            ap (λ x. get_elem? cur x) at ∙ second.2 (k - a) (omega (late, lt))
+            ∙ ap (λ x. Some x) (shifted (k - a) ∙ ap E back)
+        ])
+    )
+
+-- One more element of the pattern.
+pub patterned_put : (E : ℕ → ℕ) (dst m at v : ℕ) (old cur : List ℕ) → Patterned E dst m old cur
+    → at ≡ dst + m → at < length cur → v ≡ E m → Patterned E dst (m + 1) old (set cur at v)
+patterned_put E dst m at v old cur held at_is inside v_is =
+    ( length-set cur at v ∙ held.0
+    , (λ k out.
+        let other : k ≢ at = elim out [ inl below ↦ omega (below, at_is) | inr above ↦ omega (above, at_is) ] in
+        at_set_other cur at k v other
+        ∙ held.1 k (elim out [ inl below ↦ inl below | inr above ↦ inr (omega (above)) ]))
+    , (λ k lt.
+        let cases : (k < m) ⊎ (k ≡ m) = omega (lt) in
+        elim cases [
+          inl early ↦ at_set_other cur at (dst + k) v (omega (early, at_is)) ∙ held.2 k early
+        | inr last ↦
+            let here : dst + k ≡ at = omega (last, at_is) in
+            ap (λ x. get_elem? (set cur at v) x) here ∙ at_set_same cur at v inside
+            ∙ ap (λ x. Some x) (v_is ∙ ap E (sym last))
+        ])
+    )
+
+-- What a periodic pattern holds one period back.
+pub patterned_back : (E : ℕ → ℕ) (dist src dst m : ℕ) (old cur : List ℕ) → Patterned E dst m old cur
+    → Periodic E dist src old → 1 ≤ dist → src + dist ≡ dst → (k : ℕ) → k ≤ m
+    → get_elem? cur (src + k) ≡ Some (E k)
+patterned_back E dist src dst m old cur held periodic some from k le =
+    let cases : (k < dist) ⊎ (dist ≤ k) = omega in
+    elim cases [
+      inl early ↦ held.1 (src + k) (inl (omega (early, from))) ∙ periodic.1 k early
+    | inr late ↦
+        let at : src + k ≡ dst + (k - dist) = omega (late, from) in
+        let back : k - dist + dist ≡ k = omega (late) in
+        ap (λ x. get_elem? cur x) at ∙ held.2 (k - dist) (omega (late, le, some))
+        ∙ ap (λ x. Some x) (sym (periodic.0 (k - dist)) ∙ ap E back)
+    ]
+
+-- A periodic pattern laid from `dst` is the overlapping copy.
+pub patterned_copied : (E : ℕ → ℕ) (dist src dst n : ℕ) (old new : List ℕ) → Patterned E dst n old new
+    → Periodic E dist src old → 1 ≤ dist → src + dist ≡ dst → Copied dist n dst old new
+patterned_copied E dist src dst n old new held periodic some from =
+    ( held.0, held.1
+    , (λ i lt.
+        let at : dst + i - dist ≡ src + i = omega (from) in
+        held.2 i lt
+        ∙ sym (ap (λ x. get_elem? new x) at ∙ patterned_back E dist src dst n old new held periodic some from i omega))
+    )
+
+-- ---- `CopySmallPattern32b`
+
+pub pair_even : (p k : ℕ) → k % 2 ≡ 0 → pair_of p k ≡ p % 2 ^ 32
+pair_even p k e = ap (λ t. cond (eqb t 0) (p % 2 ^ 32) (p / 2 ^ 32)) e
+
+pub pair_odd : (p k : ℕ) → k % 2 ≡ 1 → pair_of p k ≡ p / 2 ^ 32
+pair_odd p k e = ap (λ t. cond (eqb t 0) (p % 2 ^ 32) (p / 2 ^ 32)) e
+
+-- `pattern = (pattern >> 32) | (pattern << 32)`: the pattern, one element on.
+pub swap_pair : (p k : ℕ) → p < 2 ^ 64
+    → pair_of (bit_or (p / 2 ^ 32) ((p * 2 ^ 32) % 2 ^ 64)) k ≡ pair_of p (1 + k)
+swap_pair p k small =
+    let hi = (p * 2 ^ 32) % 2 ^ 64 in
+    let lo = p / 2 ^ 32 in
+    let sw = bit_or lo hi in
+    let is : sw ≡ hi + lo = bit_or_comm lo hi ∙ join 32 hi lo omega (omega (small)) in
+    let low : sw % 2 ^ 32 ≡ p / 2 ^ 32 = omega (is, small) in
+    let high : sw / 2 ^ 32 ≡ p % 2 ^ 32 = omega (is, small) in
+    let cases : (k % 2 ≡ 0) ⊎ (k % 2 ≡ 1) = omega in
+    elim cases [
+      inl even ↦ pair_even sw k even ∙ low ∙ sym (pair_odd p (1 + k) (omega (even)))
+    | inr odd ↦ pair_odd sw k odd ∙ high ∙ sym (pair_even p (1 + k) (omega (odd)))
+    ]
+
+-- `((uint64_t*)dst)[i] = pattern`.
+pub pair_step : (p dst i i' : ℕ) (init cur : List ℕ) → p < 2 ^ 64 → Patterned (pair_of p) dst (2 * i) init cur
+    → dst + 2 * i + 1 < length cur → i' ≡ i + 1
+    → Patterned (pair_of p) dst (2 * i') init
+        (set (set cur (dst + 2 * i) (bit_and p 4294967295 % 2 ^ 32)) (dst + 2 * i + 1) (p / 2 ^ 32 % 2 ^ 32))
+pair_step p dst i i' init cur small held inside next =
+    let v0 = bit_and p 4294967295 % 2 ^ 32 in
+    let v1 = p / 2 ^ 32 % 2 ^ 32 in
+    let low : v0 ≡ pair_of p (2 * i) =
+        omega (bit_and-two-pow-sub-one 32 p) ∙ sym (pair_even p (2 * i) omega) in
+    let high : v1 ≡ pair_of p (2 * i + 1) = omega (small) ∙ sym (pair_odd p (2 * i + 1) omega) in
+    let one = patterned_put (pair_of p) dst (2 * i) (dst + 2 * i) v0 init cur held refl (omega (inside)) low in
+    let two = patterned_put (pair_of p) dst (2 * i + 1) (dst + 2 * i + 1) v1 init (set cur (dst + 2 * i) v0) one
+        omega (omega (inside, length-set cur (dst + 2 * i) v0)) high in
+    let count : 2 * i + 1 + 1 ≡ 2 * i' = omega (next) in
+    subst (λ m. Patterned (pair_of p) dst m init (set (set cur (dst + 2 * i) v0) (dst + 2 * i + 1) v1)) count two
+
+-- The left-over of `CopySmallPattern32b`, or none.
+abbrev pub PairLeft : ℕ → ℕ → ℕ → ℕ → List ℕ → List ℕ → Type 0
+PairLeft src' dst' length' tw cur new =
+    ((bit_and length' 1 ≢ 0) × (v : ℕ) × (get_elem? cur (src' + tw) ≡ Some v) × (dst' + tw < length cur)
+     × (new ≡ set cur (dst' + tw) v))
+    ⊎ ((bit_and length' 1 ≡ 0) × (new ≡ cur))
+
+-- `CopySmallPattern32b`, after its three steps: `a` elements to align `dst`, `i` pairs, the
+-- left-over.
+pub pair_done : (p p' dist src dst length src' dst' length' i a tw : ℕ) (old d1 cur new : List ℕ)
+    → 1 ≤ dist → src + dist ≡ dst → Periodic (pair_of p) dist src old
+    → Patterned (pair_of p) dst a old d1 → dst' ≡ dst + a → src' ≡ src + a → length' + a ≡ length
+    → ((k : ℕ) → pair_of p' k ≡ pair_of p (a + k))
+    → Patterned (pair_of p') dst' (2 * i) d1 cur → 2 * i ≤ length' → length' / 2 ≤ i → tw ≡ 2 * i
+    → PairLeft src' dst' length' tw cur new
+    → Copied dist length dst old new
+pair_done p p' dist src dst length src' dst' length' i a tw old d1 cur new some from periodic first dst_is src_is
+        len_is shifted loop le ge tw_is left =
+    let E = pair_of p in
+    let joined : Patterned E dst (a + 2 * i) old cur =
+        patterned_join E (pair_of p') dst a (2 * i) old d1 cur first
+          (subst (λ x. Patterned (pair_of p') x (2 * i) d1 cur) dst_is loop) shifted in
+    let parity : bit_and length' 1 ≡ length' % 2 = bit_and-two-pow-sub-one 1 length' in
+    elim left [
+      inl odd ↦
+        let v = odd.1 in
+        let at_src : src' + tw ≡ src + (a + 2 * i) = omega (src_is, tw_is) in
+        let at_dst : dst' + tw ≡ dst + (a + 2 * i) = omega (dst_is, tw_is) in
+        let was : get_elem? cur (src + (a + 2 * i)) ≡ Some (E (a + 2 * i)) =
+            patterned_back E dist src dst (a + 2 * i) old cur joined periodic some from (a + 2 * i) omega in
+        let v_is : v ≡ E (a + 2 * i) = cc (sym odd.2 ∙ ap (λ x. get_elem? cur x) at_src ∙ was) in
+        let put = patterned_put E dst (a + 2 * i) (dst' + tw) v old cur joined at_dst odd.3 v_is in
+        let count : a + 2 * i + 1 ≡ length = omega (odd.0, parity, le, ge, len_is) in
+        let whole : Patterned E dst length old new =
+            subst (λ l. Patterned E dst length old l) (sym odd.4)
+              (subst (λ m. Patterned E dst m old (set cur (dst' + tw) v)) count put) in
+        patterned_copied E dist src dst length old new whole periodic some from
+    | inr even ↦
+        let count : a + 2 * i ≡ length = omega (even.0, parity, le, ge, len_is) in
+        let whole : Patterned E dst length old new =
+            subst (λ l. Patterned E dst length old l) (sym even.1)
+              (subst (λ m. Patterned E dst m old cur) count joined) in
+        patterned_copied E dist src dst length old new whole periodic some from
+    ]
+
+-- ---- `CopySmallPattern8b`
+
+-- The loop that aligns `dst`, under the caller's hypothesis: `a` elements done, the pattern
+-- rotated as many times.
+abbrev pub AlignLoop : ℕ → ℕ → ℕ → ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ → Type 0
+AlignLoop p src dst length old src' dst' length' p' cur =
+    (dist : ℕ) → 1 ≤ dist → src + dist ≡ dst → Periodic (byte_of p) dist src old
+    → (a : ℕ) × (dst' ≡ dst + a) × (src' ≡ src + a) × (length' + a ≡ length)
+      × Patterned (byte_of p) dst a old cur × ((k : ℕ) → byte_of p' k ≡ byte_of p (a + k))
+
+-- The loop of the left-overs, `i` elements after the aligned `dst'`.
+abbrev pub TailLoop : ℕ → ℕ → ℕ → ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ → Type 0
+TailLoop p src dst length old src' dst' length' i cur =
+    (dist : ℕ) → 1 ≤ dist → src + dist ≡ dst → Periodic (byte_of p) dist src old
+    → (a : ℕ) × (dst' ≡ dst + a) × (src' ≡ src + a) × (length' + a ≡ length)
+      × Patterned (byte_of p) dst (a + i) old cur × (i ≤ length')
+
+pub byte_at : (p k j : ℕ) → k % 4 ≡ j → byte_of p k ≡ p / 2 ^ (8 * j) % 256
+byte_at p k j e = ap (λ t. p / 2 ^ (8 * t) % 256) e
+
+-- `Rotate8b`: the pattern, one byte on.
+pub rot_byte : (p k : ℕ) → p < 2 ^ 32 → byte_of (rotated p) k ≡ byte_of p (k + 1)
+rot_byte p k small =
+    let r = rotated p in
+    let cases : ((k % 4 ≡ 0) ⊎ (k % 4 ≡ 1)) ⊎ ((k % 4 ≡ 2) ⊎ (k % 4 ≡ 3)) = omega in
+    elim cases [
+      inl low ↦
+        elim low [
+          inl c ↦ byte_at r k 0 c ∙ omega (small) ∙ sym (byte_at p (k + 1) 1 (omega (c)))
+        | inr c ↦ byte_at r k 1 c ∙ omega (small) ∙ sym (byte_at p (k + 1) 2 (omega (c)))
+        ]
+    | inr high ↦
+        elim high [
+          inl c ↦ byte_at r k 2 c ∙ omega (small) ∙ sym (byte_at p (k + 1) 3 (omega (c)))
+        | inr c ↦ byte_at r k 3 c ∙ omega (small) ∙ sym (byte_at p (k + 1) 0 (omega (c)))
+        ]
+    ]
+
+-- `Rotate8b`, as the port computes it.
+pub rotate_is : (v : ℕ) → v < 2 ^ 32 → bit_or ((bit_and v 255 * 2 ^ 24) % 2 ^ 32) (v / 2 ^ 8) ≡ rotated v
+rotate_is v small =
+    let hi = (bit_and v 255 * 2 ^ 24) % 2 ^ 32 in
+    join 24 hi (v / 2 ^ 8) omega (omega (small)) ∙ omega (mask8 v)
+
+-- One step of the loop that aligns `dst`.
+pub align_step : (p src dst len : ℕ) (old : List ℕ) (src' dst' length' p' src'' dst'' length'' p'' v : ℕ)
+    (cur : List ℕ)
+    → AlignLoop p src dst len old src' dst' length' p' cur
+    → get_elem? cur src' ≡ Some v → dst' < length cur → 1 ≤ length' → p' < 2 ^ 32
+    → src'' ≡ src' + 1 → dst'' ≡ dst' + 1 → length'' ≡ length' - 1 → p'' ≡ rotated p'
+    → AlignLoop p src dst len old src'' dst'' length'' p'' (set cur dst' v)
+align_step p src dst len old src' dst' length' p' src'' dst'' length'' p'' v cur inv at inside some small es ed el
+        ep dist one from periodic =
+    let got = inv dist one from periodic in
+    let a = got.0 in
+    let E = byte_of p in
+    let was : get_elem? cur (src + a) ≡ Some (E a) =
+        patterned_back E dist src dst a old cur got.4 periodic one from a omega in
+    let v_is : v ≡ E a = cc (sym at ∙ ap (λ x. get_elem? cur x) got.2 ∙ was) in
+    ( a + 1, omega (ed, got.1), omega (es, got.2), omega (el, got.3, some)
+    , patterned_put E dst a dst' v old cur got.4 got.1 inside v_is
+    , (λ k.
+        let next : a + (k + 1) ≡ a + 1 + k = omega in
+        ap (λ x. byte_of x k) ep ∙ rot_byte p' k small ∙ got.5 (k + 1) ∙ ap E next) )
+
+-- `((uint32_t*)dst)[i] = pattern`.
+pub quad_step : (p dst i i' : ℕ) (init cur : List ℕ) → Patterned (byte_of p) dst (4 * i) init cur
+    → dst + 4 * i + 3 < length cur → i' ≡ i + 1
+    → Patterned (byte_of p) dst (4 * i') init
+        (set (set (set (set cur (dst + 4 * i) (bit_and p 255 % 2 ^ 8))
+                    (dst + 4 * i + 1) (bit_and (p / 2 ^ 8) 255 % 2 ^ 8))
+               (dst + 4 * i + 2) (bit_and (p / 2 ^ 16) 255 % 2 ^ 8))
+          (dst + 4 * i + 3) (bit_and (p / 2 ^ 24) 255 % 2 ^ 8))
+quad_step p dst i i' init cur held inside next =
+    let E = byte_of p in
+    let v0 = bit_and p 255 % 2 ^ 8 in
+    let v1 = bit_and (p / 2 ^ 8) 255 % 2 ^ 8 in
+    let v2 = bit_and (p / 2 ^ 16) 255 % 2 ^ 8 in
+    let v3 = bit_and (p / 2 ^ 24) 255 % 2 ^ 8 in
+    let e0 : v0 ≡ E (4 * i) = omega (mask8 p) ∙ sym (byte_at p (4 * i) 0 omega) in
+    let e1 : v1 ≡ E (4 * i + 1) = omega (mask8 (p / 2 ^ 8)) ∙ sym (byte_at p (4 * i + 1) 1 omega) in
+    let e2 : v2 ≡ E (4 * i + 2) = omega (mask8 (p / 2 ^ 16)) ∙ sym (byte_at p (4 * i + 2) 2 omega) in
+    let e3 : v3 ≡ E (4 * i + 3) = omega (mask8 (p / 2 ^ 24)) ∙ sym (byte_at p (4 * i + 3) 3 omega) in
+    let c1 = set cur (dst + 4 * i) v0 in
+    let c2 = set c1 (dst + 4 * i + 1) v1 in
+    let c3 = set c2 (dst + 4 * i + 2) v2 in
+    let l1 : length c1 ≡ length cur = length-set cur (dst + 4 * i) v0 in
+    let l2 : length c2 ≡ length c1 = length-set c1 (dst + 4 * i + 1) v1 in
+    let l3 : length c3 ≡ length c2 = length-set c2 (dst + 4 * i + 2) v2 in
+    let s1 = patterned_put E dst (4 * i) (dst + 4 * i) v0 init cur held refl (omega (inside)) e0 in
+    let s2 = patterned_put E dst (4 * i + 1) (dst + 4 * i + 1) v1 init c1 s1 omega (omega (inside, l1)) e1 in
+    let n2 : 4 * i + 2 ≡ 4 * i + 1 + 1 = omega in
+    let n3 : 4 * i + 3 ≡ 4 * i + 1 + 1 + 1 = omega in
+    let s3 = patterned_put E dst (4 * i + 1 + 1) (dst + 4 * i + 2) v2 init c2 s2 omega (omega (inside, l1, l2))
+        (e2 ∙ ap E n2) in
+    let s4 = patterned_put E dst (4 * i + 1 + 1 + 1) (dst + 4 * i + 3) v3 init c3 s3 omega
+        (omega (inside, l1, l2, l3)) (e3 ∙ ap E n3) in
+    let count : 4 * i + 1 + 1 + 1 + 1 ≡ 4 * i' = omega (next) in
+    subst (λ m. Patterned E dst m init (set c3 (dst + 4 * i + 3) v3)) count s4
+
+-- From the aligned pattern copy to the left-overs.
+pub tail_init : (p src dst len : ℕ) (old : List ℕ) (src' dst' length' p' i2 i3 : ℕ) (d1 d2 : List ℕ)
+    → AlignLoop p src dst len old src' dst' length' p' d1
+    → Patterned (byte_of p') dst' (4 * i2) d1 d2 → 4 * i2 ≤ length' → i3 ≡ 4 * i2
+    → TailLoop p src dst len old src' dst' length' i3 d2
+tail_init p src dst len old src' dst' length' p' i2 i3 d1 d2 inv quads le i_is dist one from periodic =
+    let got = inv dist one from periodic in
+    let a = got.0 in
+    let joined = patterned_join (byte_of p) (byte_of p') dst a (4 * i2) old d1 d2 got.4
+        (subst (λ x. Patterned (byte_of p') x (4 * i2) d1 d2) got.1 quads) got.5 in
+    ( a, got.1, got.2, got.3
+    , subst (λ m. Patterned (byte_of p) dst (a + m) old d2) (sym i_is) joined
+    , omega (le, i_is) )
+
+-- One left-over.
+pub tail_step : (p src dst len : ℕ) (old : List ℕ) (src' dst' length' i i' v : ℕ) (cur : List ℕ)
+    → TailLoop p src dst len old src' dst' length' i cur
+    → get_elem? cur (src' + i) ≡ Some v → dst' + i < length cur → i < length' → i' ≡ i + 1
+    → TailLoop p src dst len old src' dst' length' i' (set cur (dst' + i) v)
+tail_step p src dst len old src' dst' length' i i' v cur inv at inside more next dist one from periodic =
+    let got = inv dist one from periodic in
+    let a = got.0 in
+    let E = byte_of p in
+    let at_src : src' + i ≡ src + (a + i) = omega (got.2) in
+    let was : get_elem? cur (src + (a + i)) ≡ Some (E (a + i)) =
+        patterned_back E dist src dst (a + i) old cur got.4 periodic one from (a + i) omega in
+    let v_is : v ≡ E (a + i) = cc (sym at ∙ ap (λ x. get_elem? cur x) at_src ∙ was) in
+    let put = patterned_put E dst (a + i) (dst' + i) v old cur got.4 (omega (got.1)) inside v_is in
+    let count : a + i + 1 ≡ a + i' = omega (next) in
+    ( a, got.1, got.2, got.3, subst (λ m. Patterned E dst m old (set cur (dst' + i) v)) count put
+    , omega (more, next) )
+
+-- `CopySmallPattern8b`, at its end.
+pub tail_done : (p src dst len : ℕ) (old : List ℕ) (src' dst' length' i : ℕ) (cur new : List ℕ)
+    → TailLoop p src dst len old src' dst' length' i cur → length' ≤ i → new ≡ cur
+    → (dist : ℕ) → 1 ≤ dist → src + dist ≡ dst → Periodic (byte_of p) dist src old
+    → Copied dist len dst old new
+tail_done p src dst len old src' dst' length' i cur new inv over same dist one from periodic =
+    let got = inv dist one from periodic in
+    let count : got.0 + i ≡ len = omega (got.3, got.5, over) in
+    patterned_copied (byte_of p) dist src dst len old new
+      (subst (λ l. Patterned (byte_of p) dst len old l) (sym same)
+        (subst (λ m. Patterned (byte_of p) dst m old cur) count got.4)) periodic one from
+
+-- ---- `CopyBlock32b` and `CopyBlock8b`
+
+pub copied_none : (dist dst : ℕ) (old : List ℕ) → Copied dist 0 dst old old
+copied_none dist dst old = (refl, (λ k out. refl), (λ i lt. absurd (omega (lt))))
+
+-- `data[dst + i] = data[src + i]`.
+pub copied_put : (dist dst i i' at from v : ℕ) (old cur : List ℕ) → Copied dist i dst old cur → at ≡ dst + i
+    → from ≡ dst + i - dist → get_elem? cur from ≡ Some v → at < length cur → i' ≡ i + 1
+    → Copied dist i' dst old (set cur at v)
+copied_put dist dst i i' at from v old cur held at_is from_is got inside next =
+    let new = set cur at v in
+    ( length-set cur at v ∙ held.0
+    , (λ k out.
+        let other : k ≢ at =
+            elim out [ inl below ↦ omega (below, at_is) | inr above ↦ omega (above, at_is, next) ] in
+        at_set_other cur at k v other
+        ∙ held.1 k (elim out [ inl below ↦ inl below | inr above ↦ inr (omega (above, next)) ]))
+    , (λ j lt.
+        let cases : (j < i) ⊎ (j ≡ i) = omega (lt, next) in
+        elim cases [
+          inl early ↦
+            at_set_other cur at (dst + j) v (omega (early, at_is))
+            ∙ held.2 j early
+            ∙ sym (at_set_other cur at (dst + j - dist) v (omega (early, at_is)))
+        | inr last ↦
+            let here : dst + j ≡ at = omega (last, at_is) in
+            let there : dst + j - dist ≡ from = omega (last, from_is) in
+            elim (same_or_not from at) [
+              inl e ↦ ap (λ x. get_elem? new x) (here ∙ sym e ∙ sym there)
+            | inr ne ↦
+                ap (λ x. get_elem? new x) here ∙ at_set_same cur at v inside
+                ∙ sym (ap (λ x. get_elem? new x) there ∙ at_set_other cur at from v ne ∙ got)
+            ]
+        ])
+    )
+
+-- A `memcpy` of a block that does not overlap its source is the overlapping copy too.
+pub part_copied : (dist src dst n : ℕ) (old new : List ℕ) → CopyPart old src old dst n new → src + dist ≡ dst
+    → n ≤ dist → dst + n ≤ length old → Copied dist n dst old new
+part_copied dist src dst n old new part from apart fits =
+    let lift : (k j : ℕ) → k < length old → j < length old → get_or new k 0 ≡ get_or old j 0
+        → get_elem? new k ≡ get_elem? old j =
+        λ k j hk hj e.
+          get_elem?-eq-get_or new 0 (omega (hk, part.0)) ∙ ap (λ x. Some x) e ∙ sym (get_elem?-eq-get_or old 0 hj) in
+    let kept : (k : ℕ) → (k < dst) ⊎ (dst + n ≤ k) → get_elem? new k ≡ get_elem? old k =
+        λ k out.
+          let cases : (k < length old) ⊎ (length old ≤ k) = omega in
+          elim cases [
+            inl inside ↦ lift k k inside inside (part.2 k out)
+          | inr outside ↦ get_elem?-eq-none new (omega (outside, part.0)) ∙ sym (get_elem?-eq-none old outside)
+          ] in
+    ( part.0, kept
+    , (λ i lt.
+        let at : dst + i - dist ≡ src + i = omega (from) in
+        lift (dst + i) (src + i) (omega (lt, fits)) (omega (lt, fits, from)) (part.1 i lt)
+        ∙ sym (ap (λ x. get_elem? new x) at ∙ kept (src + i) (inl (omega (lt, apart, from)))))
+    )
+
+-- The pattern that `CopyBlock32b` makes for a distance of 1 or 2.
+pub pair_periodic : (lo hi dist src : ℕ) (old : List ℕ) → lo < 2 ^ 32 → hi < 2 ^ 32
+    → get_elem? old src ≡ Some lo
+    → ((dist ≡ 1) × (hi ≡ lo)) ⊎ ((dist ≡ 2) × (get_elem? old (src + 1) ≡ Some hi))
+    → Periodic (pair_of (bit_or lo ((hi * 2 ^ 32) % 2 ^ 64))) dist src old
+pair_periodic lo hi dist src old small_lo small_hi first which =
+    let H = (hi * 2 ^ 32) % 2 ^ 64 in
+    let P = bit_or lo H in
+    let is : P ≡ H + lo = bit_or_comm lo H ∙ join 32 H lo omega small_lo in
+    let even : (k : ℕ) → k % 2 ≡ 0 → pair_of P k ≡ lo = λ k e. pair_even P k e ∙ omega (is, small_lo, small_hi) in
+    let odd : (k : ℕ) → k % 2 ≡ 1 → pair_of P k ≡ hi = λ k e. pair_odd P k e ∙ omega (is, small_lo, small_hi) in
+    let here : src ≡ src + 0 = omega in
+    elim which [
+      inl one ↦
+        let all : (k : ℕ) → pair_of P k ≡ lo =
+            λ k.
+              let cases : (k % 2 ≡ 0) ⊎ (k % 2 ≡ 1) = omega in
+              elim cases [ inl e ↦ even k e | inr o ↦ odd k o ∙ one.1 ] in
+        ( (λ k. all (k + dist) ∙ sym (all k))
+        , (λ k lt.
+            let none : k ≡ 0 = omega (lt, one.0) in
+            ap (λ x. get_elem? old (src + x)) none ∙ sym (ap (λ x. get_elem? old x) here) ∙ first
+            ∙ ap (λ x. Some x) (sym (all k))) )
+    | inr two ↦
+        ( (λ k.
+            let cases : (k % 2 ≡ 0) ⊎ (k % 2 ≡ 1) = omega in
+            elim cases [
+              inl e ↦ even (k + dist) (omega (e, two.0)) ∙ sym (even k e)
+            | inr o ↦ odd (k + dist) (omega (o, two.0)) ∙ sym (odd k o)
+            ])
+        , (λ k lt.
+            let cases : (k ≡ 0) ⊎ (k ≡ 1) = omega (lt, two.0) in
+            elim cases [
+              inl none ↦
+                ap (λ x. get_elem? old (src + x)) none ∙ sym (ap (λ x. get_elem? old x) here) ∙ first
+                ∙ ap (λ x. Some x) (sym (even k (omega (none))))
+            | inr one ↦
+                ap (λ x. get_elem? old (src + x)) one ∙ two.1 ∙ ap (λ x. Some x) (sym (odd k (omega (one))))
+            ]) )
+    ]
+
+-- `data.copy_within(src..src + n, dst)` for a block that does not overlap its source, from
+-- that function's contract.
+pub within_copied : (dist src dst n : ℕ) (old new : List ℕ) (first last : Bound ℕ)
+    → first ≡ Included src → last ≡ Excluded (src + n)
+    → end_index (length old) last ≤ length old
+    → (dst + (end_index (length old) last - first_index first) ≤ length old)
+      × (new ≡ take dst old
+               ++ (take (end_index (length old) last - first_index first) (drop (first_index first) old)
+                   ++ drop (dst + (end_index (length old) last - first_index first)) old))
+    → src + dist ≡ dst → n ≤ dist → Copied dist n dst old new
+within_copied dist src dst n old new first last ef el fits got from apart =
+    let count : end_index (length old) last - first_index first ≡ n =
+        subst (λ b. end_index (length old) b - first_index first ≡ n) (sym el)
+          (subst (λ b. src + n - first_index b ≡ n) (sym ef) omega) in
+    part_copied dist src dst n old new (copy_within_moved old new src n dst first last ef el fits got) from apart
+      (omega (got.0, count))
+
+-- The patterns that `CopyBlock8b` makes for a distance of 1, 2 or 4.
+pub or2 : (a b : ℕ) → a < 2 ^ 8 → b < 2 ^ 8 → bit_or a ((b * 2 ^ 8) % 2 ^ 32) ≡ a + b * 2 ^ 8
+or2 a b sa sb =
+    let H = (b * 2 ^ 8) % 2 ^ 32 in
+    bit_or_comm a H ∙ join 8 H a omega sa ∙ omega (sb)
+
+pub or4 : (a b c d : ℕ) → a < 2 ^ 8 → b < 2 ^ 8 → c < 2 ^ 8 → d < 2 ^ 8
+    → bit_or (bit_or (bit_or a ((b * 2 ^ 8) % 2 ^ 32)) ((c * 2 ^ 16) % 2 ^ 32)) ((d * 2 ^ 24) % 2 ^ 32)
+      ≡ a + b * 2 ^ 8 + c * 2 ^ 16 + d * 2 ^ 24
+or4 a b c d sa sb sc sd =
+    let x1 = bit_or a ((b * 2 ^ 8) % 2 ^ 32) in
+    let H2 = (c * 2 ^ 16) % 2 ^ 32 in
+    let x2 = bit_or x1 H2 in
+    let H3 = (d * 2 ^ 24) % 2 ^ 32 in
+    let e1 : x1 ≡ a + b * 2 ^ 8 = or2 a b sa sb in
+    let e2 : x2 ≡ H2 + x1 = bit_or_comm x1 H2 ∙ join 16 H2 x1 omega (omega (e1, sa, sb)) in
+    let e3 : bit_or x2 H3 ≡ H3 + x2 = bit_or_comm x2 H3 ∙ join 24 H3 x2 omega (omega (e1, e2, sa, sb, sc)) in
+    e3 ∙ omega (e1, e2, sc, sd)
+
+abbrev pub QuadFits : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ → Type 0
+QuadFits b0 b1 b2 b3 dist src old =
+    ((dist ≡ 1) × (b1 ≡ b0) × (b2 ≡ b0) × (b3 ≡ b0))
+    ⊎ (((dist ≡ 2) × (b2 ≡ b0) × (b3 ≡ b1) × (get_elem? old (src + 1) ≡ Some b1))
+       ⊎ ((dist ≡ 4) × (get_elem? old (src + 1) ≡ Some b1) × (get_elem? old (src + 2) ≡ Some b2)
+          × (get_elem? old (src + 3) ≡ Some b3)))
+
+pub quad_periodic : (P b0 b1 b2 b3 dist src : ℕ) (old : List ℕ) → b0 < 2 ^ 8 → b1 < 2 ^ 8 → b2 < 2 ^ 8 → b3 < 2 ^ 8
+    → P ≡ b0 + b1 * 2 ^ 8 + b2 * 2 ^ 16 + b3 * 2 ^ 24 → get_elem? old src ≡ Some b0
+    → QuadFits b0 b1 b2 b3 dist src old → Periodic (byte_of P) dist src old
+quad_periodic P b0 b1 b2 b3 dist src old s0 s1 s2 s3 is first which =
+    let E = byte_of P in
+    let v0 : (k : ℕ) → k % 4 ≡ 0 → E k ≡ b0 = λ k e. byte_at P k 0 e ∙ omega (is, s0, s1, s2, s3) in
+    let v1 : (k : ℕ) → k % 4 ≡ 1 → E k ≡ b1 = λ k e. byte_at P k 1 e ∙ omega (is, s0, s1, s2, s3) in
+    let v2 : (k : ℕ) → k % 4 ≡ 2 → E k ≡ b2 = λ k e. byte_at P k 2 e ∙ omega (is, s0, s1, s2, s3) in
+    let v3 : (k : ℕ) → k % 4 ≡ 3 → E k ≡ b3 = λ k e. byte_at P k 3 e ∙ omega (is, s0, s1, s2, s3) in
+    let here : src ≡ src + 0 = omega in
+    let at0 : (k : ℕ) → k ≡ 0 → get_elem? old (src + k) ≡ Some (E k) =
+        λ k none.
+          ap (λ x. get_elem? old (src + x)) none ∙ sym (ap (λ x. get_elem? old x) here) ∙ first
+          ∙ ap (λ x. Some x) (sym (v0 k (omega (none)))) in
+    elim which [
+      inl one ↦
+        let all : (k : ℕ) → E k ≡ b0 =
+            λ k.
+              let cases : ((k % 4 ≡ 0) ⊎ (k % 4 ≡ 1)) ⊎ ((k % 4 ≡ 2) ⊎ (k % 4 ≡ 3)) = omega in
+              elim cases [
+                inl low ↦ elim low [ inl c ↦ v0 k c | inr c ↦ v1 k c ∙ one.1 ]
+              | inr high ↦ elim high [ inl c ↦ v2 k c ∙ one.2 | inr c ↦ v3 k c ∙ one.3 ]
+              ] in
+        ( (λ k. all (k + dist) ∙ sym (all k)), (λ k lt. at0 k (omega (lt, one.0))) )
+    | inr more ↦
+        elim more [
+          inl two ↦
+            ( (λ k.
+                let cases : ((k % 4 ≡ 0) ⊎ (k % 4 ≡ 1)) ⊎ ((k % 4 ≡ 2) ⊎ (k % 4 ≡ 3)) = omega in
+                elim cases [
+                  inl low ↦
+                    elim low [
+                      inl c ↦ v2 (k + dist) (omega (c, two.0)) ∙ two.1 ∙ sym (v0 k c)
+                    | inr c ↦ v3 (k + dist) (omega (c, two.0)) ∙ two.2 ∙ sym (v1 k c)
+                    ]
+                | inr high ↦
+                    elim high [
+                      inl c ↦ v0 (k + dist) (omega (c, two.0)) ∙ sym (v2 k c ∙ two.1)
+                    | inr c ↦ v1 (k + dist) (omega (c, two.0)) ∙ sym (v3 k c ∙ two.2)
+                    ]
+                ])
+            , (λ k lt.
+                let cases : (k ≡ 0) ⊎ (k ≡ 1) = omega (lt, two.0) in
+                elim cases [
+                  inl none ↦ at0 k none
+                | inr c ↦ ap (λ x. get_elem? old (src + x)) c ∙ two.3 ∙ ap (λ x. Some x) (sym (v1 k (omega (c))))
+                ]) )
+        | inr four ↦
+            ( (λ k.
+                let same : (k + dist) % 4 ≡ k % 4 = omega (four.0) in
+                ap (λ t. P / 2 ^ (8 * t) % 256) same)
+            , (λ k lt.
+                let cases : ((k ≡ 0) ⊎ (k ≡ 1)) ⊎ ((k ≡ 2) ⊎ (k ≡ 3)) = omega (lt, four.0) in
+                elim cases [
+                  inl low ↦
+                    elim low [
+                      inl none ↦ at0 k none
+                    | inr c ↦ ap (λ x. get_elem? old (src + x)) c ∙ four.1 ∙ ap (λ x. Some x) (sym (v1 k (omega (c))))
+                    ]
+                | inr high ↦
+                    elim high [
+                      inl c ↦ ap (λ x. get_elem? old (src + x)) c ∙ four.2 ∙ ap (λ x. Some x) (sym (v2 k (omega (c))))
+                    | inr c ↦ ap (λ x. get_elem? old (src + x)) c ∙ four.3 ∙ ap (λ x. Some x) (sym (v3 k (omega (c))))
+                    ]
+                ]) )
+        ]
+    ]
+
+-- ---- The specification's `copy_pixels`
+
+pub copy_pixels_length : (cb dist n i : ℕ) (px cache : List ℕ)
+    → length (copy_pixels cb dist n i px cache).0 ≡ length px
+unfolding copy_pixels
+copy_pixels_length cb dist zero i px cache = refl
+copy_pixels_length cb dist (suc n) i px cache =
+    let p = get_or px (i - dist) 0 in
+    copy_pixels_length cb dist n (suc i) (set px i p) (cache_insert cb cache p) ∙ length-set px i p
+
+-- `copy_pixels` writes the `n` pixels from `i` only.
+pub copy_pixels_other : (cb dist n i : ℕ) (px cache : List ℕ) (k : ℕ) → (k < i) ⊎ (i + n ≤ k)
+    → get_or (copy_pixels cb dist n i px cache).0 k 0 ≡ get_or px k 0
+unfolding copy_pixels
+copy_pixels_other cb dist zero i px cache k out = refl
+copy_pixels_other cb dist (suc n) i px cache k out =
+    let p = get_or px (i - dist) 0 in
+    let other : i ≢ k = elim out [ inl below ↦ omega (below) | inr above ↦ omega (above) ] in
+    copy_pixels_other cb dist n (suc i) (set px i p) (cache_insert cb cache p) k
+      (elim out [ inl below ↦ inl (omega (below)) | inr above ↦ inr (omega (above)) ])
+    ∙ get_or-set-ne px i k p 0 other
+
+-- The pixels `px[i .. i + n)` inserted in the color cache, in order.
+unfoldable pub inserted : ℕ → List ℕ → ℕ → ℕ → List ℕ → List ℕ
+inserted cb px i zero cache = cache
+inserted cb px i (suc n) cache = inserted cb px (suc i) n (cache_insert cb cache (get_or px i 0))
+
+-- The color cache after `copy_pixels`: the copied pixels inserted, in order (the port inserts
+-- them later, from the pixels: `last_cached`).
+pub copy_pixels_cache : (cb dist n i : ℕ) (px cache : List ℕ) → i + n ≤ length px
+    → (copy_pixels cb dist n i px cache).1 ≡ inserted cb (copy_pixels cb dist n i px cache).0 i n cache
+unfolding copy_pixels inserted
+copy_pixels_cache cb dist zero i px cache fits = refl
+copy_pixels_cache cb dist (suc n) i px cache fits =
+    let p = get_or px (i - dist) 0 in
+    let px' = set px i p in
+    let cache' = cache_insert cb cache p in
+    let R = (copy_pixels cb dist n (suc i) px' cache').0 in
+    let here : get_or R i 0 ≡ p =
+        copy_pixels_other cb dist n (suc i) px' cache' i (inl omega) ∙ get_or-set_same px i p 0 (omega (fits)) in
+    copy_pixels_cache cb dist n (suc i) px' cache' (omega (fits, length-set px i p))
+    ∙ ap (λ c. inserted cb R (suc i) n (cache_insert cb cache c)) (sym here)
+
+-- The port's copy against `copy_pixels`: where the port's buffer agrees with the
+-- specification's pixels before `dst` (through `f`, and shifted by `s`: the port's element `k`
+-- is the specification's pixel `s + k`), it agrees with them after the copy up to `dst + n`.
+-- `j` is the specification's position, `s + dst`.
+pub copied_spec_at : (f : ℕ → ℕ) (cb dist s : ℕ) (new : List ℕ) (n dst j : ℕ) (old px cache : List ℕ)
+    → Copied dist n dst old new → j ≡ s + dst → 1 ≤ dist → dist ≤ dst → dst + n ≤ length old
+    → j + n ≤ length px
+    → ((k : ℕ) → k < dst → get_elem? old k ≡ Some (f (get_or px (s + k) 0)))
+    → (k : ℕ) → k < dst + n
+    → get_elem? new k ≡ Some (f (get_or (copy_pixels cb dist n j px cache).0 (s + k) 0))
+unfolding copy_pixels
+copied_spec_at f cb dist s new zero dst j old px cache copied j_is one back fits fits_px agree k lt =
+    copied.1 k (inl (omega (lt))) ∙ agree k (omega (lt))
+copied_spec_at f cb dist s new (suc n) dst j old px cache copied j_is one back fits fits_px agree k lt =
+    let p = get_or px (j - dist) 0 in
+    let px' = set px j p in
+    let mid = set old dst (f p) in
+    let from_at : s + (dst - dist) ≡ j - dist = omega (j_is, back) in
+    let was : get_elem? old (dst - dist) ≡ Some (f p) =
+        agree (dst - dist) (omega (one, back)) ∙ ap (λ x. Some (f (get_or px x 0))) from_at in
+    let first : get_elem? new dst ≡ Some (f p) =
+        let here : dst ≡ dst + 0 = omega in
+        let there : dst + 0 - dist ≡ dst - dist = omega in
+        ap (λ x. get_elem? new x) here ∙ copied.2 0 omega ∙ ap (λ x. get_elem? new x) there
+        ∙ copied.1 (dst - dist) (inl (omega (one, back))) ∙ was in
+    let next : Copied dist n (dst + 1) mid new =
+        ( copied.0 ∙ sym (length-set old dst (f p))
+        , (λ t out.
+            elim (same_or_not t dst) [
+              inl e ↦
+                ap (λ x. get_elem? new x) e ∙ first
+                ∙ sym (ap (λ x. get_elem? mid x) e ∙ at_set_same old dst (f p) (omega (fits)))
+            | inr ne ↦
+                copied.1 t (elim out [ inl below ↦ inl (omega (below, ne)) | inr above ↦ inr (omega (above)) ])
+                ∙ sym (at_set_other old dst t (f p) ne)
+            ])
+        , (λ i more.
+            let a1 : dst + 1 + i ≡ dst + (i + 1) = omega in
+            let a2 : dst + (i + 1) - dist ≡ dst + 1 + i - dist = omega in
+            ap (λ x. get_elem? new x) a1 ∙ copied.2 (i + 1) (omega (more)) ∙ ap (λ x. get_elem? new x) a2)
+        ) in
+    let agree' : (t : ℕ) → t < dst + 1 → get_elem? mid t ≡ Some (f (get_or px' (s + t) 0)) =
+        λ t below.
+          elim (same_or_not t dst) [
+            inl e ↦
+              let at : j ≡ s + t = omega (j_is, e) in
+              ap (λ x. get_elem? mid x) e ∙ at_set_same old dst (f p) (omega (fits))
+              ∙ ap (λ x. Some (f x))
+                  (sym (ap (λ x. get_or px' x 0) (sym at) ∙ get_or-set_same px j p 0 (omega (fits_px))))
+          | inr ne ↦
+              at_set_other old dst t (f p) ne ∙ agree t (omega (below, ne))
+              ∙ ap (λ x. Some (f x)) (sym (get_or-set-ne px j (s + t) p 0 (omega (j_is, ne))))
+          ] in
+    copied_spec_at f cb dist s new n (dst + 1) (suc j) mid px' (cache_insert cb cache p) next (omega (j_is)) one
+      (omega (back)) (omega (fits, length-set old dst (f p))) (omega (fits_px, length-set px j p)) agree' k
+      (omega (lt))
+
+-- The same with the port's buffer starting at the specification's first pixel, for
+-- `CopyBlock32b` on a window that has not shifted: the first `dst + n` pixels are the
+-- specification's.
+pub copied_spec : (cb dist n dst : ℕ) (old new px cache : List ℕ)
+    → Copied dist n dst old new → 1 ≤ dist → dist ≤ dst → dst + n ≤ length old → dst + n ≤ length px
+    → ((k : ℕ) → k < dst → get_elem? old k ≡ Some (get_or px k 0))
+    → (k : ℕ) → k < dst + n → get_elem? new k ≡ Some (get_or (copy_pixels cb dist n dst px cache).0 k 0)
+copied_spec cb dist n dst old new px cache copied one back fits fits_px agree k lt =
+    let j_is : dst ≡ 0 + dst = omega in
+    let at : (t : ℕ) → 0 + t ≡ t = λ t. omega in
+    copied_spec_at (λ v. v) cb dist 0 new n dst dst old px cache copied j_is one back fits (omega (fits_px))
+      (λ t below. agree t below ∙ ap (λ x. Some (get_or px x 0)) (sym (at t))) k lt
+    ∙ ap (λ x. Some (get_or (copy_pixels cb dist n dst px cache).0 x 0)) (at k)

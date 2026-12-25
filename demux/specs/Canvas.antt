@@ -1,0 +1,76 @@
+-- The canvas helpers of `src/anim_decode.rt` (`IsFullFrame`, `ZeroFillCanvas`,
+-- `ZeroFillFrameRect`, `CopyCanvas`, `FindBlendRangeAtRow`) as pure functions, and what they are
+-- in the specification's terms (`spec/specs/Anim.antt`).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.demux.specs.Blend use turns
+from Rattle.webp_spec.specs.Anim use dispose_frame
+from Rattle.webp_spec.specs.Container use FrameInfo
+
+-- `IsFullFrame`.
+abbrev pub full : (width height canvas_width canvas_height : ℕ) → Bool
+full width height canvas_width canvas_height = eqb width canvas_width && eqb height canvas_height
+
+-- `memset(buf + start, 0, n)`.
+abbrev pub zeroed : (buf : List ℕ) (start n : ℕ) → List ℕ
+zeroed buf start n = (take start (take (start + n) buf) ++ replicate n 0) ++ drop (start + n) buf
+
+-- The specification's first canvas: `compose W H frames = compose_go W (replicate (W * H * 4) 0) ..`.
+abbrev pub blank : (W H : ℕ) → List ℕ
+blank W H = replicate (W * H * 4) 0
+
+-- `memcpy(dst, src, n)`.
+abbrev pub copied : (src dst : List ℕ) (n : ℕ) → List ℕ
+copied src dst n = take n src ++ drop n dst
+
+-- Row `j` of `ZeroFillFrameRect`: `memset(buf + y * stride + x * 4 + j * stride, 0, w * 4)`.
+abbrev pub zero_row : (stride x y w : ℕ) (j : ℕ) (buf : List ℕ) → List ℕ
+zero_row stride x y w j buf = zeroed buf (y * stride + x * 4 + j * stride) (w * 4)
+
+-- `ZeroFillFrameRect(buf, stride, x, y, w, h)`.
+abbrev pub zero_rect : (buf : List ℕ) (stride x y w h : ℕ) → List ℕ
+zero_rect buf stride x y w h = turns h 0 (zero_row stride x y w) buf
+
+-- `ZeroFillFrameRect` against the specification: on a canvas of `W` x `H` pixels with the stride
+-- `W * 4`, for a frame inside the canvas, it is `dispose_frame`.
+abbrev pub Disposes : (old : List ℕ) (stride x y w h : ℕ) (new : List ℕ) → Type 0
+Disposes old stride x y w h new =
+    (W H : ℕ) (f : FrameInfo) → 1 ≤ W → stride ≡ W * 4 → length old ≡ W * H * 4
+    → f.x ≡ x → f.y ≡ y → f.width ≡ w → f.height ≡ h → f.x + f.width ≤ W → f.y + f.height ≤ H
+    → new ≡ dispose_frame W old f
+
+-- `FindBlendRangeAtRow`: row `y` is outside the rows of `dst`, or the columns of `src` and `dst`
+-- do not meet ..
+abbrev pub Apart : (sx sw dx dy dw dh y : ℕ) → Type 0
+Apart sx sw dx dy dw dh y = (y < dy) ⊎ ((dy + dh ≤ y) ⊎ ((dx + dw ≤ sx) ⊎ (sx + sw ≤ dx)))
+
+-- .. or not.
+abbrev pub Meet : (sx sw dx dy dw dh y : ℕ) → Type 0
+Meet sx sw dx dy dw dh y = (dy ≤ y) × (y < dy + dh) × (sx < dx + dw) × (dx < sx + sw)
+
+-- What `FindBlendRangeAtRow` returns, case by case. (`sx`, `sw`: the columns of `src`; `dx`,
+-- `dy`, `dw`, `dh`: the rectangle of `dst`; an empty range has left 0 here, -1 in the C.)
+abbrev pub BlendRange : (sx sw dx dy dw dh y l1 w1 l2 w2 : ℕ) → Type 0
+BlendRange sx sw dx dy dw dh y l1 w1 l2 w2 =
+    (Apart sx sw dx dy dw dh y → (l1 ≡ sx) × (w1 ≡ sw) × (l2 ≡ 0) × (w2 ≡ 0))
+    × (Meet sx sw dx dy dw dh y
+        → (sx < dx → (l1 ≡ sx) × (w1 ≡ dx - sx)) × (dx ≤ sx → (l1 ≡ 0) × (w1 ≡ 0))
+          × (dx + dw < sx + sw → (l2 ≡ dx + dw) × (w2 ≡ sx + sw - (dx + dw)))
+          × (sx + sw ≤ dx + dw → (l2 ≡ 0) × (w2 ≡ 0)))
+
+-- What that means: column `c` is in one of the two ranges exactly when it is a column of `src`
+-- and the pixel `(c, y)` is not in the rectangle of `dst`.
+abbrev pub RangeMeans : (sx sw dx dy dw dh y l1 w1 l2 w2 : ℕ) → Type 0
+RangeMeans sx sw dx dy dw dh y l1 w1 l2 w2 =
+    (c : ℕ)
+    → ( ((l1 ≤ c) × (c < l1 + w1)) ⊎ ((l2 ≤ c) × (c < l2 + w2))
+        → (sx ≤ c) × (c < sx + sw) × ((c < dx) ⊎ ((dx + dw ≤ c) ⊎ ((y < dy) ⊎ (dy + dh ≤ y)))) )
+      × ( sx ≤ c → c < sx + sw → (c < dx) ⊎ ((dx + dw ≤ c) ⊎ ((y < dy) ⊎ (dy + dh ≤ y)))
+        → ((l1 ≤ c) × (c < l1 + w1)) ⊎ ((l2 ≤ c) × (c < l2 + w2)) )

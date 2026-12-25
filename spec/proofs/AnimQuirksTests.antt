@@ -1,0 +1,1405 @@
+-- Tests of specs/AnimQuirks.antt and specs/DecodeQuirks.antt.
+-- Written by spec/testgen/gen_anim_quirks.py (see its head for how); do not edit by hand.
+--
+-- The libwebp mode is pinned to libwebp itself: every `lib_*` value below is what libwebp
+-- computes (`tools/ref_decode anim`: `WebPAnimDecoder`'s canvases; `runs_tmp/ref_demux`: the
+-- `has_alpha` of each frame; spec/testgen/lib_anim_probe.c: the static functions
+-- `BlendPixelNonPremult`, `BlendPixelRowNonPremult`, `IsKeyFrame`). The exact mode on the same
+-- inputs is pinned to the existing definitions: every `exact_*` value is what the Lean decoder
+-- gives for the same file, stated of `decode_layout (spec_components ..)` / `Anim.compose`
+-- themselves, and `same_*` says that `no_quirks` computes that same term. The comment of a test
+-- says where the two modes differ.
+--
+-- The frames of the lossless files are decoded by the specification's own decoder inside the
+-- test (`decode_layout`); the pixels of the lossy file's frames are libwebp's (`ref_decode still`).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], false, refl, true, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌≡◌, ◌∷◌
+from Rattle.webp_spec.crate.proofs.ContainerTests use
+    frame_data_none, frame_data_some, mk_chunk, mk_frame, mk_vp8x
+from Rattle.webp_spec.specs.Alpha use alpha_defs
+from Rattle.webp_spec.specs.Anim use anim_defs, blend_alpha, blend_color, compose
+from Rattle.webp_spec.specs.AnimQuirks use
+    anim_quirks_defs, compose_with, lib_blend_alpha, lib_blend_byte, lib_blend_color, lib_cleared,
+    lib_covers, lib_key_frame, libwebp_quirks, no_quirks
+from Rattle.webp_spec.specs.Basic use RGBAImage
+from Rattle.webp_spec.specs.Bits use le
+from Rattle.webp_spec.specs.Container use ChunkSeq, Demux, FrameInfo, Frames, Layout
+from Rattle.webp_spec.specs.Core use range
+from Rattle.webp_spec.specs.Decode use Decodes, Output, decode_defs, decode_layout, spec_components
+from Rattle.webp_spec.specs.DecodeQuirks use
+    Decodes_with, decode_layout_with, decode_quirks_defs, lib_alpha_hint, lib_has_alpha
+from Rattle.webp_spec.specs.Lossless use lossless_defs
+from native.List use get_or
+from std.List use cons-ne-nil, map
+
+-- No 'VP8 ' decoder is needed: the files that are decoded here have lossless frames only.
+abbrev no_vp8 : List ℕ → Option RGBAImage
+no_vp8 d = None
+
+-- `width height animated has_alpha lossy loop_count background frames`
+abbrev mk_output : ℕ → ℕ → Bool → Bool → Bool → ℕ → ℕ → List (ℕ × List ℕ) → Output
+mk_output w h animated has_alpha lossy loops bg frames =
+    record {
+      width = w; height = h; animated = animated; has_alpha = has_alpha; lossy = lossy;
+      loop_count = loops; background = bg; frames = frames }
+
+abbrev frames_of : Layout → List FrameInfo
+frames_of (Layout.still vp8x alph bits) = []
+frames_of (Layout.animated x bg loops frames) = frames
+
+abbrev alphas : List ℕ
+alphas = [ 0, 1, 2, 127, 128, 138, 243, 254, 255 ]
+
+abbrev lib_blend_color_of : ℕ × ℕ × ℕ × ℕ → ℕ
+lib_blend_color_of q = lib_blend_color q.0 q.1 q.2 q.3
+
+abbrev lib_blend_byte_of : ℕ × ℕ × ℕ × ℕ × ℕ → ℕ
+lib_blend_byte_of q = lib_blend_byte q.0 q.1 q.2 q.3 q.4
+
+abbrev blend_color_of : ℕ × ℕ × ℕ × ℕ → ℕ
+blend_color_of q = blend_color q.0 q.1 q.2 q.3
+
+-- libwebp's `blend_a` (`BlendPixelNonPremult`): source alpha over [1, 2, 127, 128, 138, 243, 254, 255] (never 0 there:
+-- `src_a == 0` returns before), destination alpha over [0, 1, 2, 127, 128, 138, 243, 254, 255].
+pub lib_blend_alpha_grid :
+    map (λ p. lib_blend_alpha (get_or alphas (p % 8 + 1) 0) (get_or alphas (p / 8) 0)) (range 72) ≡
+      [ 1, 2, 127, 128, 138, 243, 254, 255, 1, 2, 127, 128, 138, 243, 254, 255, 2, 3, 128, 129, 138,
+      243, 254, 255, 127, 128, 190, 191, 196, 249, 254, 255, 128, 129, 191, 192, 197, 249, 255, 255,
+      138, 138, 196, 197, 201, 250, 255, 255, 243, 243, 249, 249, 250, 255, 255, 255, 254, 254, 254,
+      255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255 ]
+unfolding anim_quirks_defs
+lib_blend_alpha_grid = refl
+
+-- the specification's `blend_alpha` on the same pairs: within 1, not always equal
+pub exact_blend_alpha_grid :
+    map (λ p. blend_alpha (get_or alphas (p % 8 + 1) 0) (get_or alphas (p / 8) 0)) (range 72) ≡
+      [ 1, 2, 127, 128, 138, 243, 254, 255, 2, 3, 128, 128, 138, 243, 254, 255, 3, 4, 128, 129, 139,
+      243, 254, 255, 128, 128, 191, 191, 196, 249, 254, 255, 128, 129, 191, 192, 197, 249, 255, 255,
+      138, 139, 196, 197, 201, 249, 255, 255, 243, 243, 249, 249, 249, 254, 255, 255, 254, 254, 254,
+      255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255 ]
+unfolding anim_defs
+exact_blend_alpha_grid = refl
+
+-- libwebp's blended colour (`BlendPixelNonPremult`, `BlendChannelNonPremult`), for (source colour,
+-- source alpha, destination colour, destination alpha); the first six are witnesses of notes/P12.md
+pub lib_blend_color_values :
+    map lib_blend_color_of
+      [ (0, 1, 254, 1), (254, 1, 0, 1), (0, 1, 1, 255), (1, 3, 0, 0), (0, 47, 248, 22), (247, 192, 0,
+      252), (255, 128, 0, 255), (200, 128, 100, 255), (200, 128, 100, 128), (17, 1, 250, 1), (255,
+      254, 255, 254), (1, 127, 254, 3), (13, 64, 240, 200), (255, 1, 255, 255), (255, 254, 255, 0),
+      (90, 2, 77, 0), (255, 138, 255, 243) ] ≡
+      [ 0, 254, 0, 0, 65, 185, 127, 150, 166, 17, 254, 2, 172, 254, 254, 90, 254 ]
+unfolding anim_quirks_defs
+lib_blend_color_values = refl
+
+-- the specification's `blend_color` on the same inputs
+pub exact_blend_color_values :
+    map blend_color_of
+      [ (0, 1, 254, 1), (254, 1, 0, 1), (0, 1, 1, 255), (1, 3, 0, 0), (0, 47, 248, 22), (247, 192, 0,
+      252), (255, 128, 0, 255), (200, 128, 100, 255), (200, 128, 100, 128), (17, 1, 250, 1), (255,
+      254, 255, 254), (1, 127, 254, 3), (13, 64, 240, 200), (255, 1, 255, 255), (255, 254, 255, 0),
+      (90, 2, 77, 0), (255, 138, 255, 243) ] ≡
+      [ 127, 127, 1, 1, 69, 187, 128, 150, 167, 133, 255, 4, 172, 255, 255, 90, 255 ]
+unfolding anim_defs
+exact_blend_color_values = refl
+
+-- one channel after libwebp's `BlendPixelRowNonPremult`, for (channel, source channel, source
+-- alpha, destination channel, destination alpha): alpha 255 is left alone, alpha 0 takes the
+-- destination (colour and alpha), anything else is the integer blend
+pub lib_blend_byte_values :
+    map lib_blend_byte_of
+      [ (0, 7, 255, 200, 100), (0, 7, 0, 200, 100), (0, 7, 0, 200, 0), (0, 7, 1, 200, 100), (0, 7,
+      128, 200, 255), (0, 7, 254, 200, 0), (0, 1, 255, 0, 0), (0, 9, 0, 9, 0), (3, 255, 255, 100,
+      100), (3, 0, 0, 100, 100), (3, 0, 0, 0, 0), (3, 1, 1, 100, 100), (3, 128, 128, 255, 255), (3,
+      254, 254, 0, 0), (3, 255, 255, 0, 0), (3, 0, 0, 0, 0) ] ≡
+      [ 7, 200, 200, 198, 103, 6, 1, 9, 255, 100, 0, 100, 255, 254, 255, 0 ]
+unfolding anim_quirks_defs
+lib_blend_byte_values = refl
+
+-- libwebp's `IsKeyFrame` over its 128 cases, on a canvas of 4 x 2. The bits of `n`, from the
+-- lowest: this is the first frame; `has_alpha`; the frame does not blend; it covers the canvas;
+-- the previous frame is disposed to the background; it covers the canvas; it was a key frame.
+abbrev key_case : ℕ → Bool
+key_case n =
+    lib_key_frame 4 2
+      (get_or [ Some (mk_frame 0 0 4 (get_or [ 1, 2 ] (n / 32 % 2) 0) 0 true (get_or [ false, true ] (n / 16 % 2) false) None (mk_chunk 0 0 0)), None ] (n % 2) None)
+      (get_or [ false, true ] (n / 64 % 2) false)
+      (mk_frame 0 0 (get_or [ 2, 4 ] (n / 8 % 2) 0) 2 0 (get_or [ true, false ] (n / 4 % 2) true) false None (mk_chunk 0 0 0))
+      (get_or [ false, true ] (n / 2 % 2) false)
+
+pub lib_key_frame_cases :
+    map key_case (range 128) ≡
+      [ false, true, false, true, false, true, false, true, true, true, false, true, true, true,
+      true, true, false, true, false, true, false, true, false, true, true, true, false, true, true,
+      true, true, true, false, true, false, true, false, true, false, true, true, true, false, true,
+      true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+      true, true, true, true, false, true, false, true, false, true, false, true, true, true, false,
+      true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+      true, true, true, true, true, false, true, false, true, false, true, false, true, true, true,
+      false, true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+      true, true, true, true, true, true, true ]
+unfolding anim_quirks_defs
+lib_key_frame_cases = refl
+
+-- ---- q_over_opaque: translucent over opaque. 4 x 2. Frame 1 is opaque (key frame: the first).
+-- Frame 2 covers the canvas, blends and has the alpha hint, so it is no key frame: its pixels of
+-- alpha 128, 1, 254, 255, 0 (with a colour), 127, 2, 64 go through libwebp's integer blend over
+-- alpha 255, which is the exact value or one less.
+-- Key frames for libwebp: 1.
+abbrev q_over_opaque : List ℕ
+q_over_opaque =
+    [ 82, 73, 70, 70, 196, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 88, 10, 0, 0, 0, 18, 0, 0, 0, 3, 0,
+    0, 1, 0, 0, 65, 78, 73, 77, 6, 0, 0, 0, 16, 32, 64, 128, 2, 0, 65, 78, 77, 70, 64, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 3, 0, 0, 1, 0, 0, 10, 0, 0, 0, 86, 80, 56, 76, 40, 0, 0, 0, 47, 3, 64, 0, 0, 32, 155,
+    32, 17, 255, 159, 253, 54, 122, 131, 64, 64, 132, 175, 254, 79, 40, 2, 9, 18, 193, 255, 191, 28,
+    21, 212, 255, 224, 28, 224, 255, 129, 74, 221, 6, 65, 78, 77, 70, 80, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    3, 0, 0, 1, 0, 0, 10, 0, 0, 0, 86, 80, 56, 76, 55, 0, 0, 0, 47, 3, 64, 0, 16, 32, 18, 32, 193,
+    166, 221, 69, 254, 255, 228, 13, 178, 9, 18, 183, 168, 47, 250, 255, 195, 150, 136, 4, 72, 168,
+    156, 224, 156, 255, 55, 72, 16, 0, 129, 50, 103, 148, 19, 240, 254, 103, 211, 44, 31, 11, 109,
+    57, 104, 157, 1, 0 ]
+
+abbrev layout_q_over_opaque : Layout
+layout_q_over_opaque =
+    Layout.animated (mk_vp8x 18 4 2) 2151686160 2
+      [ mk_frame 0 0 4 2 10 true false None (mk_chunk 1278758998 76 40),
+        mk_frame 0 0 4 2 10 true false None (mk_chunk 1278758998 148 55) ]
+
+pub demux_q_over_opaque : Demux q_over_opaque layout_q_over_opaque
+unfolding le
+demux_q_over_opaque =
+    Demux.animated (mk_chunk 1480085590 20 10) [ mk_chunk 1296649793 38 6, mk_chunk 1179471425 52 64, mk_chunk 1179471425 124 80 ] [] (mk_chunk 1296649793 38 6) [ mk_chunk 1179471425 52 64, mk_chunk 1179471425 124 80 ]
+      [ mk_frame 0 0 4 2 10 true false None (mk_chunk 1278758998 76 40), mk_frame 0 0 4 2 10 true false None (mk_chunk 1278758998 148 55) ]
+      (record { riff = refl; webp = refl; size_max = omega; fits = omega;
+      chunks =
+        ChunkSeq.cons 12 204 [ mk_chunk 1296649793 38 6, mk_chunk 1179471425 52 64, mk_chunk 1179471425 124 80 ]
+        (ChunkSeq.cons 30 204 [ mk_chunk 1179471425 52 64, mk_chunk 1179471425 124 80 ]
+        (ChunkSeq.cons 44 204 [ mk_chunk 1179471425 124 80 ]
+        (ChunkSeq.cons 116 204 []
+        (ChunkSeq.nil 204)))) })
+      refl omega omega refl refl tt refl omega (cons-ne-nil _ _)
+      (Frames.cons (mk_chunk 1179471425 52 64)
+        (mk_frame 0 0 4 2 10 true false None (mk_chunk 1278758998 76 40))
+        [ mk_chunk 1179471425 124 80 ] [ mk_frame 0 0 4 2 10 true false None (mk_chunk 1278758998 148 55) ]
+        (refl, omega,
+          ([ mk_chunk 1278758998 76 40 ],
+            ChunkSeq.cons 68 116 []
+            (ChunkSeq.nil 116),
+            refl, frame_data_none (mk_chunk 1278758998 76 40) refl, refl))
+       (Frames.cons (mk_chunk 1179471425 124 80)
+        (mk_frame 0 0 4 2 10 true false None (mk_chunk 1278758998 148 55))
+        [] []
+        (refl, omega,
+          ([ mk_chunk 1278758998 148 55 ],
+            ChunkSeq.cons 140 204 []
+            (ChunkSeq.nil 204),
+            refl, frame_data_none (mk_chunk 1278758998 148 55) refl, refl))
+       (Frames.nil)))
+      ((omega, omega), ((omega, omega), tt))
+
+-- libwebp's `has_alpha` of each frame (`WebPIterator.has_alpha`)
+pub has_alpha_q_over_opaque : map (lib_has_alpha q_over_opaque) (frames_of layout_q_over_opaque) ≡ [ false, true ]
+unfolding decode_defs decode_quirks_defs alpha_defs anim_defs anim_quirks_defs lossless_defs
+has_alpha_q_over_opaque = refl
+
+-- libwebp's canvases (`WebPAnimDecoderGetNext`)
+pub lib_q_over_opaque :
+    decode_layout_with libwebp_quirks no_vp8 q_over_opaque layout_q_over_opaque ≡
+      Some (mk_output 4 2 true true false 2 2151686160
+        [ (10, [ 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255,
+              100, 150, 200, 255, 1, 2, 3, 255, 254, 253, 252, 255 ]),
+          (10, [ 126, 0, 127, 255, 0, 254, 0, 255, 9, 19, 30, 255, 7, 8, 9, 255, 0, 0, 0, 255, 174,
+              75, 149, 255, 0, 3, 2, 255, 198, 206, 213, 255 ]) ])
+unfolding decode_defs decode_quirks_defs alpha_defs anim_defs anim_quirks_defs lossless_defs
+lib_q_over_opaque = refl
+
+-- the existing specification on the same file (the Lean decoder's canvases); the two modes differ in
+-- frame 2: 16 of 32 bytes (first: pixel 0 channel 0, libwebp 126, exact 127)
+pub exact_q_over_opaque :
+    decode_layout (spec_components no_vp8) q_over_opaque layout_q_over_opaque ≡
+      Some (mk_output 4 2 true true false 2 2151686160
+        [ (10, [ 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255,
+              100, 150, 200, 255, 1, 2, 3, 255, 254, 253, 252, 255 ]),
+          (10, [ 127, 0, 128, 255, 1, 255, 1, 255, 10, 20, 31, 255, 7, 8, 9, 255, 0, 0, 0, 255, 175,
+              76, 150, 255, 1, 4, 3, 255, 199, 206, 214, 255 ]) ])
+unfolding decode_defs decode_quirks_defs alpha_defs anim_defs anim_quirks_defs lossless_defs
+exact_q_over_opaque = refl
+
+-- `no_quirks` computes the existing specification
+pub same_q_over_opaque :
+    decode_layout_with no_quirks no_vp8 q_over_opaque layout_q_over_opaque ≡ decode_layout (spec_components no_vp8) q_over_opaque layout_q_over_opaque
+unfolding decode_defs decode_quirks_defs alpha_defs anim_defs anim_quirks_defs lossless_defs
+same_q_over_opaque = refl
+
+-- the semantics in libwebp mode, end to end: the file is well formed, and libwebp's canvases are its frames
+pub decodes_lib_q_over_opaque :
+    Decodes_with libwebp_quirks no_vp8 q_over_opaque
+      (mk_output 4 2 true true false 2 2151686160
+        [ (10, [ 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255,
+              100, 150, 200, 255, 1, 2, 3, 255, 254, 253, 252, 255 ]),
+          (10, [ 126, 0, 127, 255, 0, 254, 0, 255, 9, 19, 30, 255, 7, 8, 9, 255, 0, 0, 0, 255, 174,
+              75, 149, 255, 0, 3, 2, 255, 198, 206, 213, 255 ]) ])
+decodes_lib_q_over_opaque = (layout_q_over_opaque, demux_q_over_opaque, lib_q_over_opaque)
+
+-- ---- q_over_translucent: translucent over translucent. 8 x 2. Frame 1 (key frame: the first) is
+-- stored as it is, so its pixels of alpha 0 keep their colour, where the exact mode gives
+-- transparent black. Frame 2 is blended over it; the pairs are those of notes/P12.md's witnesses:
+-- alpha 1 over 1 (colours 127 apart), 138 over 243, 192 over 252, 22 over 248, alpha 0 over alpha
+-- 0, opaque over translucent, translucent over alpha 0.
+-- Key frames for libwebp: 1.
+abbrev q_over_translucent : List ℕ
+q_over_translucent =
+    [ 82, 73, 70, 70, 32, 1, 0, 0, 87, 69, 66, 80, 86, 80, 56, 88, 10, 0, 0, 0, 18, 0, 0, 0, 7, 0, 0,
+    1, 0, 0, 65, 78, 73, 77, 6, 0, 0, 0, 16, 32, 64, 128, 2, 0, 65, 78, 77, 70, 120, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 7, 0, 0, 1, 0, 0, 10, 0, 0, 0, 86, 80, 56, 76, 95, 0, 0, 0, 47, 7, 64, 0, 16, 48,
+    155, 0, 137, 46, 130, 123, 55, 117, 67, 7, 116, 108, 231, 116, 65, 189, 97, 54, 1, 18, 29, 28,
+    236, 166, 94, 232, 239, 78, 138, 134, 50, 155, 0, 137, 78, 209, 19, 245, 67, 127, 20, 253, 80,
+    183, 247, 70, 102, 19, 32, 81, 124, 213, 67, 60, 175, 127, 90, 26, 162, 2, 151, 60, 20, 135, 219,
+    255, 191, 24, 31, 91, 209, 29, 144, 36, 17, 6, 0, 192, 255, 145, 100, 213, 120, 247, 148, 217, 5,
+    224, 1, 0, 65, 78, 77, 70, 116, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 1, 0, 0, 10, 0, 0, 0, 86, 80,
+    56, 76, 92, 0, 0, 0, 47, 7, 64, 0, 16, 80, 27, 0, 9, 66, 124, 196, 37, 140, 94, 230, 185, 250,
+    134, 217, 4, 72, 20, 159, 113, 243, 159, 214, 158, 173, 167, 202, 108, 2, 36, 138, 244, 80, 115,
+    115, 91, 95, 244, 73, 23, 213, 131, 153, 77, 128, 68, 113, 240, 3, 95, 233, 161, 14, 105, 238,
+    170, 62, 43, 14, 75, 220, 209, 235, 11, 224, 62, 19, 81, 104, 165, 36, 254, 255, 143, 105, 126,
+    128, 255, 255, 211, 213, 36, 181, 211, 21, 7, 0 ]
+
+abbrev layout_q_over_translucent : Layout
+layout_q_over_translucent =
+    Layout.animated (mk_vp8x 18 8 2) 2151686160 2
+      [ mk_frame 0 0 8 2 10 true false None (mk_chunk 1278758998 76 95),
+        mk_frame 0 0 8 2 10 true false None (mk_chunk 1278758998 204 92) ]
+
+pub demux_q_over_translucent : Demux q_over_translucent layout_q_over_translucent
+unfolding le
+demux_q_over_translucent =
+    Demux.animated (mk_chunk 1480085590 20 10) [ mk_chunk 1296649793 38 6, mk_chunk 1179471425 52 120, mk_chunk 1179471425 180 116 ] [] (mk_chunk 1296649793 38 6) [ mk_chunk 1179471425 52 120, mk_chunk 1179471425 180 116 ]
+      [ mk_frame 0 0 8 2 10 true false None (mk_chunk 1278758998 76 95), mk_frame 0 0 8 2 10 true false None (mk_chunk 1278758998 204 92) ]
+      (record { riff = refl; webp = refl; size_max = omega; fits = omega;
+      chunks =
+        ChunkSeq.cons 12 296 [ mk_chunk 1296649793 38 6, mk_chunk 1179471425 52 120, mk_chunk 1179471425 180 116 ]
+        (ChunkSeq.cons 30 296 [ mk_chunk 1179471425 52 120, mk_chunk 1179471425 180 116 ]
+        (ChunkSeq.cons 44 296 [ mk_chunk 1179471425 180 116 ]
+        (ChunkSeq.cons 172 296 []
+        (ChunkSeq.nil 296)))) })
+      refl omega omega refl refl tt refl omega (cons-ne-nil _ _)
+      (Frames.cons (mk_chunk 1179471425 52 120)
+        (mk_frame 0 0 8 2 10 true false None (mk_chunk 1278758998 76 95))
+        [ mk_chunk 1179471425 180 116 ] [ mk_frame 0 0 8 2 10 true false None (mk_chunk 1278758998 204 92) ]
+        (refl, omega,
+          ([ mk_chunk 1278758998 76 95 ],
+            ChunkSeq.cons 68 172 []
+            (ChunkSeq.nil 172),
+            refl, frame_data_none (mk_chunk 1278758998 76 95) refl, refl))
+       (Frames.cons (mk_chunk 1179471425 180 116)
+        (mk_frame 0 0 8 2 10 true false None (mk_chunk 1278758998 204 92))
+        [] []
+        (refl, omega,
+          ([ mk_chunk 1278758998 204 92 ],
+            ChunkSeq.cons 196 296 []
+            (ChunkSeq.nil 296),
+            refl, frame_data_none (mk_chunk 1278758998 204 92) refl, refl))
+       (Frames.nil)))
+      ((omega, omega), ((omega, omega), tt))
+
+-- libwebp's `has_alpha` of each frame (`WebPIterator.has_alpha`)
+pub has_alpha_q_over_translucent : map (lib_has_alpha q_over_translucent) (frames_of layout_q_over_translucent) ≡ [ true, true ]
+unfolding decode_defs decode_quirks_defs alpha_defs anim_defs anim_quirks_defs lossless_defs
+has_alpha_q_over_translucent = refl
+
+-- libwebp's canvases (`WebPAnimDecoderGetNext`)
+pub lib_q_over_translucent :
+    decode_layout_with libwebp_quirks no_vp8 q_over_translucent layout_q_over_translucent ≡
+      Some (mk_output 8 2 true true false 2 2151686160
+        [ (10, [ 254, 0, 77, 1, 0, 254, 78, 1, 1, 200, 100, 243, 255, 255, 255, 252, 248, 0, 31, 248,
+              9, 9, 9, 0, 200, 100, 50, 0, 5, 6, 7, 128, 10, 20, 30, 0, 0, 0, 0, 0, 255, 0, 255, 254,
+              1, 1, 1, 1, 77, 88, 99, 100, 250, 240, 230, 3, 60, 70, 80, 200, 0, 0, 0, 255 ]),
+          (10, [ 0, 254, 177, 1, 254, 0, 178, 1, 111, 91, 72, 250, 62, 62, 62, 255, 230, 22, 39, 248,
+              9, 9, 9, 0, 89, 79, 69, 3, 3, 2, 1, 255, 255, 255, 255, 128, 0, 2, 4, 7, 253, 1, 253,
+              254, 255, 255, 255, 255, 90, 87, 85, 160, 100, 96, 92, 5, 96, 90, 85, 212, 0, 0, 0,
+              255 ]) ])
+unfolding decode_defs decode_quirks_defs alpha_defs anim_defs anim_quirks_defs lossless_defs
+lib_q_over_translucent = refl
+
+-- the existing specification on the same file (the Lean decoder's canvases); the two modes differ in
+-- frame 1: 9 of 64 bytes (first: pixel 5 channel 0, libwebp 9, exact 0);
+-- frame 2: 33 of 64 bytes (first: pixel 0 channel 0, libwebp 0, exact 127)
+pub exact_q_over_translucent :
+    decode_layout (spec_components no_vp8) q_over_translucent layout_q_over_translucent ≡
+      Some (mk_output 8 2 true true false 2 2151686160
+        [ (10, [ 254, 0, 77, 1, 0, 254, 78, 1, 1, 200, 100, 243, 255, 255, 255, 252, 248, 0, 31, 248,
+              0, 0, 0, 0, 0, 0, 0, 0, 5, 6, 7, 128, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 255, 254, 1, 1,
+              1, 1, 77, 88, 99, 100, 250, 240, 230, 3, 60, 70, 80, 200, 0, 0, 0, 255 ]),
+          (10, [ 127, 127, 127, 2, 127, 127, 128, 2, 112, 91, 72, 249, 62, 62, 62, 254, 230, 23, 40,
+              249, 0, 0, 0, 0, 90, 80, 70, 3, 3, 2, 1, 255, 255, 255, 255, 128, 1, 3, 5, 7, 254, 1,
+              254, 254, 255, 255, 255, 255, 91, 88, 85, 161, 125, 120, 115, 6, 96, 91, 85, 212, 0, 0,
+              0, 255 ]) ])
+unfolding decode_defs decode_quirks_defs alpha_defs anim_defs anim_quirks_defs lossless_defs
+exact_q_over_translucent = refl
+
+-- `no_quirks` computes the existing specification
+pub same_q_over_translucent :
+    decode_layout_with no_quirks no_vp8 q_over_translucent layout_q_over_translucent ≡ decode_layout (spec_components no_vp8) q_over_translucent layout_q_over_translucent
+unfolding decode_defs decode_quirks_defs alpha_defs anim_defs anim_quirks_defs lossless_defs
+same_q_over_translucent = refl
+
+-- the semantics in libwebp mode, end to end: the file is well formed, and libwebp's canvases are its frames
+pub decodes_lib_q_over_translucent :
+    Decodes_with libwebp_quirks no_vp8 q_over_translucent
+      (mk_output 8 2 true true false 2 2151686160
+        [ (10, [ 254, 0, 77, 1, 0, 254, 78, 1, 1, 200, 100, 243, 255, 255, 255, 252, 248, 0, 31, 248,
+              9, 9, 9, 0, 200, 100, 50, 0, 5, 6, 7, 128, 10, 20, 30, 0, 0, 0, 0, 0, 255, 0, 255, 254,
+              1, 1, 1, 1, 77, 88, 99, 100, 250, 240, 230, 3, 60, 70, 80, 200, 0, 0, 0, 255 ]),
+          (10, [ 0, 254, 177, 1, 254, 0, 178, 1, 111, 91, 72, 250, 62, 62, 62, 255, 230, 22, 39, 248,
+              9, 9, 9, 0, 89, 79, 69, 3, 3, 2, 1, 255, 255, 255, 255, 128, 0, 2, 4, 7, 253, 1, 253,
+              254, 255, 255, 255, 255, 90, 87, 85, 160, 100, 96, 92, 5, 96, 90, 85, 212, 0, 0, 0,
+              255 ]) ])
+decodes_lib_q_over_translucent = (layout_q_over_translucent, demux_q_over_translucent, lib_q_over_translucent)
+
+-- ---- q_hint_clear: FINDINGS 12. 2 x 2. Frame 2 covers the canvas, blends, and its pixels are
+-- translucent, but its 'VP8L' header has the alpha hint clear: for libwebp it is a key frame and
+-- is stored unblended (alpha 128 stays 128), where the exact mode blends it over the opaque first
+-- frame (alpha 255). Frame 3 is the same pixels with the hint set: blended over frame 2.
+-- Key frames for libwebp: 1, 2.
+abbrev q_hint_clear : List ℕ
+q_hint_clear =
+    [ 82, 73, 70, 70, 234, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 88, 10, 0, 0, 0, 18, 0, 0, 0, 1, 0,
+    0, 1, 0, 0, 65, 78, 73, 77, 6, 0, 0, 0, 16, 32, 64, 128, 2, 0, 65, 78, 77, 70, 50, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 10, 0, 0, 0, 86, 80, 56, 76, 26, 0, 0, 0, 47, 1, 64, 0, 0, 16, 16,
+    34, 254, 15, 232, 110, 55, 4, 132, 136, 177, 253, 191, 208, 145, 255, 251, 31, 100, 249, 65, 78,
+    77, 70, 62, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 10, 0, 0, 0, 86, 80, 56, 76, 37, 0, 0,
+    0, 47, 1, 64, 0, 0, 16, 18, 16, 170, 238, 255, 85, 55, 132, 4, 132, 202, 255, 191, 132, 4, 9,
+    213, 19, 254, 159, 41, 16, 32, 56, 151, 39, 43, 88, 67, 141, 122, 0, 65, 78, 77, 70, 62, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 10, 0, 0, 0, 86, 80, 56, 76, 37, 0, 0, 0, 47, 1, 64, 0, 16,
+    16, 18, 16, 170, 238, 255, 85, 55, 132, 4, 132, 202, 255, 191, 132, 4, 9, 213, 19, 254, 159, 41,
+    16, 32, 56, 151, 39, 43, 88, 67, 141, 122, 0 ]
+
+abbrev layout_q_hint_clear : Layout
+layout_q_hint_clear =
+    Layout.animated (mk_vp8x 18 2 2) 2151686160 2
+      [ mk_frame 0 0 2 2 10 true false None (mk_chunk 1278758998 76 26),
+        mk_frame 0 0 2 2 10 true false None (mk_chunk 1278758998 134 37),
+        mk_frame 0 0 2 2 10 true false None (mk_chunk 1278758998 204 37) ]
+
+pub demux_q_hint_clear : Demux q_hint_clear layout_q_hint_clear
+unfolding le
+demux_q_hint_clear =
+    Demux.animated (mk_chunk 1480085590 20 10) [ mk_chunk 1296649793 38 6, mk_chunk 1179471425 52 50, mk_chunk 1179471425 110 62, mk_chunk 1179471425 180 62 ] [] (mk_chunk 1296649793 38 6) [ mk_chunk 1179471425 52 50, mk_chunk 1179471425 110 62, mk_chunk 1179471425 180 62 ]
+      [ mk_frame 0 0 2 2 10 true false None (mk_chunk 1278758998 76 26), mk_frame 0 0 2 2 10 true false None (mk_chunk 1278758998 134 37), mk_frame 0 0 2 2 10 true false None (mk_chunk 1278758998 204 37) ]
+      (record { riff = refl; webp = refl; size_max = omega; fits = omega;
+      chunks =
+        ChunkSeq.cons 12 242 [ mk_chunk 1296649793 38 6, mk_chunk 1179471425 52 50, mk_chunk 1179471425 110 62, mk_chunk 1179471425 180 62 ]
+        (ChunkSeq.cons 30 242 [ mk_chunk 1179471425 52 50, mk_chunk 1179471425 110 62, mk_chunk 1179471425 180 62 ]
+        (ChunkSeq.cons 44 242 [ mk_chunk 1179471425 110 62, mk_chunk 1179471425 180 62 ]
+        (ChunkSeq.cons 102 242 [ mk_chunk 1179471425 180 62 ]
+        (ChunkSeq.cons 172 242 []
+        (ChunkSeq.nil 242))))) })
+      refl omega omega refl refl tt refl omega (cons-ne-nil _ _)
+      (Frames.cons (mk_chunk 1179471425 52 50)
+        (mk_frame 0 0 2 2 10 true false None (mk_chunk 1278758998 76 26))
+        [ mk_chunk 1179471425 110 62, mk_chunk 1179471425 180 62 ] [ mk_frame 0 0 2 2 10 true false None (mk_chunk 1278758998 134 37), mk_frame 0 0 2 2 10 true false None (mk_chunk 1278758998 204 37) ]
+        (refl, omega,
+          ([ mk_chunk 1278758998 76 26 ],
+            ChunkSeq.cons 68 102 []
+            (ChunkSeq.nil 102),
+            refl, frame_data_none (mk_chunk 1278758998 76 26) refl, refl))
+       (Frames.cons (mk_chunk 1179471425 110 62)
+        (mk_frame 0 0 2 2 10 true false None (mk_chunk 1278758998 134 37))
+        [ mk_chunk 1179471425 180 62 ] [ mk_frame 0 0 2 2 10 true false None (mk_chunk 1278758998 204 37) ]
+        (refl, omega,
+          ([ mk_chunk 1278758998 134 37 ],
+            ChunkSeq.cons 126 172 []
+            (ChunkSeq.nil 172),
+            refl, frame_data_none (mk_chunk 1278758998 134 37) refl, refl))
+       (Frames.cons (mk_chunk 1179471425 180 62)
+        (mk_frame 0 0 2 2 10 true false None (mk_chunk 1278758998 204 37))
+        [] []
+        (refl, omega,
+          ([ mk_chunk 1278758998 204 37 ],
+            ChunkSeq.cons 196 242 []
+            (ChunkSeq.nil 242),
+            refl, frame_data_none (mk_chunk 1278758998 204 37) refl, refl))
+       (Frames.nil))))
+      ((omega, omega), ((omega, omega), ((omega, omega), tt)))
+
+-- libwebp's `has_alpha` of each frame (`WebPIterator.has_alpha`)
+pub has_alpha_q_hint_clear : map (lib_has_alpha q_hint_clear) (frames_of layout_q_hint_clear) ≡ [ false, false, true ]
+unfolding decode_defs decode_quirks_defs alpha_defs anim_defs anim_quirks_defs lossless_defs
+has_alpha_q_hint_clear = refl
+
+-- libwebp's canvases (`WebPAnimDecoderGetNext`)
+pub lib_q_hint_clear :
+    decode_layout_with libwebp_quirks no_vp8 q_hint_clear layout_q_hint_clear ≡
+      Some (mk_output 2 2 true true false 2 2151686160
+        [ (10, [ 0, 0, 255, 255, 0, 0, 255, 255, 100, 150, 200, 255, 255, 255, 255, 255 ]),
+          (10, [ 255, 0, 0, 128, 0, 255, 0, 1, 9, 9, 9, 0, 10, 20, 30, 200 ]),
+          (10, [ 254, 0, 0, 192, 0, 255, 0, 1, 9, 9, 9, 0, 9, 19, 29, 243 ]) ])
+unfolding decode_defs decode_quirks_defs alpha_defs anim_defs anim_quirks_defs lossless_defs
+lib_q_hint_clear = refl
+
+-- the existing specification on the same file (the Lean decoder's canvases); the two modes differ in
+-- frame 2: 14 of 16 bytes (first: pixel 0 channel 0, libwebp 255, exact 128);
+-- frame 3: 14 of 16 bytes (first: pixel 0 channel 0, libwebp 254, exact 192)
+pub exact_q_hint_clear :
+    decode_layout (spec_components no_vp8) q_hint_clear layout_q_hint_clear ≡
+      Some (mk_output 2 2 true true false 2 2151686160
+        [ (10, [ 0, 0, 255, 255, 0, 0, 255, 255, 100, 150, 200, 255, 255, 255, 255, 255 ]),
+          (10, [ 128, 0, 127, 255, 0, 1, 254, 255, 100, 150, 200, 255, 63, 71, 79, 255 ]),
+          (10, [ 192, 0, 63, 255, 0, 2, 253, 255, 100, 150, 200, 255, 21, 31, 41, 255 ]) ])
+unfolding decode_defs decode_quirks_defs alpha_defs anim_defs anim_quirks_defs lossless_defs
+exact_q_hint_clear = refl
+
+-- `no_quirks` computes the existing specification
+pub same_q_hint_clear :
+    decode_layout_with no_quirks no_vp8 q_hint_clear layout_q_hint_clear ≡ decode_layout (spec_components no_vp8) q_hint_clear layout_q_hint_clear
+unfolding decode_defs decode_quirks_defs alpha_defs anim_defs anim_quirks_defs lossless_defs
+same_q_hint_clear = refl
+
+-- the semantics in libwebp mode, end to end: the file is well formed, and libwebp's canvases are its frames
+pub decodes_lib_q_hint_clear :
+    Decodes_with libwebp_quirks no_vp8 q_hint_clear
+      (mk_output 2 2 true true false 2 2151686160
+        [ (10, [ 0, 0, 255, 255, 0, 0, 255, 255, 100, 150, 200, 255, 255, 255, 255, 255 ]),
+          (10, [ 255, 0, 0, 128, 0, 255, 0, 1, 9, 9, 9, 0, 10, 20, 30, 200 ]),
+          (10, [ 254, 0, 0, 192, 0, 255, 0, 1, 9, 9, 9, 0, 9, 19, 29, 243 ]) ])
+decodes_lib_q_hint_clear = (layout_q_hint_clear, demux_q_hint_clear, lib_q_hint_clear)
+
+-- ---- q_hint_set: the same file with the hint set in frame 2: no key frame, blended over the
+-- first frame by the integer formula.
+-- Key frames for libwebp: 1.
+abbrev q_hint_set : List ℕ
+q_hint_set =
+    [ 82, 73, 70, 70, 234, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 88, 10, 0, 0, 0, 18, 0, 0, 0, 1, 0,
+    0, 1, 0, 0, 65, 78, 73, 77, 6, 0, 0, 0, 16, 32, 64, 128, 2, 0, 65, 78, 77, 70, 50, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 10, 0, 0, 0, 86, 80, 56, 76, 26, 0, 0, 0, 47, 1, 64, 0, 0, 16, 16,
+    34, 254, 15, 232, 110, 55, 4, 132, 136, 177, 253, 191, 208, 145, 255, 251, 31, 100, 249, 65, 78,
+    77, 70, 62, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 10, 0, 0, 0, 86, 80, 56, 76, 37, 0, 0,
+    0, 47, 1, 64, 0, 16, 16, 18, 16, 170, 238, 255, 85, 55, 132, 4, 132, 202, 255, 191, 132, 4, 9,
+    213, 19, 254, 159, 41, 16, 32, 56, 151, 39, 43, 88, 67, 141, 122, 0, 65, 78, 77, 70, 62, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 10, 0, 0, 0, 86, 80, 56, 76, 37, 0, 0, 0, 47, 1, 64, 0, 16,
+    16, 18, 16, 170, 238, 255, 85, 55, 132, 4, 132, 202, 255, 191, 132, 4, 9, 213, 19, 254, 159, 41,
+    16, 32, 56, 151, 39, 43, 88, 67, 141, 122, 0 ]
+
+abbrev layout_q_hint_set : Layout
+layout_q_hint_set =
+    Layout.animated (mk_vp8x 18 2 2) 2151686160 2
+      [ mk_frame 0 0 2 2 10 true false None (mk_chunk 1278758998 76 26),
+        mk_frame 0 0 2 2 10 true false None (mk_chunk 1278758998 134 37),
+        mk_frame 0 0 2 2 10 true false None (mk_chunk 1278758998 204 37) ]
+
+pub demux_q_hint_set : Demux q_hint_set layout_q_hint_set
+unfolding le
+demux_q_hint_set =
+    Demux.animated (mk_chunk 1480085590 20 10) [ mk_chunk 1296649793 38 6, mk_chunk 1179471425 52 50, mk_chunk 1179471425 110 62, mk_chunk 1179471425 180 62 ] [] (mk_chunk 1296649793 38 6) [ mk_chunk 1179471425 52 50, mk_chunk 1179471425 110 62, mk_chunk 1179471425 180 62 ]
+      [ mk_frame 0 0 2 2 10 true false None (mk_chunk 1278758998 76 26), mk_frame 0 0 2 2 10 true false None (mk_chunk 1278758998 134 37), mk_frame 0 0 2 2 10 true false None (mk_chunk 1278758998 204 37) ]
+      (record { riff = refl; webp = refl; size_max = omega; fits = omega;
+      chunks =
+        ChunkSeq.cons 12 242 [ mk_chunk 1296649793 38 6, mk_chunk 1179471425 52 50, mk_chunk 1179471425 110 62, mk_chunk 1179471425 180 62 ]
+        (ChunkSeq.cons 30 242 [ mk_chunk 1179471425 52 50, mk_chunk 1179471425 110 62, mk_chunk 1179471425 180 62 ]
+        (ChunkSeq.cons 44 242 [ mk_chunk 1179471425 110 62, mk_chunk 1179471425 180 62 ]
+        (ChunkSeq.cons 102 242 [ mk_chunk 1179471425 180 62 ]
+        (ChunkSeq.cons 172 242 []
+        (ChunkSeq.nil 242))))) })
+      refl omega omega refl refl tt refl omega (cons-ne-nil _ _)
+      (Frames.cons (mk_chunk 1179471425 52 50)
+        (mk_frame 0 0 2 2 10 true false None (mk_chunk 1278758998 76 26))
+        [ mk_chunk 1179471425 110 62, mk_chunk 1179471425 180 62 ] [ mk_frame 0 0 2 2 10 true false None (mk_chunk 1278758998 134 37), mk_frame 0 0 2 2 10 true false None (mk_chunk 1278758998 204 37) ]
+        (refl, omega,
+          ([ mk_chunk 1278758998 76 26 ],
+            ChunkSeq.cons 68 102 []
+            (ChunkSeq.nil 102),
+            refl, frame_data_none (mk_chunk 1278758998 76 26) refl, refl))
+       (Frames.cons (mk_chunk 1179471425 110 62)
+        (mk_frame 0 0 2 2 10 true false None (mk_chunk 1278758998 134 37))
+        [ mk_chunk 1179471425 180 62 ] [ mk_frame 0 0 2 2 10 true false None (mk_chunk 1278758998 204 37) ]
+        (refl, omega,
+          ([ mk_chunk 1278758998 134 37 ],
+            ChunkSeq.cons 126 172 []
+            (ChunkSeq.nil 172),
+            refl, frame_data_none (mk_chunk 1278758998 134 37) refl, refl))
+       (Frames.cons (mk_chunk 1179471425 180 62)
+        (mk_frame 0 0 2 2 10 true false None (mk_chunk 1278758998 204 37))
+        [] []
+        (refl, omega,
+          ([ mk_chunk 1278758998 204 37 ],
+            ChunkSeq.cons 196 242 []
+            (ChunkSeq.nil 242),
+            refl, frame_data_none (mk_chunk 1278758998 204 37) refl, refl))
+       (Frames.nil))))
+      ((omega, omega), ((omega, omega), ((omega, omega), tt)))
+
+-- libwebp's `has_alpha` of each frame (`WebPIterator.has_alpha`)
+pub has_alpha_q_hint_set : map (lib_has_alpha q_hint_set) (frames_of layout_q_hint_set) ≡ [ false, true, true ]
+unfolding decode_defs decode_quirks_defs alpha_defs anim_defs anim_quirks_defs lossless_defs
+has_alpha_q_hint_set = refl
+
+-- libwebp's canvases (`WebPAnimDecoderGetNext`)
+pub lib_q_hint_set :
+    decode_layout_with libwebp_quirks no_vp8 q_hint_set layout_q_hint_set ≡
+      Some (mk_output 2 2 true true false 2 2151686160
+        [ (10, [ 0, 0, 255, 255, 0, 0, 255, 255, 100, 150, 200, 255, 255, 255, 255, 255 ]),
+          (10, [ 127, 0, 126, 255, 0, 0, 253, 255, 100, 150, 200, 255, 62, 70, 78, 255 ]),
+          (10, [ 191, 0, 62, 255, 0, 0, 252, 255, 100, 150, 200, 255, 21, 30, 40, 255 ]) ])
+unfolding decode_defs decode_quirks_defs alpha_defs anim_defs anim_quirks_defs lossless_defs
+lib_q_hint_set = refl
+
+-- the existing specification on the same file (the Lean decoder's canvases); the two modes differ in
+-- frame 2: 7 of 16 bytes (first: pixel 0 channel 0, libwebp 127, exact 128);
+-- frame 3: 6 of 16 bytes (first: pixel 0 channel 0, libwebp 191, exact 192)
+pub exact_q_hint_set :
+    decode_layout (spec_components no_vp8) q_hint_set layout_q_hint_set ≡
+      Some (mk_output 2 2 true true false 2 2151686160
+        [ (10, [ 0, 0, 255, 255, 0, 0, 255, 255, 100, 150, 200, 255, 255, 255, 255, 255 ]),
+          (10, [ 128, 0, 127, 255, 0, 1, 254, 255, 100, 150, 200, 255, 63, 71, 79, 255 ]),
+          (10, [ 192, 0, 63, 255, 0, 2, 253, 255, 100, 150, 200, 255, 21, 31, 41, 255 ]) ])
+unfolding decode_defs decode_quirks_defs alpha_defs anim_defs anim_quirks_defs lossless_defs
+exact_q_hint_set = refl
+
+-- `no_quirks` computes the existing specification
+pub same_q_hint_set :
+    decode_layout_with no_quirks no_vp8 q_hint_set layout_q_hint_set ≡ decode_layout (spec_components no_vp8) q_hint_set layout_q_hint_set
+unfolding decode_defs decode_quirks_defs alpha_defs anim_defs anim_quirks_defs lossless_defs
+same_q_hint_set = refl
+
+-- the semantics in libwebp mode, end to end: the file is well formed, and libwebp's canvases are its frames
+pub decodes_lib_q_hint_set :
+    Decodes_with libwebp_quirks no_vp8 q_hint_set
+      (mk_output 2 2 true true false 2 2151686160
+        [ (10, [ 0, 0, 255, 255, 0, 0, 255, 255, 100, 150, 200, 255, 255, 255, 255, 255 ]),
+          (10, [ 127, 0, 126, 255, 0, 0, 253, 255, 100, 150, 200, 255, 62, 70, 78, 255 ]),
+          (10, [ 191, 0, 62, 255, 0, 0, 252, 255, 100, 150, 200, 255, 21, 30, 40, 255 ]) ])
+decodes_lib_q_hint_set = (layout_q_hint_set, demux_q_hint_set, lib_q_hint_set)
+
+-- ---- q_key_disposed: key frames by the previous frame. 4 x 2. Frame 1 covers the canvas and is
+-- disposed to the background, so frame 2 (2 x 2 at x = 2, blends, hint set) is a key frame: canvas
+-- cleared, pixels stored as they are, alpha 0 keeps its colour. Frame 2 does not cover the canvas,
+-- but was a key frame and is disposed to the background: frame 3 (2 x 2 at x = 0) is a key frame
+-- too. Frame 3 is not disposed: frame 4 (2 x 1 at (2, 1)) is no key frame and is blended over the
+-- transparent canvas beside frame 3, where the integer blend of a colour over alpha 0 can be one
+-- less than the colour.
+-- Key frames for libwebp: 1, 2, 3.
+abbrev q_key_disposed : List ℕ
+q_key_disposed =
+    [ 82, 73, 70, 70, 54, 1, 0, 0, 87, 69, 66, 80, 86, 80, 56, 88, 10, 0, 0, 0, 18, 0, 0, 0, 3, 0, 0,
+    1, 0, 0, 65, 78, 73, 77, 6, 0, 0, 0, 16, 32, 64, 128, 2, 0, 65, 78, 77, 70, 74, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 3, 0, 0, 1, 0, 0, 10, 0, 0, 1, 86, 80, 56, 76, 49, 0, 0, 0, 47, 3, 64, 0, 16, 32, 155,
+    32, 17, 55, 255, 135, 222, 237, 13, 34, 1, 18, 136, 252, 244, 255, 5, 201, 38, 72, 4, 39, 255,
+    127, 170, 175, 18, 16, 34, 14, 246, 127, 78, 193, 249, 48, 252, 255, 171, 109, 187, 2, 12, 0, 65,
+    78, 77, 70, 64, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 10, 0, 0, 1, 86, 80, 56, 76, 39, 0,
+    0, 0, 47, 1, 64, 0, 16, 16, 18, 36, 153, 159, 254, 191, 224, 13, 33, 1, 161, 250, 127, 202, 43,
+    66, 2, 66, 117, 199, 255, 111, 4, 20, 72, 116, 188, 231, 5, 165, 234, 119, 24, 0, 65, 78, 77, 70,
+    64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 10, 0, 0, 0, 86, 80, 56, 76, 39, 0, 0, 0, 47, 1,
+    64, 0, 16, 16, 8, 16, 76, 40, 244, 223, 35, 36, 65, 48, 251, 255, 147, 175, 20, 8, 16, 164, 88,
+    240, 31, 39, 16, 32, 4, 249, 207, 35, 50, 111, 152, 197, 0, 0, 65, 78, 77, 70, 40, 0, 0, 0, 1, 0,
+    0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 10, 0, 0, 0, 86, 80, 56, 76, 16, 0, 0, 0, 47, 1, 0, 0, 16, 120,
+    147, 255, 15, 254, 31, 219, 63, 3, 241, 0 ]
+
+abbrev layout_q_key_disposed : Layout
+layout_q_key_disposed =
+    Layout.animated (mk_vp8x 18 4 2) 2151686160 2
+      [ mk_frame 0 0 4 2 10 true true None (mk_chunk 1278758998 76 49),
+        mk_frame 2 0 2 2 10 true true None (mk_chunk 1278758998 158 39),
+        mk_frame 0 0 2 2 10 true false None (mk_chunk 1278758998 230 39),
+        mk_frame 2 0 2 1 10 true false None (mk_chunk 1278758998 302 16) ]
+
+pub demux_q_key_disposed : Demux q_key_disposed layout_q_key_disposed
+unfolding le
+demux_q_key_disposed =
+    Demux.animated (mk_chunk 1480085590 20 10) [ mk_chunk 1296649793 38 6, mk_chunk 1179471425 52 74, mk_chunk 1179471425 134 64, mk_chunk 1179471425 206 64, mk_chunk 1179471425 278 40 ] [] (mk_chunk 1296649793 38 6) [ mk_chunk 1179471425 52 74, mk_chunk 1179471425 134 64, mk_chunk 1179471425 206 64, mk_chunk 1179471425 278 40 ]
+      [ mk_frame 0 0 4 2 10 true true None (mk_chunk 1278758998 76 49), mk_frame 2 0 2 2 10 true true None (mk_chunk 1278758998 158 39), mk_frame 0 0 2 2 10 true false None (mk_chunk 1278758998 230 39), mk_frame 2 0 2 1 10 true false None (mk_chunk 1278758998 302 16) ]
+      (record { riff = refl; webp = refl; size_max = omega; fits = omega;
+      chunks =
+        ChunkSeq.cons 12 318 [ mk_chunk 1296649793 38 6, mk_chunk 1179471425 52 74, mk_chunk 1179471425 134 64, mk_chunk 1179471425 206 64, mk_chunk 1179471425 278 40 ]
+        (ChunkSeq.cons 30 318 [ mk_chunk 1179471425 52 74, mk_chunk 1179471425 134 64, mk_chunk 1179471425 206 64, mk_chunk 1179471425 278 40 ]
+        (ChunkSeq.cons 44 318 [ mk_chunk 1179471425 134 64, mk_chunk 1179471425 206 64, mk_chunk 1179471425 278 40 ]
+        (ChunkSeq.cons 126 318 [ mk_chunk 1179471425 206 64, mk_chunk 1179471425 278 40 ]
+        (ChunkSeq.cons 198 318 [ mk_chunk 1179471425 278 40 ]
+        (ChunkSeq.cons 270 318 []
+        (ChunkSeq.nil 318)))))) })
+      refl omega omega refl refl tt refl omega (cons-ne-nil _ _)
+      (Frames.cons (mk_chunk 1179471425 52 74)
+        (mk_frame 0 0 4 2 10 true true None (mk_chunk 1278758998 76 49))
+        [ mk_chunk 1179471425 134 64, mk_chunk 1179471425 206 64, mk_chunk 1179471425 278 40 ] [ mk_frame 2 0 2 2 10 true true None (mk_chunk 1278758998 158 39), mk_frame 0 0 2 2 10 true false None (mk_chunk 1278758998 230 39), mk_frame 2 0 2 1 10 true false None (mk_chunk 1278758998 302 16) ]
+        (refl, omega,
+          ([ mk_chunk 1278758998 76 49 ],
+            ChunkSeq.cons 68 126 []
+            (ChunkSeq.nil 126),
+            refl, frame_data_none (mk_chunk 1278758998 76 49) refl, refl))
+       (Frames.cons (mk_chunk 1179471425 134 64)
+        (mk_frame 2 0 2 2 10 true true None (mk_chunk 1278758998 158 39))
+        [ mk_chunk 1179471425 206 64, mk_chunk 1179471425 278 40 ] [ mk_frame 0 0 2 2 10 true false None (mk_chunk 1278758998 230 39), mk_frame 2 0 2 1 10 true false None (mk_chunk 1278758998 302 16) ]
+        (refl, omega,
+          ([ mk_chunk 1278758998 158 39 ],
+            ChunkSeq.cons 150 198 []
+            (ChunkSeq.nil 198),
+            refl, frame_data_none (mk_chunk 1278758998 158 39) refl, refl))
+       (Frames.cons (mk_chunk 1179471425 206 64)
+        (mk_frame 0 0 2 2 10 true false None (mk_chunk 1278758998 230 39))
+        [ mk_chunk 1179471425 278 40 ] [ mk_frame 2 0 2 1 10 true false None (mk_chunk 1278758998 302 16) ]
+        (refl, omega,
+          ([ mk_chunk 1278758998 230 39 ],
+            ChunkSeq.cons 222 270 []
+            (ChunkSeq.nil 270),
+            refl, frame_data_none (mk_chunk 1278758998 230 39) refl, refl))
+       (Frames.cons (mk_chunk 1179471425 278 40)
+        (mk_frame 2 0 2 1 10 true false None (mk_chunk 1278758998 302 16))
+        [] []
+        (refl, omega,
+          ([ mk_chunk 1278758998 302 16 ],
+            ChunkSeq.cons 294 318 []
+            (ChunkSeq.nil 318),
+            refl, frame_data_none (mk_chunk 1278758998 302 16) refl, refl))
+       (Frames.nil)))))
+      ((omega, omega), ((omega, omega), ((omega, omega), ((omega, omega), tt))))
+
+-- libwebp's `has_alpha` of each frame (`WebPIterator.has_alpha`)
+pub has_alpha_q_key_disposed : map (lib_has_alpha q_key_disposed) (frames_of layout_q_key_disposed) ≡ [ true, true, true, true ]
+unfolding decode_defs decode_quirks_defs alpha_defs anim_defs anim_quirks_defs lossless_defs
+has_alpha_q_key_disposed = refl
+
+-- libwebp's canvases (`WebPAnimDecoderGetNext`)
+pub lib_q_key_disposed :
+    decode_layout_with libwebp_quirks no_vp8 q_key_disposed layout_q_key_disposed ≡
+      Some (mk_output 4 2 true true false 2 2151686160
+        [ (10, [ 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255, 1, 2, 3, 77, 100,
+              150, 200, 255, 9, 9, 9, 0, 0, 0, 0, 255 ]),
+          (10, [ 0, 0, 0, 0, 0, 0, 0, 0, 9, 9, 9, 0, 200, 100, 50, 128, 0, 0, 0, 0, 0, 0, 0, 0, 255,
+              255, 255, 3, 0, 255, 0, 255 ]),
+          (10, [ 11, 22, 33, 44, 200, 100, 50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 255, 1, 1, 1,
+              254, 0, 0, 0, 0, 0, 0, 0, 0 ]),
+          (10, [ 11, 22, 33, 44, 200, 100, 50, 0, 254, 253, 252, 3, 0, 0, 0, 0, 255, 0, 0, 255, 1, 1,
+              1, 254, 0, 0, 0, 0, 0, 0, 0, 0 ]) ])
+unfolding decode_defs decode_quirks_defs alpha_defs anim_defs anim_quirks_defs lossless_defs
+lib_q_key_disposed = refl
+
+-- the existing specification on the same file (the Lean decoder's canvases); the two modes differ in
+-- frame 1: 3 of 32 bytes (first: pixel 6 channel 0, libwebp 9, exact 0);
+-- frame 2: 3 of 32 bytes (first: pixel 2 channel 0, libwebp 9, exact 0);
+-- frame 3: 3 of 32 bytes (first: pixel 1 channel 0, libwebp 200, exact 0);
+-- frame 4: 6 of 32 bytes (first: pixel 1 channel 0, libwebp 200, exact 0)
+pub exact_q_key_disposed :
+    decode_layout (spec_components no_vp8) q_key_disposed layout_q_key_disposed ≡
+      Some (mk_output 4 2 true true false 2 2151686160
+        [ (10, [ 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255, 1, 2, 3, 77, 100,
+              150, 200, 255, 0, 0, 0, 0, 0, 0, 0, 255 ]),
+          (10, [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 200, 100, 50, 128, 0, 0, 0, 0, 0, 0, 0, 0, 255,
+              255, 255, 3, 0, 255, 0, 255 ]),
+          (10, [ 11, 22, 33, 44, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 255, 1, 1, 1, 254, 0,
+              0, 0, 0, 0, 0, 0, 0 ]),
+          (10, [ 11, 22, 33, 44, 0, 0, 0, 0, 255, 254, 253, 3, 0, 0, 0, 0, 255, 0, 0, 255, 1, 1, 1,
+              254, 0, 0, 0, 0, 0, 0, 0, 0 ]) ])
+unfolding decode_defs decode_quirks_defs alpha_defs anim_defs anim_quirks_defs lossless_defs
+exact_q_key_disposed = refl
+
+-- `no_quirks` computes the existing specification
+pub same_q_key_disposed :
+    decode_layout_with no_quirks no_vp8 q_key_disposed layout_q_key_disposed ≡ decode_layout (spec_components no_vp8) q_key_disposed layout_q_key_disposed
+unfolding decode_defs decode_quirks_defs alpha_defs anim_defs anim_quirks_defs lossless_defs
+same_q_key_disposed = refl
+
+-- the semantics in libwebp mode, end to end: the file is well formed, and libwebp's canvases are its frames
+pub decodes_lib_q_key_disposed :
+    Decodes_with libwebp_quirks no_vp8 q_key_disposed
+      (mk_output 4 2 true true false 2 2151686160
+        [ (10, [ 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255, 1, 2, 3, 77, 100,
+              150, 200, 255, 9, 9, 9, 0, 0, 0, 0, 255 ]),
+          (10, [ 0, 0, 0, 0, 0, 0, 0, 0, 9, 9, 9, 0, 200, 100, 50, 128, 0, 0, 0, 0, 0, 0, 0, 0, 255,
+              255, 255, 3, 0, 255, 0, 255 ]),
+          (10, [ 11, 22, 33, 44, 200, 100, 50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 255, 1, 1, 1,
+              254, 0, 0, 0, 0, 0, 0, 0, 0 ]),
+          (10, [ 11, 22, 33, 44, 200, 100, 50, 0, 254, 253, 252, 3, 0, 0, 0, 0, 255, 0, 0, 255, 1, 1,
+              1, 254, 0, 0, 0, 0, 0, 0, 0, 0 ]) ])
+decodes_lib_q_key_disposed = (layout_q_key_disposed, demux_q_key_disposed, lib_q_key_disposed)
+
+-- ---- q_no_blend: frames that do not blend. 4 x 2. Frame 2 covers the canvas and does not blend:
+-- a key frame, stored as it is (so is it in the exact mode). Frame 3 (2 x 1 at (2, 0), no blend)
+-- is no key frame and overwrites its rectangle; it is disposed to the background. Frame 4 covers
+-- the canvas, blends, hint set: no key frame (frame 3 neither covered the canvas nor was a key
+-- frame), and blended only OUTSIDE frame 3's rectangle; inside it the pixels stay as stored (alpha
+-- 0 keeps its colour).
+-- Key frames for libwebp: 1, 2.
+abbrev q_no_blend : List ℕ
+q_no_blend =
+    [ 82, 73, 70, 70, 62, 1, 0, 0, 87, 69, 66, 80, 86, 80, 56, 88, 10, 0, 0, 0, 18, 0, 0, 0, 3, 0, 0,
+    1, 0, 0, 65, 78, 73, 77, 6, 0, 0, 0, 16, 32, 64, 128, 2, 0, 65, 78, 77, 70, 58, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 3, 0, 0, 1, 0, 0, 10, 0, 0, 0, 86, 80, 56, 76, 33, 0, 0, 0, 47, 3, 64, 0, 0, 16, 16, 34,
+    254, 15, 232, 110, 55, 4, 132, 136, 177, 253, 191, 144, 128, 16, 241, 127, 89, 175, 234, 127,
+    216, 240, 143, 202, 6, 0, 65, 78, 77, 70, 76, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 1, 0, 0, 10, 0,
+    0, 2, 86, 80, 56, 76, 52, 0, 0, 0, 47, 3, 64, 0, 16, 32, 155, 32, 17, 183, 158, 237, 156, 222,
+    237, 13, 34, 1, 18, 136, 252, 244, 255, 5, 201, 38, 72, 4, 167, 62, 238, 196, 190, 138, 64, 130,
+    68, 161, 229, 13, 175, 80, 147, 66, 215, 254, 63, 0, 103, 112, 183, 29, 65, 78, 77, 70, 40, 0, 0,
+    0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 10, 0, 0, 3, 86, 80, 56, 76, 16, 0, 0, 0, 47, 1, 0, 0, 16,
+    56, 15, 217, 101, 144, 47, 99, 52, 80, 193, 3, 65, 78, 77, 70, 76, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3,
+    0, 0, 1, 0, 0, 10, 0, 0, 0, 86, 80, 56, 76, 52, 0, 0, 0, 47, 3, 64, 0, 16, 32, 18, 32, 33, 226,
+    79, 199, 250, 202, 27, 66, 2, 66, 245, 255, 148, 87, 200, 38, 72, 220, 164, 119, 250, 255, 128,
+    190, 138, 72, 128, 132, 196, 82, 134, 184, 219, 20, 68, 49, 180, 50, 72, 245, 127, 49, 192, 14 ]
+
+abbrev layout_q_no_blend : Layout
+layout_q_no_blend =
+    Layout.animated (mk_vp8x 18 4 2) 2151686160 2
+      [ mk_frame 0 0 4 2 10 true false None (mk_chunk 1278758998 76 33),
+        mk_frame 0 0 4 2 10 false false None (mk_chunk 1278758998 142 52),
+        mk_frame 2 0 2 1 10 false true None (mk_chunk 1278758998 226 16),
+        mk_frame 0 0 4 2 10 true false None (mk_chunk 1278758998 274 52) ]
+
+pub demux_q_no_blend : Demux q_no_blend layout_q_no_blend
+unfolding le
+demux_q_no_blend =
+    Demux.animated (mk_chunk 1480085590 20 10) [ mk_chunk 1296649793 38 6, mk_chunk 1179471425 52 58, mk_chunk 1179471425 118 76, mk_chunk 1179471425 202 40, mk_chunk 1179471425 250 76 ] [] (mk_chunk 1296649793 38 6) [ mk_chunk 1179471425 52 58, mk_chunk 1179471425 118 76, mk_chunk 1179471425 202 40, mk_chunk 1179471425 250 76 ]
+      [ mk_frame 0 0 4 2 10 true false None (mk_chunk 1278758998 76 33), mk_frame 0 0 4 2 10 false false None (mk_chunk 1278758998 142 52), mk_frame 2 0 2 1 10 false true None (mk_chunk 1278758998 226 16), mk_frame 0 0 4 2 10 true false None (mk_chunk 1278758998 274 52) ]
+      (record { riff = refl; webp = refl; size_max = omega; fits = omega;
+      chunks =
+        ChunkSeq.cons 12 326 [ mk_chunk 1296649793 38 6, mk_chunk 1179471425 52 58, mk_chunk 1179471425 118 76, mk_chunk 1179471425 202 40, mk_chunk 1179471425 250 76 ]
+        (ChunkSeq.cons 30 326 [ mk_chunk 1179471425 52 58, mk_chunk 1179471425 118 76, mk_chunk 1179471425 202 40, mk_chunk 1179471425 250 76 ]
+        (ChunkSeq.cons 44 326 [ mk_chunk 1179471425 118 76, mk_chunk 1179471425 202 40, mk_chunk 1179471425 250 76 ]
+        (ChunkSeq.cons 110 326 [ mk_chunk 1179471425 202 40, mk_chunk 1179471425 250 76 ]
+        (ChunkSeq.cons 194 326 [ mk_chunk 1179471425 250 76 ]
+        (ChunkSeq.cons 242 326 []
+        (ChunkSeq.nil 326)))))) })
+      refl omega omega refl refl tt refl omega (cons-ne-nil _ _)
+      (Frames.cons (mk_chunk 1179471425 52 58)
+        (mk_frame 0 0 4 2 10 true false None (mk_chunk 1278758998 76 33))
+        [ mk_chunk 1179471425 118 76, mk_chunk 1179471425 202 40, mk_chunk 1179471425 250 76 ] [ mk_frame 0 0 4 2 10 false false None (mk_chunk 1278758998 142 52), mk_frame 2 0 2 1 10 false true None (mk_chunk 1278758998 226 16), mk_frame 0 0 4 2 10 true false None (mk_chunk 1278758998 274 52) ]
+        (refl, omega,
+          ([ mk_chunk 1278758998 76 33 ],
+            ChunkSeq.cons 68 110 []
+            (ChunkSeq.nil 110),
+            refl, frame_data_none (mk_chunk 1278758998 76 33) refl, refl))
+       (Frames.cons (mk_chunk 1179471425 118 76)
+        (mk_frame 0 0 4 2 10 false false None (mk_chunk 1278758998 142 52))
+        [ mk_chunk 1179471425 202 40, mk_chunk 1179471425 250 76 ] [ mk_frame 2 0 2 1 10 false true None (mk_chunk 1278758998 226 16), mk_frame 0 0 4 2 10 true false None (mk_chunk 1278758998 274 52) ]
+        (refl, omega,
+          ([ mk_chunk 1278758998 142 52 ],
+            ChunkSeq.cons 134 194 []
+            (ChunkSeq.nil 194),
+            refl, frame_data_none (mk_chunk 1278758998 142 52) refl, refl))
+       (Frames.cons (mk_chunk 1179471425 202 40)
+        (mk_frame 2 0 2 1 10 false true None (mk_chunk 1278758998 226 16))
+        [ mk_chunk 1179471425 250 76 ] [ mk_frame 0 0 4 2 10 true false None (mk_chunk 1278758998 274 52) ]
+        (refl, omega,
+          ([ mk_chunk 1278758998 226 16 ],
+            ChunkSeq.cons 218 242 []
+            (ChunkSeq.nil 242),
+            refl, frame_data_none (mk_chunk 1278758998 226 16) refl, refl))
+       (Frames.cons (mk_chunk 1179471425 250 76)
+        (mk_frame 0 0 4 2 10 true false None (mk_chunk 1278758998 274 52))
+        [] []
+        (refl, omega,
+          ([ mk_chunk 1278758998 274 52 ],
+            ChunkSeq.cons 266 326 []
+            (ChunkSeq.nil 326),
+            refl, frame_data_none (mk_chunk 1278758998 274 52) refl, refl))
+       (Frames.nil)))))
+      ((omega, omega), ((omega, omega), ((omega, omega), ((omega, omega), tt))))
+
+-- libwebp's `has_alpha` of each frame (`WebPIterator.has_alpha`)
+pub has_alpha_q_no_blend : map (lib_has_alpha q_no_blend) (frames_of layout_q_no_blend) ≡ [ false, true, true, true ]
+unfolding decode_defs decode_quirks_defs alpha_defs anim_defs anim_quirks_defs lossless_defs
+has_alpha_q_no_blend = refl
+
+-- libwebp's canvases (`WebPAnimDecoderGetNext`)
+pub lib_q_no_blend :
+    decode_layout_with libwebp_quirks no_vp8 q_no_blend layout_q_no_blend ≡
+      Some (mk_output 4 2 true true false 2 2151686160
+        [ (10, [ 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255,
+              100, 150, 200, 255, 255, 0, 0, 255, 0, 255, 0, 255 ]),
+          (10, [ 1, 2, 3, 4, 9, 9, 9, 0, 100, 110, 120, 130, 255, 255, 255, 255, 0, 0, 0, 0, 255, 0,
+              0, 254, 0, 0, 255, 1, 100, 150, 200, 255 ]),
+          (10, [ 1, 2, 3, 4, 9, 9, 9, 0, 50, 60, 70, 80, 200, 100, 50, 0, 0, 0, 0, 0, 255, 0, 0, 254,
+              0, 0, 255, 1, 100, 150, 200, 255 ]),
+          (10, [ 196, 0, 0, 102, 9, 9, 9, 0, 200, 100, 50, 0, 0, 200, 0, 100, 8, 7, 6, 6, 254, 127,
+              127, 255, 0, 0, 255, 1, 1, 2, 199, 255 ]) ])
+unfolding decode_defs decode_quirks_defs alpha_defs anim_defs anim_quirks_defs lossless_defs
+lib_q_no_blend = refl
+
+-- the existing specification on the same file (the Lean decoder's canvases); the two modes differ in
+-- frame 4: 16 of 32 bytes (first: pixel 0 channel 0, libwebp 196, exact 195)
+pub exact_q_no_blend :
+    decode_layout (spec_components no_vp8) q_no_blend layout_q_no_blend ≡
+      Some (mk_output 4 2 true true false 2 2151686160
+        [ (10, [ 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255,
+              100, 150, 200, 255, 255, 0, 0, 255, 0, 255, 0, 255 ]),
+          (10, [ 1, 2, 3, 4, 9, 9, 9, 0, 100, 110, 120, 130, 255, 255, 255, 255, 0, 0, 0, 0, 255, 0,
+              0, 254, 0, 0, 255, 1, 100, 150, 200, 255 ]),
+          (10, [ 1, 2, 3, 4, 9, 9, 9, 0, 50, 60, 70, 80, 200, 100, 50, 0, 0, 0, 0, 0, 255, 0, 0, 254,
+              0, 0, 255, 1, 100, 150, 200, 255 ]),
+          (10, [ 195, 0, 0, 102, 0, 0, 0, 0, 0, 0, 0, 0, 0, 200, 0, 100, 9, 8, 7, 6, 255, 128, 128,
+              255, 0, 0, 255, 1, 2, 3, 200, 255 ]) ])
+unfolding decode_defs decode_quirks_defs alpha_defs anim_defs anim_quirks_defs lossless_defs
+exact_q_no_blend = refl
+
+-- `no_quirks` computes the existing specification
+pub same_q_no_blend :
+    decode_layout_with no_quirks no_vp8 q_no_blend layout_q_no_blend ≡ decode_layout (spec_components no_vp8) q_no_blend layout_q_no_blend
+unfolding decode_defs decode_quirks_defs alpha_defs anim_defs anim_quirks_defs lossless_defs
+same_q_no_blend = refl
+
+-- the semantics in libwebp mode, end to end: the file is well formed, and libwebp's canvases are its frames
+pub decodes_lib_q_no_blend :
+    Decodes_with libwebp_quirks no_vp8 q_no_blend
+      (mk_output 4 2 true true false 2 2151686160
+        [ (10, [ 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255,
+              100, 150, 200, 255, 255, 0, 0, 255, 0, 255, 0, 255 ]),
+          (10, [ 1, 2, 3, 4, 9, 9, 9, 0, 100, 110, 120, 130, 255, 255, 255, 255, 0, 0, 0, 0, 255, 0,
+              0, 254, 0, 0, 255, 1, 100, 150, 200, 255 ]),
+          (10, [ 1, 2, 3, 4, 9, 9, 9, 0, 50, 60, 70, 80, 200, 100, 50, 0, 0, 0, 0, 0, 255, 0, 0, 254,
+              0, 0, 255, 1, 100, 150, 200, 255 ]),
+          (10, [ 196, 0, 0, 102, 9, 9, 9, 0, 200, 100, 50, 0, 0, 200, 0, 100, 8, 7, 6, 6, 254, 127,
+              127, 255, 0, 0, 255, 1, 1, 2, 199, 255 ]) ])
+decodes_lib_q_no_blend = (layout_q_no_blend, demux_q_no_blend, lib_q_no_blend)
+
+-- ---- q_ranges: `FindBlendRangeAtRow`, both ranges. 6 x 2. Frame 2 (2 x 1 at (2, 0)) is disposed
+-- to the background. Frame 3 covers the canvas and blends: in row 0 the columns 0..1 and 4..5 are
+-- blended and 2..3 (the cleared rectangle) stay as stored; row 1 is blended whole.
+-- Key frames for libwebp: 1.
+abbrev q_ranges : List ℕ
+q_ranges =
+    [ 82, 73, 70, 70, 48, 1, 0, 0, 87, 69, 66, 80, 86, 80, 56, 88, 10, 0, 0, 0, 18, 0, 0, 0, 5, 0, 0,
+    1, 0, 0, 65, 78, 73, 77, 6, 0, 0, 0, 16, 32, 64, 128, 2, 0, 65, 78, 77, 70, 106, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 5, 0, 0, 1, 0, 0, 10, 0, 0, 0, 86, 80, 56, 76, 81, 0, 0, 0, 47, 5, 64, 0, 16, 48, 18,
+    0, 9, 35, 152, 195, 28, 230, 144, 89, 194, 28, 191, 120, 195, 72, 0, 36, 100, 230, 48, 135, 204,
+    18, 230, 48, 199, 67, 26, 9, 128, 132, 37, 204, 97, 14, 115, 152, 67, 102, 137, 55, 36, 16, 16,
+    185, 99, 78, 115, 154, 211, 156, 230, 244, 160, 192, 227, 15, 28, 248, 255, 255, 1, 188, 217, 73,
+    34, 73, 182, 157, 38, 91, 123, 119, 3, 0, 65, 78, 77, 70, 42, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0,
+    0, 0, 0, 10, 0, 0, 1, 86, 80, 56, 76, 17, 0, 0, 0, 47, 1, 0, 0, 16, 120, 129, 254, 11, 244, 95,
+    160, 255, 2, 253, 128, 7, 0, 65, 78, 77, 70, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 1, 0, 0, 10,
+    0, 0, 0, 86, 80, 56, 76, 71, 0, 0, 0, 47, 5, 64, 0, 16, 48, 155, 0, 137, 56, 233, 19, 126, 224,
+    87, 30, 219, 87, 189, 65, 36, 64, 130, 209, 39, 126, 244, 160, 175, 52, 155, 0, 137, 224, 32,
+    238, 94, 226, 11, 62, 223, 87, 17, 9, 144, 16, 76, 62, 180, 59, 196, 221, 166, 192, 80, 219, 80,
+    212, 86, 14, 84, 22, 255, 159, 109, 192, 61, 137, 1, 104, 23, 0 ]
+
+abbrev layout_q_ranges : Layout
+layout_q_ranges =
+    Layout.animated (mk_vp8x 18 6 2) 2151686160 2
+      [ mk_frame 0 0 6 2 10 true false None (mk_chunk 1278758998 76 81),
+        mk_frame 2 0 2 1 10 true true None (mk_chunk 1278758998 190 17),
+        mk_frame 0 0 6 2 10 true false None (mk_chunk 1278758998 240 71) ]
+
+pub demux_q_ranges : Demux q_ranges layout_q_ranges
+unfolding le
+demux_q_ranges =
+    Demux.animated (mk_chunk 1480085590 20 10) [ mk_chunk 1296649793 38 6, mk_chunk 1179471425 52 106, mk_chunk 1179471425 166 42, mk_chunk 1179471425 216 96 ] [] (mk_chunk 1296649793 38 6) [ mk_chunk 1179471425 52 106, mk_chunk 1179471425 166 42, mk_chunk 1179471425 216 96 ]
+      [ mk_frame 0 0 6 2 10 true false None (mk_chunk 1278758998 76 81), mk_frame 2 0 2 1 10 true true None (mk_chunk 1278758998 190 17), mk_frame 0 0 6 2 10 true false None (mk_chunk 1278758998 240 71) ]
+      (record { riff = refl; webp = refl; size_max = omega; fits = omega;
+      chunks =
+        ChunkSeq.cons 12 312 [ mk_chunk 1296649793 38 6, mk_chunk 1179471425 52 106, mk_chunk 1179471425 166 42, mk_chunk 1179471425 216 96 ]
+        (ChunkSeq.cons 30 312 [ mk_chunk 1179471425 52 106, mk_chunk 1179471425 166 42, mk_chunk 1179471425 216 96 ]
+        (ChunkSeq.cons 44 312 [ mk_chunk 1179471425 166 42, mk_chunk 1179471425 216 96 ]
+        (ChunkSeq.cons 158 312 [ mk_chunk 1179471425 216 96 ]
+        (ChunkSeq.cons 208 312 []
+        (ChunkSeq.nil 312))))) })
+      refl omega omega refl refl tt refl omega (cons-ne-nil _ _)
+      (Frames.cons (mk_chunk 1179471425 52 106)
+        (mk_frame 0 0 6 2 10 true false None (mk_chunk 1278758998 76 81))
+        [ mk_chunk 1179471425 166 42, mk_chunk 1179471425 216 96 ] [ mk_frame 2 0 2 1 10 true true None (mk_chunk 1278758998 190 17), mk_frame 0 0 6 2 10 true false None (mk_chunk 1278758998 240 71) ]
+        (refl, omega,
+          ([ mk_chunk 1278758998 76 81 ],
+            ChunkSeq.cons 68 158 []
+            (ChunkSeq.nil 158),
+            refl, frame_data_none (mk_chunk 1278758998 76 81) refl, refl))
+       (Frames.cons (mk_chunk 1179471425 166 42)
+        (mk_frame 2 0 2 1 10 true true None (mk_chunk 1278758998 190 17))
+        [ mk_chunk 1179471425 216 96 ] [ mk_frame 0 0 6 2 10 true false None (mk_chunk 1278758998 240 71) ]
+        (refl, omega,
+          ([ mk_chunk 1278758998 190 17 ],
+            ChunkSeq.cons 182 208 []
+            (ChunkSeq.nil 208),
+            refl, frame_data_none (mk_chunk 1278758998 190 17) refl, refl))
+       (Frames.cons (mk_chunk 1179471425 216 96)
+        (mk_frame 0 0 6 2 10 true false None (mk_chunk 1278758998 240 71))
+        [] []
+        (refl, omega,
+          ([ mk_chunk 1278758998 240 71 ],
+            ChunkSeq.cons 232 312 []
+            (ChunkSeq.nil 312),
+            refl, frame_data_none (mk_chunk 1278758998 240 71) refl, refl))
+       (Frames.nil))))
+      ((omega, omega), ((omega, omega), ((omega, omega), tt)))
+
+-- libwebp's `has_alpha` of each frame (`WebPIterator.has_alpha`)
+pub has_alpha_q_ranges : map (lib_has_alpha q_ranges) (frames_of layout_q_ranges) ≡ [ true, true, true ]
+unfolding decode_defs decode_quirks_defs alpha_defs anim_defs anim_quirks_defs lossless_defs
+has_alpha_q_ranges = refl
+
+-- libwebp's canvases (`WebPAnimDecoderGetNext`)
+pub lib_q_ranges :
+    decode_layout_with libwebp_quirks no_vp8 q_ranges layout_q_ranges ≡
+      Some (mk_output 6 2 true true false 2 2151686160
+        [ (10, [ 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255,
+              100, 150, 200, 255, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150,
+              160, 170, 180, 190, 200, 210, 220, 230, 240 ]),
+          (10, [ 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 250, 255, 250, 250, 250, 255, 0, 0, 0, 255,
+              100, 150, 200, 255, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150,
+              160, 170, 180, 190, 200, 210, 220, 230, 240 ]),
+          (10, [ 233, 0, 0, 255, 0, 255, 0, 255, 1, 2, 3, 4, 200, 100, 50, 0, 0, 78, 0, 255, 100, 150,
+              200, 255, 221, 223, 224, 148, 50, 60, 70, 80, 0, 0, 199, 252, 124, 133, 142, 163, 170,
+              180, 190, 200, 178, 156, 170, 245 ]) ])
+unfolding decode_defs decode_quirks_defs alpha_defs anim_defs anim_quirks_defs lossless_defs
+lib_q_ranges = refl
+
+-- the existing specification on the same file (the Lean decoder's canvases); the two modes differ in
+-- frame 3: 10 of 48 bytes (first: pixel 3 channel 0, libwebp 200, exact 0)
+pub exact_q_ranges :
+    decode_layout (spec_components no_vp8) q_ranges layout_q_ranges ≡
+      Some (mk_output 6 2 true true false 2 2151686160
+        [ (10, [ 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255,
+              100, 150, 200, 255, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150,
+              160, 170, 180, 190, 200, 210, 220, 230, 240 ]),
+          (10, [ 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 250, 255, 250, 250, 250, 255, 0, 0, 0, 255,
+              100, 150, 200, 255, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150,
+              160, 170, 180, 190, 200, 210, 220, 230, 240 ]),
+          (10, [ 233, 0, 0, 255, 0, 255, 0, 255, 1, 2, 3, 4, 0, 0, 0, 0, 0, 78, 0, 255, 100, 150, 200,
+              255, 222, 223, 225, 148, 50, 60, 70, 80, 1, 1, 199, 252, 125, 133, 142, 164, 170, 180,
+              190, 200, 178, 156, 171, 245 ]) ])
+unfolding decode_defs decode_quirks_defs alpha_defs anim_defs anim_quirks_defs lossless_defs
+exact_q_ranges = refl
+
+-- `no_quirks` computes the existing specification
+pub same_q_ranges :
+    decode_layout_with no_quirks no_vp8 q_ranges layout_q_ranges ≡ decode_layout (spec_components no_vp8) q_ranges layout_q_ranges
+unfolding decode_defs decode_quirks_defs alpha_defs anim_defs anim_quirks_defs lossless_defs
+same_q_ranges = refl
+
+-- the semantics in libwebp mode, end to end: the file is well formed, and libwebp's canvases are its frames
+pub decodes_lib_q_ranges :
+    Decodes_with libwebp_quirks no_vp8 q_ranges
+      (mk_output 6 2 true true false 2 2151686160
+        [ (10, [ 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255,
+              100, 150, 200, 255, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150,
+              160, 170, 180, 190, 200, 210, 220, 230, 240 ]),
+          (10, [ 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 250, 255, 250, 250, 250, 255, 0, 0, 0, 255,
+              100, 150, 200, 255, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150,
+              160, 170, 180, 190, 200, 210, 220, 230, 240 ]),
+          (10, [ 233, 0, 0, 255, 0, 255, 0, 255, 1, 2, 3, 4, 200, 100, 50, 0, 0, 78, 0, 255, 100, 150,
+              200, 255, 221, 223, 224, 148, 50, 60, 70, 80, 0, 0, 199, 252, 124, 133, 142, 163, 170,
+              180, 190, 200, 178, 156, 170, 245 ]) ])
+decodes_lib_q_ranges = (layout_q_ranges, demux_q_ranges, lib_q_ranges)
+
+-- ---- q_ranges_sides: `FindBlendRangeAtRow`, one range. 6 x 2. Frame 2 (2 x 2 at x = 2) is
+-- disposed to the background; frame 3 (4 x 2 at x = 0) is blended in columns 0..1 only, and is
+-- disposed to the background too; frame 4 (4 x 1 at (2, 1)) is blended in columns 4..5 only. Frame
+-- 5 (2 x 1 at (4, 0)) lies beside the cleared rectangle of frame 4 and is blended whole.
+-- Key frames for libwebp: 1.
+abbrev q_ranges_sides : List ℕ
+q_ranges_sides =
+    [ 82, 73, 70, 70, 170, 1, 0, 0, 87, 69, 66, 80, 86, 80, 56, 88, 10, 0, 0, 0, 18, 0, 0, 0, 5, 0,
+    0, 1, 0, 0, 65, 78, 73, 77, 6, 0, 0, 0, 16, 32, 64, 128, 2, 0, 65, 78, 77, 70, 106, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 5, 0, 0, 1, 0, 0, 10, 0, 0, 0, 86, 80, 56, 76, 81, 0, 0, 0, 47, 5, 64, 0, 16, 48,
+    18, 0, 9, 35, 152, 195, 28, 230, 144, 89, 194, 28, 191, 120, 195, 72, 0, 36, 100, 230, 48, 135,
+    204, 18, 230, 48, 199, 67, 26, 9, 128, 132, 37, 204, 97, 14, 115, 152, 67, 102, 137, 55, 36, 16,
+    16, 185, 99, 78, 115, 154, 211, 156, 230, 244, 160, 192, 227, 15, 28, 248, 255, 255, 1, 188, 217,
+    73, 34, 73, 182, 157, 38, 91, 123, 119, 3, 0, 65, 78, 77, 70, 64, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1,
+    0, 0, 1, 0, 0, 10, 0, 0, 1, 86, 80, 56, 76, 40, 0, 0, 0, 47, 1, 64, 0, 16, 16, 18, 16, 73, 240,
+    255, 173, 226, 134, 144, 128, 72, 130, 255, 111, 21, 66, 2, 34, 9, 254, 191, 85, 8, 9, 8, 197,
+    255, 191, 138, 0, 172, 82, 249, 7, 65, 78, 77, 70, 76, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 1, 0,
+    0, 10, 0, 0, 1, 86, 80, 56, 76, 52, 0, 0, 0, 47, 3, 64, 0, 16, 32, 155, 32, 145, 166, 250, 179,
+    99, 251, 170, 55, 136, 4, 72, 32, 242, 255, 148, 175, 36, 155, 32, 17, 28, 162, 119, 250, 255,
+    183, 132, 4, 132, 96, 170, 33, 166, 7, 163, 84, 164, 118, 99, 144, 11, 255, 79, 5, 65, 78, 77,
+    70, 64, 0, 0, 0, 1, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 10, 0, 0, 1, 86, 80, 56, 76, 40, 0, 0, 0,
+    47, 3, 0, 0, 16, 16, 18, 16, 170, 19, 30, 248, 127, 85, 72, 64, 168, 158, 248, 232, 188, 144,
+    128, 200, 186, 71, 206, 155, 37, 36, 72, 200, 254, 95, 107, 138, 50, 5, 252, 7, 65, 78, 77, 70,
+    40, 0, 0, 0, 2, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 10, 0, 0, 0, 86, 80, 56, 76, 16, 0, 0, 0, 47, 1,
+    0, 0, 16, 184, 16, 217, 155, 144, 47, 115, 51, 44, 193, 3 ]
+
+abbrev layout_q_ranges_sides : Layout
+layout_q_ranges_sides =
+    Layout.animated (mk_vp8x 18 6 2) 2151686160 2
+      [ mk_frame 0 0 6 2 10 true false None (mk_chunk 1278758998 76 81),
+        mk_frame 2 0 2 2 10 true true None (mk_chunk 1278758998 190 40),
+        mk_frame 0 0 4 2 10 true true None (mk_chunk 1278758998 262 52),
+        mk_frame 2 0 4 1 10 true true None (mk_chunk 1278758998 346 40),
+        mk_frame 4 0 2 1 10 true false None (mk_chunk 1278758998 418 16) ]
+
+pub demux_q_ranges_sides : Demux q_ranges_sides layout_q_ranges_sides
+unfolding le
+demux_q_ranges_sides =
+    Demux.animated (mk_chunk 1480085590 20 10) [ mk_chunk 1296649793 38 6, mk_chunk 1179471425 52 106, mk_chunk 1179471425 166 64, mk_chunk 1179471425 238 76, mk_chunk 1179471425 322 64, mk_chunk 1179471425 394 40 ] [] (mk_chunk 1296649793 38 6) [ mk_chunk 1179471425 52 106, mk_chunk 1179471425 166 64, mk_chunk 1179471425 238 76, mk_chunk 1179471425 322 64, mk_chunk 1179471425 394 40 ]
+      [ mk_frame 0 0 6 2 10 true false None (mk_chunk 1278758998 76 81), mk_frame 2 0 2 2 10 true true None (mk_chunk 1278758998 190 40), mk_frame 0 0 4 2 10 true true None (mk_chunk 1278758998 262 52), mk_frame 2 0 4 1 10 true true None (mk_chunk 1278758998 346 40), mk_frame 4 0 2 1 10 true false None (mk_chunk 1278758998 418 16) ]
+      (record { riff = refl; webp = refl; size_max = omega; fits = omega;
+      chunks =
+        ChunkSeq.cons 12 434 [ mk_chunk 1296649793 38 6, mk_chunk 1179471425 52 106, mk_chunk 1179471425 166 64, mk_chunk 1179471425 238 76, mk_chunk 1179471425 322 64, mk_chunk 1179471425 394 40 ]
+        (ChunkSeq.cons 30 434 [ mk_chunk 1179471425 52 106, mk_chunk 1179471425 166 64, mk_chunk 1179471425 238 76, mk_chunk 1179471425 322 64, mk_chunk 1179471425 394 40 ]
+        (ChunkSeq.cons 44 434 [ mk_chunk 1179471425 166 64, mk_chunk 1179471425 238 76, mk_chunk 1179471425 322 64, mk_chunk 1179471425 394 40 ]
+        (ChunkSeq.cons 158 434 [ mk_chunk 1179471425 238 76, mk_chunk 1179471425 322 64, mk_chunk 1179471425 394 40 ]
+        (ChunkSeq.cons 230 434 [ mk_chunk 1179471425 322 64, mk_chunk 1179471425 394 40 ]
+        (ChunkSeq.cons 314 434 [ mk_chunk 1179471425 394 40 ]
+        (ChunkSeq.cons 386 434 []
+        (ChunkSeq.nil 434))))))) })
+      refl omega omega refl refl tt refl omega (cons-ne-nil _ _)
+      (Frames.cons (mk_chunk 1179471425 52 106)
+        (mk_frame 0 0 6 2 10 true false None (mk_chunk 1278758998 76 81))
+        [ mk_chunk 1179471425 166 64, mk_chunk 1179471425 238 76, mk_chunk 1179471425 322 64, mk_chunk 1179471425 394 40 ] [ mk_frame 2 0 2 2 10 true true None (mk_chunk 1278758998 190 40), mk_frame 0 0 4 2 10 true true None (mk_chunk 1278758998 262 52), mk_frame 2 0 4 1 10 true true None (mk_chunk 1278758998 346 40), mk_frame 4 0 2 1 10 true false None (mk_chunk 1278758998 418 16) ]
+        (refl, omega,
+          ([ mk_chunk 1278758998 76 81 ],
+            ChunkSeq.cons 68 158 []
+            (ChunkSeq.nil 158),
+            refl, frame_data_none (mk_chunk 1278758998 76 81) refl, refl))
+       (Frames.cons (mk_chunk 1179471425 166 64)
+        (mk_frame 2 0 2 2 10 true true None (mk_chunk 1278758998 190 40))
+        [ mk_chunk 1179471425 238 76, mk_chunk 1179471425 322 64, mk_chunk 1179471425 394 40 ] [ mk_frame 0 0 4 2 10 true true None (mk_chunk 1278758998 262 52), mk_frame 2 0 4 1 10 true true None (mk_chunk 1278758998 346 40), mk_frame 4 0 2 1 10 true false None (mk_chunk 1278758998 418 16) ]
+        (refl, omega,
+          ([ mk_chunk 1278758998 190 40 ],
+            ChunkSeq.cons 182 230 []
+            (ChunkSeq.nil 230),
+            refl, frame_data_none (mk_chunk 1278758998 190 40) refl, refl))
+       (Frames.cons (mk_chunk 1179471425 238 76)
+        (mk_frame 0 0 4 2 10 true true None (mk_chunk 1278758998 262 52))
+        [ mk_chunk 1179471425 322 64, mk_chunk 1179471425 394 40 ] [ mk_frame 2 0 4 1 10 true true None (mk_chunk 1278758998 346 40), mk_frame 4 0 2 1 10 true false None (mk_chunk 1278758998 418 16) ]
+        (refl, omega,
+          ([ mk_chunk 1278758998 262 52 ],
+            ChunkSeq.cons 254 314 []
+            (ChunkSeq.nil 314),
+            refl, frame_data_none (mk_chunk 1278758998 262 52) refl, refl))
+       (Frames.cons (mk_chunk 1179471425 322 64)
+        (mk_frame 2 0 4 1 10 true true None (mk_chunk 1278758998 346 40))
+        [ mk_chunk 1179471425 394 40 ] [ mk_frame 4 0 2 1 10 true false None (mk_chunk 1278758998 418 16) ]
+        (refl, omega,
+          ([ mk_chunk 1278758998 346 40 ],
+            ChunkSeq.cons 338 386 []
+            (ChunkSeq.nil 386),
+            refl, frame_data_none (mk_chunk 1278758998 346 40) refl, refl))
+       (Frames.cons (mk_chunk 1179471425 394 40)
+        (mk_frame 4 0 2 1 10 true false None (mk_chunk 1278758998 418 16))
+        [] []
+        (refl, omega,
+          ([ mk_chunk 1278758998 418 16 ],
+            ChunkSeq.cons 410 434 []
+            (ChunkSeq.nil 434),
+            refl, frame_data_none (mk_chunk 1278758998 418 16) refl, refl))
+       (Frames.nil))))))
+      ((omega, omega), ((omega, omega), ((omega, omega), ((omega, omega), ((omega, omega), tt)))))
+
+-- libwebp's `has_alpha` of each frame (`WebPIterator.has_alpha`)
+pub has_alpha_q_ranges_sides : map (lib_has_alpha q_ranges_sides) (frames_of layout_q_ranges_sides) ≡ [ true, true, true, true, true ]
+unfolding decode_defs decode_quirks_defs alpha_defs anim_defs anim_quirks_defs lossless_defs
+has_alpha_q_ranges_sides = refl
+
+-- libwebp's canvases (`WebPAnimDecoderGetNext`)
+pub lib_q_ranges_sides :
+    decode_layout_with libwebp_quirks no_vp8 q_ranges_sides layout_q_ranges_sides ≡
+      Some (mk_output 6 2 true true false 2 2151686160
+        [ (10, [ 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255,
+              100, 150, 200, 255, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150,
+              160, 170, 180, 190, 200, 210, 220, 230, 240 ]),
+          (10, [ 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 250, 255, 250, 250, 250, 255, 0, 0, 0, 255,
+              100, 150, 200, 255, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 255, 255, 255,
+              255, 170, 180, 190, 200, 210, 220, 230, 240 ]),
+          (10, [ 233, 0, 0, 255, 0, 255, 0, 255, 1, 2, 3, 4, 200, 100, 50, 0, 0, 0, 0, 255, 100, 150,
+              200, 255, 1, 165, 5, 124, 50, 60, 70, 80, 255, 255, 255, 128, 9, 9, 9, 0, 170, 180,
+              190, 200, 210, 220, 230, 240 ]),
+          (10, [ 0, 0, 0, 0, 0, 0, 0, 0, 40, 30, 20, 10, 9, 9, 9, 0, 0, 0, 196, 255, 100, 150, 200,
+              255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 170, 180, 190, 200, 210, 220, 230,
+              240 ]),
+          (10, [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 77, 66, 55, 44, 200, 100, 50, 0, 0,
+              0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 170, 180, 190, 200, 210, 220, 230, 240 ]) ])
+unfolding decode_defs decode_quirks_defs alpha_defs anim_defs anim_quirks_defs lossless_defs
+lib_q_ranges_sides = refl
+
+-- the existing specification on the same file (the Lean decoder's canvases); the two modes differ in
+-- frame 3: 8 of 48 bytes (first: pixel 3 channel 0, libwebp 200, exact 0);
+-- frame 4: 3 of 48 bytes (first: pixel 3 channel 0, libwebp 9, exact 0);
+-- frame 5: 3 of 48 bytes (first: pixel 5 channel 0, libwebp 200, exact 0)
+pub exact_q_ranges_sides :
+    decode_layout (spec_components no_vp8) q_ranges_sides layout_q_ranges_sides ≡
+      Some (mk_output 6 2 true true false 2 2151686160
+        [ (10, [ 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255,
+              100, 150, 200, 255, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150,
+              160, 170, 180, 190, 200, 210, 220, 230, 240 ]),
+          (10, [ 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 250, 255, 250, 250, 250, 255, 0, 0, 0, 255,
+              100, 150, 200, 255, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 255, 255, 255,
+              255, 170, 180, 190, 200, 210, 220, 230, 240 ]),
+          (10, [ 233, 0, 0, 255, 0, 255, 0, 255, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 255, 100, 150, 200,
+              255, 2, 165, 6, 124, 50, 60, 70, 80, 255, 255, 255, 128, 0, 0, 0, 0, 170, 180, 190,
+              200, 210, 220, 230, 240 ]),
+          (10, [ 0, 0, 0, 0, 0, 0, 0, 0, 40, 30, 20, 10, 0, 0, 0, 0, 0, 0, 196, 255, 100, 150, 200,
+              255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 170, 180, 190, 200, 210, 220, 230,
+              240 ]),
+          (10, [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 77, 66, 55, 44, 0, 0, 0, 0, 0, 0, 0,
+              0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 170, 180, 190, 200, 210, 220, 230, 240 ]) ])
+unfolding decode_defs decode_quirks_defs alpha_defs anim_defs anim_quirks_defs lossless_defs
+exact_q_ranges_sides = refl
+
+-- `no_quirks` computes the existing specification
+pub same_q_ranges_sides :
+    decode_layout_with no_quirks no_vp8 q_ranges_sides layout_q_ranges_sides ≡ decode_layout (spec_components no_vp8) q_ranges_sides layout_q_ranges_sides
+unfolding decode_defs decode_quirks_defs alpha_defs anim_defs anim_quirks_defs lossless_defs
+same_q_ranges_sides = refl
+
+-- the semantics in libwebp mode, end to end: the file is well formed, and libwebp's canvases are its frames
+pub decodes_lib_q_ranges_sides :
+    Decodes_with libwebp_quirks no_vp8 q_ranges_sides
+      (mk_output 6 2 true true false 2 2151686160
+        [ (10, [ 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255,
+              100, 150, 200, 255, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150,
+              160, 170, 180, 190, 200, 210, 220, 230, 240 ]),
+          (10, [ 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 250, 255, 250, 250, 250, 255, 0, 0, 0, 255,
+              100, 150, 200, 255, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 255, 255, 255,
+              255, 170, 180, 190, 200, 210, 220, 230, 240 ]),
+          (10, [ 233, 0, 0, 255, 0, 255, 0, 255, 1, 2, 3, 4, 200, 100, 50, 0, 0, 0, 0, 255, 100, 150,
+              200, 255, 1, 165, 5, 124, 50, 60, 70, 80, 255, 255, 255, 128, 9, 9, 9, 0, 170, 180,
+              190, 200, 210, 220, 230, 240 ]),
+          (10, [ 0, 0, 0, 0, 0, 0, 0, 0, 40, 30, 20, 10, 9, 9, 9, 0, 0, 0, 196, 255, 100, 150, 200,
+              255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 170, 180, 190, 200, 210, 220, 230,
+              240 ]),
+          (10, [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 77, 66, 55, 44, 200, 100, 50, 0, 0,
+              0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 170, 180, 190, 200, 210, 220, 230, 240 ]) ])
+decodes_lib_q_ranges_sides = (layout_q_ranges_sides, demux_q_ranges_sides, lib_q_ranges_sides)
+
+-- ---- q_lossy: a lossy animation, 4 x 4, five frames that all cover the canvas and blend. libwebp's `has_alpha` of a
+-- lossy frame is "it has an 'ALPH' chunk": frames 2, 4 and 5 have one (translucent pixels) and are blended, frame 3 has
+-- none and is a key frame, frame 5 follows a frame that covered the canvas and was disposed to the background and is a
+-- key frame. The frames' pixels are libwebp's (`ref_decode still` on each frame as a still image).
+-- Key frames for libwebp: 1, 3, 5.
+abbrev q_lossy : List ℕ
+q_lossy =
+    [ 82, 73, 70, 70, 128, 2, 0, 0, 87, 69, 66, 80, 86, 80, 56, 88, 10, 0, 0, 0, 18, 0, 0, 0, 3, 0,
+    0, 3, 0, 0, 65, 78, 73, 77, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 65, 78, 77, 70, 90, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 3, 0, 0, 3, 0, 0, 20, 0, 0, 0, 86, 80, 56, 32, 66, 0, 0, 0, 208, 1, 0, 157, 1, 42, 4, 0,
+    4, 0, 2, 128, 66, 37, 176, 2, 116, 1, 20, 164, 47, 58, 128, 0, 204, 75, 210, 238, 199, 194, 147,
+    225, 92, 252, 227, 242, 230, 180, 243, 190, 78, 109, 242, 243, 251, 255, 151, 216, 28, 207, 239,
+    103, 215, 255, 147, 147, 44, 223, 237, 240, 113, 232, 84, 0, 0, 0, 65, 78, 77, 70, 128, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 3, 0, 0, 3, 0, 0, 20, 0, 0, 0, 65, 76, 80, 72, 17, 0, 0, 0, 0, 0, 1, 64, 128,
+    200, 254, 255, 3, 0, 1, 64, 128, 200, 254, 255, 3, 0, 86, 80, 56, 32, 78, 0, 0, 0, 144, 2, 0,
+    157, 1, 42, 4, 0, 4, 0, 2, 128, 66, 37, 176, 2, 116, 76, 128, 126, 160, 89, 128, 123, 14, 131,
+    49, 219, 56, 0, 248, 229, 5, 181, 150, 123, 225, 189, 123, 1, 213, 220, 172, 63, 86, 83, 120,
+    255, 96, 226, 163, 2, 59, 201, 241, 63, 145, 34, 47, 149, 116, 191, 179, 158, 116, 51, 157, 204,
+    223, 58, 25, 206, 255, 77, 59, 124, 0, 0, 65, 78, 77, 70, 90, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0,
+    3, 0, 0, 20, 0, 0, 0, 86, 80, 56, 32, 66, 0, 0, 0, 208, 1, 0, 157, 1, 42, 4, 0, 4, 0, 2, 128, 66,
+    37, 176, 2, 116, 1, 20, 164, 47, 58, 128, 0, 204, 75, 210, 238, 199, 194, 147, 225, 92, 252, 227,
+    242, 230, 180, 243, 190, 78, 109, 242, 243, 251, 255, 151, 216, 28, 207, 239, 103, 215, 255, 147,
+    147, 44, 223, 237, 240, 113, 232, 84, 0, 0, 0, 65, 78, 77, 70, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3,
+    0, 0, 3, 0, 0, 20, 0, 0, 1, 65, 76, 80, 72, 17, 0, 0, 0, 0, 0, 1, 64, 128, 200, 254, 255, 3, 0,
+    1, 64, 128, 200, 254, 255, 3, 0, 86, 80, 56, 32, 78, 0, 0, 0, 144, 2, 0, 157, 1, 42, 4, 0, 4, 0,
+    2, 128, 66, 37, 176, 2, 116, 76, 128, 126, 160, 89, 128, 123, 14, 131, 49, 219, 56, 0, 248, 229,
+    5, 181, 150, 123, 225, 189, 123, 1, 213, 220, 172, 63, 86, 83, 120, 255, 96, 226, 163, 2, 59,
+    201, 241, 63, 145, 34, 47, 149, 116, 191, 179, 158, 116, 51, 157, 204, 223, 58, 25, 206, 255, 77,
+    59, 124, 0, 0, 65, 78, 77, 70, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 3, 0, 0, 20, 0, 0, 0, 65,
+    76, 80, 72, 17, 0, 0, 0, 0, 0, 1, 64, 128, 200, 254, 255, 3, 0, 1, 64, 128, 200, 254, 255, 3, 0,
+    86, 80, 56, 32, 78, 0, 0, 0, 144, 2, 0, 157, 1, 42, 4, 0, 4, 0, 2, 128, 66, 37, 176, 2, 116, 76,
+    128, 126, 160, 89, 128, 123, 14, 131, 49, 219, 56, 0, 248, 229, 5, 181, 150, 123, 225, 189, 123,
+    1, 213, 220, 172, 63, 86, 83, 120, 255, 96, 226, 163, 2, 59, 201, 241, 63, 145, 34, 47, 149, 116,
+    191, 179, 158, 116, 51, 157, 204, 223, 58, 25, 206, 255, 77, 59, 124, 0, 0 ]
+
+abbrev frames_q_lossy : List FrameInfo
+frames_q_lossy =
+    [ mk_frame 0 0 4 4 20 true false None (mk_chunk 540561494 76 66),
+      mk_frame 0 0 4 4 20 true false (Some (mk_chunk 1213221953 174 17)) (mk_chunk 540561494 200 78),
+      mk_frame 0 0 4 4 20 true false None (mk_chunk 540561494 310 66),
+      mk_frame 0 0 4 4 20 true true (Some (mk_chunk 1213221953 408 17)) (mk_chunk 540561494 434 78),
+      mk_frame 0 0 4 4 20 true false (Some (mk_chunk 1213221953 544 17)) (mk_chunk 540561494 570 78) ]
+
+abbrev px_q_lossy_1 : List ℕ
+px_q_lossy_1 =
+    [ 61, 172, 80, 255, 76, 175, 94, 255, 87, 168, 104, 255, 107, 178, 122, 255, 116, 182, 126, 255,
+    86, 143, 88, 255, 110, 147, 98, 255, 112, 142, 96, 255, 160, 135, 148, 255, 164, 132, 134, 255,
+    142, 97, 80, 255, 156, 104, 78, 255, 165, 96, 142, 255, 186, 110, 140, 255, 197, 110, 110, 255,
+    167, 74, 58, 255 ]
+
+abbrev px_q_lossy_2 : List ℕ
+px_q_lossy_2 =
+    [ 175, 56, 128, 0, 184, 70, 116, 1, 198, 93, 83, 64, 187, 86, 47, 128, 164, 99, 134, 200, 170,
+    107, 130, 254, 158, 99, 98, 255, 185, 128, 113, 3, 129, 168, 134, 0, 110, 147, 130, 1, 133, 164,
+    183, 64, 136, 164, 200, 128, 96, 190, 119, 200, 116, 204, 167, 254, 115, 192, 221, 255, 114, 186,
+    246, 3 ]
+
+-- libwebp's `has_alpha` of each frame (`WebPIterator.has_alpha`)
+pub has_alpha_q_lossy : map (lib_has_alpha q_lossy) frames_q_lossy ≡ [ false, true, false, true, true ]
+unfolding decode_defs decode_quirks_defs alpha_defs anim_defs anim_quirks_defs lossless_defs
+has_alpha_q_lossy = refl
+
+-- libwebp's canvases (`WebPAnimDecoderGetNext`)
+pub lib_q_lossy :
+    compose_with libwebp_quirks (lib_has_alpha q_lossy) 4 4
+      [ (get_or frames_q_lossy 0 (mk_frame 0 0 0 0 0 false false None (mk_chunk 0 0 0)),
+      px_q_lossy_1), (get_or frames_q_lossy 1 (mk_frame 0 0 0 0 0 false false None (mk_chunk 0 0 0)),
+      px_q_lossy_2), (get_or frames_q_lossy 2 (mk_frame 0 0 0 0 0 false false None (mk_chunk 0 0 0)),
+      px_q_lossy_1), (get_or frames_q_lossy 3 (mk_frame 0 0 0 0 0 false false None (mk_chunk 0 0 0)),
+      px_q_lossy_2), (get_or frames_q_lossy 4 (mk_frame 0 0 0 0 0 false false None (mk_chunk 0 0 0)),
+      px_q_lossy_2) ] ≡
+      [ [ 61, 172, 80, 255, 76, 175, 94, 255, 87, 168, 104, 255, 107, 178, 122, 255, 116, 182, 126,
+          255, 86, 143, 88, 255, 110, 147, 98, 255, 112, 142, 96, 255, 160, 135, 148, 255, 164, 132,
+          134, 255, 142, 97, 80, 255, 156, 104, 78, 255, 165, 96, 142, 255, 186, 110, 140, 255, 197,
+          110, 110, 255, 167, 74, 58, 255 ],
+        [ 61, 172, 80, 255, 76, 174, 94, 255, 114, 149, 98, 255, 147, 131, 84, 255, 153, 116, 132,
+          255, 169, 107, 129, 255, 158, 99, 98, 255, 112, 141, 96, 255, 160, 135, 148, 255, 163, 132,
+          133, 255, 139, 113, 105, 255, 145, 134, 139, 255, 110, 169, 123, 255, 116, 203, 166, 255,
+          115, 192, 221, 255, 166, 75, 60, 255 ],
+        [ 61, 172, 80, 255, 76, 175, 94, 255, 87, 168, 104, 255, 107, 178, 122, 255, 116, 182, 126,
+          255, 86, 143, 88, 255, 110, 147, 98, 255, 112, 142, 96, 255, 160, 135, 148, 255, 164, 132,
+          134, 255, 142, 97, 80, 255, 156, 104, 78, 255, 165, 96, 142, 255, 186, 110, 140, 255, 197,
+          110, 110, 255, 167, 74, 58, 255 ],
+        [ 61, 172, 80, 255, 76, 174, 94, 255, 114, 149, 98, 255, 147, 131, 84, 255, 153, 116, 132,
+          255, 169, 107, 129, 255, 158, 99, 98, 255, 112, 141, 96, 255, 160, 135, 148, 255, 163, 132,
+          133, 255, 139, 113, 105, 255, 145, 134, 139, 255, 110, 169, 123, 255, 116, 203, 166, 255,
+          115, 192, 221, 255, 166, 75, 60, 255 ],
+        [ 175, 56, 128, 0, 184, 70, 116, 1, 198, 93, 83, 64, 187, 86, 47, 128, 164, 99, 134, 200,
+          170, 107, 130, 254, 158, 99, 98, 255, 185, 128, 113, 3, 129, 168, 134, 0, 110, 147, 130, 1,
+          133, 164, 183, 64, 136, 164, 200, 128, 96, 190, 119, 200, 116, 204, 167, 254, 115, 192,
+          221, 255, 114, 186, 246, 3 ] ]
+unfolding decode_defs decode_quirks_defs alpha_defs anim_defs anim_quirks_defs lossless_defs
+lib_q_lossy = refl
+
+-- the existing `Anim.compose` on the same frames (also what the Lean decoder gives for the file); the two modes differ in
+-- frame 2: 21 of 64 bytes (first: pixel 1 channel 1, libwebp 174, exact 175);
+-- frame 4: 21 of 64 bytes (first: pixel 1 channel 1, libwebp 174, exact 175);
+-- frame 5: 6 of 64 bytes (first: pixel 0 channel 0, libwebp 175, exact 0)
+pub exact_q_lossy :
+    compose 4 4
+      [ (get_or frames_q_lossy 0 (mk_frame 0 0 0 0 0 false false None (mk_chunk 0 0 0)),
+      px_q_lossy_1), (get_or frames_q_lossy 1 (mk_frame 0 0 0 0 0 false false None (mk_chunk 0 0 0)),
+      px_q_lossy_2), (get_or frames_q_lossy 2 (mk_frame 0 0 0 0 0 false false None (mk_chunk 0 0 0)),
+      px_q_lossy_1), (get_or frames_q_lossy 3 (mk_frame 0 0 0 0 0 false false None (mk_chunk 0 0 0)),
+      px_q_lossy_2), (get_or frames_q_lossy 4 (mk_frame 0 0 0 0 0 false false None (mk_chunk 0 0 0)),
+      px_q_lossy_2) ] ≡
+      [ [ 61, 172, 80, 255, 76, 175, 94, 255, 87, 168, 104, 255, 107, 178, 122, 255, 116, 182, 126,
+          255, 86, 143, 88, 255, 110, 147, 98, 255, 112, 142, 96, 255, 160, 135, 148, 255, 164, 132,
+          134, 255, 142, 97, 80, 255, 156, 104, 78, 255, 165, 96, 142, 255, 186, 110, 140, 255, 197,
+          110, 110, 255, 167, 74, 58, 255 ],
+        [ 61, 172, 80, 255, 76, 175, 94, 255, 115, 149, 99, 255, 147, 132, 84, 255, 154, 117, 132,
+          255, 170, 107, 130, 255, 158, 99, 98, 255, 113, 142, 96, 255, 160, 135, 148, 255, 164, 132,
+          134, 255, 140, 114, 106, 255, 146, 134, 139, 255, 111, 170, 124, 255, 116, 204, 167, 255,
+          115, 192, 221, 255, 166, 75, 60, 255 ],
+        [ 61, 172, 80, 255, 76, 175, 94, 255, 87, 168, 104, 255, 107, 178, 122, 255, 116, 182, 126,
+          255, 86, 143, 88, 255, 110, 147, 98, 255, 112, 142, 96, 255, 160, 135, 148, 255, 164, 132,
+          134, 255, 142, 97, 80, 255, 156, 104, 78, 255, 165, 96, 142, 255, 186, 110, 140, 255, 197,
+          110, 110, 255, 167, 74, 58, 255 ],
+        [ 61, 172, 80, 255, 76, 175, 94, 255, 115, 149, 99, 255, 147, 132, 84, 255, 154, 117, 132,
+          255, 170, 107, 130, 255, 158, 99, 98, 255, 113, 142, 96, 255, 160, 135, 148, 255, 164, 132,
+          134, 255, 140, 114, 106, 255, 146, 134, 139, 255, 111, 170, 124, 255, 116, 204, 167, 255,
+          115, 192, 221, 255, 166, 75, 60, 255 ],
+        [ 0, 0, 0, 0, 184, 70, 116, 1, 198, 93, 83, 64, 187, 86, 47, 128, 164, 99, 134, 200, 170,
+          107, 130, 254, 158, 99, 98, 255, 185, 128, 113, 3, 0, 0, 0, 0, 110, 147, 130, 1, 133, 164,
+          183, 64, 136, 164, 200, 128, 96, 190, 119, 200, 116, 204, 167, 254, 115, 192, 221, 255,
+          114, 186, 246, 3 ] ]
+unfolding decode_defs decode_quirks_defs alpha_defs anim_defs anim_quirks_defs lossless_defs
+exact_q_lossy = refl
+
+-- `no_quirks` computes the existing `Anim.compose`
+pub same_q_lossy :
+    compose_with no_quirks (lib_has_alpha q_lossy) 4 4
+      [ (get_or frames_q_lossy 0 (mk_frame 0 0 0 0 0 false false None (mk_chunk 0 0 0)),
+      px_q_lossy_1), (get_or frames_q_lossy 1 (mk_frame 0 0 0 0 0 false false None (mk_chunk 0 0 0)),
+      px_q_lossy_2), (get_or frames_q_lossy 2 (mk_frame 0 0 0 0 0 false false None (mk_chunk 0 0 0)),
+      px_q_lossy_1), (get_or frames_q_lossy 3 (mk_frame 0 0 0 0 0 false false None (mk_chunk 0 0 0)),
+      px_q_lossy_2), (get_or frames_q_lossy 4 (mk_frame 0 0 0 0 0 false false None (mk_chunk 0 0 0)),
+      px_q_lossy_2) ] ≡
+    compose 4 4
+      [ (get_or frames_q_lossy 0 (mk_frame 0 0 0 0 0 false false None (mk_chunk 0 0 0)),
+      px_q_lossy_1), (get_or frames_q_lossy 1 (mk_frame 0 0 0 0 0 false false None (mk_chunk 0 0 0)),
+      px_q_lossy_2), (get_or frames_q_lossy 2 (mk_frame 0 0 0 0 0 false false None (mk_chunk 0 0 0)),
+      px_q_lossy_1), (get_or frames_q_lossy 3 (mk_frame 0 0 0 0 0 false false None (mk_chunk 0 0 0)),
+      px_q_lossy_2), (get_or frames_q_lossy 4 (mk_frame 0 0 0 0 0 false false None (mk_chunk 0 0 0)),
+      px_q_lossy_2) ]
+unfolding decode_defs decode_quirks_defs alpha_defs anim_defs anim_quirks_defs lossless_defs
+same_q_lossy = refl
+
+-- ---- q_alph_vp8l: a frame with 'ALPH' before 'VP8L' (hint clear). The specification accepts it and ignores the 'ALPH'
+-- chunk; libwebp's demuxer refuses the file (`ref_decode anim` gives ERR; FINDINGS 15). `lib_has_alpha` ignores the chunk
+-- too: the flag is the hint bit.
+abbrev q_alph_vp8l : List ℕ
+q_alph_vp8l =
+    [ 82, 73, 70, 70, 120, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 88, 10, 0, 0, 0, 18, 0, 0, 0, 1, 0,
+    0, 1, 0, 0, 65, 78, 73, 77, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 65, 78, 77, 70, 76, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 1, 0, 0, 1, 0, 0, 10, 0, 0, 0, 65, 76, 80, 72, 5, 0, 0, 0, 0, 1, 2, 3, 4, 0, 86, 80, 56,
+    76, 37, 0, 0, 0, 47, 1, 64, 0, 0, 16, 18, 16, 170, 238, 255, 85, 55, 132, 4, 132, 202, 255, 191,
+    132, 4, 9, 213, 19, 254, 159, 41, 16, 32, 56, 151, 39, 43, 88, 67, 141, 122, 0 ]
+
+pub has_alpha_q_alph_vp8l : lib_has_alpha q_alph_vp8l (mk_frame 0 0 2 2 10 true false (Some (mk_chunk 1213221953 76 5)) (mk_chunk 1278758998 90 37)) ≡ false
+unfolding decode_defs decode_quirks_defs alpha_defs anim_defs anim_quirks_defs lossless_defs
+has_alpha_q_alph_vp8l = refl
+
+-- ---- q_alph_ignored: the file q_hint_clear with an 'ALPH' chunk before every 'VP8L' chunk. libwebp's demuxer refuses the
+-- file; the flags and the canvases below are those that libwebp gives for q_hint_clear, the file without these chunks.
+-- (A flag that counted the 'ALPH' chunk would make frame 2 no key frame, and its canvas another.)
+abbrev q_alph_ignored : List ℕ
+q_alph_ignored =
+    [ 82, 73, 70, 70, 20, 1, 0, 0, 87, 69, 66, 80, 86, 80, 56, 88, 10, 0, 0, 0, 18, 0, 0, 0, 1, 0, 0,
+    1, 0, 0, 65, 78, 73, 77, 6, 0, 0, 0, 16, 32, 64, 128, 2, 0, 65, 78, 77, 70, 64, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 1, 0, 0, 1, 0, 0, 10, 0, 0, 0, 65, 76, 80, 72, 5, 0, 0, 0, 0, 1, 2, 3, 4, 0, 86, 80, 56,
+    76, 26, 0, 0, 0, 47, 1, 64, 0, 0, 16, 16, 34, 254, 15, 232, 110, 55, 4, 132, 136, 177, 253, 191,
+    208, 145, 255, 251, 31, 100, 249, 65, 78, 77, 70, 76, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0,
+    0, 10, 0, 0, 0, 65, 76, 80, 72, 5, 0, 0, 0, 0, 1, 2, 3, 4, 0, 86, 80, 56, 76, 37, 0, 0, 0, 47, 1,
+    64, 0, 0, 16, 18, 16, 170, 238, 255, 85, 55, 132, 4, 132, 202, 255, 191, 132, 4, 9, 213, 19, 254,
+    159, 41, 16, 32, 56, 151, 39, 43, 88, 67, 141, 122, 0, 65, 78, 77, 70, 76, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 1, 0, 0, 1, 0, 0, 10, 0, 0, 0, 65, 76, 80, 72, 5, 0, 0, 0, 0, 1, 2, 3, 4, 0, 86, 80, 56,
+    76, 37, 0, 0, 0, 47, 1, 64, 0, 16, 16, 18, 16, 170, 238, 255, 85, 55, 132, 4, 132, 202, 255, 191,
+    132, 4, 9, 213, 19, 254, 159, 41, 16, 32, 56, 151, 39, 43, 88, 67, 141, 122, 0 ]
+
+abbrev layout_q_alph_ignored : Layout
+layout_q_alph_ignored =
+    Layout.animated (mk_vp8x 18 2 2) 2151686160 2
+      [ mk_frame 0 0 2 2 10 true false (Some (mk_chunk 1213221953 76 5)) (mk_chunk 1278758998 90 26),
+        mk_frame 0 0 2 2 10 true false (Some (mk_chunk 1213221953 148 5)) (mk_chunk 1278758998 162 37),
+        mk_frame 0 0 2 2 10 true false (Some (mk_chunk 1213221953 232 5)) (mk_chunk 1278758998 246 37) ]
+
+pub demux_q_alph_ignored : Demux q_alph_ignored layout_q_alph_ignored
+unfolding le
+demux_q_alph_ignored =
+    Demux.animated (mk_chunk 1480085590 20 10) [ mk_chunk 1296649793 38 6, mk_chunk 1179471425 52 64, mk_chunk 1179471425 124 76, mk_chunk 1179471425 208 76 ] [] (mk_chunk 1296649793 38 6) [ mk_chunk 1179471425 52 64, mk_chunk 1179471425 124 76, mk_chunk 1179471425 208 76 ]
+      [ mk_frame 0 0 2 2 10 true false (Some (mk_chunk 1213221953 76 5)) (mk_chunk 1278758998 90 26), mk_frame 0 0 2 2 10 true false (Some (mk_chunk 1213221953 148 5)) (mk_chunk 1278758998 162 37), mk_frame 0 0 2 2 10 true false (Some (mk_chunk 1213221953 232 5)) (mk_chunk 1278758998 246 37) ]
+      (record { riff = refl; webp = refl; size_max = omega; fits = omega;
+      chunks =
+        ChunkSeq.cons 12 284 [ mk_chunk 1296649793 38 6, mk_chunk 1179471425 52 64, mk_chunk 1179471425 124 76, mk_chunk 1179471425 208 76 ]
+        (ChunkSeq.cons 30 284 [ mk_chunk 1179471425 52 64, mk_chunk 1179471425 124 76, mk_chunk 1179471425 208 76 ]
+        (ChunkSeq.cons 44 284 [ mk_chunk 1179471425 124 76, mk_chunk 1179471425 208 76 ]
+        (ChunkSeq.cons 116 284 [ mk_chunk 1179471425 208 76 ]
+        (ChunkSeq.cons 200 284 []
+        (ChunkSeq.nil 284))))) })
+      refl omega omega refl refl tt refl omega (cons-ne-nil _ _)
+      (Frames.cons (mk_chunk 1179471425 52 64)
+        (mk_frame 0 0 2 2 10 true false (Some (mk_chunk 1213221953 76 5)) (mk_chunk 1278758998 90 26))
+        [ mk_chunk 1179471425 124 76, mk_chunk 1179471425 208 76 ] [ mk_frame 0 0 2 2 10 true false (Some (mk_chunk 1213221953 148 5)) (mk_chunk 1278758998 162 37), mk_frame 0 0 2 2 10 true false (Some (mk_chunk 1213221953 232 5)) (mk_chunk 1278758998 246 37) ]
+        (refl, omega,
+          ([ mk_chunk 1213221953 76 5, mk_chunk 1278758998 90 26 ],
+            ChunkSeq.cons 68 116 [ mk_chunk 1278758998 90 26 ]
+            (ChunkSeq.cons 82 116 []
+            (ChunkSeq.nil 116)),
+            refl, frame_data_some (mk_chunk 1213221953 76 5) (mk_chunk 1278758998 90 26) refl refl, refl))
+       (Frames.cons (mk_chunk 1179471425 124 76)
+        (mk_frame 0 0 2 2 10 true false (Some (mk_chunk 1213221953 148 5)) (mk_chunk 1278758998 162 37))
+        [ mk_chunk 1179471425 208 76 ] [ mk_frame 0 0 2 2 10 true false (Some (mk_chunk 1213221953 232 5)) (mk_chunk 1278758998 246 37) ]
+        (refl, omega,
+          ([ mk_chunk 1213221953 148 5, mk_chunk 1278758998 162 37 ],
+            ChunkSeq.cons 140 200 [ mk_chunk 1278758998 162 37 ]
+            (ChunkSeq.cons 154 200 []
+            (ChunkSeq.nil 200)),
+            refl, frame_data_some (mk_chunk 1213221953 148 5) (mk_chunk 1278758998 162 37) refl refl, refl))
+       (Frames.cons (mk_chunk 1179471425 208 76)
+        (mk_frame 0 0 2 2 10 true false (Some (mk_chunk 1213221953 232 5)) (mk_chunk 1278758998 246 37))
+        [] []
+        (refl, omega,
+          ([ mk_chunk 1213221953 232 5, mk_chunk 1278758998 246 37 ],
+            ChunkSeq.cons 224 284 [ mk_chunk 1278758998 246 37 ]
+            (ChunkSeq.cons 238 284 []
+            (ChunkSeq.nil 284)),
+            refl, frame_data_some (mk_chunk 1213221953 232 5) (mk_chunk 1278758998 246 37) refl refl, refl))
+       (Frames.nil))))
+      ((omega, omega), ((omega, omega), ((omega, omega), tt)))
+
+pub has_alpha_q_alph_ignored : map (lib_has_alpha q_alph_ignored) (frames_of layout_q_alph_ignored) ≡ [ false, false, true ]
+unfolding decode_defs decode_quirks_defs alpha_defs anim_defs anim_quirks_defs lossless_defs
+has_alpha_q_alph_ignored = refl
+
+pub lib_q_alph_ignored :
+    decode_layout_with libwebp_quirks no_vp8 q_alph_ignored layout_q_alph_ignored ≡
+      Some (mk_output 2 2 true true false 2 2151686160
+        [ (10, [ 0, 0, 255, 255, 0, 0, 255, 255, 100, 150, 200, 255, 255, 255, 255, 255 ]),
+          (10, [ 255, 0, 0, 128, 0, 255, 0, 1, 9, 9, 9, 0, 10, 20, 30, 200 ]),
+          (10, [ 254, 0, 0, 192, 0, 255, 0, 1, 9, 9, 9, 0, 9, 19, 29, 243 ]) ])
+unfolding decode_defs decode_quirks_defs alpha_defs anim_defs anim_quirks_defs lossless_defs
+lib_q_alph_ignored = refl
+
+-- the existing specification (the Lean decoder's canvases, which are those of the file without the chunks)
+pub exact_q_alph_ignored :
+    decode_layout (spec_components no_vp8) q_alph_ignored layout_q_alph_ignored ≡
+      Some (mk_output 2 2 true true false 2 2151686160
+        [ (10, [ 0, 0, 255, 255, 0, 0, 255, 255, 100, 150, 200, 255, 255, 255, 255, 255 ]),
+          (10, [ 128, 0, 127, 255, 0, 1, 254, 255, 100, 150, 200, 255, 63, 71, 79, 255 ]),
+          (10, [ 192, 0, 63, 255, 0, 2, 253, 255, 100, 150, 200, 255, 21, 31, 41, 255 ]) ])
+unfolding decode_defs decode_quirks_defs alpha_defs anim_defs anim_quirks_defs lossless_defs
+exact_q_alph_ignored = refl
+
+-- the hint of a payload that is no lossless header
+pub lib_alpha_hint_none : lib_alpha_hint [ 1, 2, 3 ] ≡ false
+unfolding decode_defs decode_quirks_defs alpha_defs anim_defs anim_quirks_defs lossless_defs
+lib_alpha_hint_none = refl

@@ -1,0 +1,93 @@
+-- What runs between the headers and the loop over the rows: `VP8EnterCritical` after `io->setup()`,
+-- and `VP8InitFrame` with `AllocateMemory`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from native.List use get_or-eq_default, get_or-replicate, length-replicate
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.dec_vp8.specs.Blocks use filled
+from Rattle.dec_vp8.specs.Contexts use wipe_in
+from Rattle.dec_common.types use VP8Io
+from Rattle.dec_vp8.types use
+    vp8i_dec-VP8Decoder as VP8Decoder, vp8i_dec-VP8MB as VP8MB, vp8i_dec-VP8TopSamples as VP8TopSamples
+from Rattle.dec_vp8.specs.LoopRow use extra_rows
+from Rattle.dec_vp8.specs.Strength use Precomputes
+
+-- `VP8EnterCritical` gave `Ok`: `d0` before, `d` after, `io` as `setup` has left it. The filtered
+-- area is the whole frame when `io` crops nothing.
+pub record Entered (d0 : VP8Decoder) (io : VP8Io) (d : VP8Decoder) : Type 0 where
+  pub only : d ≡ record d0 {
+      filter_type = d.filter_type; tl_mb_x = d.tl_mb_x; tl_mb_y = d.tl_mb_y; br_mb_x = d.br_mb_x; br_mb_y = d.br_mb_y;
+      fstrengths = d.fstrengths;
+    }
+  pub kind : d.filter_type ≡ cond io.bypass_filtering 0 d0.filter_type
+  pub kinds : d.filter_type < 3
+  pub left : io.crop_left ≡ 0 → d.tl_mb_x ≡ 0
+  pub top : io.crop_top ≡ 0 → d.tl_mb_y ≡ 0
+  pub right : d0.mb_w ≤ (io.crop_right + 15) / 16 → d.br_mb_x ≡ d0.mb_w
+  pub bottom : d0.mb_h ≤ (io.crop_bottom + 15) / 16 → d.br_mb_y ≡ d0.mb_h
+  pub tab : Precomputes d.filter_type d0.filter_hdr d0.segment_hdr d.fstrengths
+
+abbrev pub mb_zero : VP8MB
+mb_zero = record { nz = 0; nz_dc = 0 }
+
+-- `VP8InitFrame`: the buffers, zero where the parser starts from them, and the caches' places.
+pub record Inited (d0 d : VP8Decoder) : Type 0 where
+  pub only : d ≡ record d0 {
+      cache_id = d.cache_id; num_caches = d.num_caches; thread_ctx = d.thread_ctx; intra_t = d.intra_t; intra_l = d.intra_l;
+      yuv_t = d.yuv_t; mb_info = d.mb_info; f_info = d.f_info; yuv_b = d.yuv_b; mb_data = d.mb_data; mb_x = d.mb_x;
+      cache_y = d.cache_y; cache_u = d.cache_u; cache_v = d.cache_v; cache_y_off = d.cache_y_off; cache_u_off = d.cache_u_off;
+      cache_v_off = d.cache_v_off; cache_y_stride = d.cache_y_stride; cache_uv_stride = d.cache_uv_stride;
+    }
+  pub slots : d.num_caches ≡ 1
+  pub slot : d.thread_ctx.id ≡ 0
+  pub col : d.mb_x ≡ 0
+  pub modes_top : (i : ℕ) → get_or d.intra_t i 0 ≡ 0
+  pub modes_left : d.intra_l ≡ [ 0, 0, 0, 0 ]
+  pub info : (i : ℕ) (m : VP8MB) → get_elem? d.mb_info i ≡ Some m → m ≡ mb_zero
+  pub y_stride : d.cache_y_stride ≡ 16 * d0.mb_w
+  pub uv_stride : d.cache_uv_stride ≡ 8 * d0.mb_w
+  pub y_off : d.cache_y_off ≡ extra_rows d0.filter_type * d.cache_y_stride
+  pub u_off : d.cache_u_off ≡ (extra_rows d0.filter_type / 2) * d.cache_uv_stride
+  pub v_off : d.cache_v_off ≡ (extra_rows d0.filter_type / 2) * d.cache_uv_stride
+  pub y_len : length d.cache_y ≡ d.cache_y_off + 16 * d.cache_y_stride
+  pub u_len : length d.cache_u ≡ d.cache_u_off + 8 * d.cache_uv_stride
+  pub v_len : length d.cache_v ≡ d.cache_v_off + 8 * d.cache_uv_stride
+  pub work : length d.yuv_b ≡ 832
+  pub tops : length d.yuv_t ≡ d0.mb_w
+
+-- ---- For the proof of `AllocateMemory`
+
+pub table_is : (t v : ℕ) → get_elem? (0 ∷ 2 ∷ 8 ∷ []) t ≡ Some v → v ≡ extra_rows t
+table_is zero v e = grind (e)
+table_is (suc zero) v e = grind (e)
+table_is (suc (suc zero)) v e = grind (e)
+table_is (suc (suc (suc t))) v e = absurd (grind (e))
+
+zeros_get : (n i : ℕ) → get_or {A = ℕ} (replicate n 0) i 0 ≡ 0
+zeros_get n i =
+    let z : ℕ = 0 in
+    let ways : (i < n) ⊎ (n ≤ i) = omega in
+    elim ways [
+      inl lt ↦ get_or-replicate z z n lt
+    | inr out ↦ (let far : length (replicate n z) ≤ i = omega (out, length-replicate n z) in get_or-eq_default (replicate n z) z far)
+    ]
+
+pub filled_zero : (n i : ℕ) → get_or (filled n 0 0 (replicate n 0)) i 0 ≡ 0
+filled_zero n i = wipe_in (λ k. 0 + k) n 0 i (replicate n 0) (inl (zeros_get n i))
+
+pub zeros_alike : (n i : ℕ) (m : VP8MB) → get_elem? (set (replicate n mb_zero) 0 mb_zero) i ≡ Some m → m ≡ mb_zero
+unfolding replicate
+zeros_alike zero i m e = absurd (grind (e))
+zeros_alike (suc n) zero m e = grind (e)
+zeros_alike (suc n) (suc i) m e = plain n i m e
+  where
+    plain : (n i : ℕ) (m : VP8MB) → get_elem? (replicate n mb_zero) i ≡ Some m → m ≡ mb_zero
+    plain zero i m e = absurd (grind (e))
+    plain (suc n) zero m e = grind (e)
+    plain (suc n) (suc i) m e = plain n i m e

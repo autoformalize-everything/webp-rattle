@@ -1,0 +1,136 @@
+-- The bytes that `webp_demux_get_frame` gives for a stored frame (`FragmentOf`, Called.antt), as the data of one
+-- animation frame that `webp_decode` reads (`FrameAt`, dec_webp/specs/Headers.antt): an optional 'ALPH' chunk, then the
+-- frame's bitstream chunk with its padding byte, and nothing after it.
+
+from Rattle.dec_webp.specs.Bytes use le32_bytes
+from Rattle.dec_webp.specs.Chunks use chunk_at, next_at
+from Rattle.dec_webp.specs.FrameData use frame_alpha, frame_payload
+from Rattle.dec_webp.specs.Headers use FrameAt
+from Rattle.demux.specs.Called use FragmentOf
+from Rattle.demux.specs.Store use Located
+from Rattle.demux.types use demux-ChunkData as ChunkData, demux-Frame as Frame
+from Rattle.webp_spec.specs.Bits use ALPH, VP8L, byte, u32
+from Rattle.webp_spec.specs.Container use Chunk
+from Rattle.webp_spec.specs.Decode use payload
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, inl, inr, length, ltb, min, refl, take, true, false, ℕ, ◌%◌, ◌+◌, ◌-◌,
+    ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use
+    drop-drop, drop-take, get_elem?, get_or-drop, get_or-take, length-drop, length-take_of_le, take-take
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- A slice of a list
+
+cut_byte : (d : List ℕ) (p n i : ℕ) → i < n → byte (take n (drop p d)) i ≡ byte d (p + i)
+cut_byte d p n i lt = get_or-take n (drop p d) i 0 lt ∙ get_or-drop p d i 0
+
+pub cut_u32 : (d : List ℕ) (p n i : ℕ) → i + 4 ≤ n → u32 (take n (drop p d)) i ≡ u32 d (p + i)
+cut_u32 d p n i lt =
+    let s = take n (drop p d) in
+    let w : (k : ℕ) → k < 4 → byte s (i + k) ≡ byte d (p + i + k) =
+        λ k b. cut_byte d p n (i + k) (omega (b, lt)) ∙ ap (byte d) omega in
+    let z : i + 0 ≡ i = omega in
+    let z2 : p + i + 0 ≡ p + i = omega in
+    le32_bytes s i
+      ∙ omega (ap (byte s) z, ap (byte d) z2, w 0 omega, w 1 omega, w 2 omega, w 3 omega)
+      ∙ sym (le32_bytes d (p + i))
+
+pub cut_part : (d : List ℕ) (p n j k : ℕ) → j + k ≤ n → take k (drop j (take n (drop p d))) ≡ take k (drop (p + j) d)
+cut_part d p n j k le =
+    ap (take k) (drop-take j n (drop p d))
+      ∙ take-take k (n - j) (drop j (drop p d))
+      ∙ (λ i. take (let e : min k (n - j) ≡ k = omega (le) in e i) (drop-drop j p d i))
+
+-- ---- The frame's data
+
+-- The slice `s` of the file `d` is the data of a frame with the chunks `alph` and `bits`.
+pub record FrameCut (d s : List ℕ) (alph : Option Chunk) (bits : Chunk) : Type 0 where
+  pub q : ℕ
+  pub own : Option Chunk
+  pub at : FrameAt s q own
+  pub tag : u32 s q ≡ bits.tag
+  pub pay : frame_payload s q ≡ payload d bits
+  pub size : length s ≡ q + 8 + (bits.size + bits.size % 2)
+  pub alpha : bits.tag ≢ VP8L → frame_alpha s own ≡ frame_alpha d alph
+
+part_is : (d : List ℕ) (c : Chunk) → take c.size (drop c.off d) ≡ payload d c
+part_is d c = ap (λ n. take n (drop c.off d)) (let e : c.size ≡ c.off + c.size - c.off = omega in e)
+
+-- The slice from `p` on with the bitstream chunk at `q` in it.
+bits_cut : (d : List ℕ) (p n q at : ℕ) (bits : Chunk) → bits ≡ chunk_at d at → at ≡ p + q
+    → n ≡ q + (8 + bits.size + bits.size % 2) → p + n ≤ length d
+    → let s = take n (drop p d) in
+      (u32 s q ≡ bits.tag) × (u32 s (q + 4) ≡ bits.size) × (frame_payload s q ≡ payload d bits)
+      × (length s ≡ q + 8 + (bits.size + bits.size % 2))
+bits_cut d p n q at bits is here size fits =
+    let s = take n (drop p d) in
+    let z4 : p + (q + 4) ≡ at + 4 = omega (here) in
+    let z8 : p + (q + 8) ≡ bits.off = omega (here, ap (λ c. c.off) is) in
+    let tag : u32 s q ≡ bits.tag =
+        cut_u32 d p n q (omega (size)) ∙ ap (u32 d) (sym here) ∙ sym (ap (λ c. c.tag) is) in
+    let len : u32 s (q + 4) ≡ bits.size =
+        cut_u32 d p n (q + 4) (omega (size)) ∙ ap (u32 d) z4 ∙ sym (ap (λ c. c.size) is) in
+    ( tag, len
+    , (λ j. take (len j) (drop (q + 8) s)) ∙ cut_part d p n (q + 8) bits.size (omega (size))
+        ∙ ap (λ o. take bits.size (drop o d)) z8 ∙ part_is d bits
+    , length-take_of_le n (drop p d) (omega (length-drop p d, fits)) ∙ omega (size) )
+
+-- **What `webp_demux_get_frame` gives is the data of the frame.**
+pub fragment_cut : {d : List ℕ} {alph : Option Chunk} {bits : Chunk} {fr : Frame} {p n : ℕ} → Located d alph bits fr
+    → FragmentOf fr p n → FrameCut d (take n (drop p d)) alph bits
+fragment_cut {d} {alph} {bits} {fr} {p} {n} loc frag =
+    let im = loc.0 in
+    let al = loc.1 in
+    let e0 : frag.0 ≡ im = some-injective frag.0 im (sym frag.2 ∙ ap (λ l. get_elem? l 0) loc.2) in
+    let e1 : frag.1 ≡ al = some-injective frag.1 al (sym frag.3 ∙ ap (λ l. get_elem? l 1) loc.2) in
+    let p_is : p ≡ cond (ltb 0 al.size) al.offset im.offset =
+        frag.4 ∙ (λ j. cond (ltb 0 (e1 j).size) (e1 j).offset (e0 j).offset) in
+    let n_is : n ≡ im.size
+                + cond (ltb 0 al.size) (al.size + cond (ltb 0 im.offset) (im.offset - (al.offset + al.size)) 0) 0 =
+        frag.5
+          ∙ (λ j. (e0 j).size
+                + cond (ltb 0 (e1 j).size)
+                    ((e1 j).size + cond (ltb 0 (e0 j).offset) ((e0 j).offset - ((e1 j).offset + (e1 j).size)) 0) 0) in
+    let s = take n (drop p d) in
+    elim loc.7 [
+      inl plain ↦
+        let off : ltb 0 al.size ≡ false = ap (ltb 0) plain.0 in
+        let p0 : p ≡ im.offset = p_is ∙ ap (λ b. cond b al.offset im.offset) off in
+        let n0 : n ≡ im.size + 0 =
+            n_is ∙ ap (λ b. im.size + cond b (al.size + cond (ltb 0 im.offset) (im.offset - (al.offset + al.size)) 0) 0) off in
+        let c = bits_cut d p n 0 im.offset bits loc.3 (omega (p0)) (omega (n0, loc.4)) (omega (n0, p0, loc.5)) in
+        record {
+          q = 0; own = None;
+          at = (omega (c.1, c.3), omega (c.1, loc.6), inl (refl, refl));
+          tag = c.0; pay = c.2; size = c.3;
+          alpha = λ lossy. elim plain.1 [ inl none ↦ sym (ap (frame_alpha d) none) | inr tag ↦ absurd (lossy tag) ] }
+    | inr with_alpha ↦
+        let next = with_alpha.3 in
+        let on : ltb 0 al.size ≡ true = positive al.size (omega (next)) in
+        let on2 : ltb 0 im.offset ≡ true = positive im.offset (omega (next, with_alpha.4)) in
+        let p0 : p ≡ al.offset = p_is ∙ ap (λ b. cond b al.offset im.offset) on in
+        let n0 : n ≡ im.size + (al.size + (im.offset - (al.offset + al.size))) =
+            n_is ∙ (λ j. im.size + cond (on j) (al.size + cond (on2 j) (im.offset - (al.offset + al.size)) 0) 0) in
+        let n1 : n ≡ al.size + (8 + bits.size + bits.size % 2) = omega (n0, with_alpha.4, loc.4) in
+        let c = bits_cut d p n al.size im.offset bits loc.3 (omega (p0, with_alpha.4)) n1 (omega (n0, p0, loc.5, with_alpha.4)) in
+        let z4 : p + 4 ≡ al.offset + 4 = omega (p0) in
+        let z0 : p + 0 ≡ al.offset = omega (p0) in
+        let t0 : u32 s 0 ≡ u32 d al.offset = cut_u32 d p n 0 (omega (n1)) ∙ ap (u32 d) z0 in
+        let l0 : u32 s 4 ≡ u32 d (al.offset + 4) = cut_u32 d p n 4 (omega (n1)) ∙ ap (u32 d) z4 in
+        let z8 : p + 8 ≡ al.offset + 8 = omega (p0) in
+        record {
+          q = al.size; own = Some (chunk_at s 0);
+          at = ( omega (c.1, c.3), omega (c.1, loc.6)
+               , inr (t0 ∙ with_alpha.1, omega (l0, with_alpha.2), omega (next, l0), refl) );
+          tag = c.0; pay = c.2; size = c.3;
+          alpha =
+            λ lossy.
+              ap (λ l. Some l)
+                (sym (part_is s (chunk_at s 0)) ∙ (λ j. take (l0 j) (drop 8 s)) ∙ cut_part d p n 8 (u32 d (al.offset + 4)) (omega (n1, next))
+                  ∙ ap (λ o. take (u32 d (al.offset + 4)) (drop o d)) z8 ∙ part_is d (chunk_at d al.offset))
+                ∙ sym (ap (frame_alpha d) with_alpha.0) }
+    ]
+  where
+    positive : (n : ℕ) → 1 ≤ n → ltb 0 n ≡ true
+    positive n h = grind

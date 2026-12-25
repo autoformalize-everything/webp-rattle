@@ -1,0 +1,119 @@
+-- Inverse transforms (RFC 6386 §14.3, §14.4; reference source §20.8 `idct_add.c`).
+-- Translated from webp-lean/WebP/Spec/VP8/IdctAdd.lean.
+--
+-- `vp8_dixie_walsh` and `vp8_dixie_idct_add`, with their C integer semantics: intermediate
+-- results computed in `int` and stored in `short` arrays are truncated to 16 bits (`to_short`),
+-- `>>` on negative `int`s is an arithmetic shift (**[interp]** implementation-defined in C;
+-- arithmetic on every compiler the reference decoder is built with), and pixels are clamped
+-- with `CLAMP_255` and stored as `unsigned char`.
+--
+-- Image planes are byte lists addressed by a pointer (an index) and a stride, exactly like the
+-- reference code's `unsigned char *` arithmetic.
+--
+-- Rendering: `>>>` on `Int` is `asr` (it rounds down); each assignment `op := ..` of a loop's
+-- body is a `let` that binds the name again.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, [], pos, ℕ, ℤ, ◌%◌, ◌*◌, ◌+◌, ◌∷◌
+from RattleIntegers.Integer use ltb_ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌
+from Rattle.webp_spec_vp8.specs.Basics use asr, for_range, to_nat, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.BoolDecoder use byte_at
+from Rattle.webp_spec_vp8.specs.Tokens use to_short, tokens_computes
+from native.List use get_or, replicate, set
+
+-- Lean `px`: read the `unsigned char` at index `i` of a plane (as an `int`).
+abbrev pub px : (b : List ℕ) (i : ℕ) → ℤ
+px b i = pos (byte_at b i)
+
+-- Lean `setPx`: store an `unsigned char` (the value is in `[0, 255]` at every call site).
+-- Out of the plane nothing is stored, as in Lean; a value out of range is cut as Lean's
+-- `v.toNat.toUInt8` cuts it.
+abbrev pub set_px : (b : List ℕ) (i : ℕ) (v : ℤ) → List ℕ
+set_px b i v = set b i (to_nat v % 256)
+
+-- Lean `clamp255`: `CLAMP_255(x)` (dixie.h).
+unfoldable pub clamp255 : ℤ → ℤ
+clamp255 x = if ltb_ℤ x (pos 0) then pos 0 else if ltb_ℤ (pos 255) x then pos 255 else x
+
+-- Lean `walsh`: `vp8_dixie_walsh(input, output)`: inverse Walsh–Hadamard transform of the Y2
+-- block (§14.3). `input` is `coeffs[off, off + 16)`; returns `output[16]`.
+unfoldable pub walsh : (coeffs : List ℤ) (off : ℕ) → List ℤ
+walsh coeffs off =
+    let ip : ℕ → ℤ = λ k. get_or coeffs (off + k) (pos 0) in
+    let op : List ℤ = replicate 16 (pos 0) in
+    let op : List ℤ =
+      for_range 0 4 op λ i op.
+        let a1 : ℤ = ip (i + 0) +ℤ ip (i + 12) in
+        let b1 : ℤ = ip (i + 4) +ℤ ip (i + 8) in
+        let c1 : ℤ = ip (i + 4) -ℤ ip (i + 8) in
+        let d1 : ℤ = ip (i + 0) -ℤ ip (i + 12) in
+        let op : List ℤ = set op (i + 0) (to_short (a1 +ℤ b1)) in
+        let op : List ℤ = set op (i + 4) (to_short (c1 +ℤ d1)) in
+        let op : List ℤ = set op (i + 8) (to_short (a1 -ℤ b1)) in
+        set op (i + 12) (to_short (d1 -ℤ c1)) in
+    for_range 0 4 op λ i op.
+      let ip : ℕ → ℤ = λ k. get_or op (4 * i + k) (pos 0) in
+      let a1 : ℤ = ip 0 +ℤ ip 3 in
+      let b1 : ℤ = ip 1 +ℤ ip 2 in
+      let c1 : ℤ = ip 1 -ℤ ip 2 in
+      let d1 : ℤ = ip 0 -ℤ ip 3 in
+      let a2 : ℤ = a1 +ℤ b1 in
+      let b2 : ℤ = c1 +ℤ d1 in
+      let c2 : ℤ = a1 -ℤ b1 in
+      let d2 : ℤ = d1 -ℤ c1 in
+      let op : List ℤ = set op (4 * i + 0) (to_short (asr (a2 +ℤ pos 3) 3)) in
+      let op : List ℤ = set op (4 * i + 1) (to_short (asr (b2 +ℤ pos 3) 3)) in
+      let op : List ℤ = set op (4 * i + 2) (to_short (asr (c2 +ℤ pos 3) 3)) in
+      set op (4 * i + 3) (to_short (asr (d2 +ℤ pos 3) 3))
+
+-- Lean `cospi8sqrt2minus1`.
+abbrev pub cospi8sqrt2minus1 : ℤ
+cospi8sqrt2minus1 = pos 20091
+
+-- Lean `sinpi8sqrt2`.
+abbrev pub sinpi8sqrt2 : ℤ
+sinpi8sqrt2 = pos 35468
+
+-- Lean `idctColumns`: `idct_columns(input, output)`: first (vertical) pass of the inverse DCT
+-- (§14.4), on `coeffs[off, off + 16)`, results stored in `short tmp[16]`.
+unfoldable pub idct_columns : (coeffs : List ℤ) (off : ℕ) → List ℤ
+idct_columns coeffs off =
+    let op : List ℤ = replicate 16 (pos 0) in
+    for_range 0 4 op λ i op.
+      let ip : ℕ → ℤ = λ k. get_or coeffs (off + i + k) (pos 0) in
+      let a1 : ℤ = ip 0 +ℤ ip 8 in
+      let b1 : ℤ = ip 0 -ℤ ip 8 in
+      let temp1 : ℤ = asr (ip 4 *ℤ sinpi8sqrt2) 16 in
+      let temp2 : ℤ = ip 12 +ℤ asr (ip 12 *ℤ cospi8sqrt2minus1) 16 in
+      let c1 : ℤ = temp1 -ℤ temp2 in
+      let temp1 : ℤ = ip 4 +ℤ asr (ip 4 *ℤ cospi8sqrt2minus1) 16 in
+      let temp2 : ℤ = asr (ip 12 *ℤ sinpi8sqrt2) 16 in
+      let d1 : ℤ = temp1 +ℤ temp2 in
+      let op : List ℤ = set op (i + 4 * 0) (to_short (a1 +ℤ d1)) in
+      let op : List ℤ = set op (i + 4 * 3) (to_short (a1 -ℤ d1)) in
+      let op : List ℤ = set op (i + 4 * 1) (to_short (b1 +ℤ c1)) in
+      set op (i + 4 * 2) (to_short (b1 -ℤ c1))
+
+-- Lean `idctAdd`: `vp8_dixie_idct_add(recon, predict, stride, coeffs)` with
+-- `recon = predict = p`: add the inverse DCT of `coeffs[off, off + 16)` to the 4×4 prediction at
+-- `p` (§14.4, §14.5).
+unfoldable pub idct_add : (b : List ℕ) (p stride : ℕ) (coeffs : List ℤ) (off : ℕ) → List ℕ
+idct_add b p stride coeffs off =
+    let tmp : List ℤ = idct_columns coeffs off in
+    for_range 0 4 b λ i b.
+      let c : ℕ → ℤ = λ k. get_or tmp (4 * i + k) (pos 0) in
+      let a1 : ℤ = c 0 +ℤ c 2 in
+      let b1 : ℤ = c 0 -ℤ c 2 in
+      let temp1 : ℤ = asr (c 1 *ℤ sinpi8sqrt2) 16 in
+      let temp2 : ℤ = c 3 +ℤ asr (c 3 *ℤ cospi8sqrt2minus1) 16 in
+      let c1 : ℤ = temp1 -ℤ temp2 in
+      let temp1 : ℤ = c 1 +ℤ asr (c 1 *ℤ cospi8sqrt2minus1) 16 in
+      let temp2 : ℤ = asr (c 3 *ℤ sinpi8sqrt2) 16 in
+      let d1 : ℤ = temp1 +ℤ temp2 in
+      let r : ℕ = p + i * stride in
+      let b : List ℕ = set_px b (r + 0) (clamp255 (px b (r + 0) +ℤ asr (a1 +ℤ d1 +ℤ pos 4) 3)) in
+      let b : List ℕ = set_px b (r + 3) (clamp255 (px b (r + 3) +ℤ asr (a1 -ℤ d1 +ℤ pos 4) 3)) in
+      let b : List ℕ = set_px b (r + 1) (clamp255 (px b (r + 1) +ℤ asr (b1 +ℤ c1 +ℤ pos 4) 3)) in
+      set_px b (r + 2) (clamp255 (px b (r + 2) +ℤ asr (b1 -ℤ c1 +ℤ pos 4) 3))
+
+pub unfolding idct_add_computes = (tokens_computes, clamp255, walsh, idct_columns, idct_add)

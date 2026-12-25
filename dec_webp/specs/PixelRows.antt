@@ -1,0 +1,575 @@
+-- What one call of the upsampler writes, byte by byte, wherever the two rows of pixels lie:
+-- `upsample_rows` (dsp_yuv) writes the same `4 * len` bytes a row for every buffer, stride and
+-- offset, and no other byte. So the port's calls, on a buffer of any stride and any contents, can be
+-- compared with the specification's, on a picture of `4 * width` bytes a row.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.dsp_yuv.specs.Upsample use
+    bottom_even, bottom_odd, edge, first_step, for_count_snoc, last_step, pair_step, top_even, top_odd, upsample_rows
+from Rattle.dsp_yuv.specs.Yuv use put_at, put_rgb
+from Rattle.webp_spec_vp8.specs.Basics use for_count, for_range, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.ToRGBA use rd_plane, wr_plane, yuv_to_b, yuv_to_g, yuv_to_r
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, get_or-set-ne, get_or-set_same,
+    length-set, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The `n` bytes of `one` from `a` on are those of `two` from `b` on.
+abbrev pub Agree : (one two : List ℕ) (a b n : ℕ) → Type 0
+Agree one two a b n = (i : ℕ) → i < n → get_or one (a + i) 0 ≡ get_or two (b + i) 0
+
+-- `k` is not one of the `n` bytes from `a` on.
+abbrev pub Off : (a n k : ℕ) → Type 0
+Off a n k = (k < a) ⊎ (a + n ≤ k)
+
+-- ---- One pixel
+
+pub put_length : (out : List ℕ) (o y u v : ℕ) → length (put_at out o y u v) ≡ length out
+put_length out o y u v =
+    let r = yuv_to_r y v % 256 in
+    let g = yuv_to_g y u v % 256 in
+    let b = yuv_to_b y u % 256 in
+    let w1 = set out o r in
+    let w2 = set w1 (o + 1) g in
+    let w3 = set w2 (o + 2) b in
+    length-set w3 (o + 3) (255 % 256) ∙ length-set w2 (o + 2) b ∙ length-set w1 (o + 1) g ∙ length-set out o r
+
+pub put_off : (out : List ℕ) (o y u v k : ℕ) → Off o 4 k → get_or (put_at out o y u v) k 0 ≡ get_or out k 0
+put_off out o y u v k off =
+    let r = yuv_to_r y v % 256 in
+    let g = yuv_to_g y u v % 256 in
+    let b = yuv_to_b y u % 256 in
+    let w1 = set out o r in
+    let w2 = set w1 (o + 1) g in
+    let w3 = set w2 (o + 2) b in
+    get_or-set-ne w3 (o + 3) k (255 % 256) 0 (λ e. absurd (omega only (e, off)))
+    ∙ get_or-set-ne w2 (o + 2) k b 0 (λ e. absurd (omega only (e, off)))
+    ∙ get_or-set-ne w1 (o + 1) k g 0 (λ e. absurd (omega only (e, off)))
+    ∙ get_or-set-ne out o k r 0 (λ e. absurd (omega only (e, off)))
+
+-- The four bytes of a pixel, by their number.
+abbrev pub channel : (y u v i : ℕ) → ℕ
+channel y u v zero = yuv_to_r y v % 256
+channel y u v (suc zero) = yuv_to_g y u v % 256
+channel y u v (suc (suc zero)) = yuv_to_b y u % 256
+channel y u v (suc (suc (suc i))) = 255
+
+pub put_on : (out : List ℕ) (o y u v i : ℕ) → i < 4 → o + 4 ≤ length out
+    → get_or (put_at out o y u v) (o + i) 0 ≡ channel y u v i
+put_on out o y u v i lt room =
+    go i lt
+  where
+    w1 : List ℕ
+    w1 = set out o (yuv_to_r y v % 256)
+    w2 : List ℕ
+    w2 = set w1 (o + 1) (yuv_to_g y u v % 256)
+    w3 : List ℕ
+    w3 = set w2 (o + 2) (yuv_to_b y u % 256)
+    l1 : length w1 ≡ length out
+    l1 = length-set out o (yuv_to_r y v % 256)
+    l2 : length w2 ≡ length out
+    l2 = length-set w1 (o + 1) (yuv_to_g y u v % 256) ∙ l1
+    l3 : length w3 ≡ length out
+    l3 = length-set w2 (o + 2) (yuv_to_b y u % 256) ∙ l2
+    go : (i : ℕ) → i < 4 → get_or (set w3 (o + 3) (255 % 256)) (o + i) 0 ≡ channel y u v i
+    go zero lt =
+        get_or-set-ne w3 (o + 3) (o + 0) (255 % 256) 0 (λ e. absurd (omega only (e)))
+        ∙ get_or-set-ne w2 (o + 2) (o + 0) (yuv_to_b y u % 256) 0 (λ e. absurd (omega only (e)))
+        ∙ get_or-set-ne w1 (o + 1) (o + 0) (yuv_to_g y u v % 256) 0 (λ e. absurd (omega only (e)))
+        ∙ ap (λ p. get_or w1 p 0) omega
+        ∙ get_or-set_same out o (yuv_to_r y v % 256) 0 (omega only (room))
+    go (suc zero) lt =
+        get_or-set-ne w3 (o + 3) (o + 1) (255 % 256) 0 (λ e. absurd (omega only (e)))
+        ∙ get_or-set-ne w2 (o + 2) (o + 1) (yuv_to_b y u % 256) 0 (λ e. absurd (omega only (e)))
+        ∙ get_or-set_same w1 (o + 1) (yuv_to_g y u v % 256) 0 (omega only (room, l1))
+    go (suc (suc zero)) lt =
+        get_or-set-ne w3 (o + 3) (o + 2) (255 % 256) 0 (λ e. absurd (omega only (e)))
+        ∙ get_or-set_same w2 (o + 2) (yuv_to_b y u % 256) 0 (omega only (room, l2))
+    go (suc (suc (suc zero))) lt = get_or-set_same w3 (o + 3) (255 % 256) 0 (omega only (room, l3))
+    go (suc (suc (suc (suc i)))) lt = absurd (omega only (lt))
+
+-- Two buffers that agree on a row up to the pixel at `n` agree up to the next one, after the same
+-- pixel is written there. `oa` and `ob` are the offsets of that pixel, in whatever form.
+pub agree_more : (one two : List ℕ) (a b n oa ob y u v : ℕ) → Agree one two a b n → oa ≡ a + n → ob ≡ b + n
+    → a + n + 4 ≤ length one → b + n + 4 ≤ length two
+    → Agree (put_at one oa y u v) (put_at two ob y u v) a b (n + 4)
+agree_more one two a b n oa ob y u v before ea eb ra rb i lt =
+    let cases : (i < n) ⊎ (n ≤ i) = omega in
+    elim cases [
+      inl old ↦
+        put_off one oa y u v (a + i) (inl (omega only (old, ea)))
+        ∙ before i old
+        ∙ sym (put_off two ob y u v (b + i) (inl (omega only (old, eb))))
+    | inr new ↦
+        let here : a + i ≡ oa + (i - n) = omega only (new, ea) in
+        let there : b + i ≡ ob + (i - n) = omega only (new, eb) in
+        let small : i - n < 4 = omega only (lt, new) in
+        ap (λ p. get_or (put_at one oa y u v) p 0) here
+        ∙ put_on one oa y u v (i - n) small (omega only (ea, ra))
+        ∙ sym (put_on two ob y u v (i - n) small (omega only (eb, rb)))
+        ∙ sym (ap (λ p. get_or (put_at two ob y u v) p 0) there)
+    ]
+
+-- Pixels written elsewhere leave the agreement alone.
+pub agree_off : (one two : List ℕ) (a b n oa ob y u v : ℕ) → Agree one two a b n
+    → (oa + 4 ≤ a) ⊎ (a + n ≤ oa) → (ob + 4 ≤ b) ⊎ (b + n ≤ ob)
+    → Agree (put_at one oa y u v) (put_at two ob y u v) a b n
+agree_off one two a b n oa ob y u v before fa fb i lt =
+    let na : Off oa 4 (a + i) = elim fa [ inl x ↦ inr (omega only (x)) | inr x ↦ inl (omega only (x, lt)) ] in
+    let nb : Off ob 4 (b + i) = elim fb [ inl x ↦ inr (omega only (x)) | inr x ↦ inl (omega only (x, lt)) ] in
+    put_off one oa y u v (a + i) na ∙ before i lt ∙ sym (put_off two ob y u v (b + i) nb)
+
+-- ---- One call
+
+-- The rows of pixels of a call lie in the buffer, the bottom one (if there is one) after the top one.
+abbrev pub Room : (len total td bd : ℕ) (by : Option (List ℕ)) → Type 0
+Room len total td bd None = td + 4 * len ≤ total
+Room len total td bd (Some row) = (td + 4 * len ≤ bd) × (bd + 4 * len ≤ total)
+
+-- Two buffers agree on the first `n` bytes of the rows of a call.
+abbrev pub AgreeRows : (one two : List ℕ) (ta ba tb bb n : ℕ) (by : Option (List ℕ)) → Type 0
+AgreeRows one two ta ba tb bb n None = Agree one two ta tb n
+AgreeRows one two ta ba tb bb n (Some row) = Agree one two ta tb n × Agree one two ba bb n
+
+-- `k` is in no row of pixels of a call.
+abbrev pub OffRows : (td bd len k : ℕ) (by : Option (List ℕ)) → Type 0
+OffRows td bd len k None = Off td (4 * len) k
+OffRows td bd len k (Some row) = Off td (4 * len) k × Off bd (4 * len) k
+
+none_yet : (one two : List ℕ) (a b : ℕ) → Agree one two a b 0
+none_yet one two a b i lt = absurd (omega only (lt))
+
+agree_cast : (one two : List ℕ) (a b n m : ℕ) → n ≡ m → Agree one two a b n → Agree one two a b m
+agree_cast one two a b n m e h = subst (λ n. Agree one two a b n) e h
+
+-- Two buffers of calls on the same rows: `one` with the rows of pixels at `ta`, `ba`, and `two` with
+-- them at `tb`, `bb`.
+abbrev pub Both : (one two : List ℕ) (ta ba tb bb len n : ℕ) (by : Option (List ℕ)) → Type 0
+Both one two ta ba tb bb len n by =
+    AgreeRows one two ta ba tb bb n by × Room len (length one) ta ba by × Room len (length two) tb bb by
+
+room_cast : (len n m td bd : ℕ) (by : Option (List ℕ)) → n ≡ m → Room len n td bd by → Room len m td bd by
+room_cast len n m td bd by e r = subst (λ t. Room len t td bd by) e r
+
+-- A pixel in the top row and, if there is a bottom row, one in it: both at the byte `n` of the row.
+pixels : (by : Option (List ℕ)) (out : List ℕ) (ot ob yt ut vt : ℕ) (yb : List ℕ → ℕ) (ub vb : ℕ) → List ℕ
+unfolding put_at
+pixels None out ot ob yt ut vt yb ub vb = put_at out ot yt ut vt
+pixels (Some row) out ot ob yt ut vt yb ub vb = put_at (put_at out ot yt ut vt) ob (yb row) ub vb
+
+pixels_length : (by : Option (List ℕ)) (out : List ℕ) (ot ob yt ut vt : ℕ) (yb : List ℕ → ℕ) (ub vb : ℕ)
+    → length (pixels by out ot ob yt ut vt yb ub vb) ≡ length out
+unfolding pixels
+pixels_length None out ot ob yt ut vt yb ub vb = put_length out ot yt ut vt
+pixels_length (Some row) out ot ob yt ut vt yb ub vb =
+    put_length (put_at out ot yt ut vt) ob (yb row) ub vb ∙ put_length out ot yt ut vt
+
+pixels_agree : (by : Option (List ℕ)) (one two : List ℕ) (ta ba tb bb len n oat oab obt obb yt ut vt : ℕ)
+    (yb : List ℕ → ℕ) (ub vb : ℕ)
+    → Both one two ta ba tb bb len n by → n + 4 ≤ 4 * len
+    → oat ≡ ta + n → oab ≡ ba + n → obt ≡ tb + n → obb ≡ bb + n
+    → Both (pixels by one oat oab yt ut vt yb ub vb) (pixels by two obt obb yt ut vt yb ub vb) ta ba tb bb len
+        (n + 4) by
+unfolding pixels
+pixels_agree None one two ta ba tb bb len n oat oab obt obb yt ut vt yb ub vb h le eat eab ebt ebb =
+    ( agree_more one two ta tb n oat obt yt ut vt h.0 eat ebt (omega only (h.1, le)) (omega only (h.2, le))
+    , room_cast len (length one) _ ta ba None (sym (put_length one oat yt ut vt)) h.1
+    , room_cast len (length two) _ tb bb None (sym (put_length two obt yt ut vt)) h.2 )
+pixels_agree (Some row) one two ta ba tb bb len n oat oab obt obb yt ut vt yb ub vb h le eat eab ebt ebb =
+    let l1 : length (put_at one oat yt ut vt) ≡ length one = put_length one oat yt ut vt in
+    let l2 : length (put_at two obt yt ut vt) ≡ length two = put_length two obt yt ut vt in
+    let top =
+        agree_more one two ta tb n oat obt yt ut vt h.0.0 eat ebt (omega only (h.1.0, h.1.1, le))
+          (omega only (h.2.0, h.2.1, le)) in
+    let low =
+        agree_off one two ba bb n oat obt yt ut vt h.0.1 (inl (omega only (h.1.0, le, eat)))
+          (inl (omega only (h.2.0, le, ebt))) in
+    ( ( agree_off (put_at one oat yt ut vt) (put_at two obt yt ut vt) ta tb (n + 4) oab obb (yb row) ub vb top
+          (inr (omega only (h.1.0, le, eab))) (inr (omega only (h.2.0, le, ebb)))
+      , agree_more (put_at one oat yt ut vt) (put_at two obt yt ut vt) ba bb n oab obb (yb row) ub vb low eab ebb
+          (omega only (h.1.1, l1, le)) (omega only (h.2.1, l2, le)) )
+    , room_cast len (length one) _ ta ba (Some row)
+        (sym (put_length (put_at one oat yt ut vt) oab (yb row) ub vb ∙ l1)) h.1
+    , room_cast len (length two) _ tb bb (Some row)
+        (sym (put_length (put_at two obt yt ut vt) obb (yb row) ub vb ∙ l2)) h.2 )
+
+pixels_off : (by : Option (List ℕ)) (out : List ℕ) (td bd len n ot ob yt ut vt : ℕ) (yb : List ℕ → ℕ)
+    (ub vb k : ℕ) → n + 4 ≤ 4 * len → ot ≡ td + n → ob ≡ bd + n → OffRows td bd len k by
+    → get_or (pixels by out ot ob yt ut vt yb ub vb) k 0 ≡ get_or out k 0
+unfolding pixels
+pixels_off None out td bd len n ot ob yt ut vt yb ub vb k le et eb off =
+    put_off out ot yt ut vt k (elim off [ inl x ↦ inl (omega only (x, et)) | inr x ↦ inr (omega only (x, et, le)) ])
+pixels_off (Some row) out td bd len n ot ob yt ut vt yb ub vb k le et eb off =
+    put_off (put_at out ot yt ut vt) ob (yb row) ub vb k
+      (elim off.1 [ inl x ↦ inl (omega only (x, eb)) | inr x ↦ inr (omega only (x, eb, le)) ])
+    ∙ put_off out ot yt ut vt k
+      (elim off.0 [ inl x ↦ inl (omega only (x, et)) | inr x ↦ inr (omega only (x, et, le)) ])
+
+-- Two pixels in the top row, then two in the bottom row: the order of one turn of the upsampler's loop.
+pair4 : (by : Option (List ℕ)) (out : List ℕ) (t1 t2 b1 b2 y1 u1 v1 y2 u2 v2 : ℕ) (g1 g2 : List ℕ → ℕ)
+    (p1 q1 p2 q2 : ℕ) → List ℕ
+pair4 None out t1 t2 b1 b2 y1 u1 v1 y2 u2 v2 g1 g2 p1 q1 p2 q2 = put_at (put_at out t1 y1 u1 v1) t2 y2 u2 v2
+pair4 (Some row) out t1 t2 b1 b2 y1 u1 v1 y2 u2 v2 g1 g2 p1 q1 p2 q2 =
+    put_at (put_at (put_at (put_at out t1 y1 u1 v1) t2 y2 u2 v2) b1 (g1 row) p1 q1) b2 (g2 row) p2 q2
+
+pair4_length : (by : Option (List ℕ)) (out : List ℕ) (t1 t2 b1 b2 y1 u1 v1 y2 u2 v2 : ℕ) (g1 g2 : List ℕ → ℕ)
+    (p1 q1 p2 q2 : ℕ)
+    → length (pair4 by out t1 t2 b1 b2 y1 u1 v1 y2 u2 v2 g1 g2 p1 q1 p2 q2) ≡ length out
+unfolding pair4
+pair4_length None out t1 t2 b1 b2 y1 u1 v1 y2 u2 v2 g1 g2 p1 q1 p2 q2 =
+    put_length (put_at out t1 y1 u1 v1) t2 y2 u2 v2 ∙ put_length out t1 y1 u1 v1
+pair4_length (Some row) out t1 t2 b1 b2 y1 u1 v1 y2 u2 v2 g1 g2 p1 q1 p2 q2 =
+    let w1 = put_at out t1 y1 u1 v1 in
+    let w2 = put_at w1 t2 y2 u2 v2 in
+    let w3 = put_at w2 b1 (g1 row) p1 q1 in
+    put_length w3 b2 (g2 row) p2 q2 ∙ put_length w2 b1 (g1 row) p1 q1 ∙ put_length w1 t2 y2 u2 v2
+    ∙ put_length out t1 y1 u1 v1
+
+two_more : (one two : List ℕ) (a b n oa1 oa2 ob1 ob2 y1 u1 v1 y2 u2 v2 : ℕ) → Agree one two a b n
+    → oa1 ≡ a + n → oa2 ≡ a + (n + 4) → ob1 ≡ b + n → ob2 ≡ b + (n + 4)
+    → a + n + 8 ≤ length one → b + n + 8 ≤ length two
+    → Agree (put_at (put_at one oa1 y1 u1 v1) oa2 y2 u2 v2) (put_at (put_at two ob1 y1 u1 v1) ob2 y2 u2 v2) a b
+        (n + 8)
+two_more one two a b n oa1 oa2 ob1 ob2 y1 u1 v1 y2 u2 v2 h ea1 ea2 eb1 eb2 ra rb =
+    let one1 = put_at one oa1 y1 u1 v1 in
+    let two1 = put_at two ob1 y1 u1 v1 in
+    let l1 = put_length one oa1 y1 u1 v1 in
+    let l2 = put_length two ob1 y1 u1 v1 in
+    let first = agree_more one two a b n oa1 ob1 y1 u1 v1 h ea1 eb1 (omega only (ra)) (omega only (rb)) in
+    agree_cast (put_at one1 oa2 y2 u2 v2) (put_at two1 ob2 y2 u2 v2) a b (n + 4 + 4) (n + 8) omega
+      (agree_more one1 two1 a b (n + 4) oa2 ob2 y2 u2 v2 first ea2 eb2 (omega only (ra, l1)) (omega only (rb, l2)))
+
+two_off : (one two : List ℕ) (a b n oa1 oa2 ob1 ob2 y1 u1 v1 y2 u2 v2 : ℕ) → Agree one two a b n
+    → (oa1 + 4 ≤ a) ⊎ (a + n ≤ oa1) → (oa2 + 4 ≤ a) ⊎ (a + n ≤ oa2)
+    → (ob1 + 4 ≤ b) ⊎ (b + n ≤ ob1) → (ob2 + 4 ≤ b) ⊎ (b + n ≤ ob2)
+    → Agree (put_at (put_at one oa1 y1 u1 v1) oa2 y2 u2 v2) (put_at (put_at two ob1 y1 u1 v1) ob2 y2 u2 v2) a b n
+two_off one two a b n oa1 oa2 ob1 ob2 y1 u1 v1 y2 u2 v2 h fa1 fa2 fb1 fb2 =
+    agree_off (put_at one oa1 y1 u1 v1) (put_at two ob1 y1 u1 v1) a b n oa2 ob2 y2 u2 v2
+      (agree_off one two a b n oa1 ob1 y1 u1 v1 h fa1 fb1) fa2 fb2
+
+pair4_agree : (by : Option (List ℕ)) (one two : List ℕ) (ta ba tb bb len n : ℕ)
+    (t1 t2 b1 b2 s1 s2 d1 d2 : ℕ) (y1 u1 v1 y2 u2 v2 : ℕ) (g1 g2 : List ℕ → ℕ) (p1 q1 p2 q2 : ℕ)
+    → Both one two ta ba tb bb len n by → n + 8 ≤ 4 * len
+    → t1 ≡ ta + n → t2 ≡ ta + (n + 4) → b1 ≡ ba + n → b2 ≡ ba + (n + 4)
+    → s1 ≡ tb + n → s2 ≡ tb + (n + 4) → d1 ≡ bb + n → d2 ≡ bb + (n + 4)
+    → Both (pair4 by one t1 t2 b1 b2 y1 u1 v1 y2 u2 v2 g1 g2 p1 q1 p2 q2)
+        (pair4 by two s1 s2 d1 d2 y1 u1 v1 y2 u2 v2 g1 g2 p1 q1 p2 q2) ta ba tb bb len (n + 8) by
+unfolding pair4
+pair4_agree None one two ta ba tb bb len n t1 t2 b1 b2 s1 s2 d1 d2 y1 u1 v1 y2 u2 v2 g1 g2 p1 q1 p2 q2
+    h le et1 et2 eb1 eb2 es1 es2 ed1 ed2 =
+    ( two_more one two ta tb n t1 t2 s1 s2 y1 u1 v1 y2 u2 v2 h.0 et1 et2 es1 es2 (omega only (h.1, le))
+        (omega only (h.2, le))
+    , room_cast len (length one) _ ta ba None
+        (sym (put_length (put_at one t1 y1 u1 v1) t2 y2 u2 v2 ∙ put_length one t1 y1 u1 v1)) h.1
+    , room_cast len (length two) _ tb bb None
+        (sym (put_length (put_at two s1 y1 u1 v1) s2 y2 u2 v2 ∙ put_length two s1 y1 u1 v1)) h.2 )
+pair4_agree (Some row) one two ta ba tb bb len n t1 t2 b1 b2 s1 s2 d1 d2 y1 u1 v1 y2 u2 v2 g1 g2 p1 q1 p2 q2
+    h le et1 et2 eb1 eb2 es1 es2 ed1 ed2 =
+    let one2 = put_at (put_at one t1 y1 u1 v1) t2 y2 u2 v2 in
+    let two2 = put_at (put_at two s1 y1 u1 v1) s2 y2 u2 v2 in
+    let l1 : length one2 ≡ length one =
+        put_length (put_at one t1 y1 u1 v1) t2 y2 u2 v2 ∙ put_length one t1 y1 u1 v1 in
+    let l2 : length two2 ≡ length two =
+        put_length (put_at two s1 y1 u1 v1) s2 y2 u2 v2 ∙ put_length two s1 y1 u1 v1 in
+    let top : Agree one2 two2 ta tb (n + 8) =
+        two_more one two ta tb n t1 t2 s1 s2 y1 u1 v1 y2 u2 v2 h.0.0 et1 et2 es1 es2
+          (omega only (h.1.0, h.1.1, le)) (omega only (h.2.0, h.2.1, le)) in
+    let low : Agree one2 two2 ba bb n =
+        two_off one two ba bb n t1 t2 s1 s2 y1 u1 v1 y2 u2 v2 h.0.1 (inl (omega only (h.1.0, le, et1)))
+          (inl (omega only (h.1.0, le, et2))) (inl (omega only (h.2.0, le, es1)))
+          (inl (omega only (h.2.0, le, es2))) in
+    ( ( two_off one2 two2 ta tb (n + 8) b1 b2 d1 d2 (g1 row) p1 q1 (g2 row) p2 q2 top
+          (inr (omega only (h.1.0, le, eb1))) (inr (omega only (h.1.0, le, eb2)))
+          (inr (omega only (h.2.0, le, ed1))) (inr (omega only (h.2.0, le, ed2)))
+      , two_more one2 two2 ba bb n b1 b2 d1 d2 (g1 row) p1 q1 (g2 row) p2 q2 low eb1 eb2 ed1 ed2
+          (omega only (h.1.1, l1, le)) (omega only (h.2.1, l2, le)) )
+    , room_cast len (length one) _ ta ba (Some row)
+        (sym (put_length (put_at one2 b1 (g1 row) p1 q1) b2 (g2 row) p2 q2 ∙ put_length one2 b1 (g1 row) p1 q1 ∙ l1))
+        h.1
+    , room_cast len (length two) _ tb bb (Some row)
+        (sym (put_length (put_at two2 d1 (g1 row) p1 q1) d2 (g2 row) p2 q2 ∙ put_length two2 d1 (g1 row) p1 q1 ∙ l2))
+        h.2 )
+
+off_pixel : (a len n o k : ℕ) → n + 4 ≤ 4 * len → o ≡ a + n → Off a (4 * len) k → Off o 4 k
+off_pixel a len n o k le e off =
+    elim off [ inl x ↦ inl (omega only (x, e)) | inr x ↦ inr (omega only (x, e, le)) ]
+
+pair4_off : (by : Option (List ℕ)) (out : List ℕ) (td bd len n t1 t2 b1 b2 y1 u1 v1 y2 u2 v2 : ℕ)
+    (g1 g2 : List ℕ → ℕ) (p1 q1 p2 q2 k : ℕ) → n + 8 ≤ 4 * len
+    → t1 ≡ td + n → t2 ≡ td + (n + 4) → b1 ≡ bd + n → b2 ≡ bd + (n + 4) → OffRows td bd len k by
+    → get_or (pair4 by out t1 t2 b1 b2 y1 u1 v1 y2 u2 v2 g1 g2 p1 q1 p2 q2) k 0 ≡ get_or out k 0
+unfolding pair4
+pair4_off None out td bd len n t1 t2 b1 b2 y1 u1 v1 y2 u2 v2 g1 g2 p1 q1 p2 q2 k le et1 et2 eb1 eb2 off =
+    put_off (put_at out t1 y1 u1 v1) t2 y2 u2 v2 k (off_pixel td len (n + 4) t2 k (omega only (le)) et2 off)
+    ∙ put_off out t1 y1 u1 v1 k (off_pixel td len n t1 k (omega only (le)) et1 off)
+pair4_off (Some row) out td bd len n t1 t2 b1 b2 y1 u1 v1 y2 u2 v2 g1 g2 p1 q1 p2 q2 k le et1 et2 eb1 eb2 off =
+    let w1 = put_at out t1 y1 u1 v1 in
+    let w2 = put_at w1 t2 y2 u2 v2 in
+    let w3 = put_at w2 b1 (g1 row) p1 q1 in
+    put_off w3 b2 (g2 row) p2 q2 k (off_pixel bd len (n + 4) b2 k (omega only (le)) eb2 off.1)
+    ∙ put_off w2 b1 (g1 row) p1 q1 k (off_pixel bd len n b1 k (omega only (le)) eb1 off.1)
+    ∙ put_off w1 t2 y2 u2 v2 k (off_pixel td len (n + 4) t2 k (omega only (le)) et2 off.0)
+    ∙ put_off out t1 y1 u1 v1 k (off_pixel td len n t1 k (omega only (le)) et1 off.0)
+
+-- ---- The steps of the upsampler, in these terms
+
+first_is : (ty : List ℕ) (by : Option (List ℕ)) (tu tv cu cv : List ℕ) (td bd : ℕ) (out : List ℕ)
+    → first_step ty by tu tv cu cv td bd out
+      ≡ pixels by out td bd (rd_plane ty 0) (edge (rd_plane tu 0) (rd_plane cu 0))
+          (edge (rd_plane tv 0) (rd_plane cv 0)) (λ row. rd_plane row 0) (edge (rd_plane cu 0) (rd_plane tu 0))
+          (edge (rd_plane cv 0) (rd_plane tv 0))
+unfolding first_step pixels
+first_is ty None tu tv cu cv td bd out = refl
+first_is ty (Some row) tu tv cu cv td bd out = refl
+
+last_is : (ty : List ℕ) (by : Option (List ℕ)) (tu tv cu cv : List ℕ) (td bd len : ℕ) (out : List ℕ)
+    → last_step ty by tu tv cu cv td bd len out
+      ≡ pixels by out (td + (len - 1) * 4) (bd + (len - 1) * 4) (rd_plane ty (len - 1))
+          (edge (rd_plane tu ((len - 1) / 2 ^ 1)) (rd_plane cu ((len - 1) / 2 ^ 1)))
+          (edge (rd_plane tv ((len - 1) / 2 ^ 1)) (rd_plane cv ((len - 1) / 2 ^ 1)))
+          (λ row. rd_plane row (len - 1))
+          (edge (rd_plane cu ((len - 1) / 2 ^ 1)) (rd_plane tu ((len - 1) / 2 ^ 1)))
+          (edge (rd_plane cv ((len - 1) / 2 ^ 1)) (rd_plane tv ((len - 1) / 2 ^ 1)))
+unfolding last_step pixels
+last_is ty None tu tv cu cv td bd len out = refl
+last_is ty (Some row) tu tv cu cv td bd len out = refl
+
+pair_is : (ty : List ℕ) (by : Option (List ℕ)) (tu tv cu cv : List ℕ) (td bd x : ℕ) (out : List ℕ)
+    → pair_step ty by tu tv cu cv td bd x out
+      ≡ pair4 by out (td + (2 * x - 1) * 4) (td + 2 * x * 4) (bd + (2 * x - 1) * 4) (bd + 2 * x * 4)
+          (rd_plane ty (2 * x - 1)) (top_odd tu cu x) (top_odd tv cv x) (rd_plane ty (2 * x)) (top_even tu cu x)
+          (top_even tv cv x) (λ row. rd_plane row (2 * x - 1)) (λ row. rd_plane row (2 * x)) (bottom_odd tu cu x)
+          (bottom_odd tv cv x) (bottom_even tu cu x) (bottom_even tv cv x)
+unfolding pair_step pair4
+pair_is ty None tu tv cu cv td bd x out = refl
+pair_is ty (Some row) tu tv cu cv td bd x out = refl
+
+-- ---- The loop, and a whole call
+
+both_cast : (one two : List ℕ) (ta ba tb bb len n m : ℕ) (by : Option (List ℕ)) → n ≡ m
+    → Both one two ta ba tb bb len n by → Both one two ta ba tb bb len m by
+both_cast one two ta ba tb bb len n m by e h = subst (λ n. Both one two ta ba tb bb len n by) e h
+
+both_start : (by : Option (List ℕ)) (one two : List ℕ) (ta ba tb bb len : ℕ)
+    → Room len (length one) ta ba by → Room len (length two) tb bb by → Both one two ta ba tb bb len 0 by
+both_start None one two ta ba tb bb len ra rb = (none_yet one two ta tb, ra, rb)
+both_start (Some row) one two ta ba tb bb len ra rb = ((none_yet one two ta tb, none_yet one two ba bb), ra, rb)
+
+pair_agree : (ty : List ℕ) (by : Option (List ℕ)) (tu tv cu cv one two : List ℕ) (ta ba tb bb len x : ℕ)
+    → 1 ≤ x → 2 * x + 1 ≤ len → Both one two ta ba tb bb len (4 * (2 * x - 1)) by
+    → Both (pair_step ty by tu tv cu cv ta ba x one) (pair_step ty by tu tv cu cv tb bb x two) ta ba tb bb len
+        (4 * (2 * x - 1) + 8) by
+pair_agree ty by tu tv cu cv one two ta ba tb bb len x ge le h =
+    let n = 4 * (2 * x - 1) in
+    let p =
+        pair4_agree by one two ta ba tb bb len n (ta + (2 * x - 1) * 4) (ta + 2 * x * 4) (ba + (2 * x - 1) * 4)
+          (ba + 2 * x * 4) (tb + (2 * x - 1) * 4) (tb + 2 * x * 4) (bb + (2 * x - 1) * 4) (bb + 2 * x * 4)
+          (rd_plane ty (2 * x - 1)) (top_odd tu cu x) (top_odd tv cv x) (rd_plane ty (2 * x)) (top_even tu cu x)
+          (top_even tv cv x) (λ row. rd_plane row (2 * x - 1)) (λ row. rd_plane row (2 * x)) (bottom_odd tu cu x)
+          (bottom_odd tv cv x) (bottom_even tu cu x) (bottom_even tv cv x) h (omega only (ge, le)) (omega only (ge))
+          (omega only (ge)) (omega only (ge)) (omega only (ge)) (omega only (ge)) (omega only (ge))
+          (omega only (ge)) (omega only (ge)) in
+    subst (λ a. Both a (pair_step ty by tu tv cu cv tb bb x two) ta ba tb bb len (n + 8) by)
+      (sym (pair_is ty by tu tv cu cv ta ba x one))
+      (subst (λ b. Both (pair4 by one (ta + (2 * x - 1) * 4) (ta + 2 * x * 4) (ba + (2 * x - 1) * 4)
+          (ba + 2 * x * 4) (rd_plane ty (2 * x - 1)) (top_odd tu cu x) (top_odd tv cv x) (rd_plane ty (2 * x))
+          (top_even tu cu x) (top_even tv cv x) (λ row. rd_plane row (2 * x - 1)) (λ row. rd_plane row (2 * x))
+          (bottom_odd tu cu x) (bottom_odd tv cv x) (bottom_even tu cu x) (bottom_even tv cv x)) b ta ba tb bb len
+          (n + 8) by)
+        (sym (pair_is ty by tu tv cu cv tb bb x two)) p)
+
+loop_agree : (ty : List ℕ) (by : Option (List ℕ)) (tu tv cu cv one two : List ℕ) (ta ba tb bb len n : ℕ)
+    → 2 * n + 1 ≤ len → Both one two ta ba tb bb len 4 by
+    → Both (for_count n 1 one (pair_step ty by tu tv cu cv ta ba))
+        (for_count n 1 two (pair_step ty by tu tv cu cv tb bb)) ta ba tb bb len (4 * (2 * n + 1)) by
+unfolding for_count
+loop_agree ty by tu tv cu cv one two ta ba tb bb len zero le h = h
+loop_agree ty by tu tv cu cv one two ta ba tb bb len (suc n) le h =
+    let fa = pair_step ty by tu tv cu cv ta ba in
+    let fb = pair_step ty by tu tv cu cv tb bb in
+    let before = loop_agree ty by tu tv cu cv one two ta ba tb bb len n (omega only (le)) h in
+    let here =
+        pair_agree ty by tu tv cu cv (for_count n 1 one fa) (for_count n 1 two fb) ta ba tb bb len (1 + n) omega
+          (omega only (le))
+          (both_cast (for_count n 1 one fa) (for_count n 1 two fb) ta ba tb bb len (4 * (2 * n + 1))
+            (4 * (2 * (1 + n) - 1)) by omega before) in
+    both_cast (for_count (suc n) 1 one fa) (for_count (suc n) 1 two fb) ta ba tb bb len (4 * (2 * (1 + n) - 1) + 8)
+      (4 * (2 * suc n + 1)) by omega
+      (subst (λ a. Both a (for_count (suc n) 1 two fb) ta ba tb bb len (4 * (2 * (1 + n) - 1) + 8) by)
+        (sym (for_count_snoc n 1 one fa))
+        (subst (λ b. Both (fa (1 + n) (for_count n 1 one fa)) b ta ba tb bb len (4 * (2 * (1 + n) - 1) + 8) by)
+          (sym (for_count_snoc n 1 two fb)) here))
+
+-- **A call writes the same pixels wherever its rows lie, and whatever the buffer held.**
+pub rows_agree : (ty : List ℕ) (by : Option (List ℕ)) (tu tv cu cv one two : List ℕ) (ta ba tb bb len : ℕ)
+    → 1 ≤ len → Room len (length one) ta ba by → Room len (length two) tb bb by
+    → Both (upsample_rows ty by tu tv cu cv one ta ba len) (upsample_rows ty by tu tv cu cv two tb bb len) ta ba tb
+        bb len (4 * len) by
+unfolding upsample_rows
+rows_agree ty by tu tv cu cv one two ta ba tb bb len ge ra rb =
+    let last = (len - 1) / 2 ^ 1 in
+    let one1 = first_step ty by tu tv cu cv ta ba one in
+    let two1 = first_step ty by tu tv cu cv tb bb two in
+    let fa = pair_step ty by tu tv cu cv ta ba in
+    let fb = pair_step ty by tu tv cu cv tb bb in
+    let first : Both one1 two1 ta ba tb bb len 4 by =
+        let p =
+            pixels_agree by one two ta ba tb bb len 0 ta ba tb bb (rd_plane ty 0)
+              (edge (rd_plane tu 0) (rd_plane cu 0)) (edge (rd_plane tv 0) (rd_plane cv 0)) (λ row. rd_plane row 0)
+              (edge (rd_plane cu 0) (rd_plane tu 0)) (edge (rd_plane cv 0) (rd_plane tv 0))
+              (both_start by one two ta ba tb bb len ra rb) (omega only (ge)) omega omega omega omega in
+        subst (λ a. Both a two1 ta ba tb bb len 4 by) (sym (first_is ty by tu tv cu cv ta ba one))
+          (subst (λ b. Both (pixels by one ta ba (rd_plane ty 0) (edge (rd_plane tu 0) (rd_plane cu 0))
+              (edge (rd_plane tv 0) (rd_plane cv 0)) (λ row. rd_plane row 0) (edge (rd_plane cu 0) (rd_plane tu 0))
+              (edge (rd_plane cv 0) (rd_plane tv 0))) b ta ba tb bb len 4 by)
+            (sym (first_is ty by tu tv cu cv tb bb two)) p) in
+    let one2 = for_count (last + 1 - 1) 1 one1 fa in
+    let two2 = for_count (last + 1 - 1) 1 two1 fb in
+    let fits : 2 * (last + 1 - 1) + 1 ≤ len = omega only (ge) in
+    let loop : Both one2 two2 ta ba tb bb len (4 * (2 * (last + 1 - 1) + 1)) by =
+        loop_agree ty by tu tv cu cv one1 two1 ta ba tb bb len (last + 1 - 1) fits first in
+    let ends : (e : Bool) → eqb (len % 2) 0 ≡ e
+        → Both (if e then last_step ty by tu tv cu cv ta ba len one2 else one2)
+            (if e then last_step ty by tu tv cu cv tb bb len two2 else two2) ta ba tb bb len (4 * len) by =
+        λ e. elim e as (λ e. eqb (len % 2) 0 ≡ e
+            → Both (if e then last_step ty by tu tv cu cv ta ba len one2 else one2)
+                (if e then last_step ty by tu tv cu cv tb bb len two2 else two2) ta ba tb bb len (4 * len) by) [
+          | true ↦ λ test.
+              let even : len % 2 ≡ 0 = grind only (test) in
+              let at =
+                  both_cast one2 two2 ta ba tb bb len (4 * (2 * (last + 1 - 1) + 1)) ((len - 1) * 4) by
+                    (omega only (even, ge)) loop in
+              let p =
+                  pixels_agree by one2 two2 ta ba tb bb len ((len - 1) * 4) (ta + (len - 1) * 4) (ba + (len - 1) * 4)
+                    (tb + (len - 1) * 4) (bb + (len - 1) * 4) (rd_plane ty (len - 1))
+                    (edge (rd_plane tu last) (rd_plane cu last)) (edge (rd_plane tv last) (rd_plane cv last))
+                    (λ row. rd_plane row (len - 1)) (edge (rd_plane cu last) (rd_plane tu last))
+                    (edge (rd_plane cv last) (rd_plane tv last)) at (omega only (ge)) refl refl refl refl in
+              both_cast (last_step ty by tu tv cu cv ta ba len one2) (last_step ty by tu tv cu cv tb bb len two2)
+                ta ba tb bb len ((len - 1) * 4 + 4) (4 * len) by (omega only (ge))
+                (subst (λ a. Both a (last_step ty by tu tv cu cv tb bb len two2) ta ba tb bb len ((len - 1) * 4 + 4) by)
+                  (sym (last_is ty by tu tv cu cv ta ba len one2))
+                  (subst (λ b. Both (pixels by one2 (ta + (len - 1) * 4) (ba + (len - 1) * 4) (rd_plane ty (len - 1))
+                      (edge (rd_plane tu last) (rd_plane cu last)) (edge (rd_plane tv last) (rd_plane cv last))
+                      (λ row. rd_plane row (len - 1)) (edge (rd_plane cu last) (rd_plane tu last))
+                      (edge (rd_plane cv last) (rd_plane tv last))) b ta ba tb bb len ((len - 1) * 4 + 4) by)
+                    (sym (last_is ty by tu tv cu cv tb bb len two2)) p))
+          | false ↦ λ test.
+              let odd : len % 2 ≢ 0 = grind only (test) in
+              both_cast one2 two2 ta ba tb bb len (4 * (2 * (last + 1 - 1) + 1)) (4 * len) by
+                (omega only (odd, ge)) loop
+        ] in
+    ends (eqb (len % 2) 0) refl
+
+first_off : (ty : List ℕ) (by : Option (List ℕ)) (tu tv cu cv out : List ℕ) (td bd len k : ℕ) → 1 ≤ len
+    → OffRows td bd len k by → get_or (first_step ty by tu tv cu cv td bd out) k 0 ≡ get_or out k 0
+first_off ty by tu tv cu cv out td bd len k ge off =
+    ap (λ l. get_or l k 0) (first_is ty by tu tv cu cv td bd out)
+    ∙ pixels_off by out td bd len 0 td bd (rd_plane ty 0) (edge (rd_plane tu 0) (rd_plane cu 0))
+        (edge (rd_plane tv 0) (rd_plane cv 0)) (λ row. rd_plane row 0) (edge (rd_plane cu 0) (rd_plane tu 0))
+        (edge (rd_plane cv 0) (rd_plane tv 0)) k (omega only (ge)) omega omega off
+
+last_off : (ty : List ℕ) (by : Option (List ℕ)) (tu tv cu cv out : List ℕ) (td bd len k : ℕ) → 1 ≤ len
+    → OffRows td bd len k by → get_or (last_step ty by tu tv cu cv td bd len out) k 0 ≡ get_or out k 0
+last_off ty by tu tv cu cv out td bd len k ge off =
+    ap (λ l. get_or l k 0) (last_is ty by tu tv cu cv td bd len out)
+    ∙ pixels_off by out td bd len ((len - 1) * 4) (td + (len - 1) * 4) (bd + (len - 1) * 4) (rd_plane ty (len - 1))
+        (edge (rd_plane tu ((len - 1) / 2 ^ 1)) (rd_plane cu ((len - 1) / 2 ^ 1)))
+        (edge (rd_plane tv ((len - 1) / 2 ^ 1)) (rd_plane cv ((len - 1) / 2 ^ 1))) (λ row. rd_plane row (len - 1))
+        (edge (rd_plane cu ((len - 1) / 2 ^ 1)) (rd_plane tu ((len - 1) / 2 ^ 1)))
+        (edge (rd_plane cv ((len - 1) / 2 ^ 1)) (rd_plane tv ((len - 1) / 2 ^ 1))) k (omega only (ge)) refl refl off
+
+pair_off : (ty : List ℕ) (by : Option (List ℕ)) (tu tv cu cv out : List ℕ) (td bd len x k : ℕ) → 1 ≤ x
+    → 2 * x + 1 ≤ len → OffRows td bd len k by
+    → get_or (pair_step ty by tu tv cu cv td bd x out) k 0 ≡ get_or out k 0
+pair_off ty by tu tv cu cv out td bd len x k ge le off =
+    ap (λ l. get_or l k 0) (pair_is ty by tu tv cu cv td bd x out)
+    ∙ pair4_off by out td bd len (4 * (2 * x - 1)) (td + (2 * x - 1) * 4) (td + 2 * x * 4) (bd + (2 * x - 1) * 4)
+        (bd + 2 * x * 4) (rd_plane ty (2 * x - 1)) (top_odd tu cu x) (top_odd tv cv x) (rd_plane ty (2 * x))
+        (top_even tu cu x) (top_even tv cv x) (λ row. rd_plane row (2 * x - 1)) (λ row. rd_plane row (2 * x))
+        (bottom_odd tu cu x) (bottom_odd tv cv x) (bottom_even tu cu x) (bottom_even tv cv x) k (omega only (ge, le))
+        (omega only (ge)) (omega only (ge)) (omega only (ge)) (omega only (ge)) off
+
+loop_off : (ty : List ℕ) (by : Option (List ℕ)) (tu tv cu cv out : List ℕ) (td bd len n k : ℕ)
+    → 2 * n + 1 ≤ len → OffRows td bd len k by
+    → get_or (for_count n 1 out (pair_step ty by tu tv cu cv td bd)) k 0 ≡ get_or out k 0
+unfolding for_count
+loop_off ty by tu tv cu cv out td bd len zero k le off = refl
+loop_off ty by tu tv cu cv out td bd len (suc n) k le off =
+    let f = pair_step ty by tu tv cu cv td bd in
+    ap (λ l. get_or l k 0) (for_count_snoc n 1 out f)
+    ∙ pair_off ty by tu tv cu cv (for_count n 1 out f) td bd len (1 + n) k omega (omega only (le)) off
+    ∙ loop_off ty by tu tv cu cv out td bd len n k (omega only (le)) off
+
+-- **A call writes no byte outside its rows of pixels.**
+pub rows_off : (ty : List ℕ) (by : Option (List ℕ)) (tu tv cu cv out : List ℕ) (td bd len k : ℕ) → 1 ≤ len
+    → OffRows td bd len k by → get_or (upsample_rows ty by tu tv cu cv out td bd len) k 0 ≡ get_or out k 0
+unfolding upsample_rows
+rows_off ty by tu tv cu cv out td bd len k ge off =
+    let last = (len - 1) / 2 ^ 1 in
+    let out1 = first_step ty by tu tv cu cv td bd out in
+    let out2 = for_count (last + 1 - 1) 1 out1 (pair_step ty by tu tv cu cv td bd) in
+    let rest : get_or out2 k 0 ≡ get_or out k 0 =
+        loop_off ty by tu tv cu cv out1 td bd len (last + 1 - 1) k (omega only (ge)) off
+        ∙ first_off ty by tu tv cu cv out td bd len k ge off in
+    let ends : (b : Bool)
+        → get_or (if b then last_step ty by tu tv cu cv td bd len out2 else out2) k 0 ≡ get_or out k 0 =
+        elim [
+          | true ↦ last_off ty by tu tv cu cv out2 td bd len k ge off ∙ rest
+          | false ↦ rest
+        ] in
+    ends (eqb (len % 2) 0)
+
+first_length : (ty : List ℕ) (by : Option (List ℕ)) (tu tv cu cv : List ℕ) (td bd : ℕ) (out : List ℕ)
+    → length (first_step ty by tu tv cu cv td bd out) ≡ length out
+first_length ty by tu tv cu cv td bd out =
+    ap (λ l. length l) (first_is ty by tu tv cu cv td bd out)
+    ∙ pixels_length by out td bd (rd_plane ty 0) (edge (rd_plane tu 0) (rd_plane cu 0))
+        (edge (rd_plane tv 0) (rd_plane cv 0)) (λ row. rd_plane row 0) (edge (rd_plane cu 0) (rd_plane tu 0))
+        (edge (rd_plane cv 0) (rd_plane tv 0))
+
+pair_length : (ty : List ℕ) (by : Option (List ℕ)) (tu tv cu cv : List ℕ) (td bd x : ℕ) (out : List ℕ)
+    → length (pair_step ty by tu tv cu cv td bd x out) ≡ length out
+pair_length ty by tu tv cu cv td bd x out =
+    ap (λ l. length l) (pair_is ty by tu tv cu cv td bd x out)
+    ∙ pair4_length by out (td + (2 * x - 1) * 4) (td + 2 * x * 4) (bd + (2 * x - 1) * 4) (bd + 2 * x * 4)
+        (rd_plane ty (2 * x - 1)) (top_odd tu cu x) (top_odd tv cv x) (rd_plane ty (2 * x)) (top_even tu cu x)
+        (top_even tv cv x) (λ row. rd_plane row (2 * x - 1)) (λ row. rd_plane row (2 * x)) (bottom_odd tu cu x)
+        (bottom_odd tv cv x) (bottom_even tu cu x) (bottom_even tv cv x)
+
+last_length : (ty : List ℕ) (by : Option (List ℕ)) (tu tv cu cv : List ℕ) (td bd len : ℕ) (out : List ℕ)
+    → length (last_step ty by tu tv cu cv td bd len out) ≡ length out
+last_length ty by tu tv cu cv td bd len out =
+    ap (λ l. length l) (last_is ty by tu tv cu cv td bd len out)
+    ∙ pixels_length by out (td + (len - 1) * 4) (bd + (len - 1) * 4) (rd_plane ty (len - 1))
+        (edge (rd_plane tu ((len - 1) / 2 ^ 1)) (rd_plane cu ((len - 1) / 2 ^ 1)))
+        (edge (rd_plane tv ((len - 1) / 2 ^ 1)) (rd_plane cv ((len - 1) / 2 ^ 1))) (λ row. rd_plane row (len - 1))
+        (edge (rd_plane cu ((len - 1) / 2 ^ 1)) (rd_plane tu ((len - 1) / 2 ^ 1)))
+        (edge (rd_plane cv ((len - 1) / 2 ^ 1)) (rd_plane tv ((len - 1) / 2 ^ 1)))
+
+loop_length : (ty : List ℕ) (by : Option (List ℕ)) (tu tv cu cv : List ℕ) (td bd n : ℕ) (out : List ℕ)
+    → length (for_count n 1 out (pair_step ty by tu tv cu cv td bd)) ≡ length out
+unfolding for_count
+loop_length ty by tu tv cu cv td bd zero out = refl
+loop_length ty by tu tv cu cv td bd (suc n) out =
+    let f = pair_step ty by tu tv cu cv td bd in
+    ap (λ l. length l) (for_count_snoc n 1 out f)
+    ∙ pair_length ty by tu tv cu cv td bd (1 + n) (for_count n 1 out f)
+    ∙ loop_length ty by tu tv cu cv td bd n out
+
+pub rows_length : (ty : List ℕ) (by : Option (List ℕ)) (tu tv cu cv out : List ℕ) (td bd len : ℕ)
+    → length (upsample_rows ty by tu tv cu cv out td bd len) ≡ length out
+unfolding upsample_rows
+rows_length ty by tu tv cu cv out td bd len =
+    let last = (len - 1) / 2 ^ 1 in
+    let out1 = first_step ty by tu tv cu cv td bd out in
+    let out2 = for_count (last + 1 - 1) 1 out1 (pair_step ty by tu tv cu cv td bd) in
+    let rest : length out2 ≡ length out =
+        loop_length ty by tu tv cu cv td bd (last + 1 - 1) out1 ∙ first_length ty by tu tv cu cv td bd out in
+    let ends : (b : Bool) → length (if b then last_step ty by tu tv cu cv td bd len out2 else out2) ≡ length out =
+        elim [ | true ↦ last_length ty by tu tv cu cv td bd len out2 ∙ rest | false ↦ rest ] in
+    ends (eqb (len % 2) 0)

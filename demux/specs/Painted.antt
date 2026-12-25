@@ -1,0 +1,85 @@
+-- The rows that the output stage of `dec_webp` paints are what `FrameDecoded` (StepLaws.antt) asks of
+-- the buffer of one frame.
+
+from Rattle.demux.specs.StepLaws use FrameDecoded
+from Rattle.dec_webp.specs.Calls use picture
+from Rattle.dec_webp.specs.Emit use OffRows, RestKept, RowsAre
+from Rattle.dec_webp.specs.Into use LossyRun, lossy_output
+from Rattle.dec_webp.specs.Image use PlaneOf, lossy_image
+from Rattle.dec_webp.specs.Buffer use Allocates
+from Rattle.dec_webp.types use webp_dec-WebPDecParams as Params
+from Rattle.dec_common.types use VP8StatusCode, WebPDecBuffer
+from Rattle.webp_lemmas.specs.BitLaws use Bytes, byte_lt
+from Rattle.webp_spec.specs.Basic use RGBAImage
+from Rattle.webp_spec.specs.Bits use VP8L
+from Rattle.webp_spec.specs.Container use Chunk
+from Rattle.webp_spec.specs.Decode use decode_image, payload, spec_components
+from Rattle.webp_spec_vp8.specs.Frame use Frame
+from Rattle.webp_spec_vp8.specs.Quirks use Quirks as LoopQuirks, decode_quirks, lossy_with
+from RattleGenerated.Prelude use
+    Bool, List, Option, Some, eqb, false, inl, inr, length, refl, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use get_or
+from native.Nat use div-add-mod, mod-lt
+from std.Path use ap, subst, sym, ◌∙◌
+
+rows_le : (a b s : ℕ) → a + 1 ≤ b → a * s + s ≤ b * s
+rows_le a b s h = grind only (h)
+
+-- A byte beside the rows.
+off_row : (k s w j : ℕ) → w * 4 ≤ s → k % s < s → ((j < k / s) ⊎ (k / s < j)) ⊎ ((j ≡ k / s) × (w * 4 ≤ k % s))
+    → k ≡ k / s * s + k % s → (k < j * s) ⊎ (j * s + 4 * w ≤ k)
+off_row k s w j room inside (inl (inl lt)) e = inr (omega only (rows_le j (k / s) s (omega (lt)), e, room))
+off_row k s w j room inside (inl (inr lt)) e = inl (omega only (rows_le (k / s) j s (omega (lt)), e, inside))
+off_row k s w j room inside (inr at) e =
+    let same : j * s ≡ k / s * s = ap (λ q. q * s) at.0 in
+    inr (omega only (same, at.1, e))
+
+pub rows_decoded : (given out img : List ℕ) (s w h : ℕ) → 1 ≤ s → w * 4 ≤ s → Bytes out
+    → RowsAre out img s w 0 h → RestKept given out s w 0 h → FrameDecoded given out s w h img
+rows_decoded given out img s w h pos room bytes rows rest =
+    ( rest.0
+    , (λ k lt inside.
+        let e : k / s * s + k % s ≡ k = split k in
+        let v : get_or out k 0 ≡ get_or img (k / s * (w * 4) + k % s) 0 =
+            ap (λ q. get_or out q 0) (sym e) ∙ rows (k / s) (k % s) omega lt (omega only (inside))
+              ∙ ap (λ q. get_or img q 0) (column (k / s) (k % s)) in
+        v ∙ small _ (subst (λ n. n < 256) v (byte_lt out bytes k)))
+    , (λ k off. rest.1 k (λ j lo hi. off_row k s w j room (mod-lt k pos) (where_is j k hi off) (sym (split k)))) )
+  where
+    swap : (a b : ℕ) → a * b ≡ b * a
+    swap a b = grind
+    split : (k : ℕ) → k / s * s + k % s ≡ k
+    split k = ap (λ q. q + k % s) (swap (k / s) s) ∙ div-add-mod k s
+    column : (q r : ℕ) → 4 * (q * w) + r ≡ q * (w * 4) + r
+    column q r = grind
+    small : (n : ℕ) → n < 256 → n ≡ n % 256
+    small n h = omega (h)
+    order : (a b : ℕ) → (a < b) ⊎ ((b < a) ⊎ (a ≡ b))
+    order a b = omega
+    where_is : (j k : ℕ) → j < h → (h ≤ k / s) ⊎ (w * 4 ≤ k % s)
+        → ((j < k / s) ⊎ (k / s < j)) ⊎ ((j ≡ k / s) × (w * 4 ≤ k % s))
+    where_is j k hi (inl below) = inl (inl (omega only (hi, below)))
+    where_is j k hi (inr right) =
+        elim (order j (k / s)) [ inl a ↦ inl (inl a) | inr (inl a) ↦ inl (inr a) | inr (inr a) ↦ inr (a, right) ]
+
+-- **One lossy frame, from the output stage to the buffer of `webp_anim_decoder_get_next`.** The
+-- hypotheses on the lossy decoder are `LossyRun` with the specification's frame and plane.
+pub lossy_decoded : (vq : LoopQuirks) {d : List ℕ} {alph : Option Chunk} {bits : Chunk} {img : RGBAImage} (external : Bool) (b0 : WebPDecBuffer)
+    (p0 p1 : Params) (r : VP8StatusCode) → eqb bits.tag VP8L ≡ false
+    → decode_image (spec_components (lossy_with vq)) d alph bits ≡ Some img → Allocates img.width img.height external b0 p0.output r
+    → r ≡ VP8StatusCode.Ok → 1 ≤ img.width → img.width * 4 ≤ p0.output.stride
+    → ((f : Frame) (plane : Option (List ℕ)) → decode_quirks vq (payload d bits) ≡ Some f → PlaneOf d alph f plane → LossyRun f plane p0 p1)
+    → Bytes p1.output.rgba
+    → FrameDecoded p0.output.rgba p1.output.rgba p0.output.stride img.width img.height img.rgba
+lossy_decoded vq {d} {alph} {bits} {img} external b0 p0 p1 r tag ran post ok wide room run bytes =
+    let s = lossy_image vq d alph bits img tag ran in
+    let f = s.0 in
+    let out =
+        lossy_output f s.1 external b0 p0 p1 r
+          (subst (λ w. Allocates w f.height external b0 p0.output r) s.4
+            (subst (λ h. Allocates img.width h external b0 p0.output r) s.5 post)) ok (run f s.1 s.2 s.3) in
+    subst (λ l. FrameDecoded p0.output.rgba p1.output.rgba p0.output.stride img.width img.height l) (sym s.6)
+      (subst (λ w. FrameDecoded p0.output.rgba p1.output.rgba p0.output.stride w img.height (picture f s.1)) (sym s.4)
+        (subst (λ h. FrameDecoded p0.output.rgba p1.output.rgba p0.output.stride f.width h (picture f s.1)) (sym s.5)
+          (rows_decoded p0.output.rgba p1.output.rgba (picture f s.1) p0.output.stride f.width f.height
+            (omega (wide, room)) (subst (λ w. w * 4 ≤ p0.output.stride) s.4 room) bytes out.2 out.3)))

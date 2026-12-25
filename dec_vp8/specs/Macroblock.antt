@@ -1,0 +1,269 @@
+-- One macroblock against the specification. First, what `ReconstructRow` does to a macroblock in its
+-- work buffer is the specification's `predict_intra_luma` and `predict_intra_chroma_plane` run there
+-- (stride 32). Then, those functions do the same to two buffers of different strides
+-- (`Window.antt`): this carries the result to the specification's frame buffer.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+from native.List use get_or-set-ne, get_or-take
+from Rattle.dec_vp8.specs.Codes use for_same
+from Rattle.dec_vp8.specs.Blocks use copied_in
+from Rattle.dec_vp8.specs.LoopRow use for_last
+from Rattle.dec_vp8.specs.Modes use big_mode, sub_mode
+from Rattle.dec_vp8.specs.Recon use Grows, Inside, and3, sim_b_pred, sim_dc, sim_h, sim_idct, sim_tm, sim_v
+from Rattle.dec_vp8.specs.Window use Room, Sim, Two, bytes_set, cell, for_two0
+from Rattle.dec_vp8.specs.WorkBuffer use block4, luma16, place, pred4, pred_n, residual
+from Rattle.dsp_dec.specs.Idct use
+    Bytes, SameBlock, at_drop, columns_drop, columns_ext, idct_add_four, idct_columns_exact, idct_passes, idct_rows
+from Rattle.dsp_dec.specs.Wht use at, each_short
+from Rattle.webp_spec_vp8.specs.Basics use for_count, for_range, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.IdctAdd use idct_add, px, set_px, walsh
+from Rattle.webp_spec_vp8.specs.ModeMV use MbInfo
+from Rattle.webp_spec_vp8.specs.Predict use
+    b_pred, copy_down, fixup_dc_coeffs, predict4x4, predict_dc_nxn, predict_h_nxn, predict_intra_chroma_plane,
+    predict_intra_luma, predict_tm_nxn, predict_v_nxn
+
+-- ---- Coefficients
+
+-- The inverse transform reads sixteen coefficients.
+pub block_same : (b : List ℕ) (p s : ℕ) (C D : List ℤ) (n m : ℕ) → ((k : ℕ) → k < 16 → at C (n + k) ≡ at D (m + k))
+    → idct_add b p s (drop n C) 0 ≡ idct_add b p s D m
+block_same b p s C D n m same =
+    let sb : SameBlock (drop n C) (drop m D) = λ k lt. at_drop n C k ∙ same k lt ∙ sym (at_drop m D k) in
+    idct_passes b p s (drop n C) 0
+    ∙ ap (λ c. idct_rows b p s (each_short c)) (columns_ext (drop n C) (drop m D) sb ∙ sym (columns_drop D m))
+    ∙ sym (idct_passes b p s D m)
+
+far_loop : (n : ℕ) (T y : List ℤ) (k : ℕ) → n ≤ 16 → 256 ≤ k
+    → at (for_count n 0 T (λ i c. set c (i * 16) (get_or y i (pos 0)))) k ≡ at T k
+unfolding for_count
+far_loop zero T y k small far = refl
+far_loop (suc n) T y k small far =
+    ap (λ l. at l k) (for_last n 0 T (λ i c. set c (i * 16) (get_or y i (pos 0))))
+    ∙ get_or-set-ne (for_count n 0 T (λ i c. set c (i * 16) (get_or y i (pos 0)))) ((0 + n) * 16) k (get_or y (0 + n) (pos 0)) (pos 0)
+        (λ e. omega (e, small, far))
+    ∙ far_loop n T y k (omega (small)) far
+
+-- `fixup_dc_coeffs` changes only DCs of luma blocks.
+pub fixup_far : (T : List ℤ) (k : ℕ) → 256 ≤ k → at (fixup_dc_coeffs T) k ≡ at T k
+unfolding fixup_dc_coeffs
+fixup_far T k far = far_loop 16 T (walsh T (24 * 16)) k omega far
+
+-- The port's 384 coefficients `C` of a macroblock are those the specification's transforms read:
+-- `T`, the tokens, with the luma DCs put in by `fixup_dc_coeffs` unless the mode is `B_PRED`
+-- (`coeffs_fixup` and `coeffs_plain` of Residuals.antt, from the contract of `ParseResiduals`).
+abbrev pub SameCoeffs : (i4 : Bool) (C T : List ℤ) → Type 0
+SameCoeffs i4 C T = C ≡ take 384 (if i4 then T else fixup_dc_coeffs T)
+
+pub coeffs_at : (i4 : Bool) (C T : List ℤ) → SameCoeffs i4 C T → (k : ℕ) → k < 384
+    → at C k ≡ at (if i4 then T else fixup_dc_coeffs T) k
+coeffs_at i4 C T same k lt =
+    ap (λ l. at l k) same ∙ get_or-take 384 (if i4 then T else fixup_dc_coeffs T) k (pos 0) lt
+
+pub coeffs_uv : (i4 : Bool) (C T : List ℤ) → SameCoeffs i4 C T → (k : ℕ) → 256 ≤ k → k < 384 → at C k ≡ at T k
+coeffs_uv true C T same k far lt = coeffs_at true C T same k lt
+coeffs_uv false C T same k far lt = coeffs_at false C T same k lt ∙ fixup_far T k far
+
+-- ---- libwebp's numbers of the modes
+
+-- The specification's choice of a predictor for a whole plane.
+abbrev pub spec_pred : (mode : ℕ) (b : List ℕ) (p s n : ℕ) → List ℕ
+spec_pred mode b p s n =
+    if eqb mode 0 then predict_dc_nxn b p s n
+    else if eqb mode 1 then predict_v_nxn b p s n
+    else if eqb mode 2 then predict_h_nxn b p s n
+    else if eqb mode 3 then predict_tm_nxn b p s n
+    else b
+
+pub pred_n_spec : (m : ℕ) (b : List ℕ) (p n : ℕ) → m ≤ 3 → pred_n m b p n ≡ spec_pred (big_mode m) b p 32 n
+pred_n_spec zero b p n small = refl
+pred_n_spec (suc zero) b p n small = refl
+pred_n_spec (suc (suc zero)) b p n small = refl
+pred_n_spec (suc (suc (suc zero))) b p n small = refl
+pred_n_spec (suc (suc (suc (suc m)))) b p n small = absurd (omega only small)
+
+pub big_small : (m : ℕ) → m ≤ 3 → big_mode m ≤ 3
+big_small zero small = omega
+big_small (suc zero) small = omega
+big_small (suc (suc zero)) small = omega
+big_small (suc (suc (suc zero))) small = omega
+big_small (suc (suc (suc (suc m)))) small = absurd (omega only small)
+
+-- The specification's choice of a 4x4 predictor.
+abbrev pub spec_pred4 : (mode : ℕ) (b : List ℕ) (p s : ℕ) → List ℕ
+spec_pred4 mode b p s =
+    if eqb mode 0 then predict_dc_nxn b p s 4
+    else if eqb mode 1 then predict_tm_nxn b p s 4
+    else predict4x4 b p s mode
+
+pub pred4_spec : (m : ℕ) (b : List ℕ) (p : ℕ) → m ≤ 9 → pred4 m b p ≡ spec_pred4 (sub_mode m) b p 32
+pred4_spec zero b p small = refl
+pred4_spec (suc zero) b p small = refl
+pred4_spec (suc (suc zero)) b p small = refl
+pred4_spec (suc (suc (suc zero))) b p small = refl
+pred4_spec (suc (suc (suc (suc zero)))) b p small = refl
+pred4_spec (suc (suc (suc (suc (suc zero))))) b p small = refl
+pred4_spec (suc (suc (suc (suc (suc (suc zero)))))) b p small = refl
+pred4_spec (suc (suc (suc (suc (suc (suc (suc zero))))))) b p small = refl
+pred4_spec (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) b p small = refl
+pred4_spec (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))) b p small = refl
+pred4_spec (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc m)))))))))) b p small = absurd (omega only small)
+
+-- ---- The macroblock in the work buffer
+
+abbrev pub spec_residual16 : (T : List ℤ) (p s : ℕ) (b : List ℕ) → List ℕ
+spec_residual16 T p s b = for_range 0 16 b (λ i b. idct_add b (p + (i / 4) * 4 * s + (i % 4) * 4) s T (16 * i))
+
+pub luma_split : (b : List ℕ) (p s : ℕ) (mbi : MbInfo) (T : List ℤ) → mbi.y_mode ≤ 3
+    → predict_intra_luma b p s mbi T ≡ spec_residual16 (fixup_dc_coeffs T) p s (spec_pred mbi.y_mode b p s 16)
+unfolding predict_intra_luma
+luma_split b p s mbi T small =
+    let no : eqb mbi.y_mode 4 ≡ false = grind (small) in
+    simp (no) refl
+
+pub luma_four : (b : List ℕ) (p s : ℕ) (mbi : MbInfo) (T : List ℤ) → mbi.y_mode ≡ 4
+    → predict_intra_luma b p s mbi T ≡ b_pred b p s mbi.modes T
+unfolding predict_intra_luma
+luma_four b p s mbi T is = let yes : eqb mbi.y_mode 4 ≡ true = grind (is) in simp (yes) refl
+
+-- The residuals of a macroblock with one luma mode.
+pub sixteen_is : (C T : List ℤ) → SameCoeffs false C T → (b : List ℕ)
+    → for_count 16 0 b (residual C) ≡ spec_residual16 (fixup_dc_coeffs T) 40 32 b
+sixteen_is C T same b =
+    for_same 16 0 b (residual C)
+      (λ i b. idct_add b (40 + (i / 4) * 4 * 32 + (i % 4) * 4) 32 (fixup_dc_coeffs T) (16 * i))
+      (λ i x lo hi.
+        block_same x (place i) 32 C (fixup_dc_coeffs T) (i * 16) (16 * i)
+          (λ k lt. coeffs_at false C T same (i * 16 + k) (omega (hi, lt)) ∙ (let e : i * 16 + k ≡ 16 * i + k = omega in ap (at (fixup_dc_coeffs T)) e)))
+
+-- The copies of the four samples above and to the right.
+pub copies_are : (b : List ℕ) → Bytes b
+    → copied_in 4 408 24 (copied_in 4 280 24 (copied_in 4 152 24 b)) ≡ copy_down b 40 32
+unfolding copy_down for_count
+copies_are b bytes =
+    let one : (at : ℕ) (x y : List ℕ) → x ≡ y → Bytes x
+            → (copied_in 4 at 24 x ≡ for_count 4 0 y (λ i b. set_px b (at + i) (px b (24 + i)))) × Bytes (copied_in 4 at 24 x) =
+        λ at x y same bx.
+          for_two0 {S = List ℕ} {T = List ℕ} (λ i u v. (u ≡ v) × Bytes u) 4 x y
+            (λ i b. set b (at + i) (get_or b (24 + i) 0)) (λ i b. set_px b (at + i) (px b (24 + i)))
+            (λ i u v lt r.
+              let small : get_or u (24 + i) 0 < 256 = r.1 (24 + i) in
+              let cut : get_or u (24 + i) 0 ≡ get_or u (24 + i) 0 % 256 = omega (small) in
+              ( ap (set u (at + i)) cut ∙ ap (λ w. set_px w (at + i) (px w (24 + i))) r.0
+              , bytes_set u (at + i) (get_or u (24 + i) 0) small r.1 )) (same, bx) in
+    let r1 = one 152 b b refl bytes in
+    let r2 = one 280 _ _ r1.0 r1.1 in
+    (one 408 _ _ r2.0 r2.1).0
+
+-- A macroblock with sixteen modes; `b` has the four samples at 24 .. 27 already.
+pub luma4_is : (modes : List ℕ) (C T : List ℤ) (mbi : MbInfo) (b : List ℕ) → Bytes b → mbi.y_mode ≡ 4
+    → ((n : ℕ) → n < 16 → get_or modes n 0 ≤ 9)
+    → ((n : ℕ) → n < 16 → sub_mode (get_or modes n 0) ≡ get_or mbi.modes n 0) → SameCoeffs true C T
+    → for_count 16 0 (copied_in 4 408 24 (copied_in 4 280 24 (copied_in 4 152 24 b))) (block4 modes C)
+      ≡ predict_intra_luma b 40 32 mbi T
+unfolding b_pred
+luma4_is modes C T mbi b bytes is small mode same =
+    ap (λ x. for_count 16 0 x (block4 modes C)) (copies_are b bytes)
+    ∙ for_same 16 0 (copy_down b 40 32) (block4 modes C)
+        (λ i b.
+          idct_add (spec_pred4 (get_or mbi.modes i 0) b (40 + (i / 4) * 4 * 32 + (bit_and i 3) * 4) 32)
+            (40 + (i / 4) * 4 * 32 + (bit_and i 3) * 4) 32 T (16 * i))
+        (λ i x lo hi.
+          let lt : i < 16 = omega (hi) in
+          let spot : place i ≡ 40 + (i / 4) * 4 * 32 + (bit_and i 3) * 4 = ap (λ z. 40 + (i / 4) * 4 * 32 + z * 4) (sym (and3 i)) in
+          block_same (pred4 (get_or modes i 0) x (place i)) (place i) 32 C T (i * 16) (16 * i)
+            (λ k lk. coeffs_at true C T same (i * 16 + k) (omega (hi, lk)) ∙ (let e : i * 16 + k ≡ 16 * i + k = omega in ap (at T) e))
+          ∙ ap (λ z. idct_add z (place i) 32 T (16 * i))
+              (pred4_spec (get_or modes i 0) x (place i) (small i lt) ∙ ap (λ m. spec_pred4 m x (place i) 32) (mode i lt))
+          ∙ ap (λ p. idct_add (spec_pred4 (get_or mbi.modes i 0) x p 32) p 32 T (16 * i)) spot)
+    ∙ sym (luma_four b 40 32 mbi T is)
+
+abbrev pub spec_residual8 : (T : List ℤ) (p s first : ℕ) (b : List ℕ) → List ℕ
+spec_residual8 T p s first b = for_range 0 4 b (λ i b. idct_add b (p + (i / 2) * 4 * s + (i % 2) * 4) s T (16 * (first + i)))
+
+pub chroma_split : (b : List ℕ) (p s mode : ℕ) (T : List ℤ) (first : ℕ)
+    → predict_intra_chroma_plane b p s mode T first ≡ spec_residual8 T p s first (spec_pred mode b p s 8)
+unfolding predict_intra_chroma_plane
+chroma_split b p s mode T first = refl
+
+-- The four transforms of a chroma block.
+pub four_is : (C T : List ℤ) (p first : ℕ) (b : List ℕ) → ((k : ℕ) → k < 64 → at C (first * 16 + k) ≡ at T (first * 16 + k))
+    → idct_add_four b p (drop (first * 16) C) 0 ≡ spec_residual8 T p 32 first b
+unfolding for_count
+four_is C T p first b same =
+    let D : List ℤ = drop (first * 16) C in
+    let turn : (i q : ℕ) (x y : List ℕ) → i < 4 → q ≡ p + (i / 2) * 4 * 32 + (i % 2) * 4 → x ≡ y
+            → idct_add x q 32 D (16 * i) ≡ idct_add y (p + (i / 2) * 4 * 32 + (i % 2) * 4) 32 T (16 * (first + i)) =
+        λ i q x y lt at_is xy.
+          (let drops : (k : ℕ) → k < 16 → at D (16 * i + k) ≡ at T (16 * (first + i) + k) =
+               λ k lk.
+                 let e : first * 16 + (16 * i + k) ≡ 16 * (first + i) + k = omega in
+                 at_drop (first * 16) C (16 * i + k) ∙ same (16 * i + k) (omega (lt, lk)) ∙ ap (at T) e in
+           idct_passes x q 32 D (16 * i) ∙ ap (λ c. idct_rows x q 32 (each_short c)) (columns_drop D (16 * i))
+           ∙ sym (idct_passes x q 32 (drop (16 * i) D) 0)
+           ∙ block_same x q 32 D T (16 * i) (16 * (first + i)) drops
+           ∙ (λ j. idct_add (xy j) (at_is j) 32 T (16 * (first + i)))) in
+    turn 3 (p + 4 * 32 + 4) _ _ omega omega
+      (turn 2 (p + 4 * 32) _ _ omega omega (turn 1 (p + 4) _ _ omega omega (turn 0 p b b omega omega refl)))
+
+-- ---- The same on two buffers
+
+mod _ (g : Two) (K K' : ℕ → ℕ → Type 0) (a1 a2 : List ℕ) (p1 p2 n : ℕ) (room : Room g a1 a2) (hr : suc n ≤ g.H) (hc : suc n ≤ g.W)
+      (at1 : p1 ≡ cell g.o1 g.s1 1 1) (at2 : p2 ≡ cell g.o2 g.s2 1 1)
+      (border : (r c : ℕ) → r ≤ n → c ≤ n → (r ≡ 0) ⊎ (c ≡ 0) → K r c)
+      (inside : Grows g K K' 0 0 n)
+      (known : (r c : ℕ) → 1 ≤ r → r ≤ n → 1 ≤ c → c ≤ n → K' r c) where
+
+  pub sim_spec_pred : (mode : ℕ) (b1 b2 : List ℕ) → mode ≤ 3 → Sim g Inside K a1 a2 b1 b2
+      → Sim g Inside K' a1 a2 (spec_pred mode b1 p1 g.s1 n) (spec_pred mode b2 p2 g.s2 n)
+  sim_spec_pred mode b1 b2 small s =
+      let w : (i j : ℕ) → i < n → j < n → Inside (1 + i) (1 + j) = λ i j li lj. (omega, omega) in
+      let l : (i : ℕ) → i < n → K (1 + i) 0 = λ i li. border (1 + i) 0 (omega (li)) omega (inr refl) in
+      let u : (j : ℕ) → j < n → K 0 (1 + j) = λ j lj. border 0 (1 + j) omega (omega (lj)) (inl refl) in
+      let c : K 0 0 = border 0 0 omega omega (inl refl) in
+      pick mode small
+        (sim_dc g Inside K K' a1 a2 b1 b2 p1 p2 0 0 n room (omega hr) (omega hc) at1 at2 w inside l u s)
+        (sim_v g Inside K K' a1 a2 b1 b2 p1 p2 0 0 n room (omega hr) (omega hc) at1 at2 w inside u s)
+        (sim_h g Inside K K' a1 a2 b1 b2 p1 p2 0 0 n room (omega hr) (omega hc) at1 at2 w inside l s)
+        (sim_tm g Inside K K' a1 a2 b1 b2 p1 p2 0 0 n room (omega hr) (omega hc) at1 at2 w inside l u c s)
+    where
+      pick : {b1 b2 : List ℕ} (mode : ℕ) → mode ≤ 3
+          → Sim g Inside K' a1 a2 (predict_dc_nxn b1 p1 g.s1 n) (predict_dc_nxn b2 p2 g.s2 n)
+          → Sim g Inside K' a1 a2 (predict_v_nxn b1 p1 g.s1 n) (predict_v_nxn b2 p2 g.s2 n)
+          → Sim g Inside K' a1 a2 (predict_h_nxn b1 p1 g.s1 n) (predict_h_nxn b2 p2 g.s2 n)
+          → Sim g Inside K' a1 a2 (predict_tm_nxn b1 p1 g.s1 n) (predict_tm_nxn b2 p2 g.s2 n)
+          → Sim g Inside K' a1 a2 (spec_pred mode b1 p1 g.s1 n) (spec_pred mode b2 p2 g.s2 n)
+      pick zero small d v h t = d
+      pick (suc zero) small d v h t = v
+      pick (suc (suc zero)) small d v h t = h
+      pick (suc (suc (suc zero))) small d v h t = t
+      pick (suc (suc (suc (suc m)))) small d v h t = absurd (omega only small)
+
+  -- One 4x4 transform inside the block.
+  pub sim_turn : (T : List ℤ) (off q1 q2 q d : ℕ) (b1 b2 : List ℕ) → q + 4 ≤ n → d + 4 ≤ n
+      → q1 ≡ p1 + q * g.s1 + d → q2 ≡ p2 + q * g.s2 + d
+      → Sim g Inside K' a1 a2 b1 b2 → Sim g Inside K' a1 a2 (idct_add b1 q1 g.s1 T off) (idct_add b2 q2 g.s2 T off)
+  sim_turn T off q1 q2 q d b1 b2 lq ld e1 e2 s =
+      sim_idct g Inside K' K' a1 a2 b1 b2 q1 q2 q d room (omega (lq, hr)) (omega (ld, hc)) (omega (e1, at1)) (omega (e2, at2))
+        (λ i j li lj. (omega, omega)) T off
+        (λ i j li lj. known (suc q + i) (suc d + j) omega (omega (li, lq)) omega (omega (lj, ld))) s
+
+  pub sim_residual16 : n ≡ 16 → (T : List ℤ) (b1 b2 : List ℕ) → Sim g Inside K' a1 a2 b1 b2
+      → Sim g Inside K' a1 a2 (spec_residual16 T p1 g.s1 b1) (spec_residual16 T p2 g.s2 b2)
+  sim_residual16 size T b1 b2 s =
+      for_two0 {S = List ℕ} {T = List ℕ} (λ i x y. Sim g Inside K' a1 a2 x y) 16 b1 b2 _ _
+        (λ i x y lt sx.
+          sim_turn T (16 * i) _ _ ((i / 4) * 4) ((i % 4) * 4) x y (omega (lt, size)) (omega (size)) refl refl sx) s
+
+  pub sim_residual8 : n ≡ 8 → (T : List ℤ) (first : ℕ) (b1 b2 : List ℕ) → Sim g Inside K' a1 a2 b1 b2
+      → Sim g Inside K' a1 a2 (spec_residual8 T p1 g.s1 first b1) (spec_residual8 T p2 g.s2 first b2)
+  sim_residual8 size T first b1 b2 s =
+      for_two0 {S = List ℕ} {T = List ℕ} (λ i x y. Sim g Inside K' a1 a2 x y) 4 b1 b2 _ _
+        (λ i x y lt sx.
+          sim_turn T (16 * (first + i)) _ _ ((i / 2) * 4) ((i % 2) * 4) x y (omega (lt, size)) (omega (size)) refl refl sx) s

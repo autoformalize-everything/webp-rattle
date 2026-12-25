@@ -1,0 +1,159 @@
+-- The port against the specification's libwebp-quirks mode (`spec/specs/AnimQuirks.antt`).
+--
+-- notes/P12.md has a pure model of libwebp's blend (`specs/Blend.antt`: `lib_alpha`,
+-- `lib_channel`, `lib_out`, `blend_pixel`, `RowBytes`) and the key-frame rule transcribed
+-- (`KeyFrame.lib_key`). Here they are tied to the specification's quirk definitions
+-- (`lib_blend_alpha`, `lib_blend_color`, `lib_blend_byte`, `lib_key_frame`), so that the clauses
+-- `quirks` of `src/anim_decode.rt` are statements against the specification.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.demux.specs.Blend use RowBytes, blend_pixel, chan, lib_alpha, lib_channel, lib_out, pack
+from Rattle.demux.specs.Canvas use full
+from Rattle.demux.specs.Frames use blend_of, dispose_of
+from Rattle.demux.specs.KeyFrame use lib_key
+from Rattle.demux.types use
+    demux-WebPIterator as Iter, demux-WebPMuxAnimBlend as AnimBlend, demux-WebPMuxAnimDispose as AnimDispose
+from Rattle.webp_spec.specs.AnimQuirks use
+    lib_blend_alpha, lib_blend_byte, lib_blend_color, lib_covers, lib_key_frame
+from Rattle.webp_spec.specs.Container use FrameInfo
+from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff
+
+-- ---- The blend
+
+-- P12's `lib_alpha` is the specification's `lib_blend_alpha`.
+pub alpha_is_spec : (sa da : ℕ) → lib_alpha sa da ≡ lib_blend_alpha sa da
+unfolding lib_blend_alpha
+alpha_is_spec sa da = refl
+
+-- P12's `lib_channel` is the specification's `lib_blend_color`.
+pub channel_is_spec : (sc sa dc da : ℕ) → lib_channel sc sa dc da ≡ lib_blend_color sc sa dc da
+unfolding lib_blend_color lib_blend_alpha
+channel_is_spec sc sa dc da = refl
+
+-- P12's `lib_out` is the specification's `lib_blend_byte`.
+pub out_is_spec : (c sc sa dc da : ℕ) → lib_out c sc sa dc da ≡ lib_blend_byte c sc sa dc da
+unfolding lib_blend_byte lib_blend_color lib_blend_alpha
+out_is_spec c sc sa dc da = refl
+
+-- `BlendPixelNonPremult(src, dst)` in the specification's terms: the destination when the
+-- source's alpha is 0, else the pixel of `lib_blend_color` (three times) and `lib_blend_alpha`.
+abbrev pub quirks_pixel : (src dst : ℕ) → ℕ
+quirks_pixel src dst =
+    cond (eqb (chan src 3) 0) dst
+      (pack (lib_blend_color (chan src 0) (chan src 3) (chan dst 0) (chan dst 3))
+        (lib_blend_color (chan src 1) (chan src 3) (chan dst 1) (chan dst 3))
+        (lib_blend_color (chan src 2) (chan src 3) (chan dst 2) (chan dst 3))
+        (lib_blend_alpha (chan src 3) (chan dst 3)))
+
+pub pixel_is_spec : (src dst : ℕ) → blend_pixel src dst ≡ quirks_pixel src dst
+unfolding lib_blend_color lib_blend_alpha
+pixel_is_spec src dst = refl
+
+-- `BlendPixelRowNonPremult` in the specification's terms: `RowBytes` with `lib_blend_byte`. The
+-- pixels `off .. off + n - 1` of the canvas are, byte by byte, the specification's
+-- `lib_blend_byte` of the bytes before; every other byte is as before.
+abbrev pub RowQuirks : (old dst : List ℕ) (off n : ℕ) (new : List ℕ) → Type 0
+RowQuirks old dst off n new =
+    (length new ≡ length old)
+    × ((k : ℕ) → (k < off * 4) ⊎ ((off + n) * 4 ≤ k) → get_or new k 0 ≡ get_or old k 0)
+    × ((off + n) * 4 ≤ length old → (i c : ℕ) → i < n → c < 4
+        → get_or new ((off + i) * 4 + c) 0
+          ≡ lib_blend_byte c (get_or old ((off + i) * 4 + c) 0) (get_or old ((off + i) * 4 + 3) 0)
+              (get_or dst ((off + i) * 4 + c) 0) (get_or dst ((off + i) * 4 + 3) 0))
+
+pub row_is_spec : (old dst : List ℕ) (off n : ℕ) (new : List ℕ) → RowBytes old dst off n new
+    → RowQuirks old dst off n new
+row_is_spec old dst off n new h =
+    ( h.0
+    , h.1
+    , λ fits i c hi hc.
+        h.2 fits i c hi hc
+        ∙ out_is_spec c (get_or old ((off + i) * 4 + c) 0) (get_or old ((off + i) * 4 + 3) 0)
+            (get_or dst ((off + i) * 4 + c) 0) (get_or dst ((off + i) * 4 + 3) 0) )
+
+-- ---- The key-frame rule
+
+-- `method == WEBP_MUX_NO_BLEND`.
+abbrev pub is_no_blend : AnimBlend → Bool
+is_no_blend AnimBlend.Blend = false
+is_no_blend AnimBlend.NoBlend = true
+
+-- `method == WEBP_MUX_BLEND`.
+abbrev pub is_blend : AnimBlend → Bool
+is_blend AnimBlend.Blend = true
+is_blend AnimBlend.NoBlend = false
+
+-- `method == WEBP_MUX_DISPOSE_BACKGROUND`.
+abbrev pub is_background : AnimDispose → Bool
+is_background AnimDispose.DisposeNone = false
+is_background AnimDispose.DisposeBackground = true
+
+-- `method == WEBP_MUX_DISPOSE_NONE`.
+abbrev pub is_none : AnimDispose → Bool
+is_none AnimDispose.DisposeNone = true
+is_none AnimDispose.DisposeBackground = false
+
+-- `IsKeyFrame(curr, prev, prev_frame_was_key_frame, canvas_width, canvas_height)` on the
+-- iterators' fields: the C's rule (`KeyFrame.lib_key`) at the C's tests.
+abbrev pub key_of : (curr prev : Iter) (prev_key : Bool) (W H : ℕ) → Bool
+key_of curr prev prev_key W H =
+    lib_key (eqb curr.frame_num 1) curr.has_alpha (is_no_blend curr.blend_method)
+      (full curr.width curr.height W H) (is_background prev.dispose_method) (full prev.width prev.height W H)
+      prev_key
+
+-- The iterator `it` is of the specification's frame `f`: position, size, blend and dispose
+-- methods. (That the port's frames have the ANMF header's position and methods is
+-- `Frames.Carries`, proved of the demuxer; the size is the bitstream's, which for a frame that
+-- the specification decodes is the header's: `decode_frames` checks it.)
+abbrev pub Shows : Iter → FrameInfo → Type 0
+Shows it f =
+    (it.x_offset ≡ f.x) × (it.y_offset ≡ f.y) × (it.width ≡ f.width) × (it.height ≡ f.height)
+    × (it.blend_method ≡ blend_of f.blend) × (it.dispose_method ≡ dispose_of f.dispose)
+
+-- The decoder's previous iterator against the specification's previous frame: there is none
+-- exactly at frame number 1 (then `dec->prev_iter` is whatever it was: `IsKeyFrame` does not
+-- read it).
+abbrev pub PrevShows : (frame_num : ℕ) → Iter → Option FrameInfo → Type 0
+PrevShows n it None = n ≡ 1
+PrevShows n it (Some p) = (n ≢ 1) × Shows it p
+
+-- `IsKeyFrame` is the specification's `lib_key_frame`.
+pub key_is_spec : (curr prev : Iter) (prev_key : Bool) (W H : ℕ) (f : FrameInfo) (p : Option FrameInfo)
+    → Shows curr f → PrevShows curr.frame_num prev p
+    → key_of curr prev prev_key W H ≡ lib_key_frame W H p prev_key f curr.has_alpha
+unfolding lib_key_frame
+key_is_spec curr prev prev_key W H f None sc first =
+    ap (λ n. lib_key (eqb n 1) curr.has_alpha (is_no_blend curr.blend_method) (full curr.width curr.height W H)
+          (is_background prev.dispose_method) (full prev.width prev.height W H) prev_key)
+      first
+key_is_spec curr prev prev_key W H f (Some p) sc later =
+    let not_first : eqb curr.frame_num 1 ≡ false = (eqb-eq-false_iff curr.frame_num 1).1 later.0 in
+    let sp = later.1 in
+    let nb : is_no_blend curr.blend_method ≡ not f.blend =
+        ap is_no_blend sc.4 ∙ blend_case f.blend in
+    let bg : is_background prev.dispose_method ≡ p.dispose =
+        ap is_background sp.5 ∙ dispose_case p.dispose in
+    (λ j.
+      lib_key (not_first j) curr.has_alpha (nb j) (full (sc.2 j) (sc.3 j) W H) (bg j) (full (sp.2 j) (sp.3 j) W H)
+        prev_key)
+  where
+    blend_case : (b : Bool) → is_no_blend (blend_of b) ≡ not b
+    blend_case true = refl
+    blend_case false = refl
+    dispose_case : (b : Bool) → is_background (dispose_of b) ≡ b
+    dispose_case true = refl
+    dispose_case false = refl
+
+-- The clause `quirks` of `is_key_frame`: whenever the iterators are of the specification's
+-- frames, the result is the specification's `lib_key_frame` in libwebp-quirks mode.
+abbrev pub KeyQuirks : (curr prev : Iter) (prev_key : Bool) (W H : ℕ) (result : Bool) → Type 0
+KeyQuirks curr prev prev_key W H result =
+    (f : FrameInfo) (p : Option FrameInfo) → Shows curr f → PrevShows curr.frame_num prev p
+    → result ≡ lib_key_frame W H p prev_key f curr.has_alpha

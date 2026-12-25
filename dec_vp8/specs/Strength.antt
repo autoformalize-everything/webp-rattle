@@ -1,0 +1,330 @@
+-- The loop filter's strengths: `PrecomputeFilterStrengths` against the specification's
+-- `calculate_filter_parameters` (spec_vp8/specs/LoopFilter.antt).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set
+from RattleIntegers.Integer use eqb_ℤ, leb_ℤ, ltb_ℤ, modulo, negsuc
+from RattleIntegers.Proofs.Integer use eq_of_parts, integers
+from Rattle.webp_spec_vp8.specs.Basics use asr, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.Header use LoopFilterHdr, SegmentHdr
+from Rattle.webp_spec_vp8.specs.ModeMV use B_PRED, MbInfo
+from Rattle.webp_spec_vp8.specs.LoopFilter use FilterParams, calculate_filter_parameters
+from Rattle.dec_vp8.specs.Segment use FreshSegment, HasData, SegVals
+from Rattle.dec_vp8.specs.Filter use FilterVals
+from Rattle.dec_vp8.specs.TokenLaws use bool_cases
+from Rattle.dec_vp8.types use
+    vp8i_dec-VP8FInfo as VP8FInfo, vp8i_dec-VP8FilterHeader as VP8FilterHeader, vp8i_dec-VP8SegmentHeader as VP8SegmentHeader
+
+-- A level cut to [0, 63].
+abbrev pub cut63 : ℤ → ℤ
+cut63 x = if ltb_ℤ (pos 63) x then pos 63 else if ltb_ℤ x (pos 0) then pos 0 else x
+
+-- The level of segment `s` before the deltas, in the port and in the specification.
+abbrev pub port_base : (hdr : VP8FilterHeader) (sh : VP8SegmentHeader) (s : ℕ) → ℤ
+port_base hdr sh s =
+    cond sh.use_segment
+      (cond sh.absolute_delta (get_or sh.filter_strength s (pos 0)) (get_or sh.filter_strength s (pos 0) +ℤ hdr.level)) hdr.level
+
+abbrev pub spec_base : (seg : SegmentHdr) (lf : LoopFilterHdr) (s : ℕ) → ℤ
+spec_base seg lf s =
+    if seg.enabled then
+      (if not seg.abs then pos lf.level +ℤ get_or seg.lf_level s (pos 0) else get_or seg.lf_level s (pos 0))
+    else pos lf.level
+
+-- The level of a macroblock without 4x4 modes (`k = 0`) or with them (`k = 1`).
+abbrev pub port_level : (hdr : VP8FilterHeader) (base : ℤ) (k : ℕ) → ℤ
+port_level hdr base k =
+    cut63 (cond hdr.use_lf_delta
+      (cond (eqb k 0) (base +ℤ get_or hdr.ref_lf_delta 0 (pos 0))
+        (base +ℤ get_or hdr.ref_lf_delta 0 (pos 0) +ℤ get_or hdr.mode_lf_delta 0 (pos 0))) base)
+
+-- The interior limit and the high edge variance threshold of a level, as the specification has them.
+abbrev pub inner_of : (sharp : ℤ) (level : ℤ) → ℤ
+inner_of sharp level =
+    let a : ℤ =
+      if ltb_ℤ (pos 0) sharp then
+        (let l : ℤ = asr level (if ltb_ℤ (pos 4) sharp then 2 else 1) in
+          if ltb_ℤ (pos 9 -ℤ sharp) l then pos 9 -ℤ sharp else l)
+      else level in
+    if ltb_ℤ a (pos 1) then pos 1 else a
+
+abbrev pub hev_of : (level : ℤ) → ℤ
+hev_of level = if leb_ℤ (pos 40) level then pos 2 else if leb_ℤ (pos 15) level then pos 1 else pos 0
+
+-- One entry of `dec->fstrengths` holds the parameters `(E, I, H)`: libwebp keeps `2 * E + I` as
+-- `f_limit`, and 0 where nothing is filtered (the other two are then not set).
+abbrev pub HoldsLimits : (E I H : ℤ) (info : VP8FInfo) → Type 0
+HoldsLimits E I H info =
+    ((E ≡ pos 0) × (info.f_limit ≡ 0))
+    ⊎ ((e : ℕ) × (E ≡ pos e) × (1 ≤ e) × (e ≤ 63) × (pos info.f_limit ≡ pos 2 *ℤ E +ℤ I) × (pos info.f_ilevel ≡ I)
+       × (1 ≤ info.f_ilevel) × (pos info.hev_thresh ≡ H))
+
+abbrev pub IsEntry : (hdr : VP8FilterHeader) (sh : VP8SegmentHeader) (s k : ℕ) (info : VP8FInfo) → Type 0
+IsEntry hdr sh s k info =
+    let level : ℤ = port_level hdr (port_base hdr sh s) k in
+    (info.f_inner ≡ not (eqb k 0)) × HoldsLimits level (inner_of hdr.sharpness level) (hev_of level) info
+
+-- The entries done when the loops are at segment `s`, kind `k`.
+abbrev pub EntriesTo : (hdr : VP8FilterHeader) (sh : VP8SegmentHeader) (tab : List (List VP8FInfo)) (s k : ℕ) → Type 0
+EntriesTo hdr sh tab s k =
+    (s' k' : ℕ) (row : List VP8FInfo) (info : VP8FInfo) → (s' < s) ⊎ ((s' ≡ s) × (k' < k)) → k' < 2
+    → get_elem? tab s' ≡ Some row → get_elem? row k' ≡ Some info → IsEntry hdr sh s' k' info
+
+-- What `PrecomputeFilterStrengths` leaves, against the specification. `mbi` is any macroblock of
+-- segment `s` (4x4 modes for `k = 1`).
+
+-- HYPOTHESIS (FINDINGS.md, libwebp vs RFC 6386, 7): the specification cuts the level to [0, 63]
+-- before it adds the deltas and again after, libwebp only after. They agree where the level before
+-- the deltas is in [0, 63], or where no deltas are used: always without segments, and with segments
+-- whose levels (after adding the frame's, in delta mode) are in [0, 63].
+abbrev pub LevelInRange : (seg : SegmentHdr) (lf : LoopFilterHdr) (s : ℕ) → Type 0
+LevelInRange seg lf s =
+    lf.delta_enabled ≡ true → (pos 0 ≤ℤ spec_base seg lf s) × (spec_base seg lf s ≤ℤ pos 63)
+
+-- The port's segment header holds the specification's levels.
+abbrev pub SameSegL : (seg : SegmentHdr) (sh : VP8SegmentHeader) → Type 0
+SameSegL seg sh =
+    (sh.use_segment ≡ seg.enabled) × (seg.enabled ≡ true → sh.absolute_delta ≡ seg.abs)
+    × (seg.enabled ≡ true → sh.filter_strength ≡ seg.lf_level)
+
+abbrev pub Strengths : (seg : SegmentHdr) (lf : LoopFilterHdr) (tab : List (List VP8FInfo)) → Type 0
+Strengths seg lf tab =
+    (s k : ℕ) (row : List VP8FInfo) (info : VP8FInfo) (mbi : MbInfo) → s < 4 → k < 2
+    → get_elem? tab s ≡ Some row → get_elem? row k ≡ Some info
+    → mbi.segment_id ≡ s → eqb mbi.y_mode B_PRED ≡ not (eqb k 0) → LevelInRange seg lf s
+    → (info.f_inner ≡ not (eqb k 0))
+      × (let fp : FilterParams = calculate_filter_parameters seg lf mbi in
+          HoldsLimits fp.edge_limit fp.interior_limit fp.hev_threshold info)
+
+abbrev pub Precomputes : (filter_type : ℕ) (hdr : VP8FilterHeader) (sh : VP8SegmentHeader) (tab' : List (List VP8FInfo)) → Type 0
+Precomputes filter_type hdr sh tab' =
+    filter_type ≢ 0 → (seg : SegmentHdr) (lf : LoopFilterHdr) (ft : ℕ) → FilterVals lf hdr ft → SameSegL seg sh
+    → Strengths seg lf tab'
+
+-- ---- The steps of the port
+
+pub cut_is : (x v : ℤ)
+    → ((x <ℤ pos 0) × (v ≡ pos 0)) ⊎ ((pos 63 <ℤ x) × (v ≡ pos 63)) ⊎ ((pos 0 ≤ℤ x) × (x ≤ℤ pos 63) × (v ≡ x))
+    → v ≡ cut63 x
+cut_is x v ways =
+    elim ways [
+      inl w ↦ grind (integers, w)
+    | inr ways ↦ elim ways [ inl w ↦ grind (integers, w) | inr w ↦ grind (integers, w) ]
+    ]
+
+pub cut_low : (x : ℤ) → pos 0 ≤ℤ cut63 x
+cut_low x = grind integers
+
+pub cut_high : (x : ℤ) → cut63 x ≤ℤ pos 63
+cut_high x = grind integers
+
+pub cut_in : (x : ℤ) → pos 0 ≤ℤ x → x ≤ℤ pos 63 → cut63 x ≡ x
+cut_in x lo hi = grind (integers, lo, hi)
+
+-- The interior limit as the port computes it, from the level `v`.
+pub inner_is : (sharp v a b c : ℤ)
+    → ((pos 0 <ℤ sharp) × (((pos 4 <ℤ sharp) × (a ≡ asr v 2)) ⊎ ((sharp ≤ℤ pos 4) × (a ≡ asr v 1)))
+        × (((pos 9 -ℤ sharp <ℤ a) × (b ≡ pos 9 -ℤ sharp)) ⊎ ((a ≤ℤ pos 9 -ℤ sharp) × (b ≡ a))))
+      ⊎ ((sharp ≤ℤ pos 0) × (b ≡ v))
+    → ((b <ℤ pos 1) × (c ≡ pos 1)) ⊎ ((pos 1 ≤ℤ b) × (c ≡ b))
+    → c ≡ inner_of sharp v
+inner_is sharp v a b c ways low =
+    let b_is : b ≡ (if ltb_ℤ (pos 0) sharp then
+          (let l : ℤ = asr v (if ltb_ℤ (pos 4) sharp then 2 else 1) in
+            if ltb_ℤ (pos 9 -ℤ sharp) l then pos 9 -ℤ sharp else l)
+        else v) =
+        elim ways [
+          inl w ↦
+            elim w.1 [
+              inl h ↦ elim w.2 [ inl t ↦ grind (integers, w.0, h, t) | inr t ↦ grind (integers, w.0, h, t) ]
+            | inr h ↦ elim w.2 [ inl t ↦ grind (integers, w.0, h, t) | inr t ↦ grind (integers, w.0, h, t) ]
+            ]
+        | inr w ↦ grind (integers, w)
+        ] in
+    elim low [ inl w ↦ grind (integers, w, b_is) | inr w ↦ grind (integers, w, b_is) ]
+
+pub hev_is : (v : ℤ) (h : ℕ)
+    → ((pos 40 ≤ℤ v) × (h ≡ 2)) ⊎ ((v <ℤ pos 40) × (((pos 15 ≤ℤ v) × (h ≡ 1)) ⊎ ((v <ℤ pos 15) × (h ≡ 0))))
+    → pos h ≡ hev_of v
+hev_is v h ways =
+    elim ways [
+      inl w ↦ grind (integers, w)
+    | inr w ↦ elim w.1 [ inl t ↦ grind (integers, w.0, t) | inr t ↦ grind (integers, w.0, t) ]
+    ]
+
+pub inner_range : (sharp v : ℤ) → pos 1 ≤ℤ v → v ≤ℤ pos 63
+    → (pos 1 ≤ℤ inner_of sharp v) × (inner_of sharp v ≤ℤ pos 63)
+inner_range sharp v lo hi = (grind integers, grind (integers, lo, hi))
+
+as_pos : (v : ℤ) → pos 0 ≤ℤ v → (n : ℕ) × (v ≡ pos n)
+as_pos (pos n) le = (n, refl)
+as_pos (negsuc n) le = absurd (grind (integers, le))
+
+mod_is : (n : ℕ) → n < 256 → modulo (pos n) 256 ≡ n
+mod_is n lt = (let small : n % 256 ≡ n = grind only lt in small)
+
+-- The entry written, from the level `v`, the interior limit `c` and the threshold `h`.
+pub entry_is : (sharp v c : ℤ) (h : ℕ) (info : VP8FInfo)
+    → pos 0 ≤ℤ v → v ≤ℤ pos 63
+    → ((pos 0 <ℤ v) × (c ≡ inner_of sharp v) × (pos h ≡ hev_of v)
+        × (info.f_limit ≡ modulo (pos 2 *ℤ v +ℤ c) 256) × (info.f_ilevel ≡ modulo c 256) × (info.hev_thresh ≡ h))
+      ⊎ ((v ≤ℤ pos 0) × (info.f_limit ≡ 0))
+    → HoldsLimits v (inner_of sharp v) (hev_of v) info
+entry_is sharp v c h info lo hi ways =
+    elim ways [
+      inr w ↦ inl (grind (integers, lo, w.0), w.1)
+    | inl w ↦
+        let range = inner_range sharp v (grind (integers, w.0)) hi in
+        let n = as_pos v lo in
+        let m = as_pos c (grind (integers, w.1, range.0)) in
+        let n63 : n.0 ≤ 63 = grind (integers, hi, n.1) in
+        let m63 : m.0 ≤ 63 = grind (integers, range.1, m.1, w.1) in
+        let m1 : 1 ≤ m.0 = grind (integers, range.0, m.1, w.1) in
+        let lim : info.f_limit ≡ 2 * n.0 + m.0 =
+            w.3 ∙ (λ i. modulo (pos 2 *ℤ n.1 i +ℤ m.1 i) 256)
+            ∙ (let e : pos 2 *ℤ pos n.0 +ℤ pos m.0 ≡ pos (2 * n.0 + m.0) = grind integers in ap (λ z. modulo z 256) e)
+            ∙ mod_is (2 * n.0 + m.0) omega in
+        let lev : info.f_ilevel ≡ m.0 = w.4 ∙ ap (λ z. modulo z 256) m.1 ∙ mod_is m.0 omega in
+        inr ( n.0, n.1, grind (integers, w.0, n.1), n63
+            , ap pos lim ∙ (let e : pos (2 * n.0 + m.0) ≡ pos 2 *ℤ pos n.0 +ℤ pos m.0 = grind integers in e)
+              ∙ (λ i. pos 2 *ℤ sym n.1 i +ℤ (sym m.1 ∙ w.1) i)
+            , ap pos lev ∙ sym m.1 ∙ w.1, omega (lev, m1), ap pos w.5 ∙ w.2 )
+    ]
+
+-- ---- The table
+
+pub entries_start : (hdr : VP8FilterHeader) (sh : VP8SegmentHeader) (tab : List (List VP8FInfo)) → EntriesTo hdr sh tab 0 0
+entries_start hdr sh tab s' k' row info which small at_row at_info = absurd (omega which)
+
+pub entries_segment : (hdr : VP8FilterHeader) (sh : VP8SegmentHeader) (tab : List (List VP8FInfo)) (s k s' : ℕ)
+    → EntriesTo hdr sh tab s k → 1 < k → s' ≡ s + 1 → EntriesTo hdr sh tab s' 0
+entries_segment hdr sh tab s k s' done last next s2 k2 row info which small at_row at_info =
+    done s2 k2 row info (omega (which, small, last, next)) small at_row at_info
+
+pub entries_next : (hdr : VP8FilterHeader) (sh : VP8SegmentHeader) (tab : List (List VP8FInfo)) (s k k' : ℕ)
+    (row : List VP8FInfo) (info : VP8FInfo)
+    → EntriesTo hdr sh tab s k → get_elem? tab s ≡ Some row → IsEntry hdr sh s k info → k' ≡ k + 1
+    → EntriesTo hdr sh (set tab s (set row k info)) s k'
+entries_next hdr sh tab s k k' row info done at_row is next s2 k2 row2 info2 which small at_row2 at_info2 =
+    elim (at_set tab s s2 (set row k info) at_row2) [
+      inl same ↦
+        let at2 : get_elem? (set row k info) k2 ≡ Some info2 = ap (λ l. get_elem? l k2) (sym same.1) ∙ at_info2 in
+        elim (at_set row k k2 info at2) [
+          inl here ↦
+            subst (λ z. IsEntry hdr sh s2 k2 z) (sym here.1)
+              (subst (λ z. IsEntry hdr sh z k2 info) (sym same.0) (subst (λ z. IsEntry hdr sh s z info) (sym here.0) is))
+        | inr other ↦
+            done s2 k2 row info2 (omega (which, next, other.0)) small (ap (get_elem? tab) same.0 ∙ at_row) other.1
+        ]
+    | inr other ↦ done s2 k2 row2 info2 (omega (which, other.0)) small other.1 at_info2
+    ]
+
+-- ---- Against the specification
+
+-- The specification's level after the deltas, from a level `l`.
+abbrev with_deltas : (lf : LoopFilterHdr) (four : Bool) (l : ℤ) → ℤ
+with_deltas lf four l =
+    cut63 (if lf.delta_enabled then
+        (let x : ℤ = l +ℤ get_or lf.ref_delta 0 (pos 0) in if four then x +ℤ get_or lf.mode_delta 0 (pos 0) else x)
+      else l)
+
+abbrev params : (sharp : ℕ) (level : ℤ) → FilterParams
+params sharp level =
+    record {
+      edge_limit = level;
+      interior_limit =
+        (let a : ℤ =
+          if not (eqb sharp 0) then
+            (let l : ℤ = asr level (if ltb 4 sharp then 2 else 1) in
+              if ltb_ℤ (pos 9 -ℤ pos sharp) l then pos 9 -ℤ pos sharp else l)
+          else level in
+        if ltb_ℤ a (pos 1) then pos 1 else a);
+      hev_threshold =
+        (let h : ℤ = if leb_ℤ (pos 15) level then pos 1 else pos 0 in if leb_ℤ (pos 40) level then h +ℤ pos 1 else h);
+    }
+
+params_are : (seg : SegmentHdr) (lf : LoopFilterHdr) (mbi : MbInfo)
+    → calculate_filter_parameters seg lf mbi
+      ≡ params lf.sharpness (with_deltas lf (eqb mbi.y_mode B_PRED) (cut63 (spec_base seg lf mbi.segment_id)))
+unfolding calculate_filter_parameters
+params_are seg lf mbi = refl
+
+base_same : (seg : SegmentHdr) (lf : LoopFilterHdr) (hdr : VP8FilterHeader) (sh : VP8SegmentHeader) (s : ℕ)
+    → SameSegL seg sh → hdr.level ≡ pos lf.level → port_base hdr sh s ≡ spec_base seg lf s
+base_same seg lf hdr sh s same level =
+    elim (bool_cases seg.enabled) [
+      inr off ↦ grind (same.0, off, level)
+    | inl on ↦
+        elim (bool_cases seg.abs) [
+          inl a ↦ grind (same.0, on, same.1 on, a, same.2 on, level)
+        | inr a ↦ grind (integers, same.0, on, same.1 on, a, same.2 on, level)
+        ]
+    ]
+
+-- Cutting the level before the deltas changes nothing where the hypothesis holds.
+level_same : (seg : SegmentHdr) (lf : LoopFilterHdr) (hdr : VP8FilterHeader) (s k : ℕ) (ft : ℕ) → FilterVals lf hdr ft
+    → LevelInRange seg lf s
+    → port_level hdr (spec_base seg lf s) k ≡ with_deltas lf (not (eqb k 0)) (cut63 (spec_base seg lf s))
+level_same seg lf hdr s k ft vals fits =
+    elim (bool_cases lf.delta_enabled) [
+      inr off ↦
+        let idem : cut63 (cut63 (spec_base seg lf s)) ≡ cut63 (spec_base seg lf s) =
+            cut_in (cut63 (spec_base seg lf s)) (cut_low (spec_base seg lf s)) (cut_high (spec_base seg lf s)) in
+        let l : port_level hdr (spec_base seg lf s) k ≡ cut63 (spec_base seg lf s) =
+            ap (λ b. cut63 (cond b
+              (cond (eqb k 0) (spec_base seg lf s +ℤ get_or hdr.ref_lf_delta 0 (pos 0))
+                (spec_base seg lf s +ℤ get_or hdr.ref_lf_delta 0 (pos 0) +ℤ get_or hdr.mode_lf_delta 0 (pos 0)))
+              (spec_base seg lf s))) (vals.3 ∙ off) in
+        let r : with_deltas lf (not (eqb k 0)) (cut63 (spec_base seg lf s)) ≡ cut63 (cut63 (spec_base seg lf s)) = grind (off) in
+        l ∙ sym idem ∙ sym r
+    | inl on ↦
+        let r = fits on in
+        let same : cut63 (spec_base seg lf s) ≡ spec_base seg lf s = cut_in (spec_base seg lf s) r.0 r.1 in
+        let goal : port_level hdr (spec_base seg lf s) k ≡ with_deltas lf (not (eqb k 0)) (spec_base seg lf s) =
+            elim (bool_cases (eqb k 0)) [
+              inl z ↦ grind (z, vals.3, on, vals.4)
+            | inr z ↦ grind (z, vals.3, on, vals.4, vals.5)
+            ] in
+        goal ∙ ap (λ l. with_deltas lf (not (eqb k 0)) l) (sym same)
+    ]
+
+inner_same : (sharp : ℕ) (v : ℤ) → inner_of (pos sharp) v ≡ (params sharp v).interior_limit
+inner_same sharp v = grind integers
+
+hev_same : (sharp : ℕ) (v : ℤ) → hev_of v ≡ (params sharp v).hev_threshold
+hev_same sharp v = grind integers
+
+pub precomputed : (hdr : VP8FilterHeader) (sh : VP8SegmentHeader) (tab : List (List VP8FInfo)) (s : ℕ) → 4 ≤ s
+    → EntriesTo hdr sh tab s 0 → (seg : SegmentHdr) (lf : LoopFilterHdr) (ft : ℕ) → FilterVals lf hdr ft → SameSegL seg sh
+    → Strengths seg lf tab
+precomputed hdr sh tab s past done seg lf ft vals same s2 k row info mbi ls lk at_row at_info is_s is_k fits =
+    let entry = done s2 k row info (omega (ls, past)) lk at_row at_info in
+    let v : ℤ = port_level hdr (port_base hdr sh s2) k in
+    let v_is : v ≡ with_deltas lf (eqb mbi.y_mode B_PRED) (cut63 (spec_base seg lf mbi.segment_id)) =
+        ap (λ b. port_level hdr b k) (base_same seg lf hdr sh s2 same vals.1)
+        ∙ level_same seg lf hdr s2 k ft vals fits
+        ∙ (λ i. with_deltas lf (sym is_k i) (cut63 (spec_base seg lf (sym is_s i)))) in
+    let there : HoldsLimits (params lf.sharpness v).edge_limit (params lf.sharpness v).interior_limit
+            (params lf.sharpness v).hev_threshold info =
+        elim entry.1 [
+          inl off ↦ inl off
+        | inr on ↦
+            let same_inner : inner_of hdr.sharpness v ≡ (params lf.sharpness v).interior_limit =
+                ap (λ x. inner_of x v) vals.2 ∙ inner_same lf.sharpness v in
+            inr (on.0, on.1, on.2, on.3, on.4 ∙ ap (λ z. pos 2 *ℤ v +ℤ z) same_inner, on.5 ∙ same_inner, on.6, on.7 ∙ hev_same lf.sharpness v)
+        ] in
+    (entry.0, subst (λ fp. HoldsLimits fp.edge_limit fp.interior_limit fp.hev_threshold info)
+        (ap (params lf.sharpness) v_is ∙ sym (params_are seg lf mbi)) there)
+
+-- The segment header that libwebp leaves holds the specification's levels, as `same_seg_q` says of
+-- the quantizer indices.
+pub same_seg_l : (seg : SegmentHdr) (hdr0 hdr : VP8SegmentHeader) (segs0 segs : List ℕ)
+    → SegVals seg hdr0 segs0 hdr segs → FreshSegment hdr0 → HasData seg → SameSegL seg hdr
+same_seg_l seg hdr0 hdr segs0 segs v fresh has = (v.0, (λ on. (v.2 (has on)).0), (λ on. (v.2 (has on)).2))

@@ -1,0 +1,198 @@
+-- The VP8 key-frame decoding under "quirks": options that make the specification describe what
+-- one particular decoder computes on VALID frames, where that decoder is known to differ from
+-- `Dixie.antt`.
+--
+-- NOTHING IN THIS FILE IS FROM THE TEXT OF RFC 6386 (or RFC 9649), and it has no counterpart in
+-- webp-lean. The default (`no_quirks`) is `Dixie.decode`; `decode_quirks_exact`
+-- (proofs/QuirksFacts.antt) proves that for every input. Every other definition below models
+-- libwebp, and its comment names the C function.
+--
+-- What libwebp does differently: the test for the INNER EDGES of the loop filter.
+-- * RFC 6386 filters the three inner edges (one in chroma) of a macroblock that is `B_PRED`, or
+--   for which any token was read: `eob_mask != 0`. Bit `i` of `eob_mask` says that block `i` ended
+--   past position 1, and bit 31 that some block had a token at all.
+-- * libwebp (`VP8DecodeMB`: `finfo->f_inner |= !skip`) filters them if the macroblock is `B_PRED`
+--   or if `ParseResiduals` returns 0, that is if `non_zero_y | non_zero_uv` is not 0. These hold
+--   `NzCodeBits(nz_coeffs, nz, dst[0] != 0)` of each of the 24 Y, U and V blocks, which is not 0
+--   exactly if the block ended past position 1 (`nz > 1`) or its stored DC coefficient is not 0.
+--   For a macroblock with a Y2 block, `dst[0]` is the DC that the inverse Walsh-Hadamard
+--   transform gave to the block. The Y2 block itself has no code.
+-- So libwebp filters less than the RFC where tokens were read, no Y, U or V block goes past
+-- position 1, and the 24 DCs are zero: a Y2 block of sixteen zero tokens, or a lone DC
+-- coefficient whose dequantized value is 0 in 16 bits. It is NOT the test "all coefficients are
+-- zero": a Y, U or V block of sixteen zero tokens counts as coded in libwebp too.
+-- (FINDINGS.md; findings/vp8_skip.)
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], drop, eqb, false, length, not, pos, ℕ, ℤ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌,
+    ◌/◌, ◌^◌, ◌||◌, ◌∷◌
+from RattleIntegers.Integer use eqb_ℤ
+from Rattle.webp_spec.specs.Basic use RGBAImage
+from Rattle.webp_spec_vp8.specs.Basics use and_then, for_range, if◌then◌else◌, map_opt
+from Rattle.webp_spec_vp8.specs.BoolDecoder use BoolDecoder, Prims, init_bool_decoder, spec_prims
+from Rattle.webp_spec_vp8.specs.Dixie use Headers, RowsState, crop_plane, decode_headers, dixie_computes, run_b
+from Rattle.webp_spec_vp8.specs.Frame use Frame
+from Rattle.webp_spec_vp8.specs.Header use DequantFactors, dequant_init
+from Rattle.webp_spec_vp8.specs.LoopFilter use loopfilter_process_row
+from Rattle.webp_spec_vp8.specs.ModeMV use B_PRED, MbInfo, mb_info_zero, modemv_process_row
+from Rattle.webp_spec_vp8.specs.Predict use Geom, Img, fixup_dc_coeffs, geom_of_mbs, img_alloc, predict_process_row
+from Rattle.webp_spec_vp8.specs.ToRGBA use frame_to_rgba, to_rgba_computes
+from Rattle.webp_spec_vp8.specs.Tokens use TokenCtx, tokens_process_row
+from native.List use get_or, replicate, set
+from std.List use map
+
+-- ---- The option
+
+-- Which macroblocks have their inner edges filtered.
+-- `exact`: RFC 6386, as `LoopFilter.filter_row_normal` and `filter_row_simple` have it (the
+-- specification). `libwebp`: those for which libwebp sets `f_inner` (NOT the specification).
+pub data InnerEdges : Type 0 where
+  exact : InnerEdges
+  libwebp : InnerEdges
+
+-- The quirks. A record, so that a further quirk is a further field and no signature changes.
+pub record Quirks : Type 0 where
+  pub inner_edges : InnerEdges
+
+-- The specification itself.
+abbrev pub no_quirks : Quirks
+no_quirks = record { inner_edges = InnerEdges.exact }
+
+-- The specification with libwebp's test for the inner edges in place of `eob_mask != 0`.
+abbrev pub libwebp_quirks : Quirks
+libwebp_quirks = record { inner_edges = InnerEdges.libwebp }
+
+-- ---- libwebp's test (NOT the specification's `eob_mask != 0`)
+
+-- The coefficients as libwebp has them when it looks at the DCs: `ParseResiduals` has put the
+-- sixteen results of `VP8TransformWHT` into `dst[0]` of the luma blocks, unless the macroblock is
+-- `is_i4x4`.
+abbrev pub lib_spread : (m : MbInfo) (coeffs : List ℤ) → List ℤ
+lib_spread m coeffs = if eqb m.y_mode B_PRED then coeffs else fixup_dc_coeffs coeffs
+
+-- libwebp `ParseResiduals`, `NzCodeBits(nz_coeffs, nz, dst[0] != 0)`: the code of block `i` is not
+-- 0. `nz > 1` is bit `i` of `eob_mask`.
+abbrev pub lib_block_coded : (eob_mask : ℕ) (spread : List ℤ) (i : ℕ) → Bool
+lib_block_coded eob_mask spread i =
+    eqb (eob_mask / 2 ^ i % 2) 1 || not (eqb_ℤ (get_or spread (16 * i) (pos 0)) (pos 0))
+
+-- libwebp `ParseResiduals` returns `!(non_zero_y | non_zero_uv)`; this is its negation: one of the
+-- 24 Y, U and V blocks has a code. `coeffs` are the 400 coefficients of the macroblock. (A
+-- macroblock without tokens, `mb_skip_coeff`, has `eob_mask = 0` and zeros here, and the test is
+-- false, as `VP8DecodeMB`'s `skip` has it.)
+unfoldable pub lib_coded : (m : MbInfo) (coeffs : List ℤ) → Bool
+lib_coded m coeffs =
+    let spread : List ℤ = lib_spread m coeffs in
+    for_range 0 24 false λ i coded. coded || lib_block_coded m.eob_mask spread i
+
+-- libwebp `VP8DecodeMB`, `finfo->f_inner |= !skip`, for a row of macroblocks. The loop filter of
+-- the specification looks at `eob_mask` only to test whether it is 0, so libwebp's test is put
+-- in that place: 1 if libwebp filters the inner edges for their coefficients, else 0.
+unfoldable pub lib_row : (mbi : List MbInfo) (coeffs : List (List ℤ)) → List MbInfo
+lib_row [] coeffs = []
+lib_row (m ∷ rest) coeffs =
+    record m { eob_mask = if lib_coded m (get_or coeffs 0 []) then 1 else 0 } ∷ lib_row rest (drop 1 coeffs)
+
+-- The row of macroblocks as the loop filter sees it.
+abbrev pub filter_info : Quirks → (mbi : List MbInfo) (coeffs : List (List ℤ)) → List MbInfo
+filter_info (record { inner_edges = InnerEdges.exact }) mbi coeffs = mbi
+filter_info (record { inner_edges = InnerEdges.libwebp }) mbi coeffs = lib_row mbi coeffs
+
+-- ---- The frame
+
+-- `Dixie.decode_rows` under quirks. The state of the row loop has a second part: the previous
+-- row as the loop filter sees it, where `decode_rows` takes the previous row itself (`above`).
+pub record QuirkState : Type 0 where
+  pub st : RowsState
+  pub seen : List MbInfo
+
+-- One macroblock row of `Dixie.decode_rows`, with `q.seen` for the filter of the row before.
+unfoldable pub row_step :
+    (Q : Quirks) (P : Prims) (H : Headers) (g : Geom) (dqf : List DequantFactors) (num_parts : ℕ)
+    (dummy : BoolDecoder) (mb_cols row : ℕ) (q : QuirkState) → QuirkState
+row_step Q P H g dqf num_parts dummy mb_cols row q =
+    let st : RowsState = q.st in
+    let (mbi, bool) = run_b (modemv_process_row P H.seg H.ent st.above mb_cols) st.bool in
+    let tb : BoolDecoder = get_or st.token_bools st.partition dummy in
+    let token_bools : List BoolDecoder = set st.token_bools st.partition dummy in
+    let (r, tb) = run_b (tokens_process_row P H.ent.coeff_probs dqf mbi st.above_ctx) tb in
+    let coeffs : List (List ℤ) = r.0 in
+    let mbi : List MbInfo = r.1 in
+    let ac : TokenCtx = r.2 in
+    let token_bools : List BoolDecoder = set token_bools st.partition tb in
+    let img : Img = predict_process_row g st.img.y st.img.u st.img.v row mbi coeffs in
+    let img : Img =
+      if not (eqb H.lf.level 0) && not (eqb row 0) then
+        loopfilter_process_row g img.y img.u img.v H.seg H.lf (row - 1) q.seen
+      else img in
+    let partition : ℕ = st.partition + 1 in
+    let partition : ℕ = if eqb partition num_parts then 0 else partition in
+    record {
+      st = record {
+        img = img;
+        bool = bool;
+        token_bools = token_bools;
+        above = mbi;
+        above_ctx = ac;
+        partition = partition;
+      };
+      seen = filter_info Q mbi coeffs;
+    }
+
+unfoldable pub decode_rows_with : (Q : Quirks) (P : Prims) (buf : List ℕ) (H : Headers) (mb_cols mb_rows : ℕ) → Img
+decode_rows_with Q P buf H mb_cols mb_rows =
+    let g : Geom = geom_of_mbs mb_cols in
+    let q : QuirkState =
+      for_range 0 mb_rows
+        (record {
+          st = record {
+            img = img_alloc mb_cols mb_rows;
+            bool = H.bool;
+            token_bools = map {B = BoolDecoder} (λ os. init_bool_decoder buf os.0 os.1) H.parts;
+            above = replicate mb_cols mb_info_zero;
+            above_ctx = replicate (9 * mb_cols) 0;
+            partition = 0;
+          };
+          seen = replicate mb_cols mb_info_zero;
+        })
+        (row_step Q P H g (dequant_init H.seg H.quant) (length H.parts) (init_bool_decoder buf 0 0) mb_cols) in
+    if not (eqb H.lf.level 0) then
+      loopfilter_process_row g q.st.img.y q.st.img.u q.st.img.v H.seg H.lf (mb_rows - 1) q.seen
+    else q.st.img
+
+-- `Dixie.decode_with` under quirks.
+unfoldable pub decode_with_quirks : (Q : Quirks) (P : Prims) (buf : List ℕ) → Option Frame
+decode_with_quirks Q P buf =
+    and_then (decode_headers P buf) λ H.
+    let w : ℕ = H.hdr.w in
+    let h : ℕ = H.hdr.h in
+    let mb_cols : ℕ = (w + 15) / 16 in
+    let mb_rows : ℕ = (h + 15) / 16 in
+    let img : Img = decode_rows_with Q P buf H mb_cols mb_rows in
+    let g : Geom = geom_of_mbs mb_cols in
+    let uv_w : ℕ = (w + 1) / 2 in
+    let uv_h : ℕ = (h + 1) / 2 in
+    Some
+      (record {
+        width = w;
+        height = h;
+        y = crop_plane img.y g.y_origin g.stride w h;
+        u = crop_plane img.u g.uv_origin g.uv_stride uv_w uv_h;
+        v = crop_plane img.v g.uv_origin g.uv_stride uv_w uv_h;
+      })
+
+-- `Dixie.decode` under quirks: with `no_quirks` the specification, with `libwebp_quirks` the frame
+-- of libwebp's `VP8Decode` before its conversion to RGB, as far as the inner-edge test goes.
+unfoldable pub decode_quirks : (Q : Quirks) (buf : List ℕ) → Option Frame
+decode_quirks Q buf = decode_with_quirks Q spec_prims buf
+
+-- `VP8.lossy` under quirks.
+unfoldable pub lossy_with : (Q : Quirks) (d : List ℕ) → Option RGBAImage
+lossy_with Q d =
+    map_opt {A = Frame} {B = RGBAImage}
+      (λ f. record { width = f.width; height = f.height; rgba = frame_to_rgba f }) (decode_quirks Q d)
+
+pub unfolding quirks_computes =
+    (dixie_computes, to_rgba_computes, lib_coded, lib_row, row_step, decode_rows_with, decode_with_quirks, decode_quirks,
+      lossy_with)

@@ -1,0 +1,238 @@
+-- Two pixel buffers side by side: a window of one (origin `o1`, stride `s1`) and the same window of
+-- the other (`o2`, `s2`). Every step of the specification's reconstruction writes the same pixels in
+-- both, whatever the strides are. This is what carries a result from libwebp's work buffer (stride
+-- 32) and its row caches to the specification's frame buffer.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set,
+    get_or-set_same, get_or-set-ne, length-set, set_of_length-le
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set, same_or_not
+from Rattle.dsp_dec.specs.Idct use Bytes
+from Rattle.webp_spec_vp8.specs.Basics use asr, for_count, for_range, to_nat, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.BoolDecoder use byte_at
+from Rattle.webp_spec_vp8.specs.IdctAdd use px, set_px
+
+-- ---- The window
+
+pub record Two : Type 0 where
+  pub o1 : ℕ
+  pub s1 : ℕ
+  pub o2 : ℕ
+  pub s2 : ℕ
+  -- rows and columns of the window
+  pub H : ℕ
+  pub W : ℕ
+  pub wide1 : W ≤ s1
+  pub wide2 : W ≤ s2
+
+-- The window's cell in row `r` and column `c`, in each buffer.
+abbrev pub cell : (o s r c : ℕ) → ℕ
+cell o s r c = o + r * s + c
+
+pub cell_inj : (o s W r c r' c' : ℕ) → W ≤ s → c < W → c' < W → cell o s r c ≡ cell o s r' c' → (r ≡ r') × (c ≡ c')
+cell_inj o s W r c r' c' wide lc lc' same =
+    let ways : (r ≡ r') ⊎ (r < r') ⊎ (r' < r) = omega in
+    let apart : (a b x y : ℕ) → a < b → x < W → a * s + x ≡ b * s + y → ⊥ =
+        λ a b x y lt lx e.
+          let d : ℕ = b - suc a in
+          let split : b ≡ a + 1 + d = omega in
+          let prod : b * s ≡ a * s + s + d * s = ap (λ z. z * s) split ∙ omega in
+          omega (prod, e, wide, lx) in
+    elim ways [
+      inl e ↦ (e, (let p : r * s ≡ r' * s = ap (λ z. z * s) e in omega (p, same)))
+    | inr w ↦ elim w [
+        inl lt ↦ absurd (apart r r' c c' lt lc (omega same))
+      | inr gt ↦ absurd (apart r' r c' c gt lc' (omega same))
+      ]
+    ]
+
+-- The window lies in both buffers.
+abbrev pub Room : (g : Two) (a1 a2 : List ℕ) → Type 0
+Room g a1 a2 =
+    (r c : ℕ) → r < g.H → c < g.W → (cell g.o1 g.s1 r c < length a1) × (cell g.o2 g.s2 r c < length a2)
+
+-- The buffers `b1`, `b2`, reached from `a1`, `a2`, agree on the cells `K` of the window, and differ
+-- from `a1`, `a2` at most in the cells `A` of the window.
+pub record Sim (g : Two) (A K : ℕ → ℕ → Type 0) (a1 a2 b1 b2 : List ℕ) : Type 0 where
+  pub len1 : length b1 ≡ length a1
+  pub len2 : length b2 ≡ length a2
+  pub same : (r c : ℕ) → r < g.H → c < g.W → K r c
+      → get_or b1 (cell g.o1 g.s1 r c) 0 ≡ get_or b2 (cell g.o2 g.s2 r c) 0
+  pub kept1 : (k : ℕ) → ((r c : ℕ) → r < g.H → c < g.W → A r c → k ≢ cell g.o1 g.s1 r c)
+      → get_or b1 k 0 ≡ get_or a1 k 0
+  pub kept2 : (k : ℕ) → ((r c : ℕ) → r < g.H → c < g.W → A r c → k ≢ cell g.o2 g.s2 r c)
+      → get_or b2 k 0 ≡ get_or a2 k 0
+  pub bytes1 : Bytes a1 → Bytes b1
+  pub bytes2 : Bytes a2 → Bytes b2
+
+pub sim_start : (g : Two) (A K : ℕ → ℕ → Type 0) (a1 a2 : List ℕ)
+    → ((r c : ℕ) → r < g.H → c < g.W → K r c
+        → get_or a1 (cell g.o1 g.s1 r c) 0 ≡ get_or a2 (cell g.o2 g.s2 r c) 0)
+    → Sim g A K a1 a2 a1 a2
+sim_start g A K a1 a2 same =
+    record {
+      len1 = refl; len2 = refl; same = same; kept1 = λ k out. refl; kept2 = λ k out. refl;
+      bytes1 = λ b. b; bytes2 = λ b. b;
+    }
+
+-- Knowing less.
+pub sim_weaken : (g : Two) (A K K' : ℕ → ℕ → Type 0) (a1 a2 b1 b2 : List ℕ)
+    → ((r c : ℕ) → r < g.H → c < g.W → K' r c → K r c) → Sim g A K a1 a2 b1 b2 → Sim g A K' a1 a2 b1 b2
+sim_weaken g A K K' a1 a2 b1 b2 less s =
+    record {
+      len1 = s.len1; len2 = s.len2; same = λ r c lr lc k. s.same r c lr lc (less r c lr lc k);
+      kept1 = s.kept1; kept2 = s.kept2; bytes1 = s.bytes1; bytes2 = s.bytes2;
+    }
+
+pub bytes_set : (b : List ℕ) (k v : ℕ) → v < 256 → Bytes b → Bytes (set b k v)
+bytes_set b k v small all i =
+    elim (same_or_not i k) [
+      inl e ↦
+        let ways : (k < length b) ⊎ (length b ≤ k) = omega in
+        elim ways [
+          inl lt ↦
+            (let is : get_or (set b k v) i 0 ≡ v = ap (λ z. get_or (set b k v) z 0) e ∙ get_or-set_same b k v 0 lt in
+              omega (is, small))
+        | inr ge ↦
+            (let is : get_or (set b k v) i 0 ≡ get_or b i 0 = ap (λ l. get_or l i 0) (set_of_length-le b k v ge) in
+              omega (is, all i))
+        ]
+    | inr ne ↦
+        (let is : get_or (set b k v) i 0 ≡ get_or b i 0 = get_or-set-ne b k i v 0 (λ e. ne (sym e)) in
+          omega (is, all i))
+    ]
+
+-- One pixel stored in both.
+pub sim_set : (g : Two) (A K K' : ℕ → ℕ → Type 0) (a1 a2 b1 b2 : List ℕ) (k1 k2 r c : ℕ) (v1 v2 : ℤ)
+    → Room g a1 a2 → r < g.H → c < g.W → A r c
+    → k1 ≡ cell g.o1 g.s1 r c → k2 ≡ cell g.o2 g.s2 r c → v1 ≡ v2
+    → ((r' c' : ℕ) → r' < g.H → c' < g.W → K' r' c' → K r' c' ⊎ ((r' ≡ r) × (c' ≡ c)))
+    → Sim g A K a1 a2 b1 b2 → Sim g A K' a1 a2 (set_px b1 k1 v1) (set_px b2 k2 v2)
+sim_set g A K K' a1 a2 b1 b2 k1 k2 r c v1 v2 room lr lc inA at1 at2 vals grows s =
+    let w1 : ℕ = to_nat v1 % 256 in
+    let w2 : ℕ = to_nat v2 % 256 in
+    let vw : w1 ≡ w2 = ap (λ v. to_nat v % 256) vals in
+    let in1 : k1 < length b1 = omega (s.len1, at1, (room r c lr lc).0) in
+    let in2 : k2 < length b2 = omega (s.len2, at2, (room r c lr lc).1) in
+    record {
+      len1 = length-set b1 k1 w1 ∙ s.len1;
+      len2 = length-set b2 k2 w2 ∙ s.len2;
+      same = λ r' c' lr' lc' k.
+        elim (same_or_not (cell g.o1 g.s1 r' c') k1) [
+          inl e ↦
+            let i = cell_inj g.o1 g.s1 g.W r' c' r c g.wide1 lc' lc (e ∙ at1) in
+            let e2 : cell g.o2 g.s2 r' c' ≡ k2 = (λ j. cell g.o2 g.s2 (i.0 j) (i.1 j)) ∙ sym at2 in
+            ap (λ z. get_or (set b1 k1 w1) z 0) e ∙ get_or-set_same b1 k1 w1 0 in1 ∙ vw
+            ∙ sym (ap (λ z. get_or (set b2 k2 w2) z 0) e2 ∙ get_or-set_same b2 k2 w2 0 in2)
+        | inr ne ↦
+            let not_it : ((r' ≡ r) × (c' ≡ c)) → ⊥ =
+                λ q. ne ((λ j. cell g.o1 g.s1 (q.0 j) (q.1 j)) ∙ sym at1) in
+            let ne2 : cell g.o2 g.s2 r' c' ≢ k2 =
+                λ e. not_it (cell_inj g.o2 g.s2 g.W r' c' r c g.wide2 lc' lc (e ∙ at2)) in
+            let old : K r' c' = elim (grows r' c' lr' lc' k) [ inl q ↦ q | inr q ↦ absurd (not_it q) ] in
+            get_or-set-ne b1 k1 (cell g.o1 g.s1 r' c') w1 0 (λ e. ne (sym e)) ∙ s.same r' c' lr' lc' old
+            ∙ sym (get_or-set-ne b2 k2 (cell g.o2 g.s2 r' c') w2 0 (λ e. ne2 (sym e)))
+        ];
+      kept1 = λ k out.
+        get_or-set-ne b1 k1 k w1 0 (λ e. out r c lr lc inA (sym e ∙ at1)) ∙ s.kept1 k out;
+      kept2 = λ k out.
+        get_or-set-ne b2 k2 k w2 0 (λ e. out r c lr lc inA (sym e ∙ at2)) ∙ s.kept2 k out;
+      bytes1 = λ b. bytes_set b1 k1 w1 omega (s.bytes1 b);
+      bytes2 = λ b. bytes_set b2 k2 w2 omega (s.bytes2 b);
+    }
+
+-- A pixel read in both.
+pub sim_px : (g : Two) (A K : ℕ → ℕ → Type 0) (a1 a2 b1 b2 : List ℕ) (k1 k2 r c : ℕ)
+    → r < g.H → c < g.W → K r c → k1 ≡ cell g.o1 g.s1 r c → k2 ≡ cell g.o2 g.s2 r c
+    → Sim g A K a1 a2 b1 b2 → px b1 k1 ≡ px b2 k2
+sim_px g A K a1 a2 b1 b2 k1 k2 r c lr lc k at1 at2 s =
+    ap (px b1) at1 ∙ ap pos (s.same r c lr lc k) ∙ sym (ap (px b2) at2)
+
+-- ---- Loops
+
+-- Two loops of as many turns, whose states stay related.
+pub for_two : {S T : Type 0} (R : ℕ → S → T → Type 0) (n i : ℕ) (s : S) (t : T) (f : ℕ → S → S) (h : ℕ → T → T)
+    → ((j : ℕ) (x : S) (y : T) → i ≤ j → j < i + n → R j x y → R (suc j) (f j x) (h j y))
+    → R i s t → R (i + n) (for_count n i s f) (for_count n i t h)
+unfolding for_count
+for_two R zero i s t f h step start =
+    let same : i ≡ i + 0 = omega in subst (λ z. R z s t) same start
+for_two {S} {T} R (suc n) i s t f h step start =
+    let moved : suc i + n ≡ i + suc n = omega in
+    subst (λ z. R z (for_count n (suc i) (f i s) f) (for_count n (suc i) (h i t) h)) moved
+      (for_two R n (suc i) (f i s) (h i t) f h
+        (λ j x y lo hi r. step j x y (omega lo) (omega hi) r) (step i s t omega omega start))
+
+pub for_two0 : {S T : Type 0} (R : ℕ → S → T → Type 0) (n : ℕ) (s : S) (t : T) (f : ℕ → S → S) (h : ℕ → T → T)
+    → ((j : ℕ) (x : S) (y : T) → j < n → R j x y → R (suc j) (f j x) (h j y))
+    → R 0 s t → R n (for_count n 0 s f) (for_count n 0 t h)
+for_two0 R n s t f h step start =
+    let same : 0 + n ≡ n = omega in
+    subst (λ z. R z (for_count n 0 s f) (for_count n 0 t h)) same
+      (for_two R n 0 s t f h (λ j x y lo hi r. step j x y (omega hi) r) start)
+
+-- `n` rows of `m` pixels stored at `p1` and `p2`, the window's cell (r0, c0). The values may use the
+-- buffer at the row's start (`x`) and the present one (`y`), as far as the region known before goes.
+pub sim_fill : (g : Two) (A K K' : ℕ → ℕ → Type 0) (a1 a2 b1 b2 : List ℕ) (p1 p2 r0 c0 n m : ℕ)
+    (V1 V2 : ℕ → ℕ → List ℕ → List ℕ → ℤ)
+    → Room g a1 a2 → r0 + n ≤ g.H → c0 + m ≤ g.W
+    → p1 ≡ cell g.o1 g.s1 r0 c0 → p2 ≡ cell g.o2 g.s2 r0 c0
+    → ((i j : ℕ) → i < n → j < m → A (r0 + i) (c0 + j))
+    → ((i j : ℕ) (x1 x2 y1 y2 : List ℕ) → i < n → j < m → Sim g A K a1 a2 x1 x2 → Sim g A K a1 a2 y1 y2
+        → V1 i j x1 y1 ≡ V2 i j x2 y2)
+    → ((r c : ℕ) → r < g.H → c < g.W → K' r c → K r c ⊎ ((r0 ≤ r) × (r < r0 + n) × (c0 ≤ c) × (c < c0 + m)))
+    → Sim g A K a1 a2 b1 b2
+    → Sim g A K' a1 a2
+        (for_count n 0 b1 (λ i b. for_count m 0 b (λ j t. set_px t (p1 + i * g.s1 + j) (V1 i j b t))))
+        (for_count n 0 b2 (λ i b. for_count m 0 b (λ j t. set_px t (p2 + i * g.s2 + j) (V2 i j b t))))
+sim_fill g A K K' a1 a2 b1 b2 p1 p2 r0 c0 n m V1 V2 room hr hc at1 at2 inA vals grows s =
+    let Rows : ℕ → ℕ → ℕ → Type 0 =
+        λ i r c. K r c ⊎ ((r0 ≤ r) × (r < r0 + i) × (c0 ≤ c) × (c < c0 + m)) in
+    let Cols : ℕ → ℕ → ℕ → ℕ → Type 0 =
+        λ i j r c. Rows i r c ⊎ ((r ≡ r0 + i) × (c0 ≤ c) × (c < c0 + j)) in
+    let row : (i : ℕ) (x1 x2 : List ℕ) → i < n → Sim g A (Rows i) a1 a2 x1 x2
+            → Sim g A (Rows (suc i)) a1 a2
+                (for_count m 0 x1 (λ j t. set_px t (p1 + i * g.s1 + j) (V1 i j x1 t)))
+                (for_count m 0 x2 (λ j t. set_px t (p2 + i * g.s2 + j) (V2 i j x2 t))) =
+        λ i x1 x2 li sx.
+          let known : (y1 y2 : List ℕ) (j : ℕ) → Sim g A (Cols i j) a1 a2 y1 y2 → Sim g A K a1 a2 y1 y2 =
+              λ y1 y2 j sy. sim_weaken g A (Cols i j) K a1 a2 y1 y2 (λ r c lr lc k. inl (inl k)) sy in
+          let sxK : Sim g A K a1 a2 x1 x2 = sim_weaken g A (Rows i) K a1 a2 x1 x2 (λ r c lr lc k. inl k) sx in
+          let done : Sim g A (Cols i m) a1 a2 _ _ =
+              for_two0 {S = List ℕ} {T = List ℕ} (λ j y1 y2. Sim g A (Cols i j) a1 a2 y1 y2) m x1 x2
+                (λ j t. set_px t (p1 + i * g.s1 + j) (V1 i j x1 t))
+                (λ j t. set_px t (p2 + i * g.s2 + j) (V2 i j x2 t))
+                (λ j y1 y2 lj sy.
+                  sim_set g A (Cols i j) (Cols i (suc j)) a1 a2 y1 y2 (p1 + i * g.s1 + j) (p2 + i * g.s2 + j)
+                    (r0 + i) (c0 + j) (V1 i j x1 y1) (V2 i j x2 y2) room (omega (li, hr)) (omega (lj, hc))
+                    (inA i j li lj) (omega at1) (omega at2)
+                    (vals i j x1 x2 y1 y2 li lj sxK (known y1 y2 j sy))
+                    (λ r c lr lc k. elim k [
+                        inl old ↦ inl (inl old)
+                      | inr q ↦
+                          let ways : (c < c0 + j) ⊎ (c ≡ c0 + j) = omega (q.2) in
+                          elim ways [ inl lt ↦ inl (inr (q.0, q.1, lt)) | inr e ↦ inr (q.0, e) ]
+                      ]) sy)
+                (sim_weaken g A (Rows i) (Cols i 0) a1 a2 x1 x2
+                  (λ r c lr lc k. elim k [ inl old ↦ old | inr q ↦ absurd (omega (q.1, q.2)) ]) sx) in
+          sim_weaken g A (Cols i m) (Rows (suc i)) a1 a2 _ _
+            (λ r c lr lc k. elim k [
+                inl old ↦ inl (inl old)
+              | inr q ↦
+                  let ways : (r < r0 + i) ⊎ (r ≡ r0 + i) = omega (q.1) in
+                  elim ways [ inl lt ↦ inl (inr (q.0, lt, q.2, q.3)) | inr e ↦ inr (e, q.2, q.3) ]
+              ]) done in
+    let all : Sim g A (Rows n) a1 a2 _ _ =
+        for_two0 {S = List ℕ} {T = List ℕ} (λ i x1 x2. Sim g A (Rows i) a1 a2 x1 x2) n b1 b2
+          (λ i b. for_count m 0 b (λ j t. set_px t (p1 + i * g.s1 + j) (V1 i j b t)))
+          (λ i b. for_count m 0 b (λ j t. set_px t (p2 + i * g.s2 + j) (V2 i j b t)))
+          row
+          (sim_weaken g A K (Rows 0) a1 a2 b1 b2
+            (λ r c lr lc k. elim k [ inl old ↦ old | inr q ↦ absurd (omega (q.0, q.1)) ]) s) in
+    sim_weaken g A (Rows n) K' a1 a2 _ _ grows all

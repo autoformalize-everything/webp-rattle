@@ -1,0 +1,299 @@
+-- Completeness of a code as libwebp counts it: the open branches of each level, and the number
+-- of tree nodes, against the specification's Kraft sum.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, eqb, false, inl, inr, leb, length, ltb, not, refl, true, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌-◌,
+    ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌↔◌, ◌⊎◌
+from Rattle.webp_lemmas.specs.PrefixLaws use
+    codeword_eq, count_eq_rank, first_code_suc, fr_len_suc, rank, rank_lt_count, rank_suc, rank_zero
+from Rattle.webp_spec.specs.Core use filter, list_count, range, if◌then◌else◌
+from Rattle.webp_spec.specs.Prefix use codeword, coded, count, first_code, kraft, max_len
+from native.Bool use eq_of_all_below
+from native.List use get_or, get_or-eq_default
+from native.Nat use le_of_mul-le-mul_right, pow-add, pow-suc
+from native.Bits use two-pow-pos
+from std.List use foldl
+from std.Path use ap, sym, ◌∙◌
+
+-- ---- (d) The code space in use
+
+-- `used lens l`: how many of the `2 ^ l` codewords of length `l` are taken, by a codeword of
+-- length `l` or by a prefix of length `k < l`: `Σ_{k = 1..l} count lens k * 2 ^ (l - k)`.
+-- libwebp's `num_open` after the turn of length `l` is `2 ^ l - used lens l`.
+unfoldable pub used : List ℕ → ℕ → ℕ
+used lens zero = 0
+used lens (suc l) = 2 * used lens l + count lens (suc l)
+
+pub used_zero : (lens : List ℕ) → used lens 0 ≡ 0
+unfolding used
+used_zero lens = refl
+
+pub used_suc : (lens : List ℕ) (l : ℕ) → used lens (suc l) ≡ 2 * used lens l + count lens (suc l)
+unfolding used
+used_suc lens l = refl
+
+-- What one code of `x` bits takes of the codewords of length `l`.
+share : ℕ → ℕ → ℕ
+share x zero = 0
+share x (suc l) = 2 * share x l + cond (eqb x (suc l)) 1 0
+
+used-nil : (l : ℕ) → used [] l ≡ 0
+used-nil zero = used_zero []
+used-nil (suc l) = omega (used_suc [] l, used-nil l)
+
+used-cons : (x : ℕ) (xs : List ℕ) (l : ℕ) → used (x ∷ xs) l ≡ used xs l + share x l
+unfolding share
+used-cons x xs zero = omega (used_zero (x ∷ xs), used_zero xs)
+used-cons x xs (suc l) = grind_qf (used_suc (x ∷ xs) l, used_suc xs l, used-cons x xs l)
+
+-- The term of the Kraft sum.
+weight : ℕ → ℕ
+weight x = cond (eqb x 0) 0 (2 ^ (15 - x))
+
+share_is : (x : ℕ) → x < 16 → share x 15 ≡ weight x
+unfolding share weight
+share_is = eq_of_all_below 16 (λ x. share x 15) weight refl
+
+kraft_from : (xs : List ℕ) (acc : ℕ) → ((i : ℕ) → get_or xs i 0 ≤ 15)
+    → foldl (λ a l. if eqb l 0 then a else a + 2 ^ (max_len - l)) acc xs ≡ acc + used xs 15
+kraft_from [] acc h = omega (used-nil 15)
+kraft_from (x ∷ xs) acc h =
+    let first : x ≤ 15 = h 0 in
+    let next = if eqb x 0 then acc else acc + 2 ^ (max_len - x) in
+    let stepped : next ≡ acc + weight x = unfold weight in grind_qf in
+    kraft_from xs next (λ i. h (suc i)) ∙ omega (stepped, used-cons x xs 15, share_is x omega)
+
+-- The Kraft sum is the code space in use at length 15.
+pub kraft_used : (lens : List ℕ) → ((s : ℕ) → get_or lens s 0 ≤ 15) → kraft lens ≡ used lens 15
+unfolding kraft
+kraft_used lens h = kraft_from lens 0 h ∙ omega
+
+-- The space in use is filled from the short codes up: each bit more doubles it.
+pub used_grows : (lens : List ℕ) (l j : ℕ) → used lens l * 2 ^ j ≤ used lens (l + j)
+used_grows lens l zero =
+    let same : l + 0 ≡ l = omega in
+    omega (ap (used lens) same)
+used_grows lens l (suc j) =
+    let same : l + suc j ≡ suc (l + j) = omega in
+    omega (used_grows lens l j, used_suc lens (l + j), ap (used lens) same, ap (λ q. used lens l * q) (pow-suc 2 j))
+
+-- If the longest level is not over-subscribed, none is.
+pub used_le : (lens : List ℕ) → used lens 15 ≤ 2 ^ 15 → (l : ℕ) → l ≤ 15 → used lens l ≤ 2 ^ l
+used_le lens room l h =
+    let j = 15 - l in
+    let whole : l + j ≡ 15 = omega in
+    let power : 2 ^ l * 2 ^ j ≡ 2 ^ 15 = sym (pow-add 2 l j) ∙ ap (λ e. 2 ^ e) whole in
+    let scaled : used lens l * 2 ^ j ≤ 2 ^ l * 2 ^ j =
+        omega (used_grows lens l j, ap (used lens) whole, power) in
+    le_of_mul-le-mul_right scaled (two-pow-pos j)
+
+-- A complete code (Kraft's sum is one) over-subscribes no level and fills the last.
+pub kraft_complete : (lens : List ℕ) → ((s : ℕ) → get_or lens s 0 ≤ 15) → kraft lens ≡ 2 ^ 15
+    → (used lens 15 ≡ 2 ^ 15) × ((l : ℕ) → l ≤ 15 → used lens l ≤ 2 ^ l)
+kraft_complete lens short full =
+    let last : used lens 15 ≡ 2 ^ 15 = sym (kraft_used lens short) ∙ full in
+    (last, used_le lens (omega last))
+
+-- `first_code`'s recurrence, as the space in use: the first codeword of length `l + 1` is twice
+-- what is in use at length `l` (also at `l = 0`).
+pub first_code_suc_used : (lens : List ℕ) (l : ℕ) → first_code lens (suc l) ≡ 2 * used lens l
+unfolding first_code
+first_code_suc_used lens zero = omega (used_zero lens)
+first_code_suc_used lens (suc l) =
+    omega (first_code_suc lens (suc l) omega, first_code_suc_used lens l, used_suc lens l)
+
+-- One past the last codeword of length `l` is the space in use at `l`.
+pub first_code_used : (lens : List ℕ) (l : ℕ) → 1 ≤ l → first_code lens l + count lens l ≡ used lens l
+first_code_used lens zero h = absurd omega
+first_code_used lens (suc l) h = omega (first_code_suc_used lens l, used_suc lens l)
+
+-- A codeword is in the space in use at its length.
+pub codeword_lt_used : (lens : List ℕ) (s : ℕ) → 1 ≤ get_or lens s 0
+    → codeword lens s < used lens (get_or lens s 0)
+codeword_lt_used lens s h =
+    let l = get_or lens s 0 in
+    let cases : (s < length lens) ⊎ (length lens ≤ s) = omega in
+    elim cases [
+      inl lt ↦ omega (codeword_eq lens s lt, rank_lt_count lens s lt, first_code_used lens l h)
+    | inr ge ↦ absurd (omega (get_or-eq_default lens 0 ge))
+    ]
+
+-- So every codeword of length `l` is below `2 ^ l`, when no level is over-subscribed.
+pub codeword_lt : (lens : List ℕ) → ((l : ℕ) → l ≤ 15 → used lens l ≤ 2 ^ l)
+    → (s : ℕ) → 1 ≤ get_or lens s 0 → get_or lens s 0 ≤ 15
+    → codeword lens s < 2 ^ get_or lens s 0
+codeword_lt lens room s h short = omega (codeword_lt_used lens s h, room (get_or lens s 0) short)
+
+-- A level holds no more codes than it has codewords (libwebp's test `count[len] > (1 << len)`).
+pub count_le_used : (lens : List ℕ) (l : ℕ) → 1 ≤ l → count lens l ≤ used lens l
+count_le_used lens zero h = absurd omega
+count_le_used lens (suc l) h = omega (used_suc lens l)
+
+-- ---- (e) Open branches and the node count, as libwebp's loop computes them
+
+-- libwebp's `num_open` after the turn of length `l`:
+--   num_open <<= 1; num_nodes += num_open; num_open -= count[len]; if (num_open < 0) return 0;
+-- On ℕ the subtraction stops at 0; `Fits` says that libwebp's test never fired.
+unfoldable pub num_open : List ℕ → ℕ → ℕ
+num_open lens zero = 1
+num_open lens (suc l) = 2 * num_open lens l - count lens (suc l)
+
+-- libwebp's `num_nodes` after the turn of length `l`.
+unfoldable pub num_nodes : List ℕ → ℕ → ℕ
+num_nodes lens zero = 1
+num_nodes lens (suc l) = num_nodes lens l + 2 * num_open lens l
+
+-- The number of symbols with a length in `1..l`: libwebp's `offset[l + 1]` before the sort, and
+-- `offset[MAX_ALLOWED_CODE_LENGTH]` after it at `l = 15`.
+unfoldable pub num_coded : List ℕ → ℕ → ℕ
+num_coded lens zero = 0
+num_coded lens (suc l) = num_coded lens l + count lens (suc l)
+
+-- libwebp's test `num_open < 0` passes at every length up to `l`.
+abbrev pub Fits : List ℕ → ℕ → Type 0
+Fits lens l = (k : ℕ) → k < l → count lens (suc k) ≤ 2 * num_open lens k
+
+pub num_open_zero : (lens : List ℕ) → num_open lens 0 ≡ 1
+unfolding num_open
+num_open_zero lens = refl
+
+pub num_open_suc : (lens : List ℕ) (l : ℕ)
+    → num_open lens (suc l) ≡ 2 * num_open lens l - count lens (suc l)
+unfolding num_open
+num_open_suc lens l = refl
+
+pub num_nodes_zero : (lens : List ℕ) → num_nodes lens 0 ≡ 1
+unfolding num_nodes
+num_nodes_zero lens = refl
+
+pub num_nodes_suc : (lens : List ℕ) (l : ℕ) → num_nodes lens (suc l) ≡ num_nodes lens l + 2 * num_open lens l
+unfolding num_nodes
+num_nodes_suc lens l = refl
+
+pub num_coded_zero : (lens : List ℕ) → num_coded lens 0 ≡ 0
+unfolding num_coded
+num_coded_zero lens = refl
+
+pub num_coded_suc : (lens : List ℕ) (l : ℕ) → num_coded lens (suc l) ≡ num_coded lens l + count lens (suc l)
+unfolding num_coded
+num_coded_suc lens l = refl
+
+-- One turn of the loop keeps `num_open = 2 ^ l - used`, when the test passes.
+pub open_used_step : (lens : List ℕ) (l : ℕ) → num_open lens l + used lens l ≡ 2 ^ l
+    → count lens (suc l) ≤ 2 * num_open lens l
+    → num_open lens (suc l) + used lens (suc l) ≡ 2 ^ suc l
+open_used_step lens l inv fits = omega (num_open_suc lens l, used_suc lens l, pow-suc 2 l)
+
+-- The test of one turn is that the next level is not over-subscribed.
+pub fits_step_iff : (lens : List ℕ) (l : ℕ) → num_open lens l + used lens l ≡ 2 ^ l
+    → (count lens (suc l) ≤ 2 * num_open lens l) ↔ (used lens (suc l) ≤ 2 ^ suc l)
+fits_step_iff lens l inv =
+    (λ fits. omega (used_suc lens l, pow-suc 2 l), λ room. omega (used_suc lens l, pow-suc 2 l))
+
+-- While the test passes, `num_open` is the code space not in use.
+pub open_used : (lens : List ℕ) (l : ℕ) → Fits lens l → num_open lens l + used lens l ≡ 2 ^ l
+open_used lens zero fits = omega (num_open_zero lens, used_zero lens)
+open_used lens (suc l) fits =
+    open_used_step lens l (open_used lens l (λ k lt. fits k omega)) (fits l omega)
+
+-- The same from the bounds on `used`.
+pub open_of_used : (lens : List ℕ) (l : ℕ) → ((k : ℕ) → k ≤ l → used lens k ≤ 2 ^ k)
+    → num_open lens l + used lens l ≡ 2 ^ l
+open_of_used lens zero room = omega (num_open_zero lens, used_zero lens)
+open_of_used lens (suc l) room =
+    let inv : num_open lens l + used lens l ≡ 2 ^ l = open_of_used lens l (λ k le. room k omega) in
+    open_used_step lens l inv ((fits_step_iff lens l inv).1 (room (suc l) omega))
+
+-- libwebp's test passes at every length iff no level is over-subscribed.
+pub fits_of_used : (lens : List ℕ) (l : ℕ) → ((k : ℕ) → k ≤ l → used lens k ≤ 2 ^ k) → Fits lens l
+fits_of_used lens l room k lt =
+    (fits_step_iff lens k (open_of_used lens k (λ j le. room j omega))).1 (room (suc k) lt)
+
+pub used_of_fits : (lens : List ℕ) (l : ℕ) → Fits lens l → (k : ℕ) → k ≤ l → used lens k ≤ 2 ^ k
+used_of_fits lens l fits k le = omega (open_used lens k (λ j lt. fits j omega))
+
+-- The loop's invariant for the node count.
+pub nodes_count : (lens : List ℕ) (l : ℕ) → Fits lens l
+    → num_nodes lens l + 1 ≡ 2 * num_coded lens l + 2 * num_open lens l
+nodes_count lens zero fits = omega (num_nodes_zero lens, num_coded_zero lens, num_open_zero lens)
+nodes_count lens (suc l) fits =
+    omega (nodes_count lens l (λ k lt. fits k omega), fits l omega, num_nodes_suc lens l, num_coded_suc lens l,
+        num_open_suc lens l)
+
+-- libwebp's last test, `num_nodes == 2 * n - 1`, says that no branch is left open.
+pub nodes_iff : (lens : List ℕ) (l : ℕ) → Fits lens l → 1 ≤ num_coded lens l
+    → (num_nodes lens l ≡ 2 * num_coded lens l - 1) ↔ (num_open lens l ≡ 0)
+nodes_iff lens l fits some =
+    (λ e. omega (nodes_count lens l fits), λ e. omega (nodes_count lens l fits))
+
+-- ---- The number of coded symbols
+
+num_coded-nil : (l : ℕ) → num_coded [] l ≡ 0
+num_coded-nil zero = num_coded_zero []
+num_coded-nil (suc l) = omega (num_coded_suc [] l, num_coded-nil l)
+
+num_coded-cons : (x : ℕ) (xs : List ℕ) (l : ℕ)
+    → num_coded (x ∷ xs) l ≡ num_coded xs l + cond (leb 1 x && leb x l) 1 0
+num_coded-cons x xs zero = grind_qf (num_coded_zero (x ∷ xs), num_coded_zero xs)
+num_coded-cons x xs (suc l) =
+    grind_qf (num_coded_suc (x ∷ xs) l, num_coded_suc xs l, num_coded-cons x xs l)
+
+num_coded_all : (xs : List ℕ) (m : ℕ) → ((i : ℕ) → get_or xs i 0 ≤ m)
+    → num_coded xs m + list_count xs 0 ≡ length xs
+num_coded_all [] m h = omega (num_coded-nil m)
+num_coded_all (x ∷ xs) m h =
+    let first : x ≤ m = h 0 in
+    grind_qf (num_coded-cons x xs m, num_coded_all xs m (λ i. h (suc i)))
+
+coded_upto : (lens : List ℕ) (n : ℕ)
+    → length (filter (λ s. not (eqb (get_or lens s 0) 0)) (range n)) + rank lens 0 n ≡ n
+coded_upto lens zero = omega (rank_zero lens 0)
+coded_upto lens (suc n) =
+    grind_qf (coded_upto lens n, fr_len_suc (λ s. not (eqb (get_or lens s 0) 0)) n, rank_suc lens 0 n)
+
+-- The symbols are the coded ones and those of length 0.
+pub coded_count : (lens : List ℕ) → length (coded lens) + count lens 0 ≡ length lens
+unfolding coded
+coded_count lens = omega (coded_upto lens (length lens), count_eq_rank lens 0)
+
+-- libwebp's `offset[MAX_ALLOWED_CODE_LENGTH]` is the number of coded symbols.
+pub num_coded_is : (lens : List ℕ) → ((s : ℕ) → get_or lens s 0 ≤ 15)
+    → num_coded lens 15 ≡ length (coded lens)
+num_coded_is lens short = omega (num_coded_all lens 15 short, coded_count lens)
+
+-- ---- libwebp's acceptance is the specification's
+
+-- For a code with lengths up to 15 and at least one coded symbol: Kraft's sum is one iff
+-- libwebp's `num_open` never goes negative and its node count is `2 * n - 1`.
+pub complete_iff : (lens : List ℕ) → ((s : ℕ) → get_or lens s 0 ≤ 15) → 1 ≤ num_coded lens 15
+    → (kraft lens ≡ 2 ^ 15) ↔ (Fits lens 15 × (num_nodes lens 15 ≡ 2 * num_coded lens 15 - 1))
+complete_iff lens short some =
+    (λ full.
+        let got = kraft_complete lens short full in
+        let fits : Fits lens 15 = fits_of_used lens 15 got.1 in
+        let closed : num_open lens 15 ≡ 0 = omega (open_used lens 15 fits, got.0) in
+        (fits, (nodes_iff lens 15 fits some).1 closed),
+     λ ok.
+        let closed : num_open lens 15 ≡ 0 = (nodes_iff lens 15 ok.0 some).0 ok.1 in
+        kraft_used lens short ∙ omega (open_used lens 15 ok.0, closed))
+
+-- The same test against the code space: the node count is `2 * n - 1` iff the last level is full.
+pub nodes_iff_used : (lens : List ℕ) (l : ℕ) → Fits lens l → 1 ≤ num_coded lens l
+    → (num_nodes lens l ≡ 2 * num_coded lens l - 1) ↔ (used lens l ≡ 2 ^ l)
+nodes_iff_used lens l fits some =
+    (λ e. omega (nodes_count lens l fits, open_used lens l fits),
+     λ e. omega (nodes_count lens l fits, open_used lens l fits))
+
+-- ---- Tests of the definitions
+
+-- A complete code, with codewords 10, 0, 110, 111: seven tree nodes for four symbols.
+complete_tests : (used [ 2, 1, 3, 3 ] 3 ≡ 8) × (kraft [ 2, 1, 3, 3 ] ≡ 2 ^ 15) × (num_open [ 2, 1, 3, 3 ] 2 ≡ 1)
+    × (num_open [ 2, 1, 3, 3 ] 15 ≡ 0) × (num_nodes [ 2, 1, 3, 3 ] 15 ≡ 7) × (num_coded [ 2, 1, 3, 3 ] 15 ≡ 4)
+unfolding used kraft num_open num_nodes num_coded
+complete_tests = (refl, refl, refl, refl, refl, refl)
+
+-- An incomplete code (0, 10): a branch stays open, and the node count is not `2 * 2 - 1`.
+open_tests : (used [ 1, 2 ] 2 ≡ 3) × (num_open [ 1, 2 ] 2 ≡ 1) × (num_nodes [ 1, 2 ] 2 ≡ 5) × (num_coded [ 1, 2 ] 2 ≡ 2)
+unfolding used num_open num_nodes num_coded
+open_tests = (refl, refl, refl, refl)

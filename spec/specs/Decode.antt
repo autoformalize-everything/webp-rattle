@@ -1,0 +1,178 @@
+-- Semantics of a WebP file.
+-- Translated from webp-lean/WebP/Spec/Decode.lean (RFC 9649).
+--
+-- `Decodes vp8 d out`: the file `d` is well formed (`Demux`) and its frames, decoded and
+-- assembled as in RFC 9649, are `out`.
+--
+-- The semantics is stated parametrically in a function `vp8` decoding a 'VP8 ' payload to an
+-- RGBA image. The Lean instantiates it with `Spec.lossy`: the RFC 6386 reference decoder
+-- followed by the application-chosen Y'CbCr → RGB conversion that RFC 9649 §2.5 leaves open.
+-- That instance is not in this crate: `lossy` belongs to the crate `spec_vp8`, with the VP8
+-- decoder. Everything else (container, lossless bitstream, alpha, animation) is specified here.
+--
+-- The shape of the definitions: `decode_layout` is written once over a record of `Components`;
+-- the specification instantiates it with the reference components, a decoder with its own.
+--
+-- `Except String` is `Option`, with `Some` for `pure` and `None` for `throw` (the message is in
+-- a comment). The Lean's `decodeFramesTR.go`, `decodeFramesTR`, `zipTR` and their two `@[csimp]`
+-- theorems are for compiled Lean code only ("it does not change the semantics") and have no
+-- counterpart here.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], eqb, false, length, not, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌,
+    ◌||◌, ◌∷◌, ◌≡◌
+use Rattle.webp_spec.specs.Alpha
+use Rattle.webp_spec.specs.Anim
+from Rattle.webp_spec.specs.Basic use RGBAImage
+from Rattle.webp_spec.specs.Bits use VP8, VP8L, byte
+from Rattle.webp_spec.specs.Container use
+    Chunk, Demux, FrameInfo, Layout, VP8XInfo, VP8XInfo-alpha
+from Rattle.webp_spec.specs.Core use any, extract, of_fn, if◌then◌else◌, ◌>>=◌
+use Rattle.webp_spec.specs.Lossless
+from Rattle.webp_spec.specs.Lossless use Image
+from native.List use get_or
+from std.List use map, zip
+
+-- Lean `Spec.lossy`, **the lossy semantics** of a 'VP8 ' chunk payload, is not here: it is `lossy`
+-- of the crate `spec_vp8` (specs/VP8.antt), to be given for `vp8` below. It is RFC 6386 key-frame
+-- decoding, then **[interp]** the application-chosen Y'CbCr 4:2:0 → RGB conversion of RFC 9649
+-- §2.5 ("SHOULD use Rec. 601"; the exact method is left to the application): libwebp's default
+-- fancy upsampling and fixed-point Rec. 601 conversion, alpha = 255.
+
+-- Lean `Spec.Components`: components a WebP decoder is built from.
+pub record Components : Type 0 where
+  -- 'VP8 ' payload to RGBA (alpha 255).
+  pub vp8 : List ℕ → Option RGBAImage
+  -- 'VP8L' payload (§3).
+  pub vp8l : List ℕ → Option Image
+  -- Headerless lossless stream of given dimensions (§2.7.1.2).
+  pub vp8l_stream : List ℕ → ℕ → ℕ → Option (List ℕ)
+  -- Alpha unfiltering (§2.7.1.2): method, width, height, filtered plane.
+  pub unfilter : ℕ → ℕ → ℕ → List ℕ → List ℕ
+  -- Canvas assembly (§2.7.2): canvas width, height, decoded frames → canvas after each.
+  pub compose : ℕ → ℕ → List (FrameInfo × List ℕ) → List (List ℕ)
+
+-- Lean `Spec.specComponents`: the reference components, given a VP8 decoder.
+abbrev pub spec_components : (List ℕ → Option RGBAImage) → Components
+spec_components vp8 =
+    record {
+      vp8 = vp8;
+      vp8l = Lossless.decode;
+      vp8l_stream = Lossless.decode_stream;
+      unfilter = Alpha.unfilter;
+      compose = Anim.compose }
+
+-- Lean `Spec.Output`: result of decoding: canvas size, flags, and the canvas after each frame.
+pub record Output : Type 0 where
+  pub width : ℕ
+  pub height : ℕ
+  pub animated : Bool
+  pub has_alpha : Bool
+  pub lossy : Bool
+  pub loop_count : ℕ
+  pub background : ℕ
+  -- `(duration in ms, RGBA canvas)` per frame; a still image is one frame of duration 0.
+  pub frames : List (ℕ × List ℕ)
+
+-- Lean `Spec.argbToRGBA`: §3.2 ARGB pixels to RGBA bytes.
+unfoldable pub argb_to_rgba : List ℕ → List ℕ
+argb_to_rgba px =
+    of_fn (length px * 4)
+      (λ k.
+        let p = get_or px (k / 4) 0 in
+        if eqb (k % 4) 0 then p / 2 ^ 16 % 256
+        else if eqb (k % 4) 1 then p / 2 ^ 8 % 256
+        else if eqb (k % 4) 2 then p % 256
+        else p / 2 ^ 24 % 256)
+
+-- Lean `Spec.setAlpha`: replace the alpha channel of an RGBA buffer by an alpha plane.
+unfoldable pub set_alpha : List ℕ → List ℕ → List ℕ
+set_alpha rgba alpha =
+    of_fn (length rgba) (λ k. if eqb (k % 4) 3 then byte alpha (k / 4) % 256 else byte rgba k)
+
+-- Lean `Spec.payload`.
+abbrev pub payload : List ℕ → Chunk → List ℕ
+payload d c = extract d c.off (c.off + c.size)
+
+-- Lean `Spec.decodeImage`: decode the image data of one frame (§2.7.1.2, §2.7.1.3): a 'VP8L'
+-- bitstream carries its own alpha (an 'ALPH' chunk next to it is ignored: "A frame containing a
+-- 'VP8L' Chunk SHOULD NOT contain this chunk"); a 'VP8 ' bitstream takes its alpha from 'ALPH'
+-- if present.
+unfoldable pub decode_image : Components → List ℕ → Option Chunk → Chunk → Option RGBAImage
+decode_image C d alph bits =
+    if eqb bits.tag VP8L then (do
+        img ← C.vp8l (payload d bits)
+        Some (record { width = img.width; height = img.height; rgba = argb_to_rgba img.pixels }))
+    else (do
+        img ← C.vp8 (payload d bits)
+        elim alph [
+            None ↦ Some img
+          | Some a ↦ do
+              plane ← Alpha.decode_with C.unfilter C.vp8l_stream (payload d a) img.width img.height
+              Some (record { width = img.width; height = img.height; rgba = set_alpha img.rgba plane })
+          ])
+
+-- Lean `Spec.decodeFrames`: decode all frames of an animation, checking that each bitstream has
+-- the frame's size.
+unfoldable pub decode_frames : Components → List ℕ → List FrameInfo → Option (List (FrameInfo × List ℕ))
+decode_frames C d [] = Some []
+decode_frames C d (f ∷ fs) = do
+  img ← decode_image C d f.alph f.bits
+  if not (eqb img.width f.width) || not (eqb img.height f.height) then
+      None  -- "frame bitstream size differs from ANMF size"
+    else do
+      rest ← decode_frames C d fs
+      Some ((f, img.rgba) ∷ rest)
+
+-- Lean `Spec.isLossyFrame`.
+abbrev pub is_lossy_frame : FrameInfo → Bool
+is_lossy_frame f = eqb f.bits.tag VP8
+
+-- Lean `Spec.decodeLayout`: decode a demuxed file.
+unfoldable pub decode_layout : Components → List ℕ → Layout → Option Output
+decode_layout C d (Layout.still vp8x alph bits) = do
+  img ← decode_image C d alph bits
+  let read_alpha : Option Bool =
+    elim vp8x [
+        None ↦
+          -- §2.6 / §3.4 `alpha_is_used` hint for simple lossless files.
+          if eqb bits.tag VP8L then (do
+              hdr ← Lossless.read_header_only (payload d bits)
+              Some hdr.2)
+          else Some false
+      | Some x ↦
+          -- §2.5 / §2.7: the bitstream size "is assumed to be the width and height of the canvas".
+          if not (eqb img.width x.canvas_width) || not (eqb img.height x.canvas_height) then
+            None  -- "bitstream size differs from canvas size"
+          else Some (VP8XInfo-alpha x)
+      ]
+  has_alpha ← read_alpha
+  Some (record {
+    width = img.width;
+    height = img.height;
+    animated = false;
+    has_alpha = has_alpha;
+    lossy = eqb bits.tag VP8;
+    loop_count = 0;
+    background = 0;
+    frames = [ (0, img.rgba) ] })
+decode_layout C d (Layout.animated x bg loops frames) = do
+  decoded ← decode_frames C d frames
+  let canvases = C.compose x.canvas_width x.canvas_height decoded
+  Some (record {
+    width = x.canvas_width;
+    height = x.canvas_height;
+    animated = true;
+    has_alpha = VP8XInfo-alpha x;
+    lossy = any frames is_lossy_frame;
+    loop_count = loops;
+    background = bg;
+    frames = zip (map (λ f. f.duration) frames) canvases })
+
+-- Lean `Spec.Decodes`: **the semantics of WebP files.** (`∃ L` is the pair type over `L`.)
+abbrev pub Decodes : (List ℕ → Option RGBAImage) → List ℕ → Output → Type 0
+Decodes vp8 d out =
+    (L : Layout) × Demux d L × (decode_layout (spec_components vp8) d L ≡ Some out)
+
+pub unfolding decode_defs = (argb_to_rgba, set_alpha, decode_image, decode_frames, decode_layout, zip)

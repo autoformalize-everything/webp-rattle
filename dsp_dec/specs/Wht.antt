@@ -1,0 +1,242 @@
+-- `TransformWHT_C` (the inverse Walsh-Hadamard transform of the Y2 block) against the
+-- specification's `walsh`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.dsp_dec.specs.Ints use I16, I32
+from RattleIntegers.Integer use
+    difference, eqb_ℤ, floor_div, leb_ℤ, ltb_ℤ, modulo, neg_ℤ, negative_part, negsuc, positive_part
+from RattleIntegers.Proofs.Integer use eq_of_parts, integers
+from RattleLanguage.Operators use wrap
+from RattleLanguage.Syntax use i16
+from Rattle.webp_spec_vp8.specs.Basics use asr, for_count, for_range, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.IdctAdd use walsh
+from Rattle.webp_spec_vp8.specs.Tokens use to_short
+
+-- A loop of `n` turns from the state `s`: turn `i` is `s := f i s`.
+abbrev pub turns : {S : Type 0} → (n : ℕ) → S → (ℕ → S → S) → S
+turns zero s f = s
+turns (suc n) s f = f n (turns n s f)
+
+-- One more turn: the form that a loop's `preserved` goal has.
+pub turns_next : {S : Type 0} (n m : ℕ) (s cur new : S) (f : ℕ → S → S)
+    → m ≡ n + 1 → cur ≡ turns n s f → new ≡ f n cur → new ≡ turns m s f
+turns_next n m s cur new f next so_far step =
+    let same : m ≡ suc n = omega in
+    step ∙ ap (f n) so_far ∙ ap (λ k. turns k s f) (sym same)
+
+-- `l[k]` of a list of integers (0 outside of it, as the specification reads).
+abbrev pub at : List ℤ → ℕ → ℤ
+at l k = get_or l k (pos 0)
+
+-- An index's fact, as `at` says it.
+pub at_of : (l : List ℤ) (k : ℕ) (v : ℤ) → get_elem? l k ≡ Some v → v ≡ at l k
+at_of l k v here =
+    let inside : k < length l = at_bound l k here in
+    cc (get_elem?-eq-get_or l (pos 0) inside, here)
+
+-- A store into an `int16_t` (`as i16`).
+abbrev pub as_i16 : ℤ → ℤ
+as_i16 v = wrap i16 v
+
+-- ---- What the code computes
+
+-- One turn of the first loop of `TransformWHT_C`: column `i`.
+abbrev pub wht_vertical : (input : List ℤ) (i : ℕ) (tmp : List ℤ) → List ℤ
+wht_vertical input i tmp =
+    let a0 : ℤ = at input (0 + i) +ℤ at input (12 + i) in
+    let a1 : ℤ = at input (4 + i) +ℤ at input (8 + i) in
+    let a2 : ℤ = at input (4 + i) -ℤ at input (8 + i) in
+    let a3 : ℤ = at input (0 + i) -ℤ at input (12 + i) in
+    set (set (set (set tmp (0 + i) (a0 +ℤ a1)) (8 + i) (a0 -ℤ a1)) (4 + i) (a3 +ℤ a2)) (12 + i) (a3 -ℤ a2)
+
+-- One turn of its second loop: row `i`, written to `out[64 * i + 16 * k]`.
+abbrev pub wht_horizontal : (tmp : List ℤ) (i : ℕ) (out : List ℤ) → List ℤ
+wht_horizontal tmp i out =
+    let dc : ℤ = at tmp (0 + i * 4) +ℤ pos 3 in
+    let a0 : ℤ = dc +ℤ at tmp (3 + i * 4) in
+    let a1 : ℤ = at tmp (1 + i * 4) +ℤ at tmp (2 + i * 4) in
+    let a2 : ℤ = at tmp (1 + i * 4) -ℤ at tmp (2 + i * 4) in
+    let a3 : ℤ = dc -ℤ at tmp (3 + i * 4) in
+    set (set (set (set out (64 * i + 0) (as_i16 (asr (a0 +ℤ a1) 3)))
+                  (64 * i + 16) (as_i16 (asr (a3 +ℤ a2) 3)))
+             (64 * i + 32) (as_i16 (asr (a0 -ℤ a1) 3)))
+        (64 * i + 48) (as_i16 (asr (a3 -ℤ a2) 3))
+
+-- `TransformWHT_C(in, out)`, exactly.
+abbrev pub transform_wht : (input out : List ℤ) → List ℤ
+transform_wht input out =
+    turns 4 out (wht_horizontal (turns 4 (replicate 16 (pos 0)) (wht_vertical input)))
+
+-- ---- Shorts
+
+-- `(short)v` and `v as i16` are one function.
+pub as_i16_is : (v : ℤ) → as_i16 v ≡ to_short v
+unfolding to_short
+as_i16_is (pos n) = grind integers
+as_i16_is (negsuc n) = grind integers
+
+-- Storing a value that fits in a `short` changes nothing.
+pub short_fits : (v : ℤ) → I16 v → to_short v ≡ v
+unfolding to_short
+short_fits (pos n) fits = grind integers
+short_fits (negsuc n) fits = grind integers
+
+-- A whole array stored in `short`s.
+abbrev pub each_short : List ℤ → List ℤ
+each_short [] = []
+each_short (x ∷ xs) = to_short x ∷ each_short xs
+
+pub shorts_fit : (l : List ℤ) → ((k : ℕ) → k < length l → I16 (at l k)) → each_short l ≡ l
+shorts_fit [] fits = refl
+shorts_fit (x ∷ xs) fits =
+    let head : to_short x ≡ x = short_fits x (fits 0 omega) in
+    let tail : each_short xs ≡ xs = shorts_fit xs (λ k inside. fits (suc k) omega) in
+    λ j. head j ∷ tail j
+
+-- ---- The specification's `walsh`, in two passes
+
+-- The first loop of `walsh` (the vertical pass), computed exactly: what `vp8_dixie_walsh` has
+-- before it stores each value in a `short`.
+unfoldable pub walsh_columns : (coeffs : List ℤ) (off : ℕ) → List ℤ
+walsh_columns coeffs off =
+    let ip : ℕ → ℤ = λ k. get_or coeffs (off + k) (pos 0) in
+    let op : List ℤ = replicate 16 (pos 0) in
+    for_range 0 4 op λ i op.
+      let a1 : ℤ = ip (i + 0) +ℤ ip (i + 12) in
+      let b1 : ℤ = ip (i + 4) +ℤ ip (i + 8) in
+      let c1 : ℤ = ip (i + 4) -ℤ ip (i + 8) in
+      let d1 : ℤ = ip (i + 0) -ℤ ip (i + 12) in
+      let op : List ℤ = set op (i + 0) (a1 +ℤ b1) in
+      let op : List ℤ = set op (i + 4) (c1 +ℤ d1) in
+      let op : List ℤ = set op (i + 8) (a1 -ℤ b1) in
+      set op (i + 12) (d1 -ℤ c1)
+
+-- The second loop of `walsh` (the horizontal pass), on what the first one left.
+unfoldable pub walsh_rows : (op : List ℤ) → List ℤ
+walsh_rows op =
+    for_range 0 4 op λ i op.
+      let ip : ℕ → ℤ = λ k. get_or op (4 * i + k) (pos 0) in
+      let a1 : ℤ = ip 0 +ℤ ip 3 in
+      let b1 : ℤ = ip 1 +ℤ ip 2 in
+      let c1 : ℤ = ip 1 -ℤ ip 2 in
+      let d1 : ℤ = ip 0 -ℤ ip 3 in
+      let a2 : ℤ = a1 +ℤ b1 in
+      let b2 : ℤ = c1 +ℤ d1 in
+      let c2 : ℤ = a1 -ℤ b1 in
+      let d2 : ℤ = d1 -ℤ c1 in
+      let op : List ℤ = set op (4 * i + 0) (to_short (asr (a2 +ℤ pos 3) 3)) in
+      let op : List ℤ = set op (4 * i + 1) (to_short (asr (b2 +ℤ pos 3) 3)) in
+      let op : List ℤ = set op (4 * i + 2) (to_short (asr (c2 +ℤ pos 3) 3)) in
+      set op (4 * i + 3) (to_short (asr (d2 +ℤ pos 3) 3))
+
+pub walsh_passes : (coeffs : List ℤ) (off : ℕ) → walsh coeffs off ≡ walsh_rows (each_short (walsh_columns coeffs off))
+unfolding walsh walsh_rows walsh_columns for_count replicate
+walsh_passes coeffs off = refl
+
+-- The hypothesis of `TransformWHT_C`'s theorem: every value of the first pass fits in a `short`.
+-- libwebp keeps these values in `int`s, the specification (as the reference decoder) in `short`s.
+abbrev pub WalshFits : (coeffs : List ℤ) (off : ℕ) → Type 0
+WalshFits coeffs off = (k : ℕ) → k < 16 → I16 (at (walsh_columns coeffs off) k)
+
+-- What `fixup_dc_coeffs` does with the result of `walsh`: `y2[i]` becomes the DC of block `i`.
+abbrev pub put_dcs : (coeffs y2 : List ℤ) → List ℤ
+put_dcs coeffs y2 = for_range 0 16 coeffs λ i coeffs. set coeffs (i * 16) (get_or y2 i (pos 0))
+
+-- ---- Both, as four columns and four rows of scalars
+
+-- A linear identity of integers, for `omega`: `eq_of_parts _ _ (omega integers)`.
+
+-- A 4×4 block computed in two passes: `col` gives the four values of a column from its four
+-- inputs, `row` the four results of a row from the row's four values (one from each column).
+abbrev pub grid : (col row : ℤ → ℤ → ℤ → ℤ → List ℤ) (x : ℕ → ℤ) → List ℤ
+grid col row x =
+    let c0 : List ℤ = col (x 0) (x 4) (x 8) (x 12) in
+    let c1 : List ℤ = col (x 1) (x 5) (x 9) (x 13) in
+    let c2 : List ℤ = col (x 2) (x 6) (x 10) (x 14) in
+    let c3 : List ℤ = col (x 3) (x 7) (x 11) (x 15) in
+    row (at c0 0) (at c1 0) (at c2 0) (at c3 0) ++ row (at c0 1) (at c1 1) (at c2 1) (at c3 1)
+    ++ row (at c0 2) (at c1 2) (at c2 2) (at c3 2) ++ row (at c0 3) (at c1 3) (at c2 3) (at c3 3)
+
+-- The identity as a row: for a first pass alone.
+abbrev pub as_row : ℤ → ℤ → ℤ → ℤ → List ℤ
+as_row t0 t1 t2 t3 = [ t0, t1, t2, t3 ]
+
+-- libwebp's column: `tmp[0 + i]`, `tmp[4 + i]`, `tmp[8 + i]`, `tmp[12 + i]`.
+abbrev pub wht_col : ℤ → ℤ → ℤ → ℤ → List ℤ
+wht_col x0 x4 x8 x12 =
+    [ (x0 +ℤ x12) +ℤ (x4 +ℤ x8), (x0 -ℤ x12) +ℤ (x4 -ℤ x8), (x0 +ℤ x12) -ℤ (x4 +ℤ x8),
+      (x0 -ℤ x12) -ℤ (x4 -ℤ x8) ]
+
+-- libwebp's row: `out[0]`, `out[16]`, `out[32]`, `out[48]`.
+abbrev pub wht_row : ℤ → ℤ → ℤ → ℤ → List ℤ
+wht_row t0 t1 t2 t3 =
+    [ as_i16 (asr ((t0 +ℤ pos 3 +ℤ t3) +ℤ (t1 +ℤ t2)) 3), as_i16 (asr ((t0 +ℤ pos 3 -ℤ t3) +ℤ (t1 -ℤ t2)) 3),
+      as_i16 (asr ((t0 +ℤ pos 3 +ℤ t3) -ℤ (t1 +ℤ t2)) 3), as_i16 (asr ((t0 +ℤ pos 3 -ℤ t3) -ℤ (t1 -ℤ t2)) 3) ]
+
+-- The specification's column: `op[i + 0]`, `op[i + 4]`, `op[i + 8]`, `op[i + 12]`.
+abbrev pub walsh_col : ℤ → ℤ → ℤ → ℤ → List ℤ
+walsh_col x0 x4 x8 x12 =
+    [ (x0 +ℤ x12) +ℤ (x4 +ℤ x8), (x4 -ℤ x8) +ℤ (x0 -ℤ x12), (x0 +ℤ x12) -ℤ (x4 +ℤ x8),
+      (x0 -ℤ x12) -ℤ (x4 -ℤ x8) ]
+
+-- The specification's row.
+abbrev pub walsh_row : ℤ → ℤ → ℤ → ℤ → List ℤ
+walsh_row t0 t1 t2 t3 =
+    [ to_short (asr ((t0 +ℤ t3) +ℤ (t1 +ℤ t2) +ℤ pos 3) 3), to_short (asr ((t1 -ℤ t2) +ℤ (t0 -ℤ t3) +ℤ pos 3) 3),
+      to_short (asr ((t0 +ℤ t3) -ℤ (t1 +ℤ t2) +ℤ pos 3) 3), to_short (asr ((t0 -ℤ t3) -ℤ (t1 -ℤ t2) +ℤ pos 3) 3) ]
+
+pub wht_col_is : (x0 x4 x8 x12 : ℤ) → wht_col x0 x4 x8 x12 ≡ walsh_col x0 x4 x8 x12
+wht_col_is x0 x4 x8 x12 =
+    let second : (x0 -ℤ x12) +ℤ (x4 -ℤ x8) ≡ (x4 -ℤ x8) +ℤ (x0 -ℤ x12) = eq_of_parts _ _ (omega integers) in
+    λ j. [ (x0 +ℤ x12) +ℤ (x4 +ℤ x8), second j, (x0 +ℤ x12) -ℤ (x4 +ℤ x8), (x0 -ℤ x12) -ℤ (x4 -ℤ x8) ]
+
+pub wht_row_is : (t0 t1 t2 t3 : ℤ) → wht_row t0 t1 t2 t3 ≡ walsh_row t0 t1 t2 t3
+wht_row_is t0 t1 t2 t3 =
+    let e0 : (t0 +ℤ pos 3 +ℤ t3) +ℤ (t1 +ℤ t2) ≡ (t0 +ℤ t3) +ℤ (t1 +ℤ t2) +ℤ pos 3 = eq_of_parts _ _ (omega integers) in
+    let e1 : (t0 +ℤ pos 3 -ℤ t3) +ℤ (t1 -ℤ t2) ≡ (t1 -ℤ t2) +ℤ (t0 -ℤ t3) +ℤ pos 3 = eq_of_parts _ _ (omega integers) in
+    let e2 : (t0 +ℤ pos 3 +ℤ t3) -ℤ (t1 +ℤ t2) ≡ (t0 +ℤ t3) -ℤ (t1 +ℤ t2) +ℤ pos 3 = eq_of_parts _ _ (omega integers) in
+    let e3 : (t0 +ℤ pos 3 -ℤ t3) -ℤ (t1 -ℤ t2) ≡ (t0 -ℤ t3) -ℤ (t1 -ℤ t2) +ℤ pos 3 = eq_of_parts _ _ (omega integers) in
+    λ j. [ (as_i16_is _ ∙ ap (λ e. to_short (asr e 3)) e0) j, (as_i16_is _ ∙ ap (λ e. to_short (asr e 3)) e1) j,
+           (as_i16_is _ ∙ ap (λ e. to_short (asr e 3)) e2) j, (as_i16_is _ ∙ ap (λ e. to_short (asr e 3)) e3) j ]
+
+-- The code's result is its sixteen values, stored where `fixup_dc_coeffs` stores them.
+pub wht_stored : (input out : List ℤ)
+    → transform_wht input out ≡ put_dcs out (grid wht_col wht_row (at input))
+unfolding for_count replicate
+wht_stored input out = refl
+
+-- The specification's two passes are a grid too.
+pub walsh_columns_grid : (coeffs : List ℤ) → walsh_columns coeffs 0 ≡ grid walsh_col as_row (at coeffs)
+unfolding walsh_columns for_count replicate
+walsh_columns_grid coeffs = refl
+
+pub walsh_rows_grid : (coeffs : List ℤ)
+    → walsh_rows (grid walsh_col as_row (at coeffs)) ≡ grid walsh_col walsh_row (at coeffs)
+unfolding walsh_rows for_count replicate
+walsh_rows_grid coeffs = refl
+
+-- `TransformWHT_C` against `walsh`: where the first pass fits in `short`s, the code stores the
+-- specification's sixteen values as the DCs of the sixteen blocks.
+pub wht_is_walsh : (input out : List ℤ) → WalshFits input 0
+    → transform_wht input out ≡ put_dcs out (walsh input 0)
+wht_is_walsh input out fits =
+    let x = at input in
+    let exact : each_short (walsh_columns input 0) ≡ walsh_columns input 0 =
+        shorts_fit (walsh_columns input 0) (λ k inside. fits k (omega (inside, ap length (walsh_columns_grid input)))) in
+    let spec : walsh input 0 ≡ grid walsh_col walsh_row x =
+        walsh_passes input 0 ∙ ap walsh_rows (exact ∙ walsh_columns_grid input) ∙ walsh_rows_grid input in
+    let code : grid wht_col wht_row x ≡ grid walsh_col walsh_row x =
+        λ j. grid (λ a b c d. wht_col_is a b c d j) (λ a b c d. wht_row_is a b c d j) x in
+    wht_stored input out ∙ ap (put_dcs out) (code ∙ sym spec)

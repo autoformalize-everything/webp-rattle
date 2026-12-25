@@ -1,0 +1,422 @@
+-- The alpha plane in libwebp's sliding window (`alpha_dec.c`), against the specification's `value` (`Alpha.antt`).
+-- `ALPHDecoder.output` holds the rows from `output_start_row` on (P18; notes/P18.md, C).
+
+from Rattle.dec_vp8l.specs.Window use BufferShifted, moved
+from Rattle.dec_vp8l.types use alpha_dec-ALPHDecoder as Alph
+from Rattle.dsp_lossless.specs.AlphaLaws use predictor_none, value_is
+from Rattle.dsp_lossless.specs.Unfilter use Above, Bytes, Given, Layout, Unfiltered, byte_small, method, source
+from Rattle.webp_spec.specs.Alpha use value
+from Rattle.webp_spec.specs.Bits use byte
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, drop, false, inl, inr, length, min, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌*◌, ◌*ℤ◌,
+    ◌++◌, ◌+◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌⊎◌
+from RattleIntegers.Proofs.Integer use integers
+from RattleOwnership.References use RefValue
+from native.List use get_or, get_or-append, get_or-drop, get_or-take, length-append, length-drop, length-take
+from native.Nat use div-eq_of_eq-mul_left, mul-le-mul_right
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- `prev_line` after `n` rows: NULL before the first one, else the last row. With `free`, it may stay NULL for a plane
+-- without a filter (`AlphaApplyFilter` does nothing then; the raw method always sets it).
+abbrev pub PrevHeld : (m n s w : ℕ) → (free : Bool) → Option ℕ → Type 0
+PrevHeld m n s w free None = (n ≡ 0) ⊎ ((free ≡ true) × (m ≡ 0))
+PrevHeld m n s w free (Some p) = (1 ≤ n) × (p ≡ (n - 1 - s) * w)
+
+-- The window `buf` (room for `rows` rows of `w` bytes) starts at row `s` and holds the specification's rows `s .. n`;
+-- `need` is the first row that must stay.
+abbrev pub RowsHeld : (m w : ℕ) → (raw : List ℕ) → (s n rows need : ℕ) → (free : Bool) → List ℕ → Option ℕ → Type 0
+RowsHeld m w raw s n rows need free buf prev =
+    (s ≤ need) × (need ≤ n - 1) × (n ≤ s + rows) × (rows * w ≤ length buf)
+    × ((y x : ℕ) → s ≤ y → y < n → x < w → get_or buf ((y - s) * w + x) 0 ≡ value m w raw (y * w + x))
+    × PrevHeld m n s w free prev
+
+-- The next call needs fewer rows.
+pub rows_need : (m w : ℕ) (raw : List ℕ) (s n rows need need' : ℕ) (free : Bool) (buf : List ℕ) (prev : Option ℕ)
+    → need ≤ need' → need' ≤ n - 1 → RowsHeld m w raw s n rows need free buf prev → RowsHeld m w raw s n rows need' free buf prev
+rows_need m w raw s n rows need need' free buf prev up last held =
+    (omega (held.0, up), last, held.2, held.3, held.4, held.5)
+
+-- ---- `WebPShiftAlphaWindow`
+
+-- The call before rows `cur_end .. last` are written keeps the window's state, and there is room for these rows,
+-- NAMED HYPOTHESIS: if `last` is not further than the window's size behind the first row that is needed.
+abbrev pub WindowKept : (w need rows cur_end last start start' : ℕ) → (prev prev' : Option ℕ) → (old new : List ℕ) → Type 0
+WindowKept w need rows cur_end last start start' prev prev' old new =
+    (m : ℕ) (raw : List ℕ) (free : Bool) → 1 ≤ w → w < 2 ^ 31 → cur_end < 2 ^ 31
+    → RowsHeld m w raw start cur_end rows need free old prev
+    → RowsHeld m w raw start' cur_end rows need free new prev' × (length new ≡ length old)
+      × ((last ≤ need + rows) ⊎ (last ≤ rows) → last ≤ start' + rows) × (prev ≡ None → prev' ≡ None)
+
+prev_moved : (m n s w k : ℕ) (free : Bool) (prev prev' : Option ℕ) → s + k ≤ n - 1 → PrevHeld m n s w free prev
+    → (prev ≡ None → prev' ≡ None) → ((p : ℕ) → prev ≡ Some p → prev' ≡ Some (p - k * w))
+    → PrevHeld m n (s + k) w free prev'
+prev_moved m n s w k free None prev' room held none some = subst (PrevHeld m n (s + k) w free) (sym (none refl)) held
+prev_moved m n s w k free (Some p) prev' room held none some =
+    let parts : (n - 1 - s) * w ≡ (n - 1 - (s + k)) * w + k * w =
+        let split : n - 1 - s ≡ (n - 1 - (s + k)) + k = omega (room) in
+        ap (λ x. x * w) split ∙ grind in
+    subst (PrevHeld m n (s + k) w free) (sym (some p refl)) (held.0, omega (held.1, parts))
+
+-- The rows from `s + k` on move to the front.
+pub window_moved : (m w : ℕ) (raw : List ℕ) (s k n rows need : ℕ) (free : Bool) (old new : List ℕ) (prev prev' : Option ℕ)
+    → s + k ≡ need → 1 ≤ n → RowsHeld m w raw s n rows need free old prev → new ≡ moved (k * w) ((n - s) * w) old
+    → (prev ≡ None → prev' ≡ None) → ((p : ℕ) → prev ≡ Some p → prev' ≡ Some (p - k * w))
+    → RowsHeld m w raw need n rows need free new prev' × (length new ≡ length old)
+window_moved m w raw s k n rows need free old new prev prev' need_is some_rows held new_is none some =
+    let N = (n - s) * w in
+    let K = k * w in
+    let front = take (N - K) (drop K old) in
+    let room : N ≤ rows * w = mul-le-mul_right w (let t : n - s ≤ rows = omega (held.2) in t) in
+    let gap : K + (n - need) * w ≡ N =
+        let split : n - s ≡ k + (n - need) = omega (need_is, held.1, some_rows) in
+        sym (ap (λ x. x * w) split ∙ grind) in
+    let front_len : length front ≡ N - K =
+        length-take (N - K) (drop K old) ∙ ap (λ x. min (N - K) x) (length-drop K old) ∙ omega (room, held.3) in
+    let len : length new ≡ length old =
+        ap (λ l. length l) new_is ∙ length-append front (drop (N - K) old) ∙ ap (λ x. x + length (drop (N - K) old)) front_len
+        ∙ ap (λ x. N - K + x) (length-drop (N - K) old) ∙ omega (room, held.3) in
+    ( ( omega, held.1, omega (held.2, need_is), omega (held.3, len)
+      , (λ y x low lt x_lt.
+          let i = (y - need) * w + x in
+          let turn : (y - need + 1) * w ≡ (y - need) * w + w = grind in
+          let top : (y - need + 1) * w ≤ (n - need) * w =
+              mul-le-mul_right w (let t : y - need + 1 ≤ n - need = omega (low, lt) in t) in
+          let in_ : i < N - K = omega (turn, top, gap, x_lt) in
+          let place : K + i ≡ (y - s) * w + x =
+              let split : y - s ≡ k + (y - need) = omega (need_is, low) in
+              let parts : (y - s) * w ≡ k * w + (y - need) * w = ap (λ x. x * w) split ∙ grind in
+              omega (parts) in
+          ap (λ l. get_or l i 0) new_is
+          ∙ get_or-append front (drop (N - K) old) 0 i (omega (in_, front_len))
+          ∙ get_or-take (N - K) (drop K old) i 0 in_
+          ∙ get_or-drop K old i 0
+          ∙ ap (λ j. get_or old j 0) place
+          ∙ held.4 y x (omega (low, need_is)) lt x_lt)
+      , subst (λ z. PrevHeld m n z w free prev') need_is
+          (prev_moved m n s w k free prev prev' (omega (need_is, held.1)) held.5 none some) )
+    , len )
+
+-- The row that `WebPShiftAlphaWindow` keeps: `min_needed_row`, or the row of `prev_line` if that is earlier.
+abbrev pub KeepRow : (w need start : ℕ) → Option ℕ → ℕ → Type 0
+KeepRow w need start prev keep =
+    ((p : ℕ) → prev ≡ Some p
+      → (pr : ℕ) × (pr ≡ start + p / w) × ((pr < need × (keep ≡ pr)) ⊎ (need ≤ pr × (keep ≡ need))))
+    × (prev ≡ None → keep ≡ need)
+
+keep_is_need : (m w : ℕ) (raw : List ℕ) (s n rows need keep : ℕ) (free : Bool) (buf : List ℕ) (prev : Option ℕ) → 1 ≤ w
+    → RowsHeld m w raw s n rows need free buf prev → KeepRow w need s prev keep → keep ≡ need
+keep_is_need m w raw s n rows need keep free buf None wide held keeps = keeps.1 refl
+keep_is_need m w raw s n rows need keep free buf (Some p) wide held keeps =
+    let K = keeps.0 p refl in
+    let q : p / w ≡ n - 1 - s = div-eq_of_eq-mul_left (omega (wide)) held.5.1 in
+    elim K.2 [
+      inl early ↦ absurd (omega (early.0, K.1, q, held.0, held.1, held.5.0))
+    | inr late ↦ late.1
+    ]
+
+offset_is : (n s w : ℕ) → s ≤ n → (pos n -ℤ pos s) *ℤ pos w ≡ pos ((n - s) * w)
+offset_is n s w le =
+    let e : pos n -ℤ pos s ≡ pos (n - s) = grind (integers, le) in
+    ap (λ z. z *ℤ pos w) e
+
+-- The way to the end of `WebPShiftAlphaWindow`: `keepz` and `src` are the row and the offset as `int` and `ptrdiff_t`,
+-- and `shift` is what `VP8LShiftWindowBuffer` returned.
+pub window_kept : (w need rows n last s s' : ℕ) (prev prev' : Option ℕ) (old new : List ℕ) (keep shift : ℕ) (src : ℤ)
+    → KeepRow w need s prev keep → s + rows < last
+    → (n < 2 ^ 63 → s < 2 ^ 63 → w < 2 ^ 63 → src ≡ (pos n -ℤ pos s) *ℤ pos w)
+    → (keepz : ℤ) × (keep < 2 ^ 31 → keepz ≡ pos keep) × BufferShifted w keepz src s s' old new shift
+    → (shift ≤ 0 → prev' ≡ prev) → (prev ≡ None → prev' ≡ None)
+    → ((p : ℕ) → 0 < shift → prev ≡ Some p → prev' ≡ Some (p - shift))
+    → WindowKept w need rows n last s s' prev prev' old new
+window_kept w need rows n last s s' prev prev' old new keep shift src keeps past src_is moved_ none_ nul
+    some m raw free wide w_lt n_lt held =
+    let keep_is = keep_is_need m w raw s n rows need keep free old prev wide held keeps in
+    let keepz = moved_.0 in
+    let z : keepz ≡ pos need = moved_.1 (omega (keep_is, held.1, n_lt)) ∙ ap (λ x. pos x) keep_is in
+    let B = moved_.2 (omega (held.0, held.1, n_lt)) in
+    let cases : (need ≤ s) ⊎ (s < need) = omega in
+    elim cases [
+      inl stay ↦
+        let b = B.0 (subst (λ x. x ≤ℤ pos s) (sym z) (grind (integers, stay))) in
+        ( subst (λ x. RowsHeld m w raw x n rows need free new prev') (sym b.1)
+            (subst (λ l. RowsHeld m w raw s n rows need free l prev') (sym b.2)
+              (subst (λ p. RowsHeld m w raw s n rows need free old p) (sym (none_ (omega (b.0)))) held))
+        , ap (λ l. length l) b.2
+        , (λ fits. absurd (omega (fits, stay, past))), nul )
+    | inr go ↦
+        let k = need - s in
+        let sum : s + k ≡ need = omega (go) in
+        let one : 1 ≤ k = omega (go) in
+        let rows_ : 1 ≤ n = omega (go, held.1) in
+        let src_at : src ≡ pos ((n - s) * w) =
+            src_is (omega (n_lt)) (omega (held.0, held.1, n_lt)) (omega (w_lt)) ∙ offset_is n s w (omega (held.0, held.1)) in
+        let b = B.1 k ((n - s) * w) one (z ∙ ap (λ x. pos x) (sym sum)) src_at in
+        let less : k * w < (n - s) * w =
+            let t : (k + 1) * w ≤ (n - s) * w =
+                mul-le-mul_right w (let u : k + 1 ≤ n - s = omega (sum, held.1, rows_, go) in u) in
+            let turn : (k + 1) * w ≡ k * w + w = grind in
+            omega (t, turn, wide) in
+        let positive_ : 0 < shift =
+            let t : 1 * w ≤ k * w = mul-le-mul_right w one in
+            omega (b.0, t, wide) in
+        let M = window_moved m w raw s k n rows need free old new prev prev' sum rows_ held (b.3 less) nul
+            (λ p is. some p positive_ is ∙ ap (λ x. Some (p - x)) b.0) in
+        let s_is : s' ≡ need = b.1 ∙ sum in
+        ( subst (λ x. RowsHeld m w raw x n rows need free new prev') (sym s_is) M.0, M.1
+        , (λ fits. omega (fits, s_is)), nul )
+    ]
+
+-- ---- A row
+
+row_layout : (input : Option (RefValue (List ℕ))) (in_pos out w : ℕ) → (input ≡ None → in_pos ≡ out) → Layout input in_pos out w
+row_layout None in_pos out w place = inl (omega (place refl))
+row_layout (Some r) in_pos out w place = tt
+
+row_above : (m w : ℕ) (raw : List ℕ) (s n rows need : ℕ) (free : Bool) (old : List ℕ) (prev : Option ℕ) (out : ℕ)
+    → (free ≡ true → m ≢ 0) → 1 ≤ w → RowsHeld m w raw s n rows need free old prev → out ≡ (n - s) * w
+    → Above m w raw n prev old out
+row_above m w raw s n rows need free old None out used wide held out_is =
+    elim held.5 [ inl first ↦ first | inr free_ ↦ absurd (used free_.0 free_.1) ]
+row_above m w raw s n rows need free old (Some p) out used wide held out_is =
+    let some = held.5.0 in
+    let split : n - s ≡ (n - 1 - s) + 1 = omega (some, held.0, held.1) in
+    let turn : (n - s) * w ≡ (n - 1 - s) * w + w = ap (λ x. x * w) split ∙ grind in
+    ( some, inl (omega (held.5.1, out_is, turn))
+    , (λ i lt.
+        ap (λ j. get_or old (j + i) 0) held.5.1 ∙ held.4 (n - 1) i (omega (held.0, held.1)) (omega (some)) lt) )
+
+-- One row unfiltered behind the `n` before. (`free` is for planes without a filter, which do not come here.)
+pub row_step : (m w : ℕ) (raw : List ℕ) (s n rows need : ℕ) (free : Bool) (old new : List ℕ) (prev : Option ℕ)
+    (input : Option (RefValue (List ℕ))) (in_pos out : ℕ) → 1 ≤ w → (free ≡ true → m ≢ 0)
+    → RowsHeld m w raw s n rows need free old prev → n < s + rows → out ≡ (n - s) * w
+    → Unfiltered m prev input in_pos old out w new
+    → ((i : ℕ) → i < w → get_or (source input old) (in_pos + i) 0 ≡ byte raw (n * w + i))
+    → (input ≡ None → in_pos ≡ out)
+    → RowsHeld m w raw s (n + 1) rows need free new (Some out) × (length new ≡ length old)
+      × ((k : ℕ) → out + w ≤ k → get_or new k 0 ≡ get_or old k 0)
+row_step m w raw s n rows need free old new prev input in_pos out wide used held room out_is unf read place =
+    let given : Given m prev input in_pos old out w raw n =
+        (read, row_layout input in_pos out w place, row_above m w raw s n rows need free old prev out used wide held out_is) in
+    let D = unf raw n given in
+    ( ( held.0, omega (held.1), omega (room), omega (held.3, D.0)
+      , (λ y x low lt x_lt.
+          let cases : (y < n) ⊎ (y ≡ n) = omega (lt) in
+          elim cases [
+            inl before ↦
+              let turn : (y - s + 1) * w ≡ (y - s) * w + w = grind in
+              let top : (y - s + 1) * w ≤ (n - s) * w =
+                  mul-le-mul_right w (let t : y - s + 1 ≤ n - s = omega (low, before) in t) in
+              D.2 ((y - s) * w + x) (inl (omega (turn, top, x_lt, out_is))) ∙ held.4 y x low before x_lt
+          | inr here ↦
+              let at : (y - s) * w + x ≡ out + x = ap (λ r. (r - s) * w + x) here ∙ omega (out_is) in
+              ap (λ j. get_or new j 0) at ∙ D.1 x x_lt ∙ ap (λ r. value m w raw (r * w + x)) (sym here)
+          ])
+      , (omega, (let same : n + 1 - 1 - s ≡ n - s = omega in out_is ∙ ap (λ x. x * w) (sym same))) )
+    , D.0
+    , (λ k far. D.2 k (inr far)) )
+
+-- ---- `AlphaApplyFilter`: rows in place
+
+-- The rows `first .. last` of `raw` stand at `out`, behind the rows before them.
+abbrev pub RawHeld : (w : ℕ) → (raw : List ℕ) → (first last out : ℕ) → List ℕ → Type 0
+RawHeld w raw first last out buf =
+    (k : ℕ) → k < (last - first) * w → get_or buf (out + k) 0 ≡ byte raw (first * w + k)
+
+-- NAMED HYPOTHESES: the window holds the rows before, the rows fit, their raw bytes are in their place, and without a
+-- filter there is no `prev_line` (nothing sets it in a plane compressed losslessly).
+abbrev pub FilterGiven : (m w : ℕ) → (raw : List ℕ) → (s first last rows need out : ℕ) → List ℕ → Option ℕ → Type 0
+FilterGiven m w raw s first last rows need out old prev =
+    (1 ≤ w) × RowsHeld m w raw s first rows need true old prev × (out ≡ (first - s) * w) × (first ≤ last)
+    × (last ≤ s + rows) × RawHeld w raw first last out old × (m ≡ 0 → prev ≡ None)
+
+abbrev pub FilterApplied : (m w first last out : ℕ) → (prev prev' : Option ℕ) → (old new : List ℕ) → Type 0
+FilterApplied m w first last out prev prev' old new =
+    (raw : List ℕ) (s rows need : ℕ) → FilterGiven m w raw s first last rows need out old prev
+    → RowsHeld m w raw s last rows need true new prev' × (length new ≡ length old) × (m ≡ 0 → prev' ≡ prev)
+
+-- After the rows below `y`.
+abbrev pub FilterLoop : (m w first last out0 : ℕ) → (prev0 : Option ℕ) → (old : List ℕ) → (y out : ℕ) → (prev : Option ℕ)
+    → List ℕ → Type 0
+FilterLoop m w first last out0 prev0 old y out prev cur =
+    (raw : List ℕ) (s rows need : ℕ) → FilterGiven m w raw s first last rows need out0 old prev0
+    → FilterGiven m w raw s y last rows need out cur prev × (length cur ≡ length old) × (m ≡ 0 → prev ≡ prev0)
+
+pub filter_start : (m w first last out : ℕ) (prev : Option ℕ) (old : List ℕ)
+    → FilterLoop m w first last out prev old first out prev old
+filter_start m w first last out prev old raw s rows need given = (given, refl, (λ z. refl))
+
+pub filter_next : (m w first last out0 : ℕ) (prev0 : Option ℕ) (old : List ℕ) (y out : ℕ) (prev : Option ℕ) (cur new : List ℕ)
+    → m ≢ 0 → y < last → Unfiltered m prev None out cur out w new
+    → FilterLoop m w first last out0 prev0 old y out prev cur
+    → FilterLoop m w first last out0 prev0 old (y + 1) (out + w) (Some out) new
+filter_next m w first last out0 prev0 old y out prev cur new used lt unf loop raw s rows need given =
+    let G = (loop raw s rows need given).0 in
+    let split : (last - y) * w ≡ w + (last - (y + 1)) * w =
+        let parts : last - y ≡ 1 + (last - (y + 1)) = omega (lt) in
+        ap (λ x. x * w) parts ∙ grind in
+    let S = row_step m w raw s y rows need true cur new prev None out out G.0 (λ t. used) G.1 (omega (lt, G.4)) G.2 unf
+        (λ i i_lt. G.5 i (omega (i_lt, split))) (λ t. refl) in
+    let down : s ≤ y = omega (G.1.0, G.1.1) in
+    let out' : out + w ≡ (y + 1 - s) * w =
+        let parts : y + 1 - s ≡ (y - s) + 1 = omega (down) in
+        let e : (y + 1 - s) * w ≡ (y - s) * w + w = ap (λ x. x * w) parts ∙ grind in
+        omega (G.2, e) in
+    let next : y * w + w ≡ (y + 1) * w = grind in
+    ( ( G.0, S.0, out', omega (lt), G.4
+      , (λ k k_lt.
+          let a : out + w + k ≡ out + (w + k) = omega in
+          let b : y * w + (w + k) ≡ (y + 1) * w + k = omega (next) in
+          S.2 (out + w + k) (omega) ∙ ap (λ j. get_or cur j 0) a ∙ G.5 (w + k) (omega (k_lt, split)) ∙ ap (λ j. byte raw j) b)
+      , (λ no. absurd (used no)) )
+    , S.1 ∙ (loop raw s rows need given).1, (λ z. absurd (used z)) )
+
+pub filter_end : (m w first last out0 : ℕ) (prev0 : Option ℕ) (old : List ℕ) (y out : ℕ) (prev : Option ℕ) (cur : List ℕ)
+    → last ≤ y → FilterLoop m w first last out0 prev0 old y out prev cur → FilterApplied m w first last out0 prev0 prev old cur
+filter_end m w first last out0 prev0 old y out prev cur past loop raw s rows need given =
+    let L = loop raw s rows need given in
+    let y_is : y ≡ last = omega (past, L.0.3) in
+    (subst (λ x. RowsHeld m w raw s x rows need true cur prev) y_is L.0.1, L.1, L.2)
+
+-- Without a filter the raw bytes are the values already.
+value_zero : (w : ℕ) (raw : List ℕ) (i : ℕ) → 1 ≤ w → byte raw i < 256 → value 0 w raw i ≡ byte raw i
+value_zero w raw i wide small =
+    value_is 0 w raw i wide ∙ ap (λ p. (p + byte raw i) % 256) (predictor_none w (value 0 w raw) i) ∙ omega (small)
+
+pub filter_none : (m w first last out : ℕ) (prev : Option ℕ) (old : List ℕ) → m ≡ 0 → Bytes old
+    → FilterApplied m w first last out prev prev old old
+filter_none m w first last out prev old zero_ small raw s rows need given =
+    let H = given.1 in
+    ( ( H.0, omega (H.1, given.3), given.4, H.3
+      , (λ y x low lt x_lt.
+          let cases : (y < first) ⊎ (first ≤ y) = omega in
+          elim cases [
+            inl before ↦ H.4 y x low before x_lt
+          | inr here ↦
+              let j = (y - first) * w + x in
+              let turn : (y - first + 1) * w ≡ (y - first) * w + w = grind in
+              let top : (y - first + 1) * w ≤ (last - first) * w =
+                  mul-le-mul_right w (let t : y - first + 1 ≤ last - first = omega (here, lt) in t) in
+              let down : s ≤ first = omega (H.0, H.1) in
+              let at : (y - s) * w + x ≡ out + j =
+                  let parts : y - s ≡ (first - s) + (y - first) = omega (here, down) in
+                  let e : (y - s) * w ≡ (first - s) * w + (y - first) * w = ap (λ x. x * w) parts ∙ grind in
+                  omega (e, given.2) in
+              let there : first * w + j ≡ y * w + x =
+                  let parts : y ≡ first + (y - first) = omega (here) in
+                  let e : y * w ≡ first * w + (y - first) * w = ap (λ x. x * w) parts ∙ grind in
+                  omega (e) in
+              let held = given.5 j (omega (turn, top, x_lt)) in
+              let byte_lt : byte raw (first * w + j) < 256 = subst (λ v. v < 256) held (byte_small old small (out + j)) in
+              ap (λ k. get_or old k 0) at ∙ held ∙ sym (value_zero w raw (first * w + j) given.0 byte_lt)
+              ∙ ap (λ k. value 0 w raw k) there ∙ ap (λ z. value z w raw (y * w + x)) (sym zero_)
+          ])
+      , subst (λ p. PrevHeld m last s w true p) (sym (given.6 zero_)) (inr (refl, zero_)) )
+    , refl, (λ z. refl) )
+
+-- ---- `ALPHDecode` without compression
+
+-- `dec` holds the rows below `n` of the plane `raw` filtered with `dec.filter`.
+abbrev pub AlphHeld : Alph → (raw : List ℕ) → (n need : ℕ) → (free : Bool) → Type 0
+AlphHeld dec raw n need free =
+    RowsHeld (method dec.filter) dec.width raw dec.output_start_row n dec.num_output_rows need free dec.output dec.prev_line
+
+-- NAMED HYPOTHESES on a call for rows `row .. row + num`: the method is 0 (raw), sizes are below 2^31 (a frame of
+-- WebP: 2^14), the rows below `row` are there (`AlphHeld`; a new decoder holds the rows below 0), and the new rows fit
+-- the window behind row `row - 1`. The raw plane is what follows the header byte.
+abbrev pub RawGiven : Alph → (dat : List ℕ) → (row num : ℕ) → Type 0
+RawGiven dec dat row num =
+    (dec.method ≡ 0) × (1 ≤ dec.width) × (dec.width < 2 ^ 31) × (row + num < 2 ^ 31)
+    × ((row + num ≤ row - 1 + dec.num_output_rows) ⊎ (row + num ≤ dec.num_output_rows))
+    × AlphHeld dec (drop 1 dat) row (row - 1) false
+
+-- `done0` and `done` are `is_alpha_decoded` before and after: it is set when the last row is there, and only then.
+abbrev pub RawDecoded : Alph → (dat : List ℕ) → (row num : ℕ) → Alph → (done0 done result : Bool) → Type 0
+RawDecoded old dat row num new done0 done result =
+    RawGiven old dat row num
+    → AlphHeld new (drop 1 dat) (row + num) (row - 1) false × (length new.output ≡ length old.output)
+      × (new ≡ record old { min_needed_row = row - 1; output = new.output; prev_line = new.prev_line;
+                            output_start_row = new.output_start_row })
+      × (result ≡ true) × (old.io.crop_bottom ≤ row + num → done ≡ true)
+      × (row + num < old.io.crop_bottom → done ≡ done0)
+
+abbrev pub RawLoop : (m w : ℕ) → (dat : List ℕ) → (s row num rows : ℕ) → (prev0 : Option ℕ) → (old : List ℕ)
+    → (y dst deltas : ℕ) → (prev : Option ℕ) → List ℕ → Type 0
+RawLoop m w dat s row num rows prev0 old y dst deltas prev cur =
+    1 ≤ w → w < 2 ^ 31 → row + num < 2 ^ 31 → row + num ≤ s + rows → RowsHeld m w (drop 1 dat) s row rows (row - 1) false old prev0
+    → RowsHeld m w (drop 1 dat) s (row + y) rows (row - 1) false cur prev × (length cur ≡ length old)
+      × (dst ≡ (row + y - s) * w) × (deltas ≡ 1 + (row + y) * w)
+
+pub raw_next : (m w : ℕ) (dat : List ℕ) (s row num rows : ℕ) (prev0 : Option ℕ) (old : List ℕ) (y dst deltas : ℕ)
+    (prev : Option ℕ) (cur new : List ℕ) (input : RefValue (List ℕ)) → input.now ≡ dat → y < num
+    → Unfiltered m prev (Some input) deltas cur dst w new
+    → RawLoop m w dat s row num rows prev0 old y dst deltas prev cur
+    → RawLoop m w dat s row num rows prev0 old (y + 1) (dst + w) (deltas + w) (Some dst) new
+raw_next m w dat s row num rows prev0 old y dst deltas prev cur new input input_is lt unf loop wide w_lt row_lt fits held =
+    let L = loop wide w_lt row_lt fits held in
+    let S = row_step m w (drop 1 dat) s (row + y) rows (row - 1) false cur new prev (Some input) deltas dst wide
+        (λ no. absurd (cc no)) L.0 (omega (lt, fits)) L.2 unf
+        (λ i i_lt.
+          let at : deltas + i ≡ 1 + ((row + y) * w + i) = omega (L.3) in
+          ap (λ l. get_or l (deltas + i) 0) input_is ∙ ap (λ j. get_or dat j 0) at
+          ∙ sym (get_or-drop 1 dat ((row + y) * w + i) 0))
+        (λ no. absurd (cc no)) in
+    let n : row + y + 1 ≡ row + (y + 1) = omega in
+    let down : s ≤ row + y = omega (L.0.0, L.0.1) in
+    ( subst (λ x. RowsHeld m w (drop 1 dat) s x rows (row - 1) false new (Some dst)) n S.0
+    , S.1 ∙ L.1
+    , (let parts : row + (y + 1) - s ≡ (row + y - s) + 1 = omega (down) in
+       let e : (row + (y + 1) - s) * w ≡ (row + y - s) * w + w = ap (λ x. x * w) parts ∙ grind in
+       omega (e, L.2))
+    , (let e : (row + (y + 1)) * w ≡ (row + y) * w + w = grind in omega (e, L.3)) )
+
+pub raw_start : (m w : ℕ) (dat : List ℕ) (s row num rows : ℕ) (prev : Option ℕ) (buf : List ℕ) (dst deltas : ℕ)
+    → (s ≤ row → dst ≡ (row - s) * w) → deltas ≡ 1 + row * w
+    → RawLoop m w dat s row num rows prev buf 0 dst deltas prev buf
+raw_start m w dat s row num rows prev buf dst deltas dst_is deltas_is wide w_lt row_lt fits held =
+    let same : row ≡ row + 0 = omega in
+    ( subst (λ x. RowsHeld m w (drop 1 dat) s x rows (row - 1) false buf prev) same held, refl
+    , dst_is (omega (held.0, held.1)) ∙ ap (λ x. (x - s) * w) same, deltas_is ∙ ap (λ x. 1 + x * w) same )
+
+-- `W` is the decoder after `WebPShiftAlphaWindow`, and `N` after the loop.
+pub raw_end : (D W N : Alph) (dat : List ℕ) (row num need y dst deltas : ℕ) (prev : Option ℕ) (cur : List ℕ)
+    (done0 done result : Bool)
+    → W ≡ record D { min_needed_row = need; output = W.output; prev_line = W.prev_line; output_start_row = W.output_start_row }
+    → need ≡ row - 1
+    → WindowKept D.width need D.num_output_rows row (row + num) D.output_start_row W.output_start_row D.prev_line W.prev_line
+        D.output W.output
+    → RawLoop (method W.filter) W.width dat W.output_start_row row num W.num_output_rows W.prev_line W.output y dst deltas
+        prev cur
+    → y ≡ num → N ≡ record W { output = cur; prev_line = prev } → result ≡ true
+    → (D.io.crop_bottom ≤ row + num → done ≡ true) → (row + num < D.io.crop_bottom → done ≡ done0)
+    → RawDecoded D dat row num N done0 done result
+raw_end D W N dat row num need y dst deltas prev cur done0 done result W_is need_is kept loop y_is N_is ok all more G =
+    let raw = drop 1 dat in
+    let m = method D.filter in
+    let K = kept m raw false G.1 G.2 (omega (G.3))
+        (subst (λ x. RowsHeld m D.width raw D.output_start_row row D.num_output_rows x false D.output D.prev_line)
+           (sym need_is) G.5) in
+    let fits : row + num ≤ W.output_start_row + D.num_output_rows =
+        K.2 (subst (λ x. (row + num ≤ x + D.num_output_rows) ⊎ (row + num ≤ D.num_output_rows)) (sym need_is) G.4) in
+    let f_is : W.filter ≡ D.filter = ap (λ d. d.filter) W_is in
+    let w_is : W.width ≡ D.width = ap (λ d. d.width) W_is in
+    let r_is : W.num_output_rows ≡ D.num_output_rows = ap (λ d. d.num_output_rows) W_is in
+    let loop' : RawLoop m D.width dat W.output_start_row row num D.num_output_rows W.prev_line W.output y dst deltas prev cur =
+        subst (λ f. RawLoop (method f) D.width dat W.output_start_row row num D.num_output_rows W.prev_line W.output y dst deltas
+                      prev cur) f_is
+          (subst (λ w. RawLoop (method W.filter) w dat W.output_start_row row num D.num_output_rows W.prev_line W.output y dst
+                         deltas prev cur) w_is
+            (subst (λ r. RawLoop (method W.filter) W.width dat W.output_start_row row num r W.prev_line W.output y dst deltas
+                           prev cur) r_is loop)) in
+    let L = loop' G.1 G.2 G.3 fits
+        (subst (λ x. RowsHeld m D.width raw W.output_start_row row D.num_output_rows x false W.output W.prev_line) need_is K.0) in
+    let N_at : N ≡ record D { min_needed_row = row - 1; output = cur; prev_line = prev; output_start_row = W.output_start_row } =
+        N_is ∙ ap (λ d. record d { output = cur; prev_line = prev }) W_is
+        ∙ ap (λ x. record D { min_needed_row = x; output = cur; prev_line = prev; output_start_row = W.output_start_row }) need_is in
+    let held : AlphHeld (record D { min_needed_row = row - 1; output = cur; prev_line = prev; output_start_row = W.output_start_row })
+                 raw (row + num) (row - 1) false =
+        subst (λ x. RowsHeld m D.width raw W.output_start_row (row + x) D.num_output_rows (row - 1) false cur prev) y_is L.0 in
+    ( subst (λ d. AlphHeld d raw (row + num) (row - 1) false) (sym N_at) held
+    , ap (λ d. length d.output) N_at ∙ L.1 ∙ K.1
+    , subst (λ d. d ≡ record D { min_needed_row = row - 1; output = d.output; prev_line = d.prev_line
+                               ; output_start_row = d.output_start_row }) (sym N_at) refl
+    , ok, all, more )

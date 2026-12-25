@@ -1,0 +1,491 @@
+-- A whole row of macroblocks: the work buffer of `ReconstructRow` and the specification's
+-- `predict_process_row`, macroblock by macroblock (`PlaneRow.antt`), on the three planes together.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, transport, ◌∙◌
+from native.List use length-set
+from Rattle.dec_vp8.specs.Blocks use filled
+from Rattle.dec_vp8.specs.Borders use Bordered, bordered, loop_keeps, side
+from Rattle.dec_vp8.specs.Corner use filled_in, filled_length, filled_out, loop_hit, loop_length, loop_miss, set_in, set_out, set_stays
+from Rattle.dec_vp8.specs.EdgeDc use EdgeSame
+from Rattle.dec_vp8.specs.LoopRow use for_last
+from Rattle.dec_vp8.specs.Macroblock use coeffs_uv
+from Rattle.dec_vp8.specs.MbPlanes use
+    Holds, Local, LumaBorder, LumaOut, Matches, Step, chroma_step, cornered, cornered_is, luma_step, luma_work
+from Rattle.dec_vp8.specs.Modes use big_mode
+from Rattle.dec_vp8.specs.PlaneRow use
+    Before, Brought, Given, Lifted, before_next, borders_same, edge_same, given_next, lifted, lifted_is
+from Rattle.dec_vp8.specs.TokenLaws use bool_cases
+from Rattle.dec_vp8.specs.Window use bytes_set
+from Rattle.dec_vp8.specs.WorkBuffer use MbOk, left_uv, left_y, mb_work, rotated, row_begins, topped, work_at
+from Rattle.dec_vp8.types use vp8i_dec-VP8MBData as VP8MBData, vp8i_dec-VP8TopSamples as VP8TopSamples
+from Rattle.dsp_dec.specs.Idct use Bytes
+from Rattle.webp_spec_vp8.specs.Basics use for_count, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.ModeMV use MbInfo
+from Rattle.webp_spec_vp8.specs.Predict use predict_intra_chroma_plane, predict_intra_luma
+
+-- ---- The work buffer where a row begins
+
+pub record Begins (mb_y : ℕ) (b0 W : List ℕ) : Type 0 where
+  pub len : length W ≡ length b0
+  pub bytes : Bytes b0 → Bytes W
+  pub left_y : (r : ℕ) → r ≤ 16 → (mb_y ≢ 0) ⊎ (1 ≤ r) → get_or W (7 + r * 32) 0 ≡ 129
+  pub left_u : (r : ℕ) → r ≤ 8 → (mb_y ≢ 0) ⊎ (1 ≤ r) → get_or W (551 + r * 32) 0 ≡ 129
+  pub left_v : (r : ℕ) → r ≤ 8 → (mb_y ≢ 0) ⊎ (1 ≤ r) → get_or W (567 + r * 32) 0 ≡ 129
+  pub top_y : mb_y ≡ 0 → (c : ℕ) → c ≤ 20 → get_or W (7 + c) 0 ≡ 127
+  pub top_u : mb_y ≡ 0 → (c : ℕ) → c ≤ 8 → get_or W (551 + c) 0 ≡ 127
+  pub top_v : mb_y ≡ 0 → (c : ℕ) → c ≤ 8 → get_or W (567 + c) 0 ≡ 127
+
+mod _ (b0 : List ℕ) (long : 832 ≤ length b0) where
+
+  abbrev b1 : List ℕ
+  b1 = for_count 16 0 b0 left_y
+  abbrev b2 : List ℕ
+  b2 = for_count 8 0 b1 left_uv
+
+  l1 : length b1 ≡ length b0
+  l1 = loop_length 16 b0 left_y (λ j b. length-set b (40 + j * 32 - 1) 129)
+
+  uv_len : (j : ℕ) (b : List ℕ) → length (left_uv j b) ≡ length b
+  uv_len j b = length-set (set b (584 + j * 32 - 1) 129) (600 + j * 32 - 1) 129 ∙ length-set b (584 + j * 32 - 1) 129
+
+  l2 : length b2 ≡ length b0
+  l2 = loop_length 8 b1 left_uv uv_len ∙ l1
+
+  b2_bytes : Bytes b0 → Bytes b2
+  b2_bytes h =
+      loop_keeps Bytes 8 b1 left_uv (λ j b h. bytes_set _ (600 + j * 32 - 1) 129 omega (bytes_set b (584 + j * 32 - 1) 129 omega h))
+        (loop_keeps Bytes 16 b0 left_y (λ j b h. bytes_set b (40 + j * 32 - 1) 129 omega h) h)
+
+  stays : (k j : ℕ) (b : List ℕ) → k < length b → get_or b k 0 ≡ 129 → get_or (left_uv j b) k 0 ≡ 129
+  stays k j b inside is =
+      set_stays (set b (584 + j * 32 - 1) 129) (600 + j * 32 - 1) k 129 (omega (inside, length-set b (584 + j * 32 - 1) 129))
+        (set_stays b (584 + j * 32 - 1) k 129 inside is)
+
+  -- Below the rows above: 129 down each column.
+  down_y : (r : ℕ) → 1 ≤ r → r ≤ 16 → get_or b2 (7 + r * 32) 0 ≡ 129
+  down_y r lo hi =
+      loop_miss 8 (7 + r * 32) b1 left_uv
+        (λ j b lj. set_out _ (600 + j * 32 - 1) (7 + r * 32) 129 (λ e. omega (e, hi))
+                   ∙ set_out b (584 + j * 32 - 1) (7 + r * 32) 129 (λ e. omega (e, hi)))
+      ∙ loop_hit 16 (7 + r * 32) 129 (r - 1) b0 left_y (λ j b. length-set b (40 + j * 32 - 1) 129)
+          (λ j b inside is. set_stays b (40 + j * 32 - 1) (7 + r * 32) 129 inside is)
+          (λ b inside. set_in b (40 + (r - 1) * 32 - 1) (7 + r * 32) 129 (omega (lo)) inside) (omega (lo, hi)) (omega (hi, long))
+
+  down_u : (r : ℕ) → 1 ≤ r → r ≤ 8 → get_or b2 (551 + r * 32) 0 ≡ 129
+  down_u r lo hi =
+      loop_hit 8 (551 + r * 32) 129 (r - 1) b1 left_uv uv_len (stays (551 + r * 32))
+        (λ b inside. set_stays _ (600 + (r - 1) * 32 - 1) (551 + r * 32) 129 (omega (inside, length-set b (584 + (r - 1) * 32 - 1) 129))
+                       (set_in b (584 + (r - 1) * 32 - 1) (551 + r * 32) 129 (omega (lo)) inside)) (omega (lo, hi)) (omega (hi, long, l1))
+
+  down_v : (r : ℕ) → 1 ≤ r → r ≤ 8 → get_or b2 (567 + r * 32) 0 ≡ 129
+  down_v r lo hi =
+      loop_hit 8 (567 + r * 32) 129 (r - 1) b1 left_uv uv_len (stays (567 + r * 32))
+        (λ b inside. set_in _ (600 + (r - 1) * 32 - 1) (567 + r * 32) 129 (omega (lo)) (omega (inside, length-set b (584 + (r - 1) * 32 - 1) 129)))
+        (omega (lo, hi)) (omega (hi, long, l1))
+
+  pub begins : (mb_y : ℕ) → Begins mb_y b0 (row_begins mb_y b0)
+  begins zero =
+      let f1 : List ℕ = filled 21 7 127 b2 in
+      let f2 : List ℕ = filled 9 551 127 f1 in
+      let n1 : length f1 ≡ length b2 = filled_length 21 7 127 b2 in
+      let n2 : length f2 ≡ length f1 = filled_length 9 551 127 f1 in
+      let out : (k : ℕ) → 28 ≤ k → (k < 551) ⊎ (576 ≤ k) → get_or (filled 9 567 127 f2) k 0 ≡ get_or b2 k 0 =
+          λ k a b. filled_out 9 567 127 k f2 (omega (b)) ∙ filled_out 9 551 127 k f1 (omega (b)) ∙ filled_out 21 7 127 k b2 (omega (a)) in
+      let fb : (n at : ℕ) (b : List ℕ) → Bytes b → Bytes (filled n at 127 b) =
+          λ n at b h. loop_keeps Bytes n b (λ i b. set b (at + i) 127) (λ j b h. bytes_set b (at + j) 127 omega h) h in
+      record {
+        len = filled_length 9 567 127 f2 ∙ n2 ∙ n1 ∙ l2;
+        bytes = λ h. fb 9 567 f2 (fb 9 551 f1 (fb 21 7 b2 (b2_bytes h)));
+        left_y = λ r le w. (let lo : 1 ≤ r = elim w [ inl ne ↦ absurd (ne refl) | inr lo ↦ lo ] in
+                            out (7 + r * 32) (omega (lo)) (omega (le)) ∙ down_y r lo le);
+        left_u = λ r le w. (let lo : 1 ≤ r = elim w [ inl ne ↦ absurd (ne refl) | inr lo ↦ lo ] in
+                            out (551 + r * 32) omega (omega (lo)) ∙ down_u r lo le);
+        left_v = λ r le w. (let lo : 1 ≤ r = elim w [ inl ne ↦ absurd (ne refl) | inr lo ↦ lo ] in
+                            out (567 + r * 32) omega (omega (lo)) ∙ down_v r lo le);
+        top_y = λ _ c le. filled_out 9 567 127 (7 + c) f2 (omega (le)) ∙ filled_out 9 551 127 (7 + c) f1 (omega (le))
+                          ∙ filled_in 21 7 127 (7 + c) b2 omega (omega (le)) (omega (le, long, l2));
+        top_u = λ _ c le. filled_out 9 567 127 (551 + c) f2 (omega (le))
+                          ∙ filled_in 9 551 127 (551 + c) f1 omega (omega (le)) (omega (le, long, l2, n1));
+        top_v = λ _ c le. filled_in 9 567 127 (567 + c) f2 omega (omega (le)) (omega (le, long, l2, n1, n2));
+      }
+  begins (suc q) =
+      let c1 : List ℕ = set b2 7 129 in
+      let c2 : List ℕ = set c1 551 129 in
+      let c3 : List ℕ = set c2 567 129 in
+      let n1 = length-set b2 7 129 in
+      let n2 = length-set c1 551 129 in
+      let n3 = length-set c2 567 129 in
+      let yes_ : ltb 0 (suc q) ≡ true = grind in
+      let go : c3 ≡ row_begins (suc q) b0 = simp (yes_) refl in
+      let more : (k : ℕ) → k < length b0 → get_or b2 k 0 ≡ 129 → get_or c3 k 0 ≡ 129 =
+          λ k lt is. set_stays c2 567 k 129 (omega (lt, l2, n1, n2)) (set_stays c1 551 k 129 (omega (lt, l2, n1)) (set_stays b2 7 k 129 (omega (lt, l2)) is)) in
+      let pick : (o : ℕ) (z : ℕ) → o + z * 32 < 832 → get_or c3 o 0 ≡ 129 → ((r : ℕ) → 1 ≤ r → r ≤ z → get_or b2 (o + r * 32) 0 ≡ 129)
+               → (r : ℕ) → r ≤ z → get_or c3 (o + r * 32) 0 ≡ 129 =
+          λ o z low at0 down r le.
+            let ways : (r ≡ 0) ⊎ (1 ≤ r) = omega in
+            elim ways [
+              inl e ↦ (let i : o + r * 32 ≡ o = omega (e) in ap (λ k. get_or c3 k 0) i ∙ at0)
+            | inr lo ↦ more (o + r * 32) (omega (le, low, long)) (down r lo le)
+            ] in
+      subst (Begins (suc q) b0) go (record {
+        len = n3 ∙ n2 ∙ n1 ∙ l2;
+        bytes = λ h. bytes_set c2 567 129 omega (bytes_set c1 551 129 omega (bytes_set b2 7 129 omega (b2_bytes h)));
+        left_y = λ r le w.
+          pick 7 16 omega (set_out c2 567 7 129 (λ e. omega (e)) ∙ set_out c1 551 7 129 (λ e. omega (e)) ∙ set_in b2 7 7 129 refl (omega (long, l2)))
+            down_y r le;
+        left_u = λ r le w.
+          pick 551 8 omega (set_out c2 567 551 129 (λ e. omega (e)) ∙ set_in c1 551 551 129 refl (omega (long, l2, n1))) down_u r le;
+        left_v = λ r le w. pick 567 8 omega (set_in c2 567 567 129 refl (omega (long, l2, n1, n2))) down_v r le;
+        top_y = λ e. absurd (omega only e); top_u = λ e. absurd (omega only e); top_v = λ e. absurd (omega only e);
+      })
+
+-- ---- One macroblock on the three planes
+
+-- What the saved samples `t` of a plane's macroblocks are: the last pixel row of the row above.
+abbrev pub TopsAre : (z n s p0 : ℕ) (t : ℕ → List ℕ) (F : List ℕ) → Type 0
+TopsAre z n s p0 t F = (x j : ℕ) → x < n → j < z → get_or (t x) j 0 ≡ get_or F (p0 + z * x - s + j) 0
+
+pub big_zero : (m : ℕ) → m ≤ 3 → big_mode m ≡ 0 → m ≡ 0
+big_zero zero small e = refl
+big_zero (suc zero) small e = absurd (omega only e)
+big_zero (suc (suc zero)) small e = absurd (omega only e)
+big_zero (suc (suc (suc zero))) small e = absurd (omega only e)
+big_zero (suc (suc (suc (suc m)))) small e = absurd (omega only small)
+
+-- The row: `n` macroblocks, strides `s` and `us`, first pixels `p0` and `q0` (`qv` for V is `q0`).
+pub record Row (n row s us p0 q0 : ℕ) (blk : ℕ → VP8MBData) (top : ℕ → VP8TopSamples) (mbi : ℕ → MbInfo)
+    (T : ℕ → List ℤ) (Y0 U0 V0 : List ℕ) : Type 0 where
+  pub some : 0 < n
+  pub wide : 16 * n + 21 ≤ s
+  pub uv_wide : 8 * n + 13 ≤ us
+  pub far : s + 1 ≤ p0
+  pub uv_far : us + 1 ≤ q0
+  pub room_y : p0 + 16 * s ≤ length Y0
+  pub room_u : q0 + 8 * us ≤ length U0
+  pub room_v : q0 + 8 * us ≤ length V0
+  pub ok : (x : ℕ) → x < n → MbOk (blk x)
+  pub is : (x : ℕ) → x < n → Matches (blk x) (mbi x) (T x)
+  pub bytes : (x : ℕ) → Bytes (top x).y × Bytes (top x).u × Bytes (top x).v
+  pub tops_y : row ≢ 0 → TopsAre 16 n s p0 (λ x. (top x).y) Y0
+  pub tops_u : row ≢ 0 → TopsAre 8 n us q0 (λ x. (top x).u) U0
+  pub tops_v : row ≢ 0 → TopsAre 8 n us q0 (λ x. (top x).v) V0
+  -- the row above goes on to the right with its last pixel, four times
+  pub after : row ≢ 0 → (j : ℕ) → j < 4 → get_or Y0 (p0 + 16 * n - s + j) 0 ≡ get_or Y0 (p0 + 16 * n - s - 1) 0
+
+pub times_up : (a b s : ℕ) → a ≤ b → a * s ≤ b * s
+times_up a b s le =
+    let d : ℕ = b - a in
+    let is : b ≡ a + d = omega (le) in
+    let e : b * s ≡ a * s + d * s = ap (λ b. b * s) is ∙ grind in
+    omega (e)
+
+holds_at : (z w s p0 x : ℕ) (F : List ℕ) → z * x + w ≤ s → s + 1 ≤ p0 → p0 + z * s ≤ length F → Holds z w s (p0 + z * x) F
+holds_at z w s p0 x F inside far room r c lr lc = omega (inside, far, room, lc, times_up r z s lr)
+
+times_lt : (z a b : ℕ) → a < b → z * a + z ≤ z * b
+times_lt z a b lt =
+    let d : ℕ = b - suc a in
+    let is : b ≡ suc a + d = omega (lt) in
+    let e : z * b ≡ z * a + z + z * d = ap (λ b. z * b) is ∙ grind in
+    omega (e)
+
+step_moved : (row o z w s p : ℕ) (V V' F F' : List ℕ) → ((r c : ℕ) → r ≤ z → c ≤ z → get_or V' (o + r * 32 + c) 0 ≡ get_or V (o + r * 32 + c) 0)
+    → Step row o z w s p V F F' → Step row o z w s p V' F F'
+step_moved row o z w s p V V' F F' same st =
+    record { same = λ r c lr lo lc e. same r c lr lc ∙ st.same r c lr lo lc e; len = st.len; kept = st.kept }
+
+mod _ (n row s us p0 q0 : ℕ) (blk : ℕ → VP8MBData) (top : ℕ → VP8TopSamples) (mbi : ℕ → MbInfo) (T : ℕ → List ℤ)
+      (Y0 U0 V0 : List ℕ) (R : Row n row s us p0 q0 blk top mbi T Y0 U0 V0) where
+
+  -- The specification's turns.
+  abbrev pub turn_y : (x : ℕ) (F : List ℕ) → List ℕ
+  turn_y x F = predict_intra_luma (lifted row 16 s (p0 + 16 * x) x (mbi x).y_mode F) (p0 + 16 * x) s (mbi x) (T x)
+
+  abbrev pub turn_uv : (first x : ℕ) (F : List ℕ) → List ℕ
+  turn_uv first x F = predict_intra_chroma_plane (lifted row 8 us (q0 + 8 * x) x (mbi x).uv_mode F) (q0 + 8 * x) us (mbi x).uv_mode (T x) first
+
+  -- Before macroblock `x`.
+  pub record Inv (x : ℕ) (W Y U V : List ℕ) : Type 0 where
+    pub len : 832 ≤ length W
+    pub bytes : Bytes W
+    pub y : Before 7 16 20 s p0 row x (mbi 0).y_mode Y0 W Y
+    pub u : Before 551 8 8 us q0 row x (mbi 0).uv_mode U0 W U
+    pub v : Before 567 8 8 us q0 row x (mbi 0).uv_mode V0 W V
+
+  mod _ (x : ℕ) (lt : x < n) (W Y U V : List ℕ) (I : Inv x W Y U V) where
+
+    abbrev t : VP8TopSamples
+    t = top x
+    abbrev m : VP8MBData
+    m = blk x
+    abbrev last : Bool
+    last = not (ltb x (n - 1))
+    abbrev B : List ℕ
+    B = topped row t.y t.u t.v (rotated x W)
+    bd : Bordered row x t.y t.u t.v W B
+    bd = bordered row x t.y t.u t.v W I.bytes (R.bytes x).0 (R.bytes x).1 (R.bytes x).2 I.len
+    b_long : 832 ≤ length B
+    b_long = omega (I.len, bd.len)
+    abbrev C : List ℕ
+    C = cornered m.is_i4x4 row last t.y (top (x + 1)).y B
+    c_is : Local (λ k. (k < 24) ⊎ (28 ≤ k)) B C
+         × (m.is_i4x4 ≡ true → ltb 0 row ≡ true → (j : ℕ) → j < 4
+             → get_or C (24 + j) 0 ≡ (if last then get_or t.y 15 0 else get_or (top (x + 1)).y j 0))
+         × (ltb 0 row ≡ false → C ≡ B)
+    c_is = cornered_is m.is_i4x4 row last t.y (top (x + 1)).y B (R.bytes x).0 (R.bytes (x + 1)).0 b_long
+    abbrev py : ℕ
+    py = p0 + 16 * x
+    abbrev qx : ℕ
+    qx = q0 + 8 * x
+    in_y : 16 * x + 16 ≤ 16 * n
+    in_y = times_lt 16 x n lt
+    in_u : 8 * x + 8 ≤ 8 * n
+    in_u = times_lt 8 x n lt
+
+    -- The two numberings have the same DC prediction.
+    uv_back : (mbi x).uv_mode ≡ 0 → m.uvmode ≡ 0
+    uv_back M0 = big_zero m.uvmode (R.ok x lt).mode8 ((R.is x lt).uv ∙ M0)
+    uv_to : m.uvmode ≡ 0 → (mbi x).uv_mode ≡ 0
+    uv_to m0 = sym (R.is x lt).uv ∙ ap big_mode m0
+    first_uv : x ≡ 0 → (mbi 0).uv_mode ≡ (mbi x).uv_mode
+    first_uv e = ap (λ k. (mbi k).uv_mode) (sym e)
+    first_mode : x ≡ 0 → (mbi 0).y_mode ≡ (mbi x).y_mode
+    first_mode e = ap (λ k. (mbi k).y_mode) (sym e)
+    not_dc : m.is_i4x4 ≡ true → (mbi x).y_mode ≡ 0 → ⊥
+    not_dc on e = let four = sym on ∙ (R.is x lt).kind ∙ ap (λ k. eqb k 4) e in absurd (grind (four))
+
+    abbrev Gy : List ℕ
+    Gy = lifted row 16 s py x (mbi x).y_mode Y
+    abbrev Gu : List ℕ
+    Gu = lifted row 8 us qx x (mbi x).uv_mode U
+    abbrev Gv : List ℕ
+    Gv = lifted row 8 us qx x (mbi x).uv_mode V
+
+    up_y : Lifted row 16 s py x (mbi x).y_mode Y Gy
+    up_y = lifted_is row 16 s py x (mbi x).y_mode Y (omega (R.wide)) (omega (R.far)) (omega (R.far, R.wide, R.room_y, I.y.len, in_y))
+    up_u : Lifted row 8 us qx x (mbi x).uv_mode U Gu
+    up_u = lifted_is row 8 us qx x (mbi x).uv_mode U (omega (R.uv_wide)) (omega (R.uv_far)) (omega (R.uv_far, R.uv_wide, R.room_u, I.u.len, in_u))
+    up_v : Lifted row 8 us qx x (mbi x).uv_mode V Gv
+    up_v = lifted_is row 8 us qx x (mbi x).uv_mode V (omega (R.uv_wide)) (omega (R.uv_far)) (omega (R.uv_far, R.uv_wide, R.room_v, I.v.len, in_u))
+
+    c_keeps : (k : ℕ) → (k < 24) ⊎ (28 ≤ k) → get_or C k 0 ≡ get_or B k 0
+    c_keeps = c_is.0.kept
+
+    brought_y : Brought 7 16 row x t.y W C
+    brought_y =
+        record {
+          left = λ r lr. c_keeps (7 + r * 32) (omega) ∙ bd.left_y r (omega (lr));
+          top = λ low j lj. c_keeps (8 + j) (omega (lj)) ∙ bd.top_y low j lj;
+          first = λ z j lj. c_keeps (8 + j) (omega (lj)) ∙ bd.first_y z j (omega (lj));
+        }
+
+    edge_y : m.is_i4x4 ≡ false → EdgeSame x row (get_or m.imodes 0 0) 16 s 7 py C Gy
+    edge_y off =
+        edge_same 7 16 20 s p0 row x (mbi 0).y_mode omega omega (omega (R.wide)) R.far (get_or m.imodes 0 0) (mbi x).y_mode Y0 W Y Gy t.y C
+          first_mode (λ m0. sym ((R.is x lt).y16 off) ∙ ap big_mode m0) I.y up_y brought_y
+          (λ low j lj. R.tops_y low x j lt lj) (omega (R.wide, in_y)) I.bytes
+          (λ M0. big_zero (get_or m.imodes 0 0) ((R.ok x lt).mode16 off) ((R.is x lt).y16 off ∙ M0))
+
+    border_y : m.is_i4x4 ≡ true → (r c : ℕ) → LumaBorder r c → get_or C (7 + r * 32 + c) 0 ≡ get_or Gy (py - s - 1 + r * s + c) 0
+    border_y on r c k =
+        let plain : r ≤ 16 → c ≤ 16 → (r ≡ 0) ⊎ (c ≡ 0) → get_or C (7 + r * 32 + c) 0 ≡ get_or Gy (py - s - 1 + r * s + c) 0 =
+            borders_same 7 16 20 s p0 row x (mbi 0).y_mode omega omega (omega (R.wide)) R.far (mbi x).y_mode Y0 W Y Gy t.y C
+              first_mode (λ e. absurd (not_dc on e)) I.y up_y brought_y
+              (λ low j lj. R.tops_y low x j lt lj) (omega (R.wide, in_y)) r c in
+        elim k [
+          inl a ↦ plain (omega (a.1)) (omega (a.0)) (inr a.0)
+        | inr w ↦ elim w [
+            inl a ↦ plain (omega (a.0)) (omega (a.1)) (inl a.0)
+          | inr a ↦
+              (let ways : (c ≤ 16) ⊎ (17 ≤ c) = omega in
+               elim ways [
+                 inl le ↦ plain (omega (a.0)) le (inl a.0)
+               | inr ge ↦
+                   (let j : ℕ = c - 17 in
+                    let lj : j < 4 = omega (a.1, ge) in
+                    let e1 : 7 + r * 32 + c ≡ 24 + j = omega (a.0, ge) in
+                    let zero_row : r * s ≡ 0 = ap (λ r. r * s) a.0 ∙ omega in
+                    let e2 : py - s - 1 + r * s + c ≡ py - s + (16 + j) = omega (zero_row, ge, R.far) in
+                    ap (λ k. get_or C k 0) e1 ∙ corner_y j lj ∙ ap (λ k. get_or Gy k 0) (sym e2))
+               ])
+          ]
+        ]
+      where
+        corner_y : (j : ℕ) → j < 4 → get_or C (24 + j) 0 ≡ get_or Gy (py - s + (16 + j)) 0
+        corner_y j lj =
+            let ways : (row ≡ 0) ⊎ (row ≢ 0) = omega in
+            elim ways [
+              inl r0 ↦
+                (let down : ltb 0 row ≡ false = grind (r0) in
+                 let e : 8 + (16 + j) ≡ 24 + j = omega in
+                 let e' : 7 + (17 + j) ≡ 8 + (16 + j) = omega in
+                 ap (λ l. get_or l (24 + j) 0) (c_is.2 down) ∙ ap (λ k. get_or B k 0) (sym e) ∙ bd.first_y r0 (16 + j) (omega (lj))
+                 ∙ ap (λ k. get_or W k 0) (sym e') ∙ I.y.first r0 (17 + j) (omega (lj))
+                 ∙ sym (up_y.on r0 (λ e. absurd (not_dc on e)) (py - s + (16 + j)) omega (omega (lj))))
+            | inr low ↦
+                (let up : ltb 0 row ≡ true = grind (low) in
+                 let k : ℕ = py - s + (16 + j) in
+                 let k_in : k < p0 = omega (lj, R.wide, R.far, in_y) in
+                 c_is.1 on up j lj ∙ sides low j lj ∙ sym (I.y.ahead low k k_in) ∙ sym (up_y.out k (inl low)))
+            ]
+          where
+            sides : row ≢ 0 → (j : ℕ) → j < 4
+                → (if last then get_or t.y 15 0 else get_or (top (x + 1)).y j 0) ≡ get_or Y0 (py - s + (16 + j)) 0
+            sides low j lj =
+                let ways : (x < n - 1) ⊎ (suc x ≡ n) = omega (lt) in
+                elim ways [
+                  inl more ↦
+                    (let l : last ≡ false = grind (more) in
+                     let e : p0 + 16 * (x + 1) - s + j ≡ py - s + (16 + j) = omega (R.far) in
+                     simp (l) refl ∙ R.tops_y low (x + 1) j (omega (more)) (omega (lj)) ∙ ap (λ k. get_or Y0 k 0) e)
+                | inr end ↦
+                    (let l : last ≡ true = grind (end) in
+                     let nx : 16 * n ≡ 16 * x + 16 = omega (end) in
+                     let e1 : py - s + 15 ≡ p0 + 16 * n - s - 1 = omega (nx, R.far) in
+                     let e2 : p0 + 16 * n - s + j ≡ py - s + (16 + j) = omega (nx, R.far) in
+                     simp (l) refl ∙ R.tops_y low x 15 lt omega ∙ ap (λ k. get_or Y0 k 0) e1
+                     ∙ sym (R.after low j lj) ∙ ap (λ k. get_or Y0 k 0) e2)
+                ]
+
+    abbrev L : List ℕ
+    L = luma_work x row last t.y (top (x + 1)).y m B
+
+    luma : Step row 7 16 21 s py L Gy (turn_y x Y) × Local (LumaOut row) B L
+    luma = luma_step x row last t.y (top (x + 1)).y m (mbi x) (T x) B Gy s py (R.ok x lt) (R.is x lt) bd.bytes b_long
+             (R.bytes x).0 (R.bytes (x + 1)).0 (omega (R.wide)) (omega (R.far))
+             (holds_at 16 21 s p0 x Gy (omega (R.wide, in_y)) R.far (omega (R.room_y, up_y.len, I.y.len))) border_y edge_y
+
+    l_out : (k : ℕ) → 544 ≤ k → get_or L k 0 ≡ get_or B k 0
+    l_out k hi = luma.1.kept k (inr (inl hi))
+
+    abbrev pub W' : List ℕ
+    W' = mb_work n row blk top x W
+
+    brought_u : Brought 551 8 row x t.u W L
+    brought_u =
+        record {
+          left = λ r lr. l_out (551 + r * 32) omega ∙ bd.left_u r (omega (lr));
+          top = λ low j lj. l_out (552 + j) omega ∙ bd.top_u low j lj;
+          first = λ z j lj. l_out (552 + j) omega ∙ bd.first_u z j lj;
+        }
+    brought_v : Brought 567 8 row x t.v W L
+    brought_v =
+        record {
+          left = λ r lr. l_out (567 + r * 32) omega ∙ bd.left_v r (omega (lr));
+          top = λ low j lj. l_out (568 + j) omega ∙ bd.top_v low j lj;
+          first = λ z j lj. l_out (568 + j) omega ∙ bd.first_v z j lj;
+        }
+
+    uv : Step row 551 8 9 us qx W' Gu (turn_uv 16 x U) × Step row 567 8 9 us qx W' Gv (turn_uv 20 x V) × Local (λ k. k < 584) L W'
+    uv = chroma_step x row m.uvmode m.coeffs (T x) (mbi x).uv_mode L Gu Gv us qx (R.ok x lt).mode8 (R.is x lt).uv
+           (coeffs_uv m.is_i4x4 m.coeffs (T x) (R.is x lt).coeffs) (omega (b_long, luma.1.len)) (omega (R.uv_wide)) (omega (R.uv_far))
+           (holds_at 8 9 us q0 x Gu (omega (R.uv_wide, in_u)) R.uv_far (omega (R.room_u, up_u.len, I.u.len)))
+           (holds_at 8 9 us q0 x Gv (omega (R.uv_wide, in_u)) R.uv_far (omega (R.room_v, up_v.len, I.v.len)))
+           (edge_same 551 8 8 us q0 row x (mbi 0).uv_mode omega omega (omega (R.uv_wide)) R.uv_far m.uvmode (mbi x).uv_mode U0 W U Gu t.u L
+             first_uv uv_to I.u up_u brought_u (λ low j lj. R.tops_u low x j lt lj) (omega (R.uv_wide, in_u)) I.bytes uv_back)
+           (edge_same 567 8 8 us q0 row x (mbi 0).uv_mode omega omega (omega (R.uv_wide)) R.uv_far m.uvmode (mbi x).uv_mode V0 W V Gv t.v L
+             first_uv uv_to I.v up_v brought_v (λ low j lj. R.tops_v low x j lt lj) (omega (R.uv_wide, in_u)) I.bytes uv_back)
+
+    step_y : Step row 7 16 21 s py W' Gy (turn_y x Y)
+    step_y = step_moved row 7 16 21 s py L W' Gy (turn_y x Y) (λ r c lr lc. uv.2.kept (7 + r * 32 + c) (omega (lr, lc))) luma.0
+
+    -- The row above the first blocks stays 127.
+    first_y : row ≡ 0 → (c : ℕ) → c ≤ 20 → get_or W' (7 + c) 0 ≡ 127
+    first_y r0 c le =
+        let down : ltb 0 row ≡ false = grind (r0) in
+        uv.2.kept (7 + c) (omega (le)) ∙ luma.1.kept (7 + c) (inr (inr (down, omega (le))))
+        ∙ (let ways : (c ≡ 0) ⊎ (1 ≤ c) = omega in
+           elim ways [
+             inl e ↦ ap (λ c. get_or B (7 + c) 0) e ∙ bd.left_y 0 omega ∙ I.y.first r0 (side x 16) (side16 x)
+           | inr lo ↦
+               (let e : 7 + c ≡ 8 + (c - 1) = omega (lo) in
+                ap (λ k. get_or B k 0) e ∙ bd.first_y r0 (c - 1) (omega (le, lo)) ∙ ap (λ k. get_or W k 0) (sym e) ∙ I.y.first r0 c le)
+           ])
+      where
+        side16 : (x : ℕ) → side x 16 ≤ 20
+        side16 zero = omega
+        side16 (suc x) = omega
+
+    side8 : (x : ℕ) → side x 8 ≤ 8
+    side8 zero = omega
+    side8 (suc x) = omega
+
+    first_u : row ≡ 0 → (c : ℕ) → c ≤ 8 → get_or W' (551 + c) 0 ≡ 127
+    first_u r0 c le =
+        uv.2.kept (551 + c) (omega (le)) ∙ l_out (551 + c) omega
+        ∙ (let ways : (c ≡ 0) ⊎ (1 ≤ c) = omega in
+           elim ways [
+             inl e ↦ ap (λ c. get_or B (551 + c) 0) e ∙ bd.left_u 0 omega ∙ I.u.first r0 (side x 8) (side8 x)
+           | inr lo ↦
+               (let e : 551 + c ≡ 552 + (c - 1) = omega (lo) in
+                ap (λ k. get_or B k 0) e ∙ bd.first_u r0 (c - 1) (omega (le, lo)) ∙ ap (λ k. get_or W k 0) (sym e) ∙ I.u.first r0 c le)
+           ])
+
+    first_v : row ≡ 0 → (c : ℕ) → c ≤ 8 → get_or W' (567 + c) 0 ≡ 127
+    first_v r0 c le =
+        uv.2.kept (567 + c) (omega (le)) ∙ l_out (567 + c) omega
+        ∙ (let ways : (c ≡ 0) ⊎ (1 ≤ c) = omega in
+           elim ways [
+             inl e ↦ ap (λ c. get_or B (567 + c) 0) e ∙ bd.left_v 0 omega ∙ I.v.first r0 (side x 8) (side8 x)
+           | inr lo ↦
+               (let e : 567 + c ≡ 568 + (c - 1) = omega (lo) in
+                ap (λ k. get_or B k 0) e ∙ bd.first_v r0 (c - 1) (omega (le, lo)) ∙ ap (λ k. get_or W k 0) (sym e) ∙ I.v.first r0 c le)
+           ])
+
+    pub inv_next : Inv (suc x) W' (turn_y x Y) (turn_uv 16 x U) (turn_uv 20 x V)
+    inv_next =
+        record {
+          len = omega (uv.2.len, luma.1.len, b_long);
+          bytes = uv.2.bytes (luma.1.bytes bd.bytes);
+          y = before_next 7 16 20 s p0 row x (mbi 0).y_mode omega omega (omega (R.wide)) R.far 21 (mbi x).y_mode Y0 W Y Gy W' (turn_y x Y) I.y up_y step_y first_y;
+          u = before_next 551 8 8 us q0 row x (mbi 0).uv_mode omega omega (omega (R.uv_wide)) R.uv_far 9 (mbi x).uv_mode U0 W U Gu W' (turn_uv 16 x U) I.u up_u uv.0 first_u;
+          v = before_next 567 8 8 us q0 row x (mbi 0).uv_mode omega omega (omega (R.uv_wide)) R.uv_far 9 (mbi x).uv_mode V0 W V Gv W' (turn_uv 20 x V) I.v up_v uv.1 first_v;
+        }
+
+    pub given_y : (Vs : ℕ → List ℕ) → W' ≡ Vs x → Given 7 16 s p0 x Vs Y → Given 7 16 s p0 (suc x) Vs (turn_y x Y)
+    given_y Vs here old = given_next 7 16 21 s p0 row x (mbi x).y_mode Vs Y Gy W' (turn_y x Y) omega (omega (R.wide, in_y)) R.far old up_y step_y here
+
+    pub given_u : (Vs : ℕ → List ℕ) → W' ≡ Vs x → Given 551 8 us q0 x Vs U → Given 551 8 us q0 (suc x) Vs (turn_uv 16 x U)
+    given_u Vs here old = given_next 551 8 9 us q0 row x (mbi x).uv_mode Vs U Gu W' (turn_uv 16 x U) omega (omega (R.uv_wide, in_u)) R.uv_far old up_u uv.0 here
+
+    pub given_v : (Vs : ℕ → List ℕ) → W' ≡ Vs x → Given 567 8 us q0 x Vs V → Given 567 8 us q0 (suc x) Vs (turn_uv 20 x V)
+    given_v Vs here old = given_next 567 8 9 us q0 row x (mbi x).uv_mode Vs V Gv W' (turn_uv 20 x V) omega (omega (R.uv_wide, in_u)) R.uv_far old up_v uv.1 here
+
+  -- ---- The row
+
+  -- The specification's planes after `x` macroblocks: exactly what the work buffer held for each.
+  abbrev pub Done : (b0 : List ℕ) (x : ℕ) (Y U V : List ℕ) → Type 0
+  Done b0 x Y U V =
+      let Vs : ℕ → List ℕ = work_at n row blk top b0 in
+      Inv x (for_count x 0 (row_begins row b0) (mb_work n row blk top)) Y U V
+      × Given 7 16 s p0 x Vs Y × Given 551 8 us q0 x Vs U × Given 567 8 us q0 x Vs V
+
+  pub row_done : (b0 : List ℕ) → Inv 0 (row_begins row b0) Y0 U0 V0 → (x : ℕ) → x ≤ n
+      → Done b0 x (for_count x 0 Y0 turn_y) (for_count x 0 U0 (turn_uv 16)) (for_count x 0 V0 (turn_uv 20))
+  unfolding for_count
+  row_done b0 start zero le =
+      (start, (λ x' r c lx. absurd (omega (lx))), (λ x' r c lx. absurd (omega (lx))), (λ x' r c lx. absurd (omega (lx))))
+  row_done b0 start (suc x) le =
+      let Vs : ℕ → List ℕ = work_at n row blk top b0 in
+      let lt : x < n = omega (le) in
+      let d = row_done b0 start x (omega (le)) in
+      let W : List ℕ = for_count x 0 (row_begins row b0) (mb_work n row blk top) in
+      let Y : List ℕ = for_count x 0 Y0 turn_y in
+      let U : List ℕ = for_count x 0 U0 (turn_uv 16) in
+      let V : List ℕ = for_count x 0 V0 (turn_uv 20) in
+      let one : (b : List ℕ) (f : ℕ → List ℕ → List ℕ) → f x (for_count x 0 b f) ≡ for_count (suc x) 0 b f =
+          λ b f. (let e : x ≡ 0 + x = omega in ap (λ k. f k (for_count x 0 b f)) e ∙ sym (for_last x 0 b f)) in
+      let here : mb_work n row blk top x W ≡ Vs x = one (row_begins row b0) (mb_work n row blk top) in
+      transport (λ i. Inv (suc x) (here i) (one Y0 turn_y i) (one U0 (turn_uv 16) i) (one V0 (turn_uv 20) i)
+                      × Given 7 16 s p0 (suc x) Vs (one Y0 turn_y i)
+                      × Given 551 8 us q0 (suc x) Vs (one U0 (turn_uv 16) i)
+                      × Given 567 8 us q0 (suc x) Vs (one V0 (turn_uv 20) i))
+        ( inv_next x lt W Y U V d.0, given_y x lt W Y U V d.0 Vs here d.1, given_u x lt W Y U V d.0 Vs here d.2
+        , given_v x lt W Y U V d.0 Vs here d.3 )

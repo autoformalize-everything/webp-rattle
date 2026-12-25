@@ -1,0 +1,143 @@
+-- The specification's lists of chunks, as the demuxer's two loops walk them. Nothing here cites
+-- the code.
+--
+-- `StoreFrame` reads the chunks inside an 'ANMF' chunk, and stops at the first one that it does
+-- not want; the loop of `ParseVP8XChunks` goes on from there, so it sees what is left of the
+-- frame's chunks and the chunks after the 'ANMF' chunk as one sequence. (The payload of an
+-- 'ANMF' chunk has an even size: it is 16 bytes and padded chunks.)
+
+from Rattle.dec_webp.specs.Chunks use chunk_at, next_at, seq_cases, seq_head, seq_le
+from Rattle.webp_spec.specs.Bits use ALPH, ANIM, ANMF, ICCP, VP8, VP8L, VP8X, u32
+from Rattle.webp_spec.specs.Container use
+    Chunk, ChunkSeq, FrameInfo, Frames, frame_sub_ok, is_bitstream, is_frame_data, is_recon
+from Rattle.webp_spec.specs.Core use ForAll, all, filter, to_list
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.Bool use false≢true
+from std.List use cons-ne-nil, head-eq_of_cons-eq, tail-eq_of_cons-eq
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The chunks for reconstruction that stand outside of 'ANMF' chunks in an animation.
+abbrev pub is_top : Chunk → Bool
+is_top c = eqb c.tag VP8X || eqb c.tag ICCP || eqb c.tag ANIM || eqb c.tag ANMF
+
+-- ---- `filter`
+
+pub kept : (p : Chunk → Bool) (c : Chunk) (cs : List Chunk) → p c ≡ true → filter p (c ∷ cs) ≡ c ∷ filter p cs
+kept p c cs k = ap (λ t. cond t (c ∷ filter p cs) (filter p cs)) k
+
+pub dropped : (p : Chunk → Bool) (c : Chunk) (cs : List Chunk) → p c ≡ false → filter p (c ∷ cs) ≡ filter p cs
+dropped p c cs k = ap (λ t. cond t (c ∷ filter p cs) (filter p cs)) k
+
+pub filter_append : (p : Chunk → Bool) (xs ys : List Chunk) → filter p (xs ++ ys) ≡ filter p xs ++ filter p ys
+filter_append p [] ys = refl
+filter_append p (x ∷ xs) ys = at_head (p x) (filter_append p xs ys)
+  where
+    at_head : (t : Bool) → filter p (xs ++ ys) ≡ filter p xs ++ filter p ys
+        → cond t (x ∷ filter p (xs ++ ys)) (filter p (xs ++ ys)) ≡ cond t (x ∷ filter p xs) (filter p xs) ++ filter p ys
+    at_head true e = ap (λ l. x ∷ l) e
+    at_head false e = e
+
+-- The first chunk of a filtered list, at a chunk that the filter keeps.
+pub first_kept : (p : Chunk → Bool) (c : Chunk) (cs : List Chunk) (x : Chunk) (xs : List Chunk) → p c ≡ true
+    → filter p (c ∷ cs) ≡ x ∷ xs → (c ≡ x) × (filter p cs ≡ xs)
+first_kept p c cs x xs k h =
+    let e : c ∷ filter p cs ≡ x ∷ xs = sym (kept p c cs k) ∙ h in
+    (head-eq_of_cons-eq e, tail-eq_of_cons-eq e)
+
+pub none_kept : (p : Chunk → Bool) (c : Chunk) (cs : List Chunk) → p c ≡ true → filter p (c ∷ cs) ≡ [] → ⊥
+none_kept p c cs k h = cons-ne-nil c (filter p cs) (sym (kept p c cs k) ∙ h)
+
+-- ---- The classes of chunks, apart
+
+pub data_not_top : (c : Chunk) → is_frame_data c ≡ true → is_top c ≡ false
+data_not_top c h = grind
+
+recon_top : (c : Chunk) → is_frame_data c ≡ false → is_recon c ≡ is_top c
+recon_top c h = grind
+
+pub anmf_not_data : (c : Chunk) → c.tag ≡ ANMF → is_frame_data c ≡ false
+anmf_not_data c h = grind
+
+data_recon : (c : Chunk) → is_frame_data c ≡ true → is_recon c ≡ true
+data_recon c h = grind
+
+-- Without image chunks, what is kept for reconstruction is kept by `is_top`.
+pub recon_is_top : (cs : List Chunk) → filter is_frame_data cs ≡ [] → filter is_recon cs ≡ filter is_top cs
+recon_is_top [] h = refl
+recon_is_top (c ∷ cs) h = by_data (is_frame_data c) refl (λ e. recon_is_top cs e)
+  where
+    by_top : (t : Bool) → is_top c ≡ t → filter is_recon cs ≡ filter is_top cs → is_recon c ≡ is_top c
+        → filter is_recon (c ∷ cs) ≡ filter is_top (c ∷ cs)
+    by_top true e ih same = kept is_recon c cs (same ∙ e) ∙ ap (λ l. c ∷ l) ih ∙ sym (kept is_top c cs e)
+    by_top false e ih same = dropped is_recon c cs (same ∙ e) ∙ ih ∙ sym (dropped is_top c cs e)
+    by_data : (t : Bool) → is_frame_data c ≡ t → (filter is_frame_data cs ≡ [] → filter is_recon cs ≡ filter is_top cs)
+        → filter is_recon (c ∷ cs) ≡ filter is_top (c ∷ cs)
+    by_data true e ih = absurd (none_kept is_frame_data c cs e h)
+    by_data false e ih =
+        by_top (is_top c) refl (ih (sym (dropped is_frame_data c cs e) ∙ h)) (recon_top c e)
+
+-- If no chunk for reconstruction is an image chunk, there is none at all. (In an animation the
+-- chunks for reconstruction are 'ICCP', 'ANIM' and 'ANMF' chunks.)
+pub no_data : (cs left : List Chunk) → filter is_recon cs ≡ left → ForAll (λ c. is_frame_data c ≡ false) left
+    → filter is_frame_data cs ≡ []
+no_data [] left h f = refl
+no_data (c ∷ cs) left h f = by_recon (is_recon c) refl left h f (λ l e g. no_data cs l e g)
+  where
+    by_recon : (t : Bool) → is_recon c ≡ t → (l : List Chunk) → filter is_recon (c ∷ cs) ≡ l
+        → ForAll (λ c. is_frame_data c ≡ false) l
+        → ((l2 : List Chunk) → filter is_recon cs ≡ l2 → ForAll (λ c. is_frame_data c ≡ false) l2 → filter is_frame_data cs ≡ [])
+        → filter is_frame_data (c ∷ cs) ≡ []
+    by_recon true e [] q g ih = absurd (none_kept is_recon c cs e q)
+    by_recon true e (x ∷ l) q g ih =
+        let s = first_kept is_recon c cs x l e q in
+        dropped is_frame_data c cs (ap is_frame_data s.0 ∙ g.0) ∙ ih l s.1 g.1
+    by_recon false e l q g ih =
+        dropped is_frame_data c cs (not_data (is_frame_data c) refl) ∙ ih l (sym (dropped is_recon c cs e) ∙ q) g
+      where
+        not_data : (t : Bool) → is_frame_data c ≡ t → is_frame_data c ≡ false
+        not_data true k = absurd (false≢true (sym e ∙ data_recon c k))
+        not_data false k = k
+
+pub frames_anmf : {d : List ℕ} {cs : List Chunk} {fs : List FrameInfo} → Frames d cs fs
+    → ForAll (λ c. c.tag ≡ ANMF) cs
+frames_anmf Frames.nil = tt
+frames_anmf (Frames.cons c f cs fs fc rest) = (fc.0, frames_anmf rest)
+
+-- The chunks of a frame's data are for the frame, or unknown.
+sub_not_top : (c : Chunk) → frame_sub_ok c ≡ true → is_top c ≡ false
+sub_not_top c h = grind
+
+pub no_top : (cs : List Chunk) → all cs frame_sub_ok ≡ true → filter is_top cs ≡ []
+no_top [] h = refl
+no_top (c ∷ cs) h =
+    let both = split (frame_sub_ok c) (all cs frame_sub_ok) h in
+    dropped is_top c cs (sub_not_top c both.0) ∙ no_top cs both.1
+  where
+    split : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+    split true b e = (refl, e)
+    split false b e = absurd (false≢true e)
+
+-- ---- Sequences
+
+pub seq_append : {d : List ℕ} {p q r : ℕ} {xs ys : List Chunk} → ChunkSeq d p q xs → ChunkSeq d q r ys
+    → ChunkSeq d p r (xs ++ ys)
+seq_append (ChunkSeq.nil p) h = h
+seq_append (ChunkSeq.cons p stop cs g) h = ChunkSeq.cons p _ _ (seq_append g h)
+
+-- Chunks are padded: a sequence has an even length.
+pub seq_even : {d : List ℕ} {p q : ℕ} {xs : List Chunk} → ChunkSeq d p q xs → (q - p) % 2 ≡ 0
+seq_even (ChunkSeq.nil p) = omega
+seq_even (ChunkSeq.cons p stop cs g) = omega (seq_even g, seq_le g)
+
+-- A sequence with room for a chunk header starts with the chunk that stands there.
+pub seq_first : {d : List ℕ} {p stop : ℕ} {cs : List Chunk} → ChunkSeq d p stop cs → p < stop
+    → (rest : List Chunk) × (cs ≡ chunk_at d p ∷ rest) × ChunkSeq d (next_at d p) stop rest
+seq_first h lt = elim (seq_cases h) [ inl e ↦ absurd (omega (e.1, lt)) | inr r ↦ r ]
+
+-- At its end a sequence has no chunks.
+pub seq_done : {d : List ℕ} {p stop : ℕ} {cs : List Chunk} → ChunkSeq d p stop cs → p ≡ stop → cs ≡ []
+seq_done h e = elim (seq_cases h) [ inl z ↦ z.0 | inr r ↦ absurd (omega (seq_le r.2, e)) ]

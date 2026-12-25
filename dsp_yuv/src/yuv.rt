@@ -1,0 +1,146 @@
+//! `src/dsp/yuv.h` (the inline YUV->RGB conversion) and `src/dsp/yuv.c` (the row functions),
+//! for RGBA.
+//!
+//! The exact naming is Y'CbCr, following the ITU-R BT.601 standard. For the Y'CbCr to RGB
+//! conversion, the BT.601 specification reads:
+//!   R = 1.164 * (Y-16) + 1.596 * (V-128)
+//!   G = 1.164 * (Y-16) - 0.813 * (V-128) - 0.392 * (U-128)
+//!   B = 1.164 * (Y-16)                   + 2.017 * (U-128)
+//! where Y is in the [16,235] range, and U/V in the [16,240] range.
+//!
+//! The fixed-point implementation used here is:
+//!  R = (19077 . y             + 26149 . v - 14234) >> 6
+//!  G = (19077 . y -  6419 . u - 13320 . v +  8708) >> 6
+//!  B = (19077 . y + 33050 . u             - 17685) >> 6
+//! where the '.' operator is the mulhi_epu16 variant:
+//!   a . b = ((a << 8) * b) >> 16
+//! that preserves 8 bits of fractional precision before final descaling.
+//!
+//! Not ported: the RGB->YUV conversion (encoder), the other color spaces (`VP8YuvToBgr`,
+//! `VP8YuvToRgb565`, `VP8YuvToRgba4444`, `VP8YuvToArgb`, `VP8YuvToBgra` and their rows).
+
+/// `YUV_FIX2`: fixed-point precision for YUV->RGB.
+pub const YUV_FIX2: u32 = 6;
+/// `YUV_MASK2 = (256 << YUV_FIX2) - 1`.
+pub const YUV_MASK2: i32 = 16383;
+
+/// `MultHi`: `_mm_mulhi_epu16` emulation.
+pub fn mult_hi(v: i32, coeff: i32) -> i32
+    ensures { specs.MultHi v coeff result }
+    panics_only_if { specs.MultHiOverflows v coeff }
+{
+    (v * coeff) >> 8
+}
+
+/// `VP8Clip8`.
+pub fn vp8_clip8(v: i32) -> i32
+    ensures { specs.Clip8 v result }
+    panics_only_if { ⊥ }
+{
+    if (v & !YUV_MASK2) == 0 {
+        v >> YUV_FIX2
+    } else if v < 0 {
+        0
+    } else {
+        255
+    }
+}
+
+/// `VP8YUVToR`.
+pub fn vp8_yuv_to_r(y: i32, v: i32) -> i32
+    ensures { specs.ToR y v result }
+    panics_only_if { specs.NotBytes2 y v }
+{
+    vp8_clip8(mult_hi(y, 19077) + mult_hi(v, 26149) - 14234)
+}
+
+/// `VP8YUVToG`.
+pub fn vp8_yuv_to_g(y: i32, u: i32, v: i32) -> i32
+    ensures { specs.ToG y u v result }
+    panics_only_if { specs.NotBytes3 y u v }
+{
+    vp8_clip8(mult_hi(y, 19077) - mult_hi(u, 6419) - mult_hi(v, 13320) + 8708)
+}
+
+/// `VP8YUVToB`.
+pub fn vp8_yuv_to_b(y: i32, u: i32) -> i32
+    ensures { specs.ToB y u result }
+    panics_only_if { specs.NotBytes2 y u }
+{
+    vp8_clip8(mult_hi(y, 19077) + mult_hi(u, 33050) - 17685)
+}
+
+/// `VP8YuvToRgb`. The C's `rgb` is `rgb[pos..]` here.
+pub fn vp8_yuv_to_rgb(y: i32, u: i32, v: i32, rgb: &mut [u8], pos: usize)
+    ensures { specs.ToRgb y u v rgb.old pos rgb.new }
+    panics_only_if { specs.RgbPanics y u v rgb.old pos }
+{
+    rgb[pos] = vp8_yuv_to_r(y, v) as u8;
+    rgb[pos + 1] = vp8_yuv_to_g(y, u, v) as u8;
+    rgb[pos + 2] = vp8_yuv_to_b(y, u) as u8;
+}
+
+/// `VP8YuvToRgba`. The C's `rgba` is `rgba[pos..]` here.
+pub fn vp8_yuv_to_rgba(y: u8, u: u8, v: u8, rgba: &mut [u8], pos: usize)
+    ensures at { rgba.new ≡ specs.put_at rgba.old pos y u v }
+    ensures spec { (i : ℕ) → pos ≡ 4 * i → rgba.new ≡ specs.put_rgba rgba.old i y u v }
+    panics_only_if { length rgba.old ≤ pos + 3 }
+{
+    vp8_yuv_to_rgb(y as i32, u as i32, v as i32, rgba, pos);
+    rgba[pos + 3] = 0xff;
+}
+
+/// `YuvToRgbaRow`: `ROW_FUNC(YuvToRgbaRow, VP8YuvToRgba, 4)`, which is `WebPSamplers[MODE_RGBA]`.
+/// The C's `dst` is `dst[dst_pos..]` here, and its moving pointers `y`, `u`, `v` and `dst` are
+/// the indices `y_pos`, `uv_pos` and `d`.
+pub fn yuv_to_rgba_row(y: &[u8], u: &[u8], v: &[u8], dst: &mut [u8], dst_pos: usize, len: usize)
+    ensures { dst.new ≡ specs.sample_row y.now u.now v.now dst.old dst_pos len }
+{
+    let end = dst_pos + (len & !1) * 4;
+    let mut d = dst_pos;
+    let mut y_pos = 0;
+    let mut uv_pos = 0;
+    'pairs: while d != end {
+        vp8_yuv_to_rgba(y[y_pos], u[uv_pos], v[uv_pos], dst, d);
+        vp8_yuv_to_rgba(y[y_pos + 1], u[uv_pos], v[uv_pos], dst, d + 4);
+        y_pos += 2;
+        uv_pos += 1;
+        d += 2 * 4;
+    }
+    if (len & 1) != 0 {
+        vp8_yuv_to_rgba(y[y_pos], u[uv_pos], v[uv_pos], dst, d);
+    }
+}
+
+/// `WebPSamplerProcessPlane`: main call for processing a plane with a `WebPSamplerRowFunc`
+/// function, which here is always `yuv_to_rgba_row`. The C's `dst` is `dst[dst_pos..]`.
+pub fn webp_sampler_process_plane(
+    y: &[u8],
+    y_stride: usize,
+    u: &[u8],
+    v: &[u8],
+    uv_stride: usize,
+    dst: &mut [u8],
+    dst_pos: usize,
+    dst_stride: usize,
+    width: usize,
+    height: usize,
+)
+    ensures {
+        dst.new ≡ specs.sample_plane y.now y_stride u.now v.now uv_stride dst.old dst_pos dst_stride width height
+    }
+{
+    let mut y_pos = 0;
+    let mut uv_pos = 0;
+    let mut d = dst_pos;
+    let mut j = 0;
+    'rows: while j < height {
+        yuv_to_rgba_row(&y[y_pos..], &u[uv_pos..], &v[uv_pos..], dst, d, width);
+        y_pos += y_stride;
+        if (j & 1) != 0 {
+            uv_pos += uv_stride;
+        }
+        d += dst_stride;
+        j += 1;
+    }
+}

@@ -1,0 +1,553 @@
+-- The demuxer's frames against the frames of an animation of the specification: `Demux` (spec/specs/
+-- Container.antt). The claims of `ParseAnimationFrame`, `ParseVP8XChunks`, `ParseVP8X`,
+-- `ReadHeader` and `WebPDemuxInternal` (`src/demux.rt`), and the turns of the loop of
+-- `ParseVP8XChunks`.
+--
+-- Every claim is of a successful call (PARSE_OK, or a demuxer returned). That the calls succeed is
+-- NOT claimed, and is false for some files that the specification accepts: FINDINGS of notes/P16.md
+-- (reserved flag bits, an unknown chunk before a frame's bitstream). An 'ALPH' chunk before
+-- 'VP8L' is ignored here as in the specification, where libwebp refuses the file.
+
+from Rattle.dec_webp.specs.Chunks use chunk_at, next_at, seq_cases, seq_head, seq_le
+from Rattle.demux.specs.ChunkLists use
+    anmf_not_data, data_not_top, dropped, filter_append, first_kept, frames_anmf, is_top, kept, no_data, no_top,
+    none_kept, recon_is_top, seq_append, seq_done, seq_even, seq_first
+from Rattle.demux.specs.Frames use Carries, Stored
+from Rattle.demux.specs.Store use ImageOf, ImagesIn, Remains, StoresImages, more_not_ok
+from Rattle.demux.types use
+    demux-Frame as Frame, demux-MemBuffer as MemBuffer, demux-ParseStatus as ParseStatus, demux-WebPDemuxer as Demuxer
+from Rattle.webp_spec.specs.Bits use ALPH, ANIM, ANMF, ICCP, RIFF, VP8, VP8L, VP8X, WEBP, byte, u16, u24, u32
+from Rattle.webp_spec.specs.Container use
+    Chunk, ChunkSeq, Demux, FrameChunk, FrameInfo, Frames, Layout, RiffFile, VP8XInfo, VP8XInfo-animation, anmf_info,
+    is_bitstream, is_frame_data, is_recon, vp8x_info
+from Rattle.webp_spec.specs.Core use ForAll, filter, to_list
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use get_elem?, length-append
+from std.Bool use false≢true
+from std.List use append-nil, append_assoc, cons-ne-nil, head-eq_of_cons-eq, tail-eq_of_cons-eq
+from std.Option use none-ne-some, some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- The demuxer's frames
+
+-- The port's frame is frame number `n` of the file, and is the specification's frame `f`: its
+-- position, duration and methods, and the size and alpha of its image (`ImageOf`).
+abbrev pub FrameShown : List ℕ → ℕ → Frame → FrameInfo → Type 0
+FrameShown d n fr f = Carries fr f × ImageOf d n f.alph f.bits fr
+
+-- The port's frames are the specification's, in order, with numbers from `n` on, and as many.
+abbrev pub AllShown : List ℕ → ℕ → List Frame → List FrameInfo → Type 0
+AllShown d n [] [] = ⊤
+AllShown d n [] (f ∷ fs) = ⊥
+AllShown d n (fr ∷ port) [] = ⊥
+AllShown d n (fr ∷ port) (f ∷ fs) = FrameShown d n fr f × AllShown d (n + 1) port fs
+
+pub shown_more : (d : List ℕ) (n : ℕ) (port : List Frame) (fs : List FrameInfo) (fr : Frame) (f : FrameInfo)
+    → AllShown d n port fs → FrameShown d (n + length fs) fr f → AllShown d n (port ++ (fr ∷ [])) (fs ++ (f ∷ []))
+shown_more d n [] [] fr f h one =
+    let z : n + 0 ≡ n = omega in
+    (subst (λ m. FrameShown d m fr f) z one, tt)
+shown_more d n [] (g ∷ fs) fr f h one = absurd h
+shown_more d n (q ∷ port) [] fr f h one = absurd h
+shown_more d n (q ∷ port) (g ∷ fs) fr f h one =
+    let z : n + suc (length fs) ≡ n + 1 + length fs = omega in
+    (h.0, shown_more d (n + 1) port fs fr f h.1 (subst (λ m. FrameShown d m fr f) z one))
+
+shown_from : (d : List ℕ) (n : ℕ) (port : List Frame) (fs : List FrameInfo) (i : ℕ) (fr : Frame)
+    → AllShown d n port fs → get_elem? port i ≡ Some fr → n ≤ fr.frame_num
+shown_from d n [] fs i fr h e = absurd (none-ne-some fr e)
+shown_from d n (q ∷ port) [] i fr h e = absurd h
+shown_from d n (q ∷ port) (g ∷ fs) zero fr h e =
+    let same = some-injective q fr e in
+    omega (h.0.1.0, ap (λ z. z.frame_num) same)
+shown_from d n (q ∷ port) (g ∷ fs) (suc i) fr h e = omega (shown_from d (n + 1) port fs i fr h.1 e)
+
+-- The frame of the port with number `n + j` is the specification's frame `j`.
+pub shown_at : (d : List ℕ) (n : ℕ) (port : List Frame) (fs : List FrameInfo) (i j : ℕ) (fr : Frame) (f : FrameInfo)
+    → AllShown d n port fs → get_elem? port i ≡ Some fr → fr.frame_num ≡ n + j → get_elem? fs j ≡ Some f
+    → FrameShown d (n + j) fr f
+shown_at d n [] fs i j fr f h e num g = absurd (none-ne-some fr e)
+shown_at d n (q ∷ port) [] i j fr f h e num g = absurd h
+shown_at d n (q ∷ port) (k ∷ fs) zero zero fr f h e num g =
+    let z : n ≡ n + 0 = omega in
+    subst (λ m. FrameShown d m fr f) z
+      (subst (λ x. FrameShown d n fr x) (some-injective k f g)
+        (subst (λ x. FrameShown d n x k) (some-injective q fr e) h.0))
+shown_at d n (q ∷ port) (k ∷ fs) zero (suc j) fr f h e num g =
+    absurd (omega (h.0.1.0, ap (λ z. z.frame_num) (some-injective q fr e), num))
+shown_at d n (q ∷ port) (k ∷ fs) (suc i) zero fr f h e num g =
+    absurd (omega (shown_from d (n + 1) port fs i fr h.1 e, num))
+shown_at d n (q ∷ port) (k ∷ fs) (suc i) (suc j) fr f h e num g =
+    let z : n + 1 + j ≡ n + suc j = omega in
+    subst (λ m. FrameShown d m fr f) z (shown_at d (n + 1) port fs i j fr f h.1 e (omega (num)) g)
+
+-- The demuxer shows an animation of the specification.
+abbrev pub FileShown : List ℕ → VP8XInfo → (bg loops : ℕ) → List FrameInfo → Demuxer → Type 0
+FileShown d x bg loops frames dm =
+    (dm.canvas_width ≡ pos x.canvas_width) × (dm.canvas_height ≡ pos x.canvas_height) × (dm.feature_flags ≡ x.flags)
+    × (dm.bgcolor ≡ bg) × (dm.loop_count ≡ loops) × AllShown d 1 dm.frames frames × (dm.num_frames ≡ length frames)
+    × (dm.mem.buf.now ≡ d)
+
+-- ---- `ParseAnimationFrame`
+
+-- On the payload of the 'ANMF' chunk `c` of the specification's frame `f`, with the chunks `tail`
+-- after it: one frame more, number `n0 + 1`, which shows the image of `f`; and the cursor is left
+-- at a chunk boundary with as many chunks to come as `tail` (and unknown ones).
+abbrev pub AnmfAt : (d : List ℕ) (start stop riff_end p1 size flags n0 n1 : ℕ) (old new : List Frame) → ParseStatus → Type 0
+AnmfAt d start stop riff_end p1 size flags n0 n1 old new r =
+    (c : Chunk) (f : FrameInfo) (tail : List Chunk) → c.off ≡ start → size ≡ c.size → FrameChunk d c f
+    → ChunkSeq d (c.off + c.size) stop tail → filter is_frame_data tail ≡ [] → stop ≡ riff_end → stop ≤ length d
+    → bit_and flags 2 ≢ 0 → r ≡ ParseStatus.ParseOk
+    → ((fr : Frame) × (new ≡ old ++ (fr ∷ [])) × ImageOf d (n0 + 1) f.alph f.bits fr) × (n1 ≡ n0 + 1)
+      × Remains d p1 stop tail
+
+abbrev pub AnmfShown : (dm0 dm : Demuxer) (size : ℕ) → ParseStatus → Type 0
+AnmfShown dm0 dm size r =
+    AnmfAt dm0.mem.buf.now dm0.mem.start dm0.mem.end dm0.mem.riff_end dm.mem.start size dm0.feature_flags
+      dm0.num_frames dm.num_frames dm0.frames dm.frames r
+
+-- The chunks that `StoreFrame` sees.
+pub frame_chunks : {d : List ℕ} {c : Chunk} {f : FrameInfo} {stop : ℕ} {tail : List Chunk} → FrameChunk d c f
+    → ChunkSeq d (c.off + c.size) stop tail → filter is_frame_data tail ≡ []
+    → (cs : List Chunk) × ChunkSeq d (c.off + 16) stop cs × ImagesIn cs f.alph f.bits
+      × (filter is_top cs ≡ filter is_top tail)
+frame_chunks {d} {c} {f} {stop} {tail} fc sq none =
+    let sub = fc.2.0 in
+    let core = fc.2.3 in
+    ( sub ++ tail, seq_append fc.2.1 sq
+    , ( filter_append is_frame_data sub tail
+          ∙ (λ j. core.0 j ++ none j)
+          ∙ append-nil (to_list f.alph ++ (f.bits ∷ []))
+      , core.1, core.2 )
+    , filter_append is_top sub tail ∙ ap (λ l. l ++ filter is_top tail) (no_top sub fc.2.2) )
+
+-- ---- The loop of `ParseVP8XChunks`
+
+-- The chunks after the 'VP8X' chunk of an animation, as `Demux.animated` has them.
+abbrev pub AnimChunks : (d : List ℕ) (p stop : ℕ) (a : Chunk) (frames : List FrameInfo) → Type 0
+AnimChunks d p stop a frames =
+    (rest iccps anmfs : List Chunk) × ChunkSeq d p stop rest × (filter is_recon rest ≡ iccps ++ (a ∷ anmfs))
+    × ForAll (λ c. c.tag ≡ ICCP) iccps × (a.tag ≡ ANIM) × Frames d anmfs frames
+
+-- Before the 'ANIM' chunk.
+abbrev pub Before : (d : List ℕ) (a : Chunk) (frames : List FrameInfo) (anim n : ℕ) → List Frame → List Chunk → Type 0
+Before d a frames anim n port rest =
+    (anim ≡ 0) × (n ≡ 0) × (port ≡ [])
+    × ((iccps anmfs : List Chunk) × (filter is_top rest ≡ iccps ++ (a ∷ anmfs)) × ForAll (λ c. c.tag ≡ ICCP) iccps
+        × Frames d anmfs frames)
+
+-- After it: the frames `done` are stored, and the 'ANMF' chunks to come are those of `more`.
+abbrev pub After : (d : List ℕ) (a : Chunk) (frames : List FrameInfo) (anim bg loops n : ℕ) → List Frame → List Chunk → Type 0
+After d a frames anim bg loops n port rest =
+    (anim ≡ 1) × (bg ≡ u32 d a.off) × (loops ≡ u16 d (a.off + 4))
+    × ((done more : List FrameInfo) × (done ++ more ≡ frames) × Frames d (filter is_top rest) more
+        × AllShown d 1 port done × (n ≡ length done))
+
+abbrev pub AnimAt : (d : List ℕ) (p stop : ℕ) (a : Chunk) (frames : List FrameInfo) (anim bg loops n : ℕ) → List Frame → Type 0
+AnimAt d p stop a frames anim bg loops n port =
+    (rest : List Chunk) × ChunkSeq d p stop rest × (filter is_frame_data rest ≡ [])
+    × (a.tag ≡ ANIM)
+    × (Before d a frames anim n port rest ⊎ After d a frames anim bg loops n port rest)
+
+pub app_not_nil : {A : Type 0} (xs : List A) (y : A) (ys : List A) → xs ++ (y ∷ ys) ≡ [] → ⊥
+app_not_nil [] y ys e = cons-ne-nil y ys e
+app_not_nil (x ∷ xs) y ys e = cons-ne-nil x (xs ++ (y ∷ ys)) e
+
+iccp_not_data : (c : Chunk) → c.tag ≡ ICCP → is_frame_data c ≡ false
+iccp_not_data c h = grind
+
+anim_not_data : (c : Chunk) → c.tag ≡ ANIM → is_frame_data c ≡ false
+anim_not_data c h = grind
+
+pub anim_start : {d : List ℕ} {p stop : ℕ} {a : Chunk} {frames : List FrameInfo} {bg loops n : ℕ} {port : List Frame}
+    → AnimChunks d p stop a frames → n ≡ 0 → port ≡ [] → AnimAt d p stop a frames 0 bg loops n port
+anim_start {d} {p} {stop} {a} {frames} h n0 p0 =
+    let rest = h.0 in
+    let iccps = h.1 in
+    let anmfs = h.2 in
+    let none = no_data rest (iccps ++ (a ∷ anmfs)) h.4 (all_no iccps h.5 (anim_not_data a h.6, anmfs_no anmfs (frames_anmf h.7))) in
+    (rest, h.3, none, h.6, inl (refl, n0, p0, (iccps, anmfs, sym (recon_is_top rest none) ∙ h.4, h.5, h.7)))
+  where
+    anmfs_no : (cs : List Chunk) → ForAll (λ c. c.tag ≡ ANMF) cs → ForAll (λ c. is_frame_data c ≡ false) cs
+    anmfs_no [] h = tt
+    anmfs_no (c ∷ cs) h = (anmf_not_data c h.0, anmfs_no cs h.1)
+    all_no : (xs : List Chunk) {ys : List Chunk} → ForAll (λ c. c.tag ≡ ICCP) xs → ForAll (λ c. is_frame_data c ≡ false) ys
+        → ForAll (λ c. is_frame_data c ≡ false) (xs ++ ys)
+    all_no [] h g = g
+    all_no (x ∷ xs) h g = (iccp_not_data x h.0, all_no xs h.1 g)
+
+-- The chunk at the cursor is not an image chunk, and what is after it.
+pub split_first : {d : List ℕ} {p stop : ℕ} {rest : List Chunk} → ChunkSeq d p stop rest → filter is_frame_data rest ≡ []
+    → p < stop
+    → (tl : List Chunk) × (rest ≡ chunk_at d p ∷ tl) × ChunkSeq d (next_at d p) stop tl
+      × (filter is_frame_data tl ≡ [])
+split_first {d} {p} {stop} {rest} sq none room =
+    let hd = seq_first sq room in
+    let e = sym (ap (filter is_frame_data) hd.1) ∙ none in
+    (hd.0, hd.1, hd.2, rest_none (is_frame_data (chunk_at d p)) refl hd.0 e)
+  where
+    rest_none : (t : Bool) → is_frame_data (chunk_at d p) ≡ t → (tl : List Chunk)
+        → filter is_frame_data (chunk_at d p ∷ tl) ≡ [] → filter is_frame_data tl ≡ []
+    rest_none true e tl q = absurd (none_kept is_frame_data (chunk_at d p) tl e q)
+    rest_none false e tl q = sym (dropped is_frame_data (chunk_at d p) tl e) ∙ q
+
+top_cases : (t : Bool) → (t ≡ true) ⊎ (t ≡ false)
+top_cases true = inl refl
+top_cases false = inr refl
+
+pub anim_top : (c : Chunk) → c.tag ≡ ANIM → is_top c ≡ true
+anim_top c h = grind
+
+pub anmf_top : (c : Chunk) → c.tag ≡ ANMF → is_top c ≡ true
+anmf_top c h = grind
+
+tags_apart : (t : ℕ) → t ≡ ICCP → t ≡ ANIM → ⊥
+tags_apart t a b = grind
+
+anim_not_anmf : (t : ℕ) → t ≡ ANIM → t ≡ ANMF → ⊥
+anim_not_anmf t a b = grind
+
+-- A turn over a chunk that is skipped: neither an 'ANMF' chunk nor the (first) 'ANIM' chunk.
+pub anim_skip : {d : List ℕ} {p p2 stop : ℕ} {a : Chunk} {frames : List FrameInfo} {anim bg loops n : ℕ} {port : List Frame}
+    → AnimAt d p stop a frames anim bg loops n port → p < stop → p2 ≡ next_at d p → u32 d p ≢ ANMF
+    → (u32 d p ≡ ANIM → anim ≢ 0)
+    → AnimAt d p2 stop a frames anim bg loops n port
+anim_skip {d} {p} {p2} {stop} {a} {frames} {anim} {bg} {loops} {n} {port} st room go nf na =
+    let s = split_first st.1 st.2 room in
+    let c = chunk_at d p in
+    let sq2 : ChunkSeq d p2 stop s.0 = subst (λ q. ChunkSeq d q stop s.0) (sym go) s.2 in
+    let tops : filter is_top st.0 ≡ filter is_top (c ∷ s.0) = ap (filter is_top) s.1 in
+    ( s.0, sq2, s.3, st.3
+    , elim (top_cases (is_top c)) [
+        inr lo ↦
+          let e = tops ∙ dropped is_top c s.0 lo in
+          elim st.4 [
+            inl b ↦ inl (b.0, b.1, b.2, (b.3.0, b.3.1, sym e ∙ b.3.2, b.3.3, b.3.4))
+          | inr b ↦ inr (b.0, b.1, b.2, (b.3.0, b.3.1, b.3.2, subst (λ l. Frames d l b.3.1) e b.3.3, b.3.4, b.3.5))
+          ]
+      | inl hi ↦
+          elim st.4 [
+            inl b ↦ inl (b.0, b.1, b.2, pop c s.0 b.3.0 b.3.1 (sym tops ∙ b.3.2) hi b.3.3 b.3.4 (λ t. na t b.0))
+          | inr b ↦
+              let al = frames_anmf (subst (λ l. Frames d l b.3.1) (tops ∙ kept is_top c s.0 hi) b.3.3) in
+              absurd (nf al.0)
+          ]
+      ] )
+  where
+    pop : (c : Chunk) (tl iccps anmfs : List Chunk) → filter is_top (c ∷ tl) ≡ iccps ++ (a ∷ anmfs)
+        → is_top c ≡ true → ForAll (λ c. c.tag ≡ ICCP) iccps → Frames d anmfs frames → (c.tag ≡ ANIM → ⊥)
+        → (iccps : List Chunk) × (anmfs : List Chunk) × (filter is_top tl ≡ iccps ++ (a ∷ anmfs))
+          × ForAll (λ c. c.tag ≡ ICCP) iccps × Frames d anmfs frames
+    pop c tl [] anmfs e hi al fs nt = absurd (nt (ap (λ x. x.tag) (first_kept is_top c tl a anmfs hi e).0 ∙ st.3))
+    pop c tl (x ∷ iccps) anmfs e hi al fs nt =
+        (iccps, anmfs, (first_kept is_top c tl x (iccps ++ (a ∷ anmfs)) hi e).1, al.1, fs)
+
+-- The turn that takes the 'ANIM' chunk.
+pub anim_taken : {d : List ℕ} {p p2 stop : ℕ} {a : Chunk} {frames : List FrameInfo} {anim anim2 bg bg2 loops loops2 n : ℕ}
+    {port : List Frame}
+    → AnimAt d p stop a frames anim bg loops n port → p < stop → p2 ≡ next_at d p → u32 d p ≡ ANIM → anim ≡ 0
+    → anim2 ≡ 1 → bg2 ≡ u32 d (p + 8) → loops2 ≡ u16 d (p + 12)
+    → AnimAt d p2 stop a frames anim2 bg2 loops2 n port
+anim_taken {d} {p} {p2} {stop} {a} {frames} {anim} {anim2} {bg} {bg2} {loops} {loops2} {n} {port} st room go tag a0 a1
+    bgi loi =
+    let s = split_first st.1 st.2 room in
+    let c = chunk_at d p in
+    let sq2 : ChunkSeq d p2 stop s.0 = subst (λ q. ChunkSeq d q stop s.0) (sym go) s.2 in
+    let hi = anim_top c tag in
+    let tops : filter is_top st.0 ≡ filter is_top (c ∷ s.0) = ap (filter is_top) s.1 in
+    let z : p + 12 ≡ p + 8 + 4 = omega in
+    ( s.0, sq2, s.3, st.3
+    , elim st.4 [
+        inl b ↦
+          let f = first c s.0 b.3.0 b.3.1 (sym tops ∙ b.3.2) hi b.3.3 tag in
+          inr
+            ( a1, bgi ∙ ap (λ x. u32 d x.off) f.0, loi ∙ ap (u16 d) z ∙ ap (λ x. u16 d (x.off + 4)) f.0
+            , ( [], frames, refl, subst (λ l. Frames d l frames) (sym f.1) b.3.4
+              , subst (λ l. AllShown d 1 l []) (sym b.2) tt, b.1 ) )
+      | inr b ↦ absurd (omega (a0, b.0))
+      ] )
+  where
+    first : (c : Chunk) (tl iccps anmfs : List Chunk) → filter is_top (c ∷ tl) ≡ iccps ++ (a ∷ anmfs) → is_top c ≡ true
+        → ForAll (λ c. c.tag ≡ ICCP) iccps → c.tag ≡ ANIM → (c ≡ a) × (filter is_top tl ≡ anmfs)
+    first c tl [] anmfs e hi al t = first_kept is_top c tl a anmfs hi e
+    first c tl (x ∷ iccps) anmfs e hi al t =
+        let f = first_kept is_top c tl x (iccps ++ (a ∷ anmfs)) hi e in
+        absurd (tags_apart c.tag (ap (λ y. y.tag) f.0 ∙ al.0) t)
+
+last_same : (xs : List Frame) (x y : Frame) → xs ++ (x ∷ []) ≡ xs ++ (y ∷ []) → x ≡ y
+last_same [] x y e = head-eq_of_cons-eq e
+last_same (z ∷ xs) x y e = last_same xs x y (tail-eq_of_cons-eq e)
+
+not_longer : (xs : List Frame) (x : Frame) → xs ++ (x ∷ []) ≡ xs → ⊥
+not_longer [] x e = cons-ne-nil x [] e
+not_longer (z ∷ xs) x e = not_longer xs x (tail-eq_of_cons-eq e)
+
+-- The payload of an 'ANMF' chunk has an even size.
+pub anmf_even : {d : List ℕ} {c : Chunk} {f : FrameInfo} → FrameChunk d c f → c.size % 2 ≡ 0
+anmf_even fc = omega (seq_even fc.2.1, seq_le fc.2.1, fc.1)
+
+pub frames_cases : {d : List ℕ} {cs : List Chunk} {fs : List FrameInfo} → Frames d cs fs
+    → ((cs ≡ []) × (fs ≡ []))
+      ⊎ ((c : Chunk) × (f : FrameInfo) × (cs2 : List Chunk) × (fs2 : List FrameInfo) × (cs ≡ c ∷ cs2) × (fs ≡ f ∷ fs2)
+          × FrameChunk d c f × Frames d cs2 fs2)
+frames_cases Frames.nil = inl (refl, refl)
+frames_cases (Frames.cons c f cs fs fc rest) = inr (c, f, cs, fs, refl, refl, fc, rest)
+
+-- The turn that takes an 'ANMF' chunk, by the two claims of `ParseAnimationFrame`.
+pub anim_frame : {d : List ℕ} {p p2 stop : ℕ} {a : Chunk} {frames : List FrameInfo} {anim bg loops n n2 size : ℕ}
+    {port port2 : List Frame} {flags riff : ℕ} {r : ParseStatus}
+    → AnimAt d p stop a frames anim bg loops n port → p < stop → u32 d p ≡ ANMF → 0 < anim → stop ≡ riff
+    → stop ≤ length d → size ≡ u32 d (p + 4) + u32 d (p + 4) % 2 → bit_and flags 2 ≢ 0 → r ≡ ParseStatus.ParseOk
+    → AnmfAt d (p + 8) stop riff p2 size flags n n2 port port2 r → Stored d (p + 8) port port2
+    → AnimAt d p2 stop a frames anim bg loops n2 port2
+anim_frame {d} {p} {p2} {stop} {a} {frames} {anim} {bg} {loops} {n} {n2} {size} {port} {port2} {flags} {riff} {r}
+    st room tag some er fits esz fl ok shown stored =
+    let s = split_first st.1 st.2 room in
+    let c = chunk_at d p in
+    let tops : filter is_top st.0 ≡ c ∷ filter is_top s.0 = ap (filter is_top) s.1 ∙ kept is_top c s.0 (anmf_top c tag) in
+    elim st.4 [
+      inl b ↦ absurd (omega (some, b.0))
+    | inr b ↦ elim (frames_cases b.3.3) [
+          inl z ↦ absurd (cons-ne-nil c (filter is_top s.0) (sym tops ∙ z.0))
+        | inr z ↦
+            let f = z.1 in
+            let hd : z.0 ∷ z.2 ≡ c ∷ filter is_top s.0 = sym z.4 ∙ tops in
+            let fc : FrameChunk d c f = subst (λ x. FrameChunk d x f) (head-eq_of_cons-eq hd) z.6 in
+            let ev = anmf_even fc in
+            let at_end : next_at d p ≡ c.off + c.size = omega (ev) in
+            let sh =
+                shown c f s.0 refl (omega (esz, ev)) fc (subst (λ q. ChunkSeq d q stop s.0) at_end s.2) s.3 er fits
+                  fl ok in
+            let fr = sh.0.0 in
+            let carries : Carries fr f =
+                elim stored [
+                  inl same ↦ absurd (not_longer port fr (sym sh.0.1 ∙ same))
+                | inr q ↦
+                    let fs : q.0 ≡ fr = last_same port q.0 fr (sym q.1 ∙ sh.0.1) in
+                    subst (λ g. Carries fr g) (sym fc.2.4)
+                      (subst (λ y. Carries y (anmf_info d c f.alph f.bits)) fs (q.2 c f.alph f.bits refl))
+                ] in
+            let done = b.3.0 in
+            let num : n + 1 ≡ 1 + length done = omega (b.3.5) in
+            let one : FrameShown d (1 + length done) fr f =
+                (carries, subst (λ m. ImageOf d m f.alph f.bits fr) num sh.0.2) in
+            let len : length (done ++ (f ∷ [])) ≡ length done + 1 = length-append done (f ∷ []) in
+            let rm = sh.2 in
+            ( rm.0, rm.1, rm.2, st.3
+            , inr
+                ( b.0, b.1, b.2
+                , ( done ++ (f ∷ []), z.3
+                  , append_assoc done (f ∷ []) z.3 ∙ ap (λ l. done ++ l) (sym z.5) ∙ b.3.2
+                  , subst (λ l. Frames d l z.3) (tail-eq_of_cons-eq hd ∙ sym rm.3) z.7
+                  , subst (λ l. AllShown d 1 l (done ++ (f ∷ []))) (sym sh.0.1) (shown_more d 1 port done fr f b.3.4 one)
+                  , omega (sh.1, b.3.5, len) ) ) )
+        ]
+    ]
+
+-- At the end of the file all frames are stored.
+pub anim_end : {d : List ℕ} {p stop : ℕ} {a : Chunk} {frames : List FrameInfo} {anim bg loops n : ℕ} {port : List Frame}
+    → AnimAt d p stop a frames anim bg loops n port → p ≡ stop
+    → (bg ≡ u32 d a.off) × (loops ≡ u16 d (a.off + 4)) × AllShown d 1 port frames × (n ≡ length frames)
+anim_end {d} {p} {stop} {a} {frames} {anim} {bg} {loops} {n} {port} st e =
+    let nil : filter is_top st.0 ≡ [] = ap (filter is_top) (seq_done st.1 e) in
+    elim st.4 [
+      inl b ↦ absurd (app_not_nil b.3.0 a b.3.1 (sym b.3.2 ∙ nil))
+    | inr b ↦ elim (frames_cases b.3.3) [
+          inl z ↦
+            let all : b.3.0 ≡ frames = sym (append-nil b.3.0) ∙ ap (λ l. b.3.0 ++ l) (sym z.1) ∙ b.3.2 in
+            (b.1, b.2, subst (λ l. AllShown d 1 port l) all b.3.4, b.3.5 ∙ ap (λ l. length l) all)
+        | inr z ↦ absurd (cons-ne-nil z.0 z.2 (sym z.4 ∙ nil))
+        ]
+    ]
+
+-- ---- `ParseVP8XChunks`
+
+-- What the parsing of the chunks of an animation leaves alone.
+abbrev pub SameFile : Demuxer → Demuxer → Type 0
+SameFile old new =
+    (new.mem.buf ≡ old.mem.buf) × (new.mem.end ≡ old.mem.end) × (new.mem.riff_end ≡ old.mem.riff_end)
+    × (new.canvas_width ≡ old.canvas_width) × (new.canvas_height ≡ old.canvas_height)
+    × (new.feature_flags ≡ old.feature_flags)
+
+abbrev pub SameAnim : Demuxer → Demuxer → Type 0
+SameAnim old new = SameFile old new × (new.bgcolor ≡ old.bgcolor) × (new.loop_count ≡ old.loop_count)
+
+-- The demuxer `dm0` is at the first chunk after 'VP8X' and has no frames yet.
+abbrev pub AtChunks : Demuxer → Chunk → List FrameInfo → Type 0
+AtChunks dm0 a frames =
+    AnimChunks dm0.mem.buf.now dm0.mem.start dm0.mem.end a frames × (dm0.mem.end ≡ dm0.mem.riff_end)
+    × (dm0.mem.end ≤ length dm0.mem.buf.now) × (dm0.frames ≡ []) × (dm0.num_frames ≡ 0)
+
+-- What holds after each turn, as long as the status is PARSE_OK.
+abbrev pub AnimTurn : (dm0 dm : Demuxer) (anim : ℕ) → ParseStatus → Type 0
+AnimTurn dm0 dm anim status =
+    bit_and dm0.feature_flags 2 ≢ 0 → status ≡ ParseStatus.ParseOk
+    → SameFile dm0 dm
+      × ((a : Chunk) (frames : List FrameInfo) → AtChunks dm0 a frames
+          → AnimAt dm0.mem.buf.now dm.mem.start dm0.mem.end a frames anim dm.bgcolor dm.loop_count dm.num_frames dm.frames)
+
+-- **`ParseVP8XChunks`**, when it returns PARSE_OK for a file with the animation flag: the frames
+-- are those of the specification, and the background and the loop count those of its 'ANIM' chunk.
+abbrev pub ChunksShown : (dm0 dm : Demuxer) → ParseStatus → Type 0
+ChunksShown dm0 dm r =
+    bit_and dm0.feature_flags 2 ≢ 0 → r ≡ ParseStatus.ParseOk
+    → SameFile dm0 dm
+      × ((a : Chunk) (frames : List FrameInfo) → AtChunks dm0 a frames
+          → (dm.bgcolor ≡ u32 dm0.mem.buf.now a.off) × (dm.loop_count ≡ u16 dm0.mem.buf.now (a.off + 4))
+            × AllShown dm0.mem.buf.now 1 dm.frames frames × (dm.num_frames ≡ length frames))
+
+-- ---- `ParseVP8X`
+
+-- At the 'VP8X' chunk of an animation, at `p` in the file `d`.
+abbrev pub Vp8xAt : (d : List ℕ) (p stop riff_end n : ℕ) → List Frame → Demuxer → ParseStatus → Type 0
+Vp8xAt d p stop riff_end n port dm r =
+    (a : Chunk) (frames : List FrameInfo) → AnimChunks d (next_at d p) stop a frames
+    → VP8XInfo-animation (vp8x_info d (chunk_at d p)) ≡ true → stop ≡ riff_end → stop ≤ length d → port ≡ [] → n ≡ 0
+    → r ≡ ParseStatus.ParseOk
+    → FileShown d (vp8x_info d (chunk_at d p)) (u32 d a.off) (u16 d (a.off + 4)) frames dm
+
+abbrev pub Vp8xShown : (dm0 dm : Demuxer) → ParseStatus → Type 0
+Vp8xShown dm0 dm r =
+    Vp8xAt dm0.mem.buf.now dm0.mem.start dm0.mem.end dm0.mem.riff_end dm0.num_frames dm0.frames dm r
+
+-- ---- `ReadHeader`, `WebPDemuxInternal`
+
+-- On a file with the specification's RIFF header: the cursor is at the first chunk, and the data
+-- ends where the RIFF payload ends.
+abbrev pub HeaderRead : (m0 m1 : MemBuffer) → ParseStatus → Type 0
+HeaderRead m0 m1 r =
+    (c : Chunk) (rest : List Chunk) → RiffFile m0.buf.now (c ∷ rest) → m0.start ≡ 0 → m0.end ≡ m0.buf_size
+    → m0.buf_size ≡ length m0.buf.now
+    → (r ≡ ParseStatus.ParseOk) × (m1.buf ≡ m0.buf) × (m1.start ≡ 12) × (m1.end ≡ 8 + u32 m0.buf.now 4)
+      × (m1.riff_end ≡ 8 + u32 m0.buf.now 4) × (m1.buf_size ≡ 8 + u32 m0.buf.now 4)
+
+-- **The demuxer of an animation**: canvas, background, loop count and all frames, in order, are
+-- the specification's.
+abbrev pub DemuxShows : List ℕ → Demuxer → Type 0
+DemuxShows d dm =
+    (x : VP8XInfo) (bg loops : ℕ) (frames : List FrameInfo) → Demux d (Layout.animated x bg loops frames)
+    → FileShown d x bg loops frames dm
+
+abbrev pub Demuxes : List ℕ → Option Demuxer → Type 0
+Demuxes d result = (dm : Demuxer) → result ≡ Some dm → DemuxShows d dm
+
+-- ---- Lemmas for the proofs
+
+pub header_facts : {d : List ℕ} {c : Chunk} {rest : List Chunk} → RiffFile d (c ∷ rest)
+    → (u32 d 0 ≡ RIFF) × (u32 d 8 ≡ WEBP) × (12 ≤ u32 d 4) × (u32 d 4 ≤ 4294967286) × (8 + u32 d 4 ≤ length d)
+header_facts {d} {c} {rest} h =
+    let hd = seq_cases h.chunks in
+    ( h.riff, h.webp
+    , elim hd [ inl z ↦ absurd (cons-ne-nil c rest z.0) | inr z ↦ omega (seq_le z.2) ]
+    , omega (h.size_max), h.fits )
+
+-- The claim of `ParseAnimationFrame`, at the places where the file has the chunk.
+pub anmf_moved : {d e : List ℕ} {s s2 t t2 u u2 p1 size flags n0 n1 : ℕ} {old new : List Frame} {r : ParseStatus}
+    → AnmfAt e s2 t2 u2 p1 size flags n0 n1 old new r → e ≡ d → s2 ≡ s → t2 ≡ t → u2 ≡ u
+    → AnmfAt d s t u p1 size flags n0 n1 old new r
+anmf_moved {d} {e} {s} {s2} {t} {t2} {u} {u2} {p1} {size} {flags} {n0} {n1} {old} {new} {r} h ed es et eu =
+    subst (λ x. AnmfAt x s t u p1 size flags n0 n1 old new r) ed
+      (subst (λ x. AnmfAt e x t u p1 size flags n0 n1 old new r) es
+        (subst (λ x. AnmfAt e s2 x u p1 size flags n0 n1 old new r) et
+          (subst (λ x. AnmfAt e s2 t2 x p1 size flags n0 n1 old new r) eu h)))
+
+-- At the start there is a chunk to read; later there is one if the end is not reached.
+pub anim_room : {d : List ℕ} {p stop : ℕ} {a : Chunk} {frames : List FrameInfo} {anim bg loops n : ℕ} {port : List Frame}
+    → AnimAt d p stop a frames anim bg loops n port → (anim ≡ 0) ⊎ (p ≢ stop) → p < stop
+anim_room {d} {p} {stop} {a} {frames} {anim} {bg} {loops} {n} {port} st w =
+    elim (seq_cases st.1) [
+      inr z ↦ omega (seq_le z.2)
+    | inl z ↦ elim w [
+          inr ne ↦ absurd (ne z.1)
+        | inl a0 ↦ elim st.4 [
+              inl b ↦ absurd (app_not_nil b.3.0 a b.3.1 (sym b.3.2 ∙ ap (filter is_top) z.0))
+            | inr b ↦ absurd (omega (a0, b.0))
+            ]
+        ]
+    ]
+
+-- A turn of `ParseVP8XChunks` before the label `Skip`: the chunk is taken, or it is to be
+-- skipped, and the cursor is after its header.
+abbrev pub ChunkTook : (dm0 : Demuxer) (p : ℕ) (dm : Demuxer) (anim : ℕ) → Bool → Type 0
+ChunkTook dm0 p dm anim goto_skip =
+    SameFile dm0 dm
+    × (((goto_skip ≡ false)
+        × ((a : Chunk) (frames : List FrameInfo) → AtChunks dm0 a frames
+            → AnimAt dm0.mem.buf.now dm.mem.start dm0.mem.end a frames anim dm.bgcolor dm.loop_count dm.num_frames dm.frames))
+      ⊎ ((goto_skip ≡ true) × (dm.mem.start ≡ p + 8)
+        × ((a : Chunk) (frames : List FrameInfo) → AtChunks dm0 a frames
+            → AnimAt dm0.mem.buf.now (next_at dm0.mem.buf.now p) dm0.mem.end a frames anim dm.bgcolor dm.loop_count dm.num_frames dm.frames)))
+
+pub same_file : {a b c : Demuxer} → SameFile b c → SameFile a b → SameFile a c
+same_file g f = (g.0 ∙ f.0, g.1 ∙ f.1, g.2 ∙ f.2, g.3 ∙ f.3, g.4 ∙ f.4, g.5 ∙ f.5)
+
+-- `SameFile` of two demuxers that are equal.
+pub equal_file : {a b : Demuxer} → b ≡ a → SameFile a b
+equal_file e =
+    ( ap (λ z. z.mem.buf) e, ap (λ z. z.mem.end) e, ap (λ z. z.mem.riff_end) e, ap (λ z. z.canvas_width) e
+    , ap (λ z. z.canvas_height) e, ap (λ z. z.feature_flags) e )
+
+-- The fields that the loop's state is about, moved to another demuxer.
+pub anim_moved : {d : List ℕ} {p p2 stop : ℕ} {a : Chunk} {frames : List FrameInfo} {anim anim2 bg bg2 loops loops2 n n2 : ℕ}
+    {port port2 : List Frame} → AnimAt d p stop a frames anim bg loops n port → p2 ≡ p → anim2 ≡ anim → bg2 ≡ bg
+    → loops2 ≡ loops → n2 ≡ n → port2 ≡ port → AnimAt d p2 stop a frames anim2 bg2 loops2 n2 port2
+anim_moved {d} {p} {p2} {stop} {a} {frames} {anim} {anim2} {bg} {bg2} {loops} {loops2} {n} {n2} {port} {port2} h ep ea eb
+    el en eo =
+    subst (λ z. AnimAt d z stop a frames anim2 bg2 loops2 n2 port2) (sym ep)
+      (subst (λ z. AnimAt d p stop a frames z bg2 loops2 n2 port2) (sym ea)
+        (subst (λ z. AnimAt d p stop a frames anim z loops2 n2 port2) (sym eb)
+          (subst (λ z. AnimAt d p stop a frames anim bg z n2 port2) (sym el)
+            (subst (λ z. AnimAt d p stop a frames anim bg loops z port2) (sym en)
+              (subst (λ z. AnimAt d p stop a frames anim bg loops n z) (sym eo) h)))))
+
+-- The file, as `Demux.animated` has it.
+abbrev pub AnimFacts : List ℕ → VP8XInfo → (bg loops : ℕ) → List FrameInfo → Type 0
+AnimFacts d x bg loops frames =
+    (a : Chunk) × (c : Chunk) × (rest : List Chunk) × RiffFile d (c ∷ rest) × (c ≡ chunk_at d 12) × (u32 d 12 ≡ VP8X)
+    × (VP8XInfo-animation (vp8x_info d (chunk_at d 12)) ≡ true)
+    × AnimChunks d (next_at d 12) (8 + u32 d 4) a frames × (x ≡ vp8x_info d (chunk_at d 12)) × (bg ≡ u32 d a.off)
+    × (loops ≡ u16 d (a.off + 4))
+
+pub anim_facts : {d : List ℕ} {x : VP8XInfo} {bg loops : ℕ} {frames : List FrameInfo}
+    → Demux d (Layout.animated x bg loops frames) → AnimFacts d x bg loops frames
+anim_facts {d} (Demux.animated c rest iccps a anmfs frames hr hx hs hc hanim hf hi ha has hne hfr hin) =
+    let hd = seq_head hr.chunks in
+    let e = hd.0 in
+    ( a, c, rest, hr, e, sym (ap (λ z. z.tag) e) ∙ hx
+    , sym (ap (λ z. VP8XInfo-animation (vp8x_info d z)) e) ∙ hanim
+    , (rest, iccps, anmfs, hd.1, hf, hi, ha, hfr), ap (vp8x_info d) e, refl, refl )
+
+-- `FileShown` reads these fields only.
+pub file_moved : {d : List ℕ} {x : VP8XInfo} {bg loops : ℕ} {frames : List FrameInfo} {dm dm2 : Demuxer}
+    → FileShown d x bg loops frames dm → dm2.canvas_width ≡ dm.canvas_width → dm2.canvas_height ≡ dm.canvas_height
+    → dm2.feature_flags ≡ dm.feature_flags → dm2.bgcolor ≡ dm.bgcolor → dm2.loop_count ≡ dm.loop_count
+    → dm2.frames ≡ dm.frames → dm2.num_frames ≡ dm.num_frames → dm2.mem ≡ dm.mem → FileShown d x bg loops frames dm2
+file_moved {d} {x} {bg} {loops} {frames} h ew eh ef eb el en ec em =
+    ( ew ∙ h.0, eh ∙ h.1, ef ∙ h.2, eb ∙ h.3, el ∙ h.4
+    , subst (λ l. AllShown d 1 l frames) (sym en) h.5, ec ∙ h.6
+    , ap (λ m. m.buf.now) em ∙ h.7 )
+
+-- The claim of `ParseVP8X` at the first chunk of an animation of the specification.
+pub vp8x_shows : {d e : List ℕ} {p stop riff_end n : ℕ} {port : List Frame} {dm : Demuxer} {r : ParseStatus} {x : VP8XInfo}
+    {bg loops : ℕ} {frames : List FrameInfo}
+    → Vp8xAt e p stop riff_end n port dm r → e ≡ d → p ≡ 12 → stop ≡ 8 + u32 d 4 → riff_end ≡ 8 + u32 d 4 → n ≡ 0
+    → port ≡ [] → r ≡ ParseStatus.ParseOk → Demux d (Layout.animated x bg loops frames) → FileShown d x bg loops frames dm
+vp8x_shows {d} {e} {p} {stop} {riff_end} {n} {port} {dm} {r} {x} {bg} {loops} {frames} h ed ep es er en eo ok dem =
+    let f = anim_facts dem in
+    let at : Vp8xAt d 12 (8 + u32 d 4) riff_end n port dm r =
+        subst (λ q. Vp8xAt d q (8 + u32 d 4) riff_end n port dm r) ep
+          (subst (λ q. Vp8xAt d p q riff_end n port dm r) es (subst (λ l. Vp8xAt l p stop riff_end n port dm r) ed h)) in
+    let sh = at f.0 frames f.7 f.6 (sym er) f.3.fits eo en ok in
+    subst (λ y. FileShown d y bg loops frames dm) (sym f.8)
+      (subst (λ b. FileShown d (vp8x_info d (chunk_at d 12)) b loops frames dm) (sym f.9)
+        (subst (λ l. FileShown d (vp8x_info d (chunk_at d 12)) (u32 d f.0.off) l frames dm) (sym f.10) sh))
+
+pub status_cases : (r : ParseStatus)
+    → (r ≡ ParseStatus.ParseOk) ⊎ ((r ≡ ParseStatus.ParseNeedMoreData) ⊎ (r ≡ ParseStatus.ParseError))
+status_cases ParseStatus.ParseOk = inl refl
+status_cases ParseStatus.ParseNeedMoreData = inr (inl refl)
+status_cases ParseStatus.ParseError = inr (inr refl)

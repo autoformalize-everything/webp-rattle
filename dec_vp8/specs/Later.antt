@@ -1,0 +1,188 @@
+-- What the specification's later rows leave alone: `predict_process_row` of a row after the first changes nothing
+-- above the row, but for the column left of the frame; from its definition alone, for any modes and coefficients.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, Option, [], bit_and, cond, drop, eqb, false, inl, inr, length, not, pos, refl, take, true, ℕ, ℤ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌,
+    ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_or, length-set, set
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.dec_vp8.specs.Corner use set_out
+from Rattle.dec_vp8.specs.LoopRow use for_last
+from Rattle.dec_vp8.specs.PlaneRow use lifted
+from Rattle.dec_vp8.specs.RowAgrees use extended, fixed_y, spec_row
+from Rattle.webp_spec_vp8.specs.Basics use for_count, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.IdctAdd use idct_add
+from Rattle.webp_spec_vp8.specs.ModeMV use MbInfo, mb_info_zero
+from Rattle.webp_spec_vp8.specs.Predict use
+    Geom, Img, b_pred, copy_down, fixup_left, predict4x4, predict_dc_nxn, predict_h_nxn, predict_intra_chroma_plane, predict_intra_luma,
+    predict_process_row, predict_tm_nxn, predict_v_nxn, put4x4
+
+-- The places of a plane above a row that begins at `p0`, without the column left of the frame.
+abbrev pub Spot : (p0 s k : ℕ) → Type 0
+Spot p0 s k = (k < p0 - s - 1) ⊎ ((p0 - s ≤ k) × (k < p0 - 1))
+
+-- `b'` is `b` there, and as long.
+abbrev pub Kept : (p0 s : ℕ) (b b' : List ℕ) → Type 0
+Kept p0 s b b' = (length b' ≡ length b) × ((k : ℕ) → Spot p0 s k → get_or b' k 0 ≡ get_or b k 0)
+
+mod _ (p0 s : ℕ) (far : s + 1 ≤ p0) (wide : 1 ≤ s) where
+
+  kept_same : (b : List ℕ) → Kept p0 s b b
+  kept_same b = (refl, (λ k at. refl))
+
+  kept_then : {a b c : List ℕ} → Kept p0 s a b → Kept p0 s b c → Kept p0 s a c
+  kept_then x y = (y.0 ∙ x.0, (λ k at. y.1 k at ∙ x.1 k at))
+
+  -- One write, in the row or in the column left of it.
+  kept_set : (b : List ℕ) (j v : ℕ) → (j ≡ p0 - 1 - s) ⊎ (p0 - 1 ≤ j) → Kept p0 s b (set b j v)
+  kept_set b j v place = (length-set b j v, (λ k at. set_out b j k v (λ e. omega (place, at, e, far, wide))))
+
+  kept_from : (n i : ℕ) (b : List ℕ) (f : ℕ → List ℕ → List ℕ) → ((j : ℕ) (b : List ℕ) → i ≤ j → Kept p0 s b (f j b)) → Kept p0 s b (for_count n i b f)
+  unfolding for_count
+  kept_from zero i b f keeps = kept_same b
+  kept_from (suc n) i b f keeps =
+      let before = kept_from n i b f keeps in
+      let one = keeps (i + n) (for_count n i b f) omega in
+      let is = for_last n i b f in
+      ( ap length is ∙ one.0 ∙ before.0
+      , (λ k at. ap (λ l. get_or l k 0) is ∙ one.1 k at ∙ before.1 k at) )
+
+  kept_loop : (n i : ℕ) (b : List ℕ) (f : ℕ → List ℕ → List ℕ) → ((j : ℕ) (b : List ℕ) → Kept p0 s b (f j b)) → Kept p0 s b (for_count n i b f)
+  kept_loop n i b f keeps = kept_from n i b f (λ j b le. keeps j b)
+
+  kept_if : (c : Bool) (b x y : List ℕ) → Kept p0 s b x → Kept p0 s b y → Kept p0 s b (if c then x else y)
+  kept_if true b x y hx hy = hx
+  kept_if false b x y hx hy = hy
+
+  kept_off : (c : Bool) (b x y : List ℕ) → c ≡ false → Kept p0 s b y → Kept p0 s b (if c then x else y)
+  kept_off true b x y off hy = absurd (grind (off))
+  kept_off false b x y off hy = hy
+
+  kept_dc : (b : List ℕ) (p n : ℕ) → p0 ≤ p → Kept p0 s b (predict_dc_nxn b p s n)
+  unfolding predict_dc_nxn
+  kept_dc b p n le =
+      kept_loop (n - 0) 0 b _ (λ i b. kept_loop (n - 0) 0 b _ (λ j b. kept_set b (p + i * s + j) _ (inr (omega (le)))))
+
+  kept_v : (b : List ℕ) (p n : ℕ) → p0 ≤ p → Kept p0 s b (predict_v_nxn b p s n)
+  unfolding predict_v_nxn
+  kept_v b p n le =
+      kept_loop (n - 0) 0 b _ (λ i b. kept_loop (n - 0) 0 b _ (λ j b. kept_set b (p + i * s + j) _ (inr (omega (le)))))
+
+  kept_h : (b : List ℕ) (p n : ℕ) → p0 ≤ p → Kept p0 s b (predict_h_nxn b p s n)
+  unfolding predict_h_nxn
+  kept_h b p n le =
+      kept_loop (n - 0) 0 b _ (λ i b. kept_loop (n - 0) 0 b _ (λ j b. kept_set b (p + i * s + j) _ (inr (omega (le)))))
+
+  kept_tm : (b : List ℕ) (p n : ℕ) → p0 ≤ p → Kept p0 s b (predict_tm_nxn b p s n)
+  unfolding predict_tm_nxn
+  kept_tm b p n le =
+      kept_loop (n - 0) 0 b _ (λ i b. kept_loop (n - 0) 0 b _ (λ j b. kept_set b (p + i * s + j) _ (inr (omega (le)))))
+
+  kept_4x4 : (b : List ℕ) (p mode : ℕ) → p0 ≤ p → Kept p0 s b (predict4x4 b p s mode)
+  unfolding predict4x4 put4x4
+  kept_4x4 b p mode le =
+      kept_loop 4 0 b _ (λ i b. kept_loop 4 0 b _ (λ j b. kept_set b (p + i * s + j) _ (inr (omega (le)))))
+
+  kept_idct : (b : List ℕ) (p : ℕ) (coeffs : List ℤ) (off : ℕ) → p0 ≤ p → Kept p0 s b (idct_add b p s coeffs off)
+  unfolding idct_add
+  kept_idct b p coeffs off le =
+      kept_loop 4 0 b _ (λ i b.
+        kept_then (kept_set b (p + i * s + 0) _ (inr (omega (le))))
+          (kept_then (kept_set _ (p + i * s + 3) _ (inr (omega (le))))
+            (kept_then (kept_set _ (p + i * s + 1) _ (inr (omega (le))))
+              (kept_set _ (p + i * s + 2) _ (inr (omega (le)))))))
+
+  kept_down : (b : List ℕ) (p : ℕ) → p0 ≤ p → Kept p0 s b (copy_down b p s)
+  unfolding copy_down
+  kept_down b p le =
+      kept_from 3 1 b _ (λ k b ge.
+        kept_loop 4 0 b _ (λ i b.
+          kept_set b (p + 16 - s + 4 * k * s + i) _
+            (inr (omega (le, far, down k s ge)))))
+    where
+      down : (k s : ℕ) → 1 ≤ k → s ≤ 4 * k * s
+      down (suc k) s ge = (let e : 4 * suc k * s ≡ 4 * k * s + 4 * s = grind in omega (e))
+      down zero s ge = absurd (omega (ge))
+
+  kept_b : (b : List ℕ) (p : ℕ) (modes : List ℕ) (coeffs : List ℤ) → p0 ≤ p → Kept p0 s b (b_pred b p s modes coeffs)
+  unfolding b_pred
+  kept_b b p modes coeffs le =
+      kept_then (kept_down b p le)
+        (kept_loop 16 0 (copy_down b p s) _ (λ i b.
+          (let bp : ℕ = p + (i / 4) * 4 * s + (bit_and i 3) * 4 in
+           let up : p0 ≤ bp = omega (le) in
+           kept_then
+             (kept_if (eqb (get_or modes i 0) 0) b _ _ (kept_dc b bp 4 up)
+               (kept_if (eqb (get_or modes i 0) 1) b _ _ (kept_tm b bp 4 up) (kept_4x4 b bp (get_or modes i 0) up)))
+             (kept_idct _ bp coeffs (16 * i) up))))
+
+  kept_luma : (b : List ℕ) (p : ℕ) (m : MbInfo) (coeffs : List ℤ) → p0 ≤ p → Kept p0 s b (predict_intra_luma b p s m coeffs)
+  unfolding predict_intra_luma
+  kept_luma b p m coeffs le =
+      kept_if (eqb m.y_mode 4) b _ _ (kept_b b p m.modes coeffs le)
+        (kept_then
+          (kept_if (eqb m.y_mode 0) b _ _ (kept_dc b p 16 le)
+            (kept_if (eqb m.y_mode 1) b _ _ (kept_v b p 16 le)
+              (kept_if (eqb m.y_mode 2) b _ _ (kept_h b p 16 le)
+                (kept_if (eqb m.y_mode 3) b _ _ (kept_tm b p 16 le) (kept_same b)))))
+          (kept_loop 16 0 _ _ (λ i b. kept_idct b (p + (i / 4) * 4 * s + (i % 4) * 4) _ (16 * i) (omega (le)))))
+
+  kept_chroma : (b : List ℕ) (p mode : ℕ) (coeffs : List ℤ) (first : ℕ) → p0 ≤ p → Kept p0 s b (predict_intra_chroma_plane b p s mode coeffs first)
+  unfolding predict_intra_chroma_plane
+  kept_chroma b p mode coeffs first le =
+      kept_then
+        (kept_if (eqb mode 0) b _ _ (kept_dc b p 8 le)
+          (kept_if (eqb mode 1) b _ _ (kept_v b p 8 le)
+            (kept_if (eqb mode 2) b _ _ (kept_h b p 8 le)
+              (kept_if (eqb mode 3) b _ _ (kept_tm b p 8 le) (kept_same b)))))
+        (kept_loop 4 0 _ _ (λ i b. kept_idct b (p + (i / 2) * 4 * s + (i % 2) * 4) coeffs (16 * (first + i)) (omega (le))))
+
+  kept_left : (b : List ℕ) (z row mode : ℕ) → Kept p0 s b (fixup_left b p0 z s row mode)
+  unfolding fixup_left
+  kept_left b z row mode =
+      kept_if (eqb mode 0 && not (eqb row 0)) b _ _
+        (kept_loop (z - 0) 0 b _ (λ i b. kept_set b (p0 - 1 + i * s) _ (inr omega)))
+        (kept_then (kept_set b (p0 - 1 - s) _ (inl refl))
+          (kept_loop (z - 0) 0 _ _ (λ i b. kept_set b (p0 - 1 + i * s) _ (inr omega))))
+
+  kept_right : (b : List ℕ) (n : ℕ) → Kept p0 s b (extended n p0 s b)
+  kept_right b n = kept_loop 4 0 b _ (λ i b. kept_set b (p0 + 16 * n + 15 * s + i) _ (inr omega))
+
+-- **A later row's prediction** leaves the lines above it, in the three planes, and the sizes.
+pub predicted_keeps : (g : Geom) (y u v : List ℕ) (r : ℕ) (mbi : List MbInfo) (coeffs : List (List ℤ))
+    → g.stride + 1 ≤ g.y_origin → g.uv_stride + 1 ≤ g.uv_origin → 1 ≤ g.stride → 1 ≤ g.uv_stride
+    → let P : Img = predict_process_row g y u v (suc r) mbi coeffs in
+      Kept (g.y_origin + g.stride * suc r * 16) g.stride y P.y
+      × Kept (g.uv_origin + g.uv_stride * suc r * 8) g.uv_stride u P.u
+      × Kept (g.uv_origin + g.uv_stride * suc r * 8) g.uv_stride v P.v
+predicted_keeps g y u v r mbi coeffs gy gu some some_c =
+    let s : ℕ = g.stride in
+    let us : ℕ = g.uv_stride in
+    let p0 : ℕ = g.y_origin + s * suc r * 16 in
+    let q0 : ℕ = g.uv_origin + us * suc r * 8 in
+    let n : ℕ = length mbi in
+    let M : ℕ → MbInfo = λ x. get_or mbi x mb_info_zero in
+    let C : ℕ → List ℤ = λ x. get_or coeffs x [] in
+    let far : s + 1 ≤ p0 = omega (gy) in
+    let far_c : us + 1 ≤ q0 = omega (gu) in
+    let off : eqb (suc r) 0 ≡ false = grind in
+    let is = spec_row g y u v (suc r) mbi coeffs n refl in
+    let chroma : (b : List ℕ) (first : ℕ) → Kept q0 us b (for_count n 0 (fixup_left b q0 8 us (suc r) (M 0).uv_mode)
+            (λ x F. predict_intra_chroma_plane (lifted (suc r) 8 us (q0 + 8 * x) x (M x).uv_mode F) (q0 + 8 * x) us (M x).uv_mode (C x) first)) =
+        λ b first.
+          kept_then q0 us far_c some_c (kept_left q0 us far_c some_c b 8 (suc r) (M 0).uv_mode)
+            (kept_loop q0 us far_c some_c n 0 _ _ (λ x F.
+              kept_then q0 us far_c some_c (kept_off q0 us far_c some_c (eqb (suc r) 0) F _ F off (kept_same q0 us far_c some_c F))
+                (kept_chroma q0 us far_c some_c _ (q0 + 8 * x) (M x).uv_mode (C x) first omega))) in
+    ( subst (λ l. Kept p0 s y l) (sym (ap (λ i. i.y) is))
+        (kept_then p0 s far some
+          (kept_then p0 s far some
+            (kept_then p0 s far some (kept_left p0 s far some y 16 (suc r) (M 0).y_mode)
+              (kept_off p0 s far some (eqb (suc r) 0) _ _ _ off (kept_same p0 s far some _)))
+            (kept_loop p0 s far some n 0 _ _ (λ x F.
+              kept_then p0 s far some (kept_off p0 s far some (eqb (suc r) 0) F _ F off (kept_same p0 s far some F))
+                (kept_luma p0 s far some _ (p0 + 16 * x) (M x) (C x) omega))))
+          (kept_right p0 s far some _ n))
+    , subst (λ l. Kept q0 us u l) (sym (ap (λ i. i.u) is)) (chroma u 16)
+    , subst (λ l. Kept q0 us v l) (sym (ap (λ i. i.v) is)) (chroma v 20) )

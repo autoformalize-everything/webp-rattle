@@ -1,0 +1,321 @@
+-- Loop filter (RFC 6386 §15; reference source §20.6 `dixie_loopfilter.c`).
+-- Translated from webp-lean/WebP/Spec/VP8/LoopFilter.lean.
+--
+-- Transcription of `dixie_loopfilter.c`: the per-pixel filters (`filter_common`,
+-- `filter_mb_edge`, thresholds), the edge loops, `calculate_filter_parameters` (key frame:
+-- `ref_frame = CURRENT_FRAME`, the only mode delta that applies is `mode_delta[0]` for
+-- `B_PRED`), `filter_row_normal`, `filter_row_simple` and `vp8_dixie_loopfilter_process_row`.
+--
+-- A pixel position `s` addresses `q0`, the first pixel after the edge; `step` is the distance
+-- between pixels across the edge (`1` for a vertical edge, the stride for a horizontal one). C
+-- `int` arithmetic on promoted `unsigned char`s is done in `ℤ`; `>>` is an arithmetic shift
+-- (`asr`).
+--
+-- Rendering: a variable that an `if` assigns is bound again by a `let` whose value is the `if`;
+-- where an `if` assigns several planes, the `let` binds the three planes together, an `Img`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, [], eqb, length, ltb, not, pos, true, ℕ, ℤ, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌
+from RattleIntegers.Integer use eqb_ℤ, leb_ℤ, ltb_ℤ, neg_ℤ, negsuc, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌
+from Rattle.webp_spec_vp8.specs.Basics use asr, for_range, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.Header use LoopFilterHdr, SegmentHdr
+from Rattle.webp_spec_vp8.specs.IdctAdd use px, set_px
+from Rattle.webp_spec_vp8.specs.ModeMV use B_PRED, MbInfo, mb_info_zero
+from Rattle.webp_spec_vp8.specs.Predict use Geom, Img, predict_computes
+from native.List use get_or
+
+-- Lean `iabs`: `ABS`.
+unfoldable pub iabs : ℤ → ℤ
+iabs x = if leb_ℤ (pos 0) x then x else neg_ℤ x
+
+-- Lean `saturateInt8`: `saturate_int8`.
+unfoldable pub saturate_int8 : ℤ → ℤ
+saturate_int8 x =
+    if ltb_ℤ x (negsuc 127) then negsuc 127 else if ltb_ℤ (pos 127) x then pos 127 else x
+
+-- Lean `saturateUint8`: `saturate_uint8`.
+unfoldable pub saturate_uint8 : ℤ → ℤ
+saturate_uint8 x = if ltb_ℤ x (pos 0) then pos 0 else if ltb_ℤ (pos 255) x then pos 255 else x
+
+-- Lean `p3` .. `q3`: the pixels around the edge at `s`.
+abbrev pub p3 : (b : List ℕ) (s step : ℕ) → ℤ
+p3 b s step = px b (s - 4 * step)
+
+abbrev pub p2 : (b : List ℕ) (s step : ℕ) → ℤ
+p2 b s step = px b (s - 3 * step)
+
+abbrev pub p1 : (b : List ℕ) (s step : ℕ) → ℤ
+p1 b s step = px b (s - 2 * step)
+
+abbrev pub p0 : (b : List ℕ) (s step : ℕ) → ℤ
+p0 b s step = px b (s - step)
+
+abbrev pub q0 : (b : List ℕ) (s step : ℕ) → ℤ
+q0 b s step = px b s
+
+abbrev pub q1 : (b : List ℕ) (s step : ℕ) → ℤ
+q1 b s step = px b (s + step)
+
+abbrev pub q2 : (b : List ℕ) (s step : ℕ) → ℤ
+q2 b s step = px b (s + 2 * step)
+
+abbrev pub q3 : (b : List ℕ) (s step : ℕ) → ℤ
+q3 b s step = px b (s + 3 * step)
+
+-- Lean `highEdgeVariance`: `high_edge_variance`.
+unfoldable pub high_edge_variance : (b : List ℕ) (s step : ℕ) (hev_threshold : ℤ) → Bool
+high_edge_variance b s step hev_threshold =
+    ltb_ℤ hev_threshold (iabs (p1 b s step -ℤ p0 b s step))
+      || ltb_ℤ hev_threshold (iabs (q1 b s step -ℤ q0 b s step))
+
+-- Lean `simpleThreshold`: `simple_threshold`.
+unfoldable pub simple_threshold : (b : List ℕ) (s step : ℕ) (filter_limit : ℤ) → Bool
+simple_threshold b s step filter_limit =
+    leb_ℤ (iabs (p0 b s step -ℤ q0 b s step) *ℤ pos 2 +ℤ asr (iabs (p1 b s step -ℤ q1 b s step)) 1)
+      filter_limit
+
+-- Lean `normalThreshold`: `normal_threshold`.
+unfoldable pub normal_threshold : (b : List ℕ) (s step : ℕ) (E I : ℤ) → Bool
+normal_threshold b s step E I =
+    simple_threshold b s step (pos 2 *ℤ E +ℤ I)
+      && leb_ℤ (iabs (p3 b s step -ℤ p2 b s step)) I
+      && leb_ℤ (iabs (p2 b s step -ℤ p1 b s step)) I
+      && leb_ℤ (iabs (p1 b s step -ℤ p0 b s step)) I
+      && leb_ℤ (iabs (q3 b s step -ℤ q2 b s step)) I
+      && leb_ℤ (iabs (q2 b s step -ℤ q1 b s step)) I
+      && leb_ℤ (iabs (q1 b s step -ℤ q0 b s step)) I
+
+-- Lean `filterCommon`: `filter_common(pixels, stride, use_outer_taps)`.
+unfoldable pub filter_common : (b : List ℕ) (s step : ℕ) (use_outer_taps : Bool) → List ℕ
+filter_common b s step use_outer_taps =
+    let P1 : ℤ = p1 b s step in
+    let P0 : ℤ = p0 b s step in
+    let Q0 : ℤ = q0 b s step in
+    let Q1 : ℤ = q1 b s step in
+    let a0 : ℤ = pos 3 *ℤ (Q0 -ℤ P0) in
+    let a0 : ℤ = if use_outer_taps then a0 +ℤ saturate_int8 (P1 -ℤ Q1) else a0 in
+    let a : ℤ = saturate_int8 a0 in
+    let f1 : ℤ = asr (if ltb_ℤ (pos 127) (a +ℤ pos 4) then pos 127 else a +ℤ pos 4) 3 in
+    let f2 : ℤ = asr (if ltb_ℤ (pos 127) (a +ℤ pos 3) then pos 127 else a +ℤ pos 3) 3 in
+    let b : List ℕ = set_px b (s - step) (saturate_uint8 (P0 +ℤ f2)) in
+    let b : List ℕ = set_px b s (saturate_uint8 (Q0 -ℤ f1)) in
+    if not use_outer_taps then
+      -- "This handles the case of subblock_filter() (from the bitstream guide)"
+      (let a' : ℤ = asr (f1 +ℤ pos 1) 1 in
+        let b : List ℕ = set_px b (s - 2 * step) (saturate_uint8 (P1 +ℤ a')) in
+        set_px b (s + step) (saturate_uint8 (Q1 -ℤ a')))
+    else b
+
+-- Lean `filterMbEdge`: `filter_mb_edge(pixels, stride)`.
+unfoldable pub filter_mb_edge : (b : List ℕ) (s step : ℕ) → List ℕ
+filter_mb_edge b s step =
+    let P2 : ℤ = p2 b s step in
+    let P1 : ℤ = p1 b s step in
+    let P0 : ℤ = p0 b s step in
+    let Q0 : ℤ = q0 b s step in
+    let Q1 : ℤ = q1 b s step in
+    let Q2 : ℤ = q2 b s step in
+    let w : ℤ = saturate_int8 (saturate_int8 (P1 -ℤ Q1) +ℤ pos 3 *ℤ (Q0 -ℤ P0)) in
+    let a : ℤ = asr (pos 27 *ℤ w +ℤ pos 63) 7 in
+    let b : List ℕ = set_px b (s - step) (saturate_uint8 (P0 +ℤ a)) in
+    let b : List ℕ = set_px b s (saturate_uint8 (Q0 -ℤ a)) in
+    let a : ℤ = asr (pos 18 *ℤ w +ℤ pos 63) 7 in
+    let b : List ℕ = set_px b (s - 2 * step) (saturate_uint8 (P1 +ℤ a)) in
+    let b : List ℕ = set_px b (s + step) (saturate_uint8 (Q1 -ℤ a)) in
+    let a : ℤ = asr (pos 9 *ℤ w +ℤ pos 63) 7 in
+    let b : List ℕ = set_px b (s - 3 * step) (saturate_uint8 (P2 +ℤ a)) in
+    set_px b (s + 2 * step) (saturate_uint8 (Q2 -ℤ a))
+
+-- Lean `filterMbEdgeLoop`: `filter_mb_v_edge` (`across = 1`, `along = stride`) and
+-- `filter_mb_h_edge` (`across = stride`, `along = 1`): `8 * size` pixels along the edge starting
+-- at `src`.
+unfoldable pub filter_mb_edge_loop :
+    (b : List ℕ) (src across along : ℕ) (edge_limit interior_limit hev_threshold : ℤ) (size : ℕ)
+    → List ℕ
+filter_mb_edge_loop b src across along edge_limit interior_limit hev_threshold size =
+    for_range 0 (8 * size) b λ i b.
+      let s : ℕ = src + i * along in
+      if normal_threshold b s across edge_limit interior_limit then
+        (if high_edge_variance b s across hev_threshold then filter_common b s across true
+        else filter_mb_edge b s across)
+      else b
+
+-- Lean `filterSubblockEdgeLoop`: `filter_subblock_v_edge` / `filter_subblock_h_edge`.
+unfoldable pub filter_subblock_edge_loop :
+    (b : List ℕ) (src across along : ℕ) (edge_limit interior_limit hev_threshold : ℤ) (size : ℕ)
+    → List ℕ
+filter_subblock_edge_loop b src across along edge_limit interior_limit hev_threshold size =
+    for_range 0 (8 * size) b λ i b.
+      let s : ℕ = src + i * along in
+      if normal_threshold b s across edge_limit interior_limit then
+        filter_common b s across (high_edge_variance b s across hev_threshold)
+      else b
+
+-- Lean `filterSimpleEdgeLoop`: `filter_v_edge_simple` / `filter_h_edge_simple`: 16 pixels along
+-- the edge.
+unfoldable pub filter_simple_edge_loop :
+    (b : List ℕ) (src across along : ℕ) (filter_limit : ℤ) → List ℕ
+filter_simple_edge_loop b src across along filter_limit =
+    for_range 0 16 b λ i b.
+      let s : ℕ = src + i * along in
+      if simple_threshold b s across filter_limit then filter_common b s across true else b
+
+-- Lean `FilterParams`: filter parameters of a macroblock:
+-- `(edge_limit, interior_limit, hev_threshold)`.
+pub record FilterParams : Type 0 where
+  pub edge_limit : ℤ
+  pub interior_limit : ℤ
+  pub hev_threshold : ℤ
+
+-- Lean `calculateFilterParameters`: `calculate_filter_parameters(ctx, mbi, …)` for a key frame.
+unfoldable pub calculate_filter_parameters :
+    (seg : SegmentHdr) (lf : LoopFilterHdr) (mbi : MbInfo) → FilterParams
+calculate_filter_parameters seg lf mbi =
+    -- "Reference code/spec seems to conflate filter_level and edge_limit"
+    let filter_level : ℤ = pos lf.level in
+    let filter_level : ℤ =
+      if seg.enabled then
+        (if not seg.abs then filter_level +ℤ get_or seg.lf_level mbi.segment_id (pos 0)
+        else get_or seg.lf_level mbi.segment_id (pos 0))
+      else filter_level in
+    let filter_level : ℤ =
+      if ltb_ℤ (pos 63) filter_level then pos 63
+      else if ltb_ℤ filter_level (pos 0) then pos 0
+      else filter_level in
+    let filter_level : ℤ =
+      if lf.delta_enabled then
+        -- ref_frame == CURRENT_FRAME (intra)
+        (let filter_level : ℤ = filter_level +ℤ get_or lf.ref_delta 0 (pos 0) in
+          if eqb mbi.y_mode B_PRED then filter_level +ℤ get_or lf.mode_delta 0 (pos 0)
+          else filter_level)
+      else filter_level in
+    let filter_level : ℤ =
+      if ltb_ℤ (pos 63) filter_level then pos 63
+      else if ltb_ℤ filter_level (pos 0) then pos 0
+      else filter_level in
+    let interior_limit : ℤ = filter_level in
+    let interior_limit : ℤ =
+      if not (eqb lf.sharpness 0) then
+        (let interior_limit : ℤ = asr interior_limit (if ltb 4 lf.sharpness then 2 else 1) in
+          if ltb_ℤ (pos 9 -ℤ pos lf.sharpness) interior_limit then pos 9 -ℤ pos lf.sharpness
+          else interior_limit)
+      else interior_limit in
+    let interior_limit : ℤ = if ltb_ℤ interior_limit (pos 1) then pos 1 else interior_limit in
+    let hev_threshold : ℤ = if leb_ℤ (pos 15) filter_level then pos 1 else pos 0 in
+    let hev_threshold : ℤ =
+      if leb_ℤ (pos 40) filter_level then hev_threshold +ℤ pos 1 else hev_threshold in
+    -- `filter_level >= 20 && !is_keyframe`: not on key frames
+    record {
+      edge_limit = filter_level;
+      interior_limit = interior_limit;
+      hev_threshold = hev_threshold;
+    }
+
+-- Lean `filterRowNormal`: `filter_row_normal(ctx, row, 0, mb_cols)`.
+-- The loop's state, the three planes, is an `Img`; `mbi[col]` is `get_or mbi col mb_info_zero`,
+-- in bounds by the loop's bound.
+unfoldable pub filter_row_normal :
+    (g : Geom) (y u v : List ℕ) (seg : SegmentHdr) (lf : LoopFilterHdr) (row : ℕ)
+    (mbi : List MbInfo)
+    → Img
+filter_row_normal g y u v seg lf row mbi =
+    let stride : ℕ = g.stride in
+    let uv_stride : ℕ = g.uv_stride in
+    for_range {S = Img} 0 (length mbi) (record { y = y; u = u; v = v }) λ col img.
+      let m : MbInfo = get_or mbi col mb_info_zero in
+      let py : ℕ = g.y_origin + (stride * row + col) * 16 in
+      let pu : ℕ = g.uv_origin + (uv_stride * row + col) * 8 in
+      let fp : FilterParams = calculate_filter_parameters seg lf m in
+      let E : ℤ = fp.edge_limit in
+      let I : ℤ = fp.interior_limit in
+      let H : ℤ = fp.hev_threshold in
+      if not (eqb_ℤ E (pos 0)) then
+        (let img : Img =
+            if not (eqb col 0) then
+              record {
+                y = filter_mb_edge_loop img.y py 1 stride (E +ℤ pos 2) I H 2;
+                u = filter_mb_edge_loop img.u pu 1 uv_stride (E +ℤ pos 2) I H 1;
+                v = filter_mb_edge_loop img.v pu 1 uv_stride (E +ℤ pos 2) I H 1;
+              }
+            else img in
+          -- "This conditional is actually dependent on the number of coefficients decoded, not
+          -- the skip flag as coded in the bitstream."
+          let img : Img =
+            if not (eqb m.eob_mask 0) || eqb m.y_mode B_PRED then
+              (let y : List ℕ = filter_subblock_edge_loop img.y (py + 4) 1 stride E I H 2 in
+                let y : List ℕ = filter_subblock_edge_loop y (py + 8) 1 stride E I H 2 in
+                let y : List ℕ = filter_subblock_edge_loop y (py + 12) 1 stride E I H 2 in
+                record {
+                  y = y;
+                  u = filter_subblock_edge_loop img.u (pu + 4) 1 uv_stride E I H 1;
+                  v = filter_subblock_edge_loop img.v (pu + 4) 1 uv_stride E I H 1;
+                })
+            else img in
+          let img : Img =
+            if not (eqb row 0) then
+              record {
+                y = filter_mb_edge_loop img.y py stride 1 (E +ℤ pos 2) I H 2;
+                u = filter_mb_edge_loop img.u pu uv_stride 1 (E +ℤ pos 2) I H 1;
+                v = filter_mb_edge_loop img.v pu uv_stride 1 (E +ℤ pos 2) I H 1;
+              }
+            else img in
+          if not (eqb m.eob_mask 0) || eqb m.y_mode B_PRED then
+            (let y : List ℕ = filter_subblock_edge_loop img.y (py + 4 * stride) stride 1 E I H 2 in
+              let y : List ℕ = filter_subblock_edge_loop y (py + 8 * stride) stride 1 E I H 2 in
+              let y : List ℕ = filter_subblock_edge_loop y (py + 12 * stride) stride 1 E I H 2 in
+              record {
+                y = y;
+                u = filter_subblock_edge_loop img.u (pu + 4 * uv_stride) uv_stride 1 E I H 1;
+                v = filter_subblock_edge_loop img.v (pu + 4 * uv_stride) uv_stride 1 E I H 1;
+              })
+          else img)
+      else img
+
+-- Lean `filterRowSimple`: `filter_row_simple(ctx, row, 0, mb_cols)` (luma only).
+unfoldable pub filter_row_simple :
+    (g : Geom) (y : List ℕ) (seg : SegmentHdr) (lf : LoopFilterHdr) (row : ℕ) (mbi : List MbInfo)
+    → List ℕ
+filter_row_simple g y seg lf row mbi =
+    let stride : ℕ = g.stride in
+    for_range 0 (length mbi) y λ col y.
+      let m : MbInfo = get_or mbi col mb_info_zero in
+      let py : ℕ = g.y_origin + (stride * row + col) * 16 in
+      let fp : FilterParams = calculate_filter_parameters seg lf m in
+      let E : ℤ = fp.edge_limit in
+      let I : ℤ = fp.interior_limit in
+      if not (eqb_ℤ E (pos 0)) then
+        (let filter_subblocks : Bool = not (eqb m.eob_mask 0) || eqb m.y_mode B_PRED in
+          let mb_limit : ℤ = (E +ℤ pos 2) *ℤ pos 2 +ℤ I in
+          let b_limit : ℤ = E *ℤ pos 2 +ℤ I in
+          let y : List ℕ =
+            if not (eqb col 0) then filter_simple_edge_loop y py 1 stride mb_limit else y in
+          let y : List ℕ =
+            if filter_subblocks then
+              (let y : List ℕ = filter_simple_edge_loop y (py + 4) 1 stride b_limit in
+                let y : List ℕ = filter_simple_edge_loop y (py + 8) 1 stride b_limit in
+                filter_simple_edge_loop y (py + 12) 1 stride b_limit)
+            else y in
+          let y : List ℕ =
+            if not (eqb row 0) then filter_simple_edge_loop y py stride 1 mb_limit else y in
+          if filter_subblocks then
+            (let y : List ℕ = filter_simple_edge_loop y (py + 4 * stride) stride 1 b_limit in
+              let y : List ℕ = filter_simple_edge_loop y (py + 8 * stride) stride 1 b_limit in
+              filter_simple_edge_loop y (py + 12 * stride) stride 1 b_limit)
+          else y)
+      else y
+
+-- Lean `loopfilterProcessRow`: `vp8_dixie_loopfilter_process_row(ctx, row, 0, mb_cols)`.
+unfoldable pub loopfilter_process_row :
+    (g : Geom) (y u v : List ℕ) (seg : SegmentHdr) (lf : LoopFilterHdr) (row : ℕ)
+    (mbi : List MbInfo)
+    → Img
+loopfilter_process_row g y u v seg lf row mbi =
+    if lf.use_simple then record { y = filter_row_simple g y seg lf row mbi; u = u; v = v }
+    else filter_row_normal g y u v seg lf row mbi
+
+pub unfolding loop_filter_computes =
+    (predict_computes, iabs, saturate_int8, saturate_uint8, high_edge_variance, simple_threshold,
+      normal_threshold, filter_common, filter_mb_edge, filter_mb_edge_loop,
+      filter_subblock_edge_loop, filter_simple_edge_loop, calculate_filter_parameters,
+      filter_row_normal, filter_row_simple, loopfilter_process_row)

@@ -1,0 +1,219 @@
+-- `ExtractPalettedAlphaRows`: the rows of an alpha plane whose only transform is color indexing, from one byte per
+-- packed pixel (`pixels8`, the green channel) to the window (P18; notes/P18.md, C).
+
+from Rattle.dec_vp8l.specs.AlphaRows use AlphaJob, OutputOnly, greens, greens_at, raw_of
+from Rattle.dec_vp8l.specs.Palette use expanded
+from Rattle.dec_vp8l.specs.Plane use AlphHeld, FilterApplied, RawHeld, RowsHeld, WindowKept
+from Rattle.dec_vp8l.types use alpha_dec-ALPHDecoder as Alph
+from Rattle.dec_vp8l.types use vp8l_dec-VP8LDecoder as Decoder
+from Rattle.dsp_lossless.specs.Indexing use AlphaBand, padded_at
+from Rattle.dsp_lossless.specs.Unfilter use method
+from Rattle.dsp_lossless.types use lossless-VP8LTransform as PortTransform
+from Rattle.webp_spec.specs.Lossless use
+    Transform, Transform-inverse, apply_inverse_transforms, ch_g, delta_decode_palette, inverse_color_indexing, sub_sample_size
+from RattleGenerated.Prelude use
+    ◌∷◌, Bool, List, None, Option, Some, [], inl, inr, length, refl, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌,
+    ◌≤◌, ◌⊎◌
+from native.Bits use bit_and-two-pow-sub-one
+from native.List use get_elem?, get_or
+from native.Nat use div-add-mod', lt_of_mul-lt-mul_right, mod-lt, mul-le-mul_right
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Rows `cur .. row` once their raw bytes are written (`taken`): the window was shifted before (`W`), the filter
+-- is undone after (`N`).
+pub taken_rows : (w : ℕ) (raw : List ℕ) (A W N : Alph) (taken : List ℕ) (cur row need at : ℕ) → cur ≤ row → 1 ≤ w → w < 2 ^ 31 → cur < 2 ^ 31
+    → A.width ≡ w → AlphHeld A raw cur need true → (method A.filter ≡ 0 → A.prev_line ≡ None)
+    → (row ≤ need + A.num_output_rows) ⊎ (row ≤ A.num_output_rows)
+    → WindowKept A.width A.min_needed_row A.num_output_rows cur (row) A.output_start_row W.output_start_row A.prev_line
+        W.prev_line A.output W.output
+    → A.min_needed_row ≡ need → OutputOnly A W → at ≡ (cur - W.output_start_row) * w
+    → length taken ≡ length W.output → ((k : ℕ) → k < at → get_or taken k 0 ≡ get_or W.output k 0)
+    → RawHeld w raw cur (row) at taken
+    → FilterApplied (method W.filter) w cur (row) at W.prev_line N.prev_line taken N.output
+    → N ≡ record W { output = N.output; prev_line = N.prev_line }
+    → AlphHeld N raw (row) need true × (method N.filter ≡ 0 → N.prev_line ≡ None) × (length N.output ≡ length A.output)
+taken_rows w raw A W N taken cur row need at up_to some small low w_is H free room kept need_is W_is at_is len same there filt N_is =
+    let m = method A.filter in
+    let K = kept m raw true (subst (λ x. 1 ≤ x) (sym w_is) some) (subst (λ x. x < 2 ^ 31) (sym w_is) small) low
+        (subst (λ x. RowsHeld m A.width raw A.output_start_row cur A.num_output_rows x true A.output A.prev_line) (sym need_is) H) in
+    let s = W.output_start_row in
+    let KH : RowsHeld m w raw s cur A.num_output_rows need true W.output W.prev_line =
+        subst (λ x. RowsHeld m x raw s cur A.num_output_rows need true W.output W.prev_line) w_is
+          (subst (λ x. RowsHeld m A.width raw s cur A.num_output_rows x true W.output W.prev_line) need_is K.0) in
+    let fits : row ≤ s + A.num_output_rows =
+        K.2 (subst (λ x. (row ≤ x + A.num_output_rows) ⊎ (row ≤ A.num_output_rows)) (sym need_is) room) in
+    let f_is : method W.filter ≡ m = ap (λ d. method d.filter) W_is in
+    let before : RowsHeld m w raw s cur A.num_output_rows need true taken W.prev_line =
+        ( KH.0, KH.1, KH.2, omega (KH.3, len)
+        , (λ y x up lt x_lt.
+            let turn : (y - s + 1) * w ≡ (y - s) * w + w = grind in
+            let top : (y - s + 1) * w ≤ (cur - s) * w =
+                mul-le-mul_right w (let t : y - s + 1 ≤ cur - s = omega (up, lt) in t) in
+            same ((y - s) * w + x) (omega (turn, top, x_lt, at_is)) ∙ KH.4 y x up lt x_lt)
+        , KH.5 ) in
+    let fr : method W.filter ≡ 0 → W.prev_line ≡ None = λ z. K.3 (free (sym f_is ∙ z)) in
+    let X = filt raw s A.num_output_rows need
+        ( some, subst (λ x. RowsHeld x w raw s cur A.num_output_rows need true taken W.prev_line) (sym f_is) before
+        , at_is, up_to, fits, there, fr ) in
+    let N_at : N ≡ record A { output = N.output; prev_line = N.prev_line; output_start_row = s } =
+        N_is ∙ ap (λ d. record d { output = N.output; prev_line = N.prev_line }) W_is in
+    let Nm : method N.filter ≡ method W.filter = ap (λ d. method d.filter) N_is in
+    ( subst (λ d. AlphHeld d raw (row) need true) (sym N_at)
+        (subst (λ x. RowsHeld m x raw s (row) A.num_output_rows need true N.output N.prev_line) (sym w_is)
+          (subst (λ x. RowsHeld x w raw s (row) A.num_output_rows need true N.output N.prev_line) f_is X.0))
+    , (λ z. X.2 (sym Nm ∙ z) ∙ fr (sym Nm ∙ z)), X.1 ∙ len ∙ K.1 )
+
+-- ---- The call
+
+-- NAMED HYPOTHESES on the decoder: its one transform `T` is color indexing with the palette `pal` (as read, before
+-- `delta_decode_palette`), from the final width `w0`; the window of pixels starts at a row handed on
+-- before, or at the next one; there is no cropping.
+abbrev pub PalettedFixed : AlphaJob → PortTransform → (pal : List ℕ) → Decoder → Alph → Type 0
+PalettedFixed J T pal dec A =
+    (get_elem? dec.transforms 0 ≡ Some T) × (J.ts ≡ [ Transform.color_indexing J.w0 T.bits (delta_decode_palette pal) ])
+    × (T.data ≡ expanded pal T.bits) × (T.bits ≤ 3) × (T.xsize ≡ J.w0) × (dec.width ≡ sub_sample_size J.w0 T.bits)
+    × (dec.window_start_row ≤ dec.last_row) × (A.io.crop_top ≡ 0) × (1 ≤ J.w0) × (J.w0 < 2 ^ 31) × (J.h < 2 ^ 31)
+
+-- The rows below `cur` are in the alpha window, unfiltered.
+abbrev pub PalettedIs : AlphaJob → Alph → (cur need : ℕ) → Type 0
+PalettedIs J A cur need =
+    (A.width ≡ J.w0) × (A.io.width ≡ J.w0) × AlphHeld A (raw_of J) cur need true
+    × (method A.filter ≡ 0 → A.prev_line ≡ None) × (cur ≤ J.h)
+
+-- The same, and the bytes of the packed pixels of the rows below `top`, as far as they are in the window of pixels, are
+-- the green channel of the image `J.px`.
+abbrev pub PalettedAt : AlphaJob → Decoder → Alph → (dat : List ℕ) → (cur top need : ℕ) → Type 0
+PalettedAt J dec A dat cur top need =
+    (A.width ≡ J.w0) × (A.io.width ≡ J.w0) × AlphHeld A (raw_of J) cur need true
+    × (method A.filter ≡ 0 → A.prev_line ≡ None) × (cur ≤ top) × (top ≤ J.h)
+    × ((k : ℕ) → dec.window_start_row * dec.width + k < top * dec.width
+       → get_or dat k 0 ≡ ch_g (get_or J.px (dec.window_start_row * dec.width + k) 0))
+
+-- The bytes that the color table gives are the plane's raw bytes.
+pub paletted_raw : (J : AlphaJob) (T : PortTransform) (pal : List ℕ) (dec : Decoder) (A : Alph) (dat old new : List ℕ)
+    (cur row at : ℕ) → PalettedFixed J T pal dec A → cur ≡ dec.last_row → cur < row → row ≤ J.h
+    → ((k : ℕ) → dec.window_start_row * dec.width + k < row * dec.width
+       → get_or dat k 0 ≡ ch_g (get_or J.px (dec.window_start_row * dec.width + k) 0))
+    → AlphaBand T.data T.bits T.xsize cur row dat ((cur - dec.window_start_row) * dec.width) at old new
+    → RawHeld J.w0 (raw_of J) cur row at new × (length new ≡ length old)
+      × ((k : ℕ) → k < at → get_or new k 0 ≡ get_or old k 0)
+unfolding Transform-inverse apply_inverse_transforms expanded
+paletted_raw J T pal dec A dat old new cur row at F cur_is lt inside decoded band =
+    let w = J.w0 in
+    let h = J.h in
+    let bits = T.bits in
+    let bw = sub_sample_size w bits in
+    let st = dec.window_start_row * dec.width in
+    let in0 = (cur - dec.window_start_row) * dec.width in
+    let good = delta_decode_palette pal in
+    let img = inverse_color_indexing w h bits good J.px in
+    let band' = subst (λ x. AlphaBand T.data bits x cur row dat in0 at old new) F.4 band in
+    let place : st + in0 ≡ cur * dec.width =
+        let e : cur ≡ dec.window_start_row + (cur - dec.window_start_row) = omega (F.6, cur_is) in
+        sym (ap (λ x. x * dec.width) e ∙ grind) in
+    let split : row * dec.width ≡ cur * dec.width + (row - cur) * dec.width =
+        let e : row ≡ cur + (row - cur) = omega (lt) in
+        ap (λ x. x * dec.width) e ∙ grind in
+    let given = λ (k : ℕ) (k_lt : k < (row - cur) * bw).
+        let k_lt' : k < (row - cur) * dec.width = subst (λ x. k < (row - cur) * x) (sym F.5) k_lt in
+        decoded (in0 + k) (omega (split, k_lt', place))
+        ∙ ap (λ i. ch_g (get_or J.px i 0)) (let e : st + (in0 + k) ≡ cur * dec.width + k = omega (place) in e)
+        ∙ ap (λ x. ch_g (get_or J.px (cur * x + k) 0)) F.5 in
+    let B = band' h J.px (inside, F.3, given) in
+    let raw_is : raw_of J ≡ greens img = ap (λ t. greens (apply_inverse_transforms h t J.px)) F.1 in
+    ( (λ k k_lt.
+        let i = cur * w + k in
+        let parts : i / w * w + i % w ≡ i = div-add-mod' i w in
+        let rows : (row - cur) * w + cur * w ≡ row * w = grind (lt) in
+        let top : row * w ≤ h * w = mul-le-mul_right w inside in
+        let y_lt : i / w < h = lt_of_mul-lt-mul_right w {m = i / w} {n = h} (omega (parts, k_lt, rows, top)) in
+        let entry : get_or (inverse_color_indexing w h bits T.data J.px) i 0 ≡ get_or img i 0 =
+            ap (λ l. get_or (inverse_color_indexing w h bits l J.px) i 0) F.2
+            ∙ ap (λ j. get_or (inverse_color_indexing w h bits (expanded pal bits) J.px) j 0) (sym parts)
+            ∙ padded_at w h bits good J.px (2 ^ (8 / 2 ^ bits) - length pal) (i / w) (i % w) (mod-lt i F.8) y_lt
+            ∙ ap (λ j. get_or img j 0) parts in
+        B.1 k k_lt ∙ ap (λ p. ch_g p) entry ∙ bit_and-two-pow-sub-one 8 (get_or img i 0 / 2 ^ 8)
+        ∙ sym (greens_at img i) ∙ ap (λ l. get_or l i 0) (sym raw_is))
+    , B.0, (λ k k_lt. B.2 k (inl k_lt)) )
+
+-- NAMED HYPOTHESES on a call for the rows up to `row`, as for `ExtractAlphaRows`.
+abbrev pub PalettedCall : AlphaJob → PortTransform → (pal : List ℕ) → Decoder → Alph → (dat : List ℕ) → (row : ℕ) → Type 0
+PalettedCall J T pal dec A dat row =
+    PalettedFixed J T pal dec A × PalettedAt J dec A dat dec.last_row row A.min_needed_row
+    × ((row ≤ A.min_needed_row + A.num_output_rows) ⊎ (row ≤ A.num_output_rows)) × (dec.last_out_row ≡ dec.last_row)
+
+-- The rows up to `row` are in the window, unfiltered.
+abbrev pub PalettedExtracted : Decoder → Decoder → Alph → Alph → (dat : List ℕ) → (row : ℕ) → Type 0
+PalettedExtracted dec dec' A A' dat row =
+    (dec' ≡ record dec { last_row = row; last_out_row = dec'.last_out_row }) × OutputOnly A A'
+    × ((J : AlphaJob) (T : PortTransform) (pal : List ℕ) → PalettedCall J T pal dec A dat row
+       → PalettedIs J A' row A.min_needed_row × (length A'.output ≡ length A.output)
+         × (dec'.last_out_row ≡ row))
+
+-- Nothing to do: only the window is shifted.
+pub paletted_still : (J : AlphaJob) (T : PortTransform) (pal : List ℕ) (dec : Decoder) (A W : Alph) (dat : List ℕ) (row : ℕ)
+    → PalettedCall J T pal dec A dat row → row ≤ dec.last_row
+    → WindowKept A.width A.min_needed_row A.num_output_rows dec.last_out_row row A.output_start_row W.output_start_row A.prev_line
+        W.prev_line A.output W.output
+    → OutputOnly A W
+    → PalettedIs J W row A.min_needed_row × (length W.output ≡ length A.output) × (dec.last_out_row ≡ row)
+paletted_still J T pal dec A W dat row C past kept W_is =
+    let F = C.0 in
+    let G = C.1 in
+    let w = J.w0 in
+    let raw = raw_of J in
+    let m = method A.filter in
+    let here : dec.last_out_row ≡ row = C.3 ∙ omega (past, G.4) in
+    let H : RowsHeld m A.width raw A.output_start_row dec.last_out_row A.num_output_rows A.min_needed_row true A.output A.prev_line =
+        subst (λ x. RowsHeld m A.width raw A.output_start_row x A.num_output_rows A.min_needed_row true A.output A.prev_line)
+          (sym C.3) G.2 in
+    let K = kept m raw true (subst (λ x. 1 ≤ x) (sym G.0) F.8) (subst (λ x. x < 2 ^ 31) (sym G.0) F.9)
+        (omega (here, G.5, F.10)) H in
+    let held : AlphHeld W raw row A.min_needed_row true =
+        subst (λ d. AlphHeld d raw row A.min_needed_row true) (sym W_is)
+          (subst (λ x. RowsHeld m A.width raw W.output_start_row x A.num_output_rows A.min_needed_row true W.output W.prev_line)
+            here K.0) in
+    ( ( ap (λ d. d.width) W_is ∙ G.0, ap (λ d. d.io.width) W_is ∙ G.1, held
+      , (λ z. K.3 (G.3 (sym (ap (λ d. method d.filter) W_is) ∙ z))), G.5 )
+    , K.1, here )
+
+-- The rows `first .. row`, where `first` is the row at which the last call stopped.
+pub paletted_done : (J : AlphaJob) (T T' : PortTransform) (pal : List ℕ) (dec : Decoder) (A W N : Alph) (dat taken : List ℕ)
+    (row first at in_ stride : ℕ)
+    → PalettedCall J T pal dec A dat row → first ≡ dec.last_row → first < row
+    → WindowKept A.width A.min_needed_row A.num_output_rows dec.last_out_row row A.output_start_row W.output_start_row A.prev_line
+        W.prev_line A.output W.output
+    → OutputOnly A W
+    → (W.output_start_row ≤ first → first < 2 ^ 31 → W.width < 2 ^ 31 → at ≡ (first - W.output_start_row) * W.width)
+    → in_ ≡ (first - dec.window_start_row) * dec.width → get_elem? dec.transforms 0 ≡ Some T'
+    → AlphaBand T'.data T'.bits T'.xsize first row dat in_ at W.output taken
+    → stride ≡ W.io.width
+    → FilterApplied (method W.filter) stride first row at W.prev_line N.prev_line taken N.output
+    → N ≡ record W { output = N.output; prev_line = N.prev_line }
+    → PalettedIs J N row A.min_needed_row × (length N.output ≡ length A.output)
+paletted_done J T T' pal dec A W N dat taken row first at in_ stride C first_is more kept W_is at_is in_is T_at band stride_is filt N_is =
+    let F = C.0 in
+    let G = C.1 in
+    let w = J.w0 in
+    let raw = raw_of J in
+    let m = method A.filter in
+    let T_is : T' ≡ T = cc (sym T_at ∙ F.0) in
+    let small : first < 2 ^ 31 = omega (more, G.5, F.10) in
+    let w_is : W.width ≡ w = ap (λ d. d.width) W_is ∙ G.0 in
+    let kept' = subst (λ c. WindowKept A.width A.min_needed_row A.num_output_rows c row A.output_start_row W.output_start_row
+                  A.prev_line W.prev_line A.output W.output) (C.3 ∙ sym first_is) kept in
+    let H : AlphHeld A raw first A.min_needed_row true =
+        subst (λ x. AlphHeld A raw x A.min_needed_row true) (sym first_is) G.2 in
+    let K = kept' m raw true (subst (λ x. 1 ≤ x) (sym G.0) F.8) (subst (λ x. x < 2 ^ 31) (sym G.0) F.9) small H in
+    let at_ : at ≡ (first - W.output_start_row) * w =
+        at_is (omega (K.0.0, K.0.1)) small (subst (λ x. x < 2 ^ 31) (sym w_is) F.9)
+        ∙ ap (λ x. (first - W.output_start_row) * x) w_is in
+    let band' = subst (λ t. AlphaBand t.data t.bits t.xsize first row dat ((first - dec.window_start_row) * dec.width) at W.output taken)
+        T_is (subst (λ i. AlphaBand T'.data T'.bits T'.xsize first row dat i at W.output taken) in_is band) in
+    let P = paletted_raw J T pal dec A dat W.output taken first row at F first_is more G.5 G.6 band' in
+    let filt' = subst (λ x. FilterApplied (method W.filter) x first row at W.prev_line N.prev_line taken N.output)
+        (stride_is ∙ ap (λ d. d.io.width) W_is ∙ G.1) filt in
+    let X = taken_rows w raw A W N taken first row A.min_needed_row at (omega (more)) F.8 F.9 small G.0 H G.3 C.2 kept' refl W_is at_
+        P.1 P.2 P.0 filt' N_is in
+    let N_at = N_is ∙ ap (λ d. record d { output = N.output; prev_line = N.prev_line }) W_is in
+    ( (ap (λ d. d.width) N_at ∙ G.0, ap (λ d. d.io.width) N_at ∙ G.1, X.0, X.1, G.5), X.2 )

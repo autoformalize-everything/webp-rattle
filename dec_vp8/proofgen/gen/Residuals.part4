@@ -1,0 +1,355 @@
+
+-- ---- Moving between the loops
+
+-- The same point, with other names for the reader and the coefficients.
+pub mid_same : (e : Call) (cur cur' : VP8BitReader)
+    (X : (a_off : ℕ) (probs : List ℕ) (factor : List ℤ) → St → BoolM St)
+    (i4 : Bool) (C C' : List ℤ) (P : (VL VA dL dA : ℕ) → Type 0)
+    → MidM e cur X (Phi i4 C P) → cur ≡ cur' → C ≡ C' → MidM e cur' X (Phi i4 C' P)
+mid_same e cur cur' X i4 C C' P m same_r same_c =
+    subst (λ c. MidM e cur' X (Phi i4 c P)) same_c (subst (λ r. MidM e r X (Phi i4 C P)) same_r m)
+
+-- The same point, counted otherwise.
+pub mid_cast : (e : Call) (cur : VP8BitReader) (type n n' i i' : ℕ)
+    (K : (a_off : ℕ) (probs : List ℕ) (factor : List ℤ) → St → BoolM St)
+    (Φ : (pre post : List ℕ) → St → Type 0)
+    → MidM e cur (λ a p f. run a p f type n i (K a p f)) Φ → n ≡ n' → i ≡ i'
+    → MidM e cur (λ a p f. run a p f type n' i' (K a p f)) Φ
+mid_cast e cur type n n' i i' K Φ m same_n same_i =
+    subst (λ x. MidM e cur (λ a p f. run a p f type n' x (K a p f)) Φ) same_i
+      (subst (λ x. MidM e cur (λ a p f. run a p f type x i (K a p f)) Φ) same_n m)
+
+-- No block left: what follows.
+pub mid_done : (e : Call) (cur : VP8BitReader) (type i : ℕ)
+    (K : (a_off : ℕ) (probs : List ℕ) (factor : List ℤ) → St → BoolM St)
+    (Φ : (pre post : List ℕ) → St → Type 0)
+    → MidM e cur (λ a p f. run a p f type 0 i (K a p f)) Φ → MidM e cur K Φ
+unfolding run
+mid_done e cur type i K Φ m = m
+
+-- Another relation of the flags to the port's variables that follows from the one known.
+pub mid_weaken : (e : Call) (cur : VP8BitReader)
+    (X : (a_off : ℕ) (probs : List ℕ) (factor : List ℤ) → St → BoolM St)
+    (i4 : Bool) (C : List ℤ) (P P' : (VL VA dL dA : ℕ) → Type 0)
+    → MidM e cur X (Phi i4 C P)
+    → ((VL VA dL dA : ℕ) → P VL VA dL dA → VL < 256 → VA < 256 → P' VL VA dL dA)
+    → MidM e cur X (Phi i4 C P')
+mid_weaken e cur X i4 C P P' m weaken =
+    ( m.0
+    , (λ d probs factor left pre Ac post a_off mode hyps open_.
+        let h = m.1 d probs factor left pre Ac post a_off mode hyps open_ in
+        let g = h.3.0 in
+        let ms = h.3.2 in
+        ( h.0, h.1, h.2
+        , ( g
+          , weaken (pack8 g.0) (pack8 g.1) (get_or g.0 8 0) (get_or g.1 8 0) h.3.1 (pack_lt g.0 ms.6)
+              (pack_lt g.1 ms.7)
+          , ms )
+        , h.4 ))
+    )
+
+-- ---- The luma blocks: type 3 from coefficient 0 (`B_PRED`), or type 0 from coefficient 1
+
+abbrev pub Luma : (i4 : Bool) (type first : ℕ) → Type 0
+Luma i4 type first = ((type ≡ 3) × (i4 ≡ true) × (first ≡ 0)) ⊎ ((type ≡ 0) × (i4 ≡ false) × (first ≡ 1))
+
+pub luma_first : (i4 : Bool) (type first : ℕ) → Luma i4 type first
+    → (first ≡ blk_c0 type) × (first ≤ 1) × (type < 4)
+luma_first i4 type first luma =
+    elim luma [
+      inl b ↦ (b.2 ∙ ap blk_c0 (sym b.0), omega (b.2), omega (b.0))
+    | inr o ↦ (o.2 ∙ ap blk_c0 (sym o.0), omega (o.2), omega (o.0))
+    ]
+
+pub luma_dq : (i4 : Bool) (type first : ℕ) (q : VP8QuantMatrix) (dq : List ℤ) → Luma i4 type first
+    → dq ≡ q.y1_mat → (factor : List ℤ) → SameFactors factor q → dqf_of dq ≡ blk_dqf factor type
+luma_dq i4 type first q dq luma dq_is factor same =
+    elim luma [
+      inl b ↦ ap dqf_of dq_is ∙ same.0 ∙ ap (blk_dqf factor) (sym b.0)
+    | inr o ↦ ap dqf_of dq_is ∙ same.0 ∙ ap (blk_dqf factor) (sym o.0)
+    ]
+
+gf_set : (i4 : Bool) (Y T : List ℤ) (p : ℕ) (v : ℤ) → (p % 16 ≢ 0) ⊎ (256 ≤ p)
+    → gf i4 Y (set T p v) ≡ set (gf i4 Y T) p v
+gf_set true Y T p v ok = refl
+gf_set false Y T p v ok = put_dcs_set T Y p v ok
+
+pub luma_comm : (i4 : Bool) (type first i : ℕ) (Y : List ℤ) → Luma i4 type first
+    → Comm (gf i4 Y) (16 * i) (blk_c0 type)
+luma_comm i4 type first i Y luma =
+    elim luma [
+      inl b ↦ (λ T k v lo hi.
+        subst (λ t. gf t Y (set T (16 * i + get_or zigzag k 0) v) ≡ set (gf t Y T) (16 * i + get_or zigzag k 0) v)
+          (sym b.1) refl)
+    | inr o ↦ (λ T k v lo hi.
+        let from_one : blk_c0 0 ≤ k = subst (λ t. blk_c0 t ≤ k) o.0 lo in
+        gf_set i4 Y T (16 * i + get_or zigzag k 0) v
+          (inl (omega (zigzag_pos k (omega (from_one)) hi, zigzag_lt k hi))))
+    ]
+
+pub chroma_comm : (i4 : Bool) (i : ℕ) (Y : List ℤ) → 16 ≤ i → Comm (gf i4 Y) (16 * i) (blk_c0 2)
+chroma_comm i4 i Y far = λ T k v lo hi. gf_set i4 Y T (16 * i + get_or zigzag k 0) v (inr (omega (far)))
+
+pub chroma_dq : (q : VP8QuantMatrix) (dq : List ℤ) → dq ≡ q.uv_mat → (factor : List ℤ) → SameFactors factor q
+    → dqf_of dq ≡ blk_dqf factor 2
+chroma_dq q dq dq_is factor same = ap dqf_of dq_is ∙ same.1
+
+-- ---- The start, and the Y2 block
+
+-- A commuting function goes through a counted loop.
+count_map : (n i : ℕ) (f : ℕ → List ℤ → List ℤ) (g : List ℤ → List ℤ) (s : List ℤ)
+    → ((j : ℕ) (t : List ℤ) → g (f j t) ≡ f j (g t))
+    → g (for_count n i s f) ≡ for_count n i (g s) f
+unfolding for_count
+count_map zero i f g s h = refl
+count_map (suc n) i f g s h = count_map n (suc i) f g (f i s) h ∙ ap (λ t. for_count n (suc i) t f) (h i s)
+
+count_len : (n i : ℕ) (f : ℕ → List ℤ → List ℤ) (s : List ℤ)
+    → ((j : ℕ) (t : List ℤ) → length (f j t) ≡ length t) → length (for_count n i s f) ≡ length s
+unfolding for_count
+count_len zero i f s h = refl
+count_len (suc n) i f s h = count_len n (suc i) f (f i s) h ∙ h i s
+
+pub put_dcs_take : (n : ℕ) (T Y : List ℤ) → take n (put_dcs T Y) ≡ put_dcs (take n T) Y
+put_dcs_take n T Y =
+    count_map 16 0 (λ i c. set c (i * 16) (get_or Y i (pos 0))) (take n) T
+      (λ j t. take-set n t (j * 16) (get_or Y j (pos 0)))
+
+pub put_dcs_length : (T Y : List ℤ) → length (put_dcs T Y) ≡ length T
+put_dcs_length T Y =
+    count_len 16 0 (λ i c. set c (i * 16) (get_or Y i (pos 0))) T
+      (λ j t. length-set t (j * 16) (get_or Y j (pos 0)))
+
+-- ---- The transform of a Y2 block with nothing but its first coefficient is libwebp's shortcut
+
+four : (a b c d a' b' c' d' : ℤ) → a ≡ a' → b ≡ b' → c ≡ c' → d ≡ d'
+    → Path (List ℤ) [ a, b, c, d ] [ a', b', c', d' ]
+four a b c d a' b' c' d' ea eb ec ed =
+    ap (λ x. [ x, b, c, d ]) ea ∙ ap (λ x. [ a', x, c, d ]) eb ∙ ap (λ x. [ a', b', x, d ]) ec
+    ∙ ap (λ x. [ a', b', c', x ]) ed
+
+col_dc : (a b c d : ℤ) → b ≡ pos 0 → c ≡ pos 0 → d ≡ pos 0 → wht_col a b c d ≡ [ a, a, a, a ]
+col_dc a b c d zb zc zd =
+    four ((a +ℤ d) +ℤ (b +ℤ c)) ((a -ℤ d) +ℤ (b -ℤ c)) ((a +ℤ d) -ℤ (b +ℤ c)) ((a -ℤ d) -ℤ (b -ℤ c)) a a a a
+      (grind integers) (grind integers) (grind integers) (grind integers)
+
+row_dc : (t0 t1 t2 t3 : ℤ) → t1 ≡ pos 0 → t2 ≡ pos 0 → t3 ≡ pos 0
+    → wht_row t0 t1 t2 t3
+      ≡ [ as_i16 (asr (t0 +ℤ pos 3) 3), as_i16 (asr (t0 +ℤ pos 3) 3), as_i16 (asr (t0 +ℤ pos 3) 3),
+          as_i16 (asr (t0 +ℤ pos 3) 3) ]
+row_dc t0 t1 t2 t3 z1 z2 z3 =
+    let e0 : (t0 +ℤ pos 3 +ℤ t3) +ℤ (t1 +ℤ t2) ≡ t0 +ℤ pos 3 = grind integers in
+    let e1 : (t0 +ℤ pos 3 -ℤ t3) +ℤ (t1 -ℤ t2) ≡ t0 +ℤ pos 3 = grind integers in
+    let e2 : (t0 +ℤ pos 3 +ℤ t3) -ℤ (t1 +ℤ t2) ≡ t0 +ℤ pos 3 = grind integers in
+    let e3 : (t0 +ℤ pos 3 -ℤ t3) -ℤ (t1 -ℤ t2) ≡ t0 +ℤ pos 3 = grind integers in
+    four _ _ _ _ _ _ _ _ (ap (λ x. as_i16 (asr x 3)) e0) (ap (λ x. as_i16 (asr x 3)) e1)
+      (ap (λ x. as_i16 (asr x 3)) e2) (ap (λ x. as_i16 (asr x 3)) e3)
+
+-- The four rows of the grid, from its four columns.
+rows4 : (c0 c1 c2 c3 : List ℤ) → List ℤ
+rows4 c0 c1 c2 c3 =
+    wht_row (at c0 0) (at c1 0) (at c2 0) (at c3 0) ++ wht_row (at c0 1) (at c1 1) (at c2 1) (at c3 1)
+    ++ wht_row (at c0 2) (at c1 2) (at c2 2) (at c3 2) ++ wht_row (at c0 3) (at c1 3) (at c2 3) (at c3 3)
+
+rows_same : (c0 c1 c2 c3 c0' c1' c2' c3' : List ℤ) → c0 ≡ c0' → c1 ≡ c1' → c2 ≡ c2' → c3 ≡ c3'
+    → rows4 c0 c1 c2 c3 ≡ rows4 c0' c1' c2' c3'
+rows_same c0 c1 c2 c3 c0' c1' c2' c3' e0 e1 e2 e3 =
+    ap (λ x. rows4 x c1 c2 c3) e0 ∙ ap (λ x. rows4 c0' x c2 c3) e1 ∙ ap (λ x. rows4 c0' c1' x c3) e2
+    ∙ ap (λ x. rows4 c0' c1' c2' x) e3
+
+quad : (r r' : List ℤ) → r ≡ r' → r ++ r ++ r ++ r ≡ r' ++ r' ++ r' ++ r'
+quad r r' e = ap (λ x. x ++ x ++ x ++ x) e
+
+pub wht_dc : (D : List ℤ) → ((j : ℕ) → 1 ≤ j → j < 16 → at D j ≡ pos 0)
+    → wht_dcs D ≡ replicate 16 (as_i16 (asr (at D 0 +ℤ pos 3) 3))
+unfolding rows4 replicate
+wht_dc D zeros =
+    let x = at D in
+    let z : (j : ℕ) → 1 ≤ j → j < 16 → x j ≡ pos 0 = zeros in
+    rows_same (wht_col (x 0) (x 4) (x 8) (x 12)) (wht_col (x 1) (x 5) (x 9) (x 13))
+      (wht_col (x 2) (x 6) (x 10) (x 14)) (wht_col (x 3) (x 7) (x 11) (x 15))
+      [ x 0, x 0, x 0, x 0 ] [ x 1, x 1, x 1, x 1 ] [ x 2, x 2, x 2, x 2 ] [ x 3, x 3, x 3, x 3 ]
+      (col_dc (x 0) (x 4) (x 8) (x 12) (z 4 omega omega) (z 8 omega omega) (z 12 omega omega))
+      (col_dc (x 1) (x 5) (x 9) (x 13) (z 5 omega omega) (z 9 omega omega) (z 13 omega omega))
+      (col_dc (x 2) (x 6) (x 10) (x 14) (z 6 omega omega) (z 10 omega omega) (z 14 omega omega))
+      (col_dc (x 3) (x 7) (x 11) (x 15) (z 7 omega omega) (z 11 omega omega) (z 15 omega omega))
+    ∙ quad (wht_row (x 0) (x 1) (x 2) (x 3))
+        [ as_i16 (asr (x 0 +ℤ pos 3) 3), as_i16 (asr (x 0 +ℤ pos 3) 3), as_i16 (asr (x 0 +ℤ pos 3) 3),
+          as_i16 (asr (x 0 +ℤ pos 3) 3) ]
+        (row_dc (x 0) (x 1) (x 2) (x 3) (z 1 omega omega) (z 2 omega omega) (z 3 omega omega))
+
+-- So what libwebp stores is its `TransformWHT` in both branches.
+pub y2_same : (c : ℕ) (D : List ℤ) → (c ≤ 1 → (j : ℕ) → 1 ≤ j → j < 16 → at D j ≡ pos 0)
+    → port_y2 c D ≡ wht_dcs D
+y2_same c D zeros =
+    let cases : (1 < c) ⊎ (c ≤ 1) = omega in
+    elim cases [
+      inl more ↦
+        let test : ltb 1 c ≡ true = grind (more) in
+        ap (λ t. cond t (wht_dcs D) (replicate 16 (as_i16 (asr (at D 0 +ℤ pos 3) 3)))) test
+    | inr small ↦
+        let test : ltb 1 c ≡ false = grind (small) in
+        ap (λ t. cond t (wht_dcs D) (replicate 16 (as_i16 (asr (at D 0 +ℤ pos 3) 3)))) test
+        ∙ sym (wht_dc D (zeros small))
+    ]
+
+-- A `B_PRED` macroblock, at entry (the coefficients are zeroed).
+pub mid_i4 : (e : Call) (P : (VL VA dL dA : ℕ) → Type 0) → e.4 ≡ true
+    → ((VL VA dL dA : ℕ) → VL ≡ e.5.nz → VA ≡ e.6.nz → dL ≡ e.5.nz_dc → dA ≡ e.6.nz_dc → P VL VA dL dA)
+    → MidM e e.0 (λ a p f. run a p f 3 16 0 (run a p f 2 8 16 pure)) (Phi e.4 (replicate 384 (pos 0)) P)
+mid_i4 e P i4 start =
+    ( (λ shut. shut)
+    , (λ d probs factor left pre Ac post a_off mode hyps open_.
+        let st0 : St = mb_start left (pre ++ (Ac ++ post)) in
+        let none : List ℤ = [] in
+        let g : Ghost = (left, Ac, none, drop 384 st0.0) in
+        let zeros : replicate 384 (pos 0) ≡ take 384 st0.0 = sym (take-replicate 384 400 (pos 0)) in
+        ( d, st0, hyps.0
+        , ( g
+          , start (pack8 left) (pack8 Ac) (get_or left 8 0) (get_or Ac 8 0) (sym hyps.3.2) (sym hyps.4.2)
+              (sym hyps.3.3) (sym hyps.4.3)
+          , ( refl, refl
+            , zeros ∙ ap (λ b. take 384 (gf b none st0.0)) (sym i4)
+            , refl, hyps.3.0, hyps.4.0, hyps.3.1, hyps.4.1, length-replicate 384 (pos 0)
+            , subst (λ b. none ≡ cond b none (wht_dcs g.3))
+                (sym i4) refl ) )
+        , ap (λ m. m d) (mb_i4 left (pre ++ (Ac ++ post)) a_off mode probs factor (hyps.6 ∙ i4)) ))
+    )
+
+-- Any other macroblock, after the Y2 block is read into `dc` (`out_new`) and its inverse
+-- transform is stored into the zeroed coefficients (`C'`).
+pub mid_y2 : (e : Call) (new : VP8BitReader) (bandsT : List VP8BandProbas) (bptrT : List ℕ) (ctx : ℕ)
+    (dq out_new : List ℤ) (result : ℕ) (C' : List ℤ) (P' : (VL VA dL dA : ℕ) → Type 0)
+    → GetsCoeffs e.0 bandsT bptrT ctx dq 0 (replicate 16 (pos 0)) new out_new result
+    → e.4 ≡ false → get_elem? e.1 1 ≡ Some bandsT → get_elem? e.2 1 ≡ Some bptrT
+    → dq ≡ e.3.y2_mat → ctx ≡ e.6.nz_dc + e.5.nz_dc
+    → C' ≡ put_dcs (replicate 384 (pos 0)) (port_y2 (min result 15) out_new)
+    → ((VL VA dL dA : ℕ) → VL ≡ e.5.nz → VA ≡ e.6.nz → dL ≡ cond (ltb 0 result) 1 0
+        → dA ≡ cond (ltb 0 result) 1 0 → P' VL VA dL dA)
+    → MidM e new (λ a p f. run a p f 0 16 0 (run a p f 2 8 16 pure)) (Phi e.4 C' P')
+unfolding run left_context_index above_context_index
+mid_y2 e new bandsT bptrT ctx dq out_new result C' P' gets i16 at_b at_p dq_is ctx_is c_is start =
+    ( gets.1
+    , (λ d probs factor left pre Ac post a_off mode hyps open_.
+        let above : List ℕ = pre ++ (Ac ++ post) in
+        let st0 : St = mb_start left above in
+        let tp : ℕ = 1 * (8 * 3 * ENTROPY_NODES) in
+        let same = hyps.1 1 bandsT bptrT omega at_b at_p in
+        let got = gets.4 d probs tp hyps.0 same omega open_ in
+        let sa : get_or above (a_off + 8) 0 ≡ get_or Ac 8 0 =
+            above_get pre Ac post a_off 8 hyps.5 (omega (hyps.4.0)) in
+        let cs : ℕ = get_or left 8 0 + get_or above (a_off + 8) 0 in
+        let ctx_eq : ctx ≡ cs = omega (ctx_is, hyps.3.3, sa, hyps.4.3) in
+        let D = blk_dqf factor 1 in
+        let Z : List ℤ = replicate 16 (pos 0) in
+        let Z384 : List ℤ = replicate 384 (pos 0) in
+        let run4 : (ℤ × ℤ) → ℕ → (ℕ × List ℤ) × BoolDecoder =
+            λ dqf cx. block_tokens spec_prims probs tp dqf 0 17 0 (tp + cx * 11 + get_or bands_x 0 0) false Z d in
+        let e_pr : run4 (dqf_of dq) ctx ≡ run4 D cs =
+            ap (λ x. run4 x ctx) (ap dqf_of dq_is ∙ hyps.2.2) ∙ ap (λ x. run4 D x) ctx_eq in
+        let sp : List ℤ → (ℕ × List ℤ) × BoolDecoder =
+            λ T. block_tokens spec_prims probs tp D 384 17 0 (tp + cs * 11 + get_or bands_x 0 0) false T d in
+        let r = mb_block a_off probs factor 24 1 st0 d in
+        let split : st0.0 ≡ Z384 ++ Z = sym (replicate-append-replicate 384 16 (pos 0)) in
+        let emb = bt_embed probs tp D Z384 384 17 0 (tp + cs * 11 + get_or bands_x 0 0) false Z d
+                    (length-replicate 384 (pos 0)) (omega (length-replicate 16 (pos 0))) omega in
+        let tokens : r.0.1 ≡ Z384 ++ (run4 D cs).0.1 = ap (λ T. (sp T).0.1) split ∙ emb in
+        let s = bt_same probs tp D 384 0 17 0 (tp + cs * 11 + get_or bands_x 0 0) false st0.0 Z d omega in
+        let out_is : out_new ≡ (run4 D cs).0.1 = got.0 ∙ ap (λ x. x.0.1) e_pr in
+        let res : min result 15 ≡ r.0.0 = got.1 ∙ ap (λ x. x.0.0) e_pr ∙ sym s.0 in
+        let flag = nz_flag 1 r.0.0 0 result refl omega res omega in
+        let nz : ℕ = blk_nz 1 r.0.0 in
+        let toks : r.0.1 ≡ Z384 ++ out_new = tokens ∙ ap (λ o. Z384 ++ o) (sym out_is) in
+        let len : 384 ≡ length Z384 = sym (length-replicate 384 (pos 0)) in
+        let dtail : drop 384 r.0.1 ≡ out_new =
+            ap (drop 384) toks ∙ ap (λ n. drop n (Z384 ++ out_new)) len ∙ drop_left Z384 out_new in
+        let tk : take 384 r.0.1 ≡ Z384 =
+            ap (take 384) toks ∙ ap (λ n. take n (Z384 ++ out_new)) len ∙ take_left Z384 out_new in
+        let Dt : List ℤ = drop 384 r.0.1 in
+        let zeros : r.0.0 ≤ 1 → (j : ℕ) → 1 ≤ j → j < 16 → at Dt j ≡ pos 0 =
+            λ small j lo hi.
+              let up : j ≡ 0 + j = omega in
+              let down : 0 + j ≡ j = omega in
+              ap (λ l. get_or l j (pos 0)) (dtail ∙ out_is)
+              ∙ ap (λ k. get_or (run4 D cs).0.1 k (pos 0)) up
+              ∙ bt_dc_only probs tp D 0 17 0 (tp + cs * 11 + get_or bands_x 0 0) false Z d omega
+                  (omega (small, s.0)) j lo hi
+              ∙ ap (λ k. get_or Z k (pos 0)) down
+              ∙ get_or-replicate (pos 0) (pos 0) 16 hi in
+        let Y : List ℤ = wht_dcs Dt in
+        let g : Ghost = (set left 8 nz, set Ac 8 nz, Y, drop 384 r.0.1) in
+        let dcL = dc_set left nz hyps.3.0 in
+        let dcA = dc_set Ac nz hyps.4.0 in
+        let c_fact : C' ≡ take 384 (gf e.4 Y r.0.1) =
+            c_is ∙ ap (λ c. put_dcs Z384 (port_y2 c out_new)) res
+            ∙ ap (λ o. put_dcs Z384 (port_y2 r.0.0 o)) (sym dtail)
+            ∙ ap (λ y. put_dcs Z384 y) (y2_same r.0.0 Dt zeros)
+            ∙ ap (λ p. put_dcs p Y) (sym tk) ∙ sym (put_dcs_take 384 r.0.1 Y)
+            ∙ ap (λ b. take 384 (gf b Y r.0.1)) (sym i16) in
+        ( r.1
+        , mb_next a_off 24 1 st0 r.0
+        , subst (λ x. Rel new x) (ap (λ x. x.1) e_pr ∙ sym s.1) got.2
+        , ( g
+          , start (pack8 (set left 8 nz)) (pack8 (set Ac 8 nz)) (get_or (set left 8 nz) 8 0)
+              (get_or (set Ac 8 nz) 8 0) (dcL.0 ∙ sym hyps.3.2) (dcA.0 ∙ sym hyps.4.2) (dcL.1 ∙ flag.1)
+              (dcA.1 ∙ flag.1)
+          , ( refl
+            , above_set pre Ac post a_off 8 nz hyps.5 (omega (hyps.4.0))
+            , c_fact
+            , refl
+            , length-set left 8 nz ∙ hyps.3.0
+            , length-set Ac 8 nz ∙ hyps.4.0
+            , bits_set left 8 nz hyps.3.0 omega hyps.3.1 flag.0
+            , bits_set Ac 8 nz hyps.4.0 omega hyps.4.1 flag.0
+            , ap length c_is ∙ put_dcs_length Z384 (port_y2 (min result 15) out_new)
+              ∙ length-replicate 384 (pos 0)
+            , subst (λ b. Y ≡ cond b Y Y) (sym i16) refl ) )
+        , ap (λ m. m d) (mb_i16 left above a_off mode probs factor (hyps.6 ∙ i16)) ))
+    )
+
+-- ---- The end
+
+final_c : (i4 : Bool) (Y T C D : List ℤ) → C ≡ take 384 (gf i4 Y T)
+    → Y ≡ cond i4 Y (wht_dcs D) → drop 384 T ≡ D
+    → C ≡ take 384 (cond i4 T (put_dcs T (wht_dcs (drop 384 T))))
+final_c true Y T C D h y d = h
+final_c false Y T C D h y d = h ∙ ap (λ x. take 384 (put_dcs T x)) (y ∙ ap wht_dcs (sym d))
+
+-- What the theorem says of the specification's result `r` (its tokens, eob mask, left and above
+-- contexts, and its decoder): the reader, the two `VP8MB`, the coefficients.
+abbrev pub MbPost : (e : Call) (new : VP8BitReader) (C : List ℤ) (lm' am' : VP8MB) (pre post : List ℕ)
+    (r : St × BoolDecoder) → Type 0
+MbPost e new C lm' am' pre post r =
+    Rel new r.1 × SameCtx lm' r.0.2
+    × ((Ac' : List ℕ) × (r.0.3 ≡ pre ++ (Ac' ++ post)) × SameCtx am' Ac')
+    × (C ≡ take 384 (cond e.4 r.0.0 (put_dcs r.0.0 (wht_dcs (drop 384 r.0.0)))))
+
+abbrev pub ReadsMb : (e : Call) (new : VP8BitReader) (C : List ℤ) (lm' am' : VP8MB) → Type 0
+ReadsMb e new C lm' am' =
+    (e.0.eof ≡ true → new.eof ≡ true)
+    × ((d : BoolDecoder) (probs : List ℕ) (factor : List ℤ) (left pre Ac post : List ℕ) (a_off mode : ℕ)
+        → Hyps e d probs factor left pre Ac post a_off mode → new.eof ≡ false
+        → MbPost e new C lm' am' pre post
+            (Whole d probs factor left pre Ac post a_off mode))
+
+pub mid_end : (e : Call) (new : VP8BitReader) (C : List ℤ) (lm' am' : VP8MB) (P : (VL VA dL dA : ℕ) → Type 0)
+    → MidM e new (λ a p f. pure) (Phi e.4 C P)
+    → ((VL VA dL dA : ℕ) → P VL VA dL dA → VL < 256 → VA < 256
+        → (lm'.nz ≡ VL) × (am'.nz ≡ VA) × (lm'.nz_dc ≡ dL) × (am'.nz_dc ≡ dA))
+    → ReadsMb e new C lm' am'
+mid_end e new C lm' am' P m fin =
+    ( m.0
+    , (λ d probs factor left pre Ac post a_off mode hyps open_.
+        let h = m.1 d probs factor left pre Ac post a_off mode hyps open_ in
+        let st = h.1 in
+        let g = h.3.0 in
+        let ms = h.3.2 in
+        let f = fin (pack8 g.0) (pack8 g.1) (get_or g.0 8 0) (get_or g.1 8 0) h.3.1 (pack_lt g.0 ms.6)
+                  (pack_lt g.1 ms.7) in
+        let here : MbPost e new C lm' am' pre post (st, h.0) =
+            ( h.2
+            , subst (λ l. SameCtx lm' l) (sym ms.0) (ms.4, ms.6, f.0, f.2)
+            , (g.1, ms.1, (ms.5, ms.7, f.1, f.3))
+            , final_c e.4 g.2 st.0 C g.3 ms.2 ms.9 ms.3 ) in
+        subst (λ r. MbPost e new C lm' am' pre post r) (sym h.4) here)
+    )

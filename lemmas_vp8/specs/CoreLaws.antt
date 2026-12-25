@@ -1,0 +1,243 @@
+-- The steps of libwebp's `VP8GetBit` and `VP8InitBitReader` against `bool_get` and
+-- `init_bool_decoder`, on numbers: `Core` is the part of the relation between the two decoders
+-- that does not depend on how the reader's struct is laid out. ReaderLaws.antt has the names.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.webp_lemmas.specs.BitLaws use Bytes, byte_lt
+from Rattle.webp_lemmas_vp8.specs.BoolLaws use
+    Normal, after_one, after_zero, bool_get_one, bool_get_zero, doubled_below, half_shift, norm_shift,
+    norm_shift_spec, shift_by, shift_by_range, split_bounds, split_of
+from Rattle.webp_lemmas_vp8.specs.ReaderLaws use
+    Framed, ValuedAt, at_hi, at_init, at_load, at_loads, at_shift, at_short, at_sub, be, be_split, be_suc,
+    framed_ahead, framed_bit_count, framed_load, framed_loads, load_byte_value, load_seven_value, loads, seven,
+    seven_start
+from Rattle.webp_spec.specs.Bits use byte
+from Rattle.webp_spec_vp8.specs.BoolDecoder use BoolDecoder, bool_get, byte_at, init_bool_decoder
+from native.Bits use bit_or-zero, bit_or_comm, mul-two-pow-bit_or
+from native.List use get_or, get_or-eq_default
+from native.Nat use mod-eq_of_lt, mul-le-mul_right, mul_comm
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- libwebp's reader holds `value` with `e` bits of the window after `l` bytes, and `range - 1`;
+-- the reference decoder is `d`, over a buffer where the partition `buf` stands at `off`.
+abbrev pub Core : (buf : List ℕ) (value range e l : ℕ) (d : BoolDecoder) (off : ℕ) → Type 0
+Core buf value range e l d off =
+    (d.range ≡ range + 1) × (128 ≤ d.range) × (d.range ≤ 255) × (d.value < d.range * 256)
+    × Framed buf e l d off × ValuedAt buf value e l d.value
+
+pub core_cong : (buf buf' : List ℕ) (value value' range range' e e' l l' : ℕ) (d : BoolDecoder) (off : ℕ)
+    → buf ≡ buf' → value ≡ value' → range ≡ range' → e ≡ e' → l ≡ l'
+    → Core buf value range e l d off → Core buf' value' range' e' l' d off
+core_cong buf buf' value value' range range' e e' l l' d off p1 p2 p3 p4 p5 h =
+    subst (λ t. Core t value' range' e' l' d off) p1
+      (subst (λ t. Core buf t range' e' l' d off) p2
+        (subst (λ t. Core buf value t e' l' d off) p3
+          (subst (λ t. Core buf value range t l' d off) p4 (subst (λ t. Core buf value range e t d off) p5 h))))
+
+pub core_decoder : (buf : List ℕ) (value range e l : ℕ) (d d' : BoolDecoder) (off : ℕ) → d ≡ d'
+    → Core buf value range e l d off → Core buf value range e l d' off
+core_decoder buf value range e l d d' off same h = subst (λ t. Core buf value range e l t off) same h
+
+pub core_normal : (buf : List ℕ) (value range e l : ℕ) (d : BoolDecoder) (off : ℕ)
+    → Core buf value range e l d off → Normal d
+core_normal buf value range e l d off c = (framed_bit_count buf e l d off c.4, c.1, c.2, c.3)
+
+-- The bits that the reader holds are the high bits of the reference value, so few bits are a
+-- small number: the shifts of the loads lose nothing.
+pub core_short : (buf : List ℕ) (value range e l : ℕ) (d : BoolDecoder) (off : ℕ)
+    → Core buf value range e l d off → e ≤ 8 → value < 256
+core_short buf value range e l d off c few =
+    at_short buf value e l d.value c.4.0 few c.4.1 (omega (c.2, c.3)) c.5
+
+-- The decoder's window, `value >> bits`.
+pub core_hi : (buf : List ℕ) → Bytes buf → (value range e l : ℕ) (d : BoolDecoder) (off : ℕ)
+    → Core buf value range e l d off → 8 ≤ e → (value / 2 ^ (e - 8) ≡ d.value / 256) × (value / 2 ^ (e - 8) ≤ range)
+core_hi buf bytes value range e l d off c lo =
+    let hi = at_hi buf bytes value e l d.value lo c.4.1 c.5 in
+    (hi, omega (hi, c.0, c.3))
+
+-- ---- The loads
+
+-- `VP8LoadNewBytes`, seven bytes.
+pub core_load_seven : (buf : List ℕ) → Bytes buf → (value range e l : ℕ) (d : BoolDecoder) (off : ℕ)
+    → Core buf value range e l d off → e ≤ 8 → l + 7 ≤ length buf + 1
+    → Core buf (bit_or (seven buf l) (value * 2 ^ 56 % 2 ^ 64)) range (e + 56) (l + 7) d off
+core_load_seven buf bytes value range e l d off c few room =
+    let short = core_short buf value range e l d off c few in
+    let taken : loads buf value l 7 ≡ bit_or (seven buf l) (value * 2 ^ 56 % 2 ^ 64) =
+        sym (load_seven_value buf bytes value l short) in
+    ( c.0, c.1, c.2, c.3
+    , framed_loads buf e l 7 d off room c.4
+    , subst (λ t. ValuedAt buf t (e + 56) (l + 7) d.value) taken (at_loads buf bytes 7 value e l d.value c.4.0 c.4.1 c.5)
+    )
+
+-- `VP8LoadFinalBytes`, one byte.
+pub core_load_byte : (buf : List ℕ) → Bytes buf → (value range e l : ℕ) (d : BoolDecoder) (off : ℕ)
+    → Core buf value range e l d off → e ≤ 8 → l < length buf
+    → Core buf (bit_or (byte buf l) (value * 2 ^ 8 % 2 ^ 64)) range (e + 8) (suc l) d off
+core_load_byte buf bytes value range e l d off c few room =
+    let short = core_short buf value range e l d off c few in
+    let taken : value * 256 + byte buf l ≡ bit_or (byte buf l) (value * 2 ^ 8 % 2 ^ 64) =
+        sym (load_byte_value value (byte buf l) short (byte_lt buf bytes l)) in
+    ( c.0, c.1, c.2, c.3
+    , framed_load buf e l d off (omega (room)) c.4
+    , subst (λ t. ValuedAt buf t (e + 8) (suc l) d.value) taken (at_load buf bytes value e l d.value c.4.0 c.4.1 c.5)
+    )
+
+-- `VP8LoadFinalBytes`, the zero byte after the end, taken once.
+pub core_load_zero : (buf : List ℕ) → Bytes buf → (value range e l : ℕ) (d : BoolDecoder) (off : ℕ)
+    → Core buf value range e l d off → e ≤ 8 → l ≡ length buf
+    → Core buf (value * 2 ^ 8 % 2 ^ 64) range (e + 8) (suc l) d off
+core_load_zero buf bytes value range e l d off c few end =
+    let short = core_short buf value range e l d off c few in
+    let past : byte buf l ≡ 0 = get_or-eq_default buf 0 {n = l} (omega (end)) in
+    let taken : value * 256 + byte buf l ≡ value * 2 ^ 8 % 2 ^ 64 = omega (past, short) in
+    ( c.0, c.1, c.2, c.3
+    , framed_load buf e l d off (omega (end)) c.4
+    , subst (λ t. ValuedAt buf t (e + 8) (suc l) d.value) taken (at_load buf bytes value e l d.value c.4.0 c.4.1 c.5)
+    )
+
+-- ---- `VP8GetBit` after its load
+
+-- The state after the decision, where `r` is the range before it is normalized.
+abbrev pub Decided : (buf : List ℕ) (value r e l : ℕ) (d : BoolDecoder) (off : ℕ) → Type 0
+Decided buf value r e l d off =
+    (0 < r) × (r < 256) × (norm_shift r ≤ 7) × (r * 2 ^ norm_shift r < 256) × (1 ≤ r * 2 ^ norm_shift r)
+    × (d.range ≤ 254)
+    × Core buf value (r * 2 ^ norm_shift r - 1) (e - norm_shift r) l d off
+
+-- Both branches end alike: `d1` is the reference decoder after its decision, `r` its range.
+decided_core : (buf : List ℕ) → Bytes buf → (value e l : ℕ) (d1 : BoolDecoder) (off : ℕ)
+    → 0 < d1.range → d1.range ≤ 254 → d1.value < d1.range * 256 → 8 ≤ e
+    → Framed buf e l d1 off → ValuedAt buf value e l d1.value
+    → Decided buf value d1.range e l (shift_by d1 (norm_shift d1.range)) off
+decided_core buf bytes value e l d1 off lo hi below wide f h =
+    let r = d1.range in
+    let k = norm_shift r in
+    let ns = norm_shift_spec r lo omega in
+    let sh = at_shift buf bytes value e l d1 off k r f h wide ns.0 below (omega (ns.2)) in
+    let range_is : (shift_by d1 k).range ≡ r * 2 ^ k = shift_by_range d1 k ∙ mod-eq_of_lt (omega (ns.2)) in
+    let most = doubled_below r k hi ns.2 in
+    ( lo, omega, ns.0, ns.2, omega (ns.1)
+    , omega (range_is, most)
+    , ( omega (range_is, ns.1), omega (range_is, ns.1), omega (range_is, ns.2), omega (range_is, sh.2)
+      , sh.0, sh.1 )
+    )
+
+-- The split of libwebp, on `range - 1`, is the split of the reference decoder less one.
+split_is : (range dr prob : ℕ) → dr ≡ range + 1 → split_of dr prob ≡ range * prob / 2 ^ 8 + 1
+split_is range dr prob same =
+    let less : dr - 1 ≡ range = omega in
+    ap (λ t. 1 + t * prob / 2 ^ 8) less ∙ omega
+
+-- `VP8GetBit` decodes a one.
+pub core_one : (buf : List ℕ) → Bytes buf → (value range e l : ℕ) (d : BoolDecoder) (off prob : ℕ)
+    → Core buf value range e l d off → 8 ≤ e → prob ≤ 255
+    → range * prob / 2 ^ 8 < value / 2 ^ (e - 8)
+    → ((bool_get d prob).0 ≡ true) × ((range * prob / 2 ^ 8 + 1) * 2 ^ (e - 8) ≤ value)
+      × (prob ≡ 128 → norm_shift (range - range * prob / 2 ^ 8) ≤ 1)
+      × Decided buf (value - (range * prob / 2 ^ 8 + 1) * 2 ^ (e - 8)) (range - range * prob / 2 ^ 8) e l
+          (bool_get d prob).1 off
+core_one buf bytes value range e l d off prob c lo small one =
+    let split = range * prob / 2 ^ 8 in
+    let s = split_of d.range prob in
+    let same : s ≡ split + 1 = split_is range d.range prob c.0 in
+    let hi = core_hi buf bytes value range e l d off c lo in
+    let above : s * 256 ≤ d.value = omega (same, hi.0, one) in
+    let normal = core_normal buf value range e l d off c in
+    let got = bool_get_one d prob normal (framed_ahead buf bytes e l d off c.4) small above in
+    let inside = split_bounds d.range prob (omega (c.1)) small in
+    let d1 = after_one d prob in
+    let r_is : d.range - s ≡ range - split = omega (same, c.0) in
+    let sub = at_sub buf bytes value e l d.value s lo c.4.1 c.5 above in
+    let done : Decided buf (value - s * 2 ^ (e - 8)) (d.range - s) e l (shift_by d1 (norm_shift (d.range - s))) off =
+        decided_core buf bytes (value - s * 2 ^ (e - 8)) e l d1 off (omega (inside.1)) (omega (inside.0, c.2))
+          (omega (above, c.3, inside.1)) lo c.4 sub.1 in
+    let there : Decided buf (value - s * 2 ^ (e - 8)) (d.range - s) e l (bool_get d prob).1 off =
+        subst (λ t. Decided buf (value - s * 2 ^ (e - 8)) (d.range - s) e l t off) (sym (ap (λ t. t.1) got)) done in
+    let halves = half_shift d.range c.1 c.2 in
+    ( ap (λ t. t.0) got
+    , subst (λ t. t * 2 ^ (e - 8) ≤ value) same sub.0
+    , (λ half. subst (λ t. norm_shift t ≤ 1) r_is (subst (λ t. norm_shift (d.range - split_of d.range t) ≤ 1) (sym half) halves.0))
+    , subst (λ t. Decided buf (value - t * 2 ^ (e - 8)) (range - split) e l (bool_get d prob).1 off) same
+        (subst (λ t. Decided buf (value - s * 2 ^ (e - 8)) t e l (bool_get d prob).1 off) r_is there)
+    )
+
+-- `VP8GetBit` decodes a zero.
+pub core_zero : (buf : List ℕ) → Bytes buf → (value range e l : ℕ) (d : BoolDecoder) (off prob : ℕ)
+    → Core buf value range e l d off → 8 ≤ e → prob ≤ 255
+    → value / 2 ^ (e - 8) ≤ range * prob / 2 ^ 8
+    → ((bool_get d prob).0 ≡ false)
+      × (prob ≡ 128 → norm_shift (range * prob / 2 ^ 8 + 1) ≤ 1)
+      × Decided buf value (range * prob / 2 ^ 8 + 1) e l (bool_get d prob).1 off
+core_zero buf bytes value range e l d off prob c lo small low =
+    let split = range * prob / 2 ^ 8 in
+    let s = split_of d.range prob in
+    let same : s ≡ split + 1 = split_is range d.range prob c.0 in
+    let hi = core_hi buf bytes value range e l d off c lo in
+    let below : d.value < s * 256 = omega (same, hi.0, low) in
+    let normal = core_normal buf value range e l d off c in
+    let got = bool_get_zero d prob normal (framed_ahead buf bytes e l d off c.4) small below in
+    let inside = split_bounds d.range prob (omega (c.1)) small in
+    let d1 = after_zero d prob in
+    let done : Decided buf value s e l (shift_by d1 (norm_shift s)) off =
+        decided_core buf bytes value e l d1 off (omega (inside.0)) (omega (inside.1, c.2)) below lo c.4 c.5 in
+    let there : Decided buf value s e l (bool_get d prob).1 off =
+        subst (λ t. Decided buf value s e l t off) (sym (ap (λ t. t.1) got)) done in
+    let halves = half_shift d.range c.1 c.2 in
+    ( ap (λ t. t.0) got
+    , (λ half. subst (λ t. norm_shift t ≤ 1) same (subst (λ t. norm_shift (split_of d.range t) ≤ 1) (sym half) halves.1))
+    , subst (λ t. Decided buf value t e l (bool_get d prob).1 off) same there
+    )
+
+-- ---- `VP8InitBitReader`
+
+init_fields : (whole : List ℕ) (start sz : ℕ) → 2 ≤ sz
+    → ((init_bool_decoder whole start sz).input ≡ whole)
+      × ((init_bool_decoder whole start sz).pos ≡ start + 2)
+      × ((init_bool_decoder whole start sz).input_len ≡ sz - 2)
+      × ((init_bool_decoder whole start sz).range ≡ 255)
+      × ((init_bool_decoder whole start sz).value
+          ≡ bit_or (byte_at whole start * 2 ^ 8 % 2 ^ 32) (byte_at whole (start + 1)))
+      × ((init_bool_decoder whole start sz).bit_count ≡ 0)
+unfolding init_bool_decoder
+init_fields whole start sz two = grind
+
+be_two : (buf : List ℕ) → be buf 2 ≡ byte buf 0 * 256 + byte buf 1
+unfolding be
+be_two buf = omega
+
+pub be_one : (buf : List ℕ) → be buf 1 ≡ byte buf 0
+unfolding be
+be_one buf = omega
+
+-- After `g + 1` bytes, of a partition of two bytes or more whose first byte is not 0xff.
+pub core_init : (buf : List ℕ) → Bytes buf → (g : ℕ) (whole : List ℕ) (start : ℕ)
+    → ((i : ℕ) → i < length buf → byte_at whole (start + i) ≡ byte buf i)
+    → 2 ≤ length buf → suc g ≤ length buf → byte buf 0 < 255
+    → Core buf (be buf (suc g)) 254 (8 * suc g) (suc g) (init_bool_decoder whole start (length buf)) start
+core_init buf bytes g whole start part two room first =
+    let d = init_bool_decoder whole start (length buf) in
+    let f = init_fields whole start (length buf) two in
+    let here : start ≡ start + 0 = omega in
+    let b0 : byte_at whole start ≡ byte buf 0 = ap (byte_at whole) here ∙ part 0 omega in
+    let b1 : byte_at whole (start + 1) ≡ byte buf 1 = part 1 omega in
+    let small0 = byte_lt buf bytes 0 in
+    let small1 = byte_lt buf bytes 1 in
+    let fits : byte buf 0 * 2 ^ 8 % 2 ^ 32 ≡ byte buf 0 * 2 ^ 8 = omega in
+    let value_is : d.value ≡ be buf 2 =
+        f.4
+        ∙ ap (λ t. bit_or (t * 2 ^ 8 % 2 ^ 32) (byte_at whole (start + 1))) b0
+        ∙ ap (λ t. bit_or (byte buf 0 * 2 ^ 8 % 2 ^ 32) t) b1
+        ∙ ap (λ t. bit_or t (byte buf 1)) fits
+        ∙ mul-two-pow-bit_or 8 (byte buf 0) (byte buf 1) small1
+        ∙ sym (be_two buf) in
+    ( f.3, omega (f.3), omega (f.3), omega (f.3, value_is, be_two buf, small1)
+    , ( omega, omega, omega, f.5 ∙ omega, f.1 ∙ omega, f.2 ∙ omega
+      , (λ i lt. ap (λ t. byte_at t (start + i)) f.0 ∙ part i lt) )
+    , subst (λ t. ValuedAt buf (be buf (suc g)) (8 * suc g) (suc g) t) (sym value_is) (at_init buf bytes g)
+    )

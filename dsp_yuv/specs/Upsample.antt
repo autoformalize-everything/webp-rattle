@@ -1,0 +1,316 @@
+-- libwebp's fancy upsampler (`UpsampleRgbaLinePair_C` of `upsampling.c`) on rows, and the
+-- specification's `upsample_line_pair` on a frame.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.dsp_yuv.specs.Packed use Diag, Packs, Reads, diag03_packed, diag12_packed, edge_packed, half_packed
+from Rattle.dsp_yuv.specs.Yuv use put_at, put_rgb, put_rgba_at
+from Rattle.webp_spec_vp8.specs.Basics use basics_computes, for_count, for_range, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.Frame use Frame
+from Rattle.webp_spec_vp8.specs.ToRGBA use
+    clip8, mul_hi, put_rgba, rd_plane, upsample_line_pair, wr_plane, yuv_to_b, yuv_to_g, yuv_to_r
+from RattleOwnership.References use RefValue
+from Rattle.webp_lemmas.specs.BitLaws use Bytes, byte_at, byte_lt
+from native.Bits use bit_and-two-pow-sub-one
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- An optional row, as a clause sees an `Option<&[u8]>`.
+abbrev pub row_now : Option (RefValue (List ℕ)) → Option (List ℕ)
+row_now None = None
+row_now (Some r) = Some r.now
+
+-- ---- The filter, one sample at a time (as the specification writes it)
+
+-- The pixel at an end of a row: (3, 1) / 4 of the two chroma rows.
+abbrev pub edge : (a b : ℕ) → ℕ
+edge a b = (3 * a + b + 2) / 2 ^ 2
+
+-- With the samples [tl t] over [l c]: (tl + 3 t + 3 l + c + 8) / 8 and (3 tl + t + l + 3 c + 8) / 8.
+abbrev pub diag12 : (tl t l c : ℕ) → ℕ
+diag12 tl t l c = (tl + t + l + c + 8 + 2 * (t + l)) / 2 ^ 3
+
+abbrev pub diag03 : (tl t l c : ℕ) → ℕ
+diag03 tl t l c = (tl + t + l + c + 8 + 2 * (tl + c)) / 2 ^ 3
+
+-- The chroma of the pixels `2 x - 1` (odd) and `2 x` (even) of the top and of the bottom row,
+-- from the samples `x - 1` and `x` of the top chroma row `t` and of the current one `c`:
+-- the (9, 3, 3, 1) / 16 filter.
+abbrev pub top_odd : (t c : List ℕ) (x : ℕ) → ℕ
+top_odd t c x =
+    (diag12 (rd_plane t (x - 1)) (rd_plane t x) (rd_plane c (x - 1)) (rd_plane c x) + rd_plane t (x - 1)) / 2 ^ 1
+
+abbrev pub top_even : (t c : List ℕ) (x : ℕ) → ℕ
+top_even t c x =
+    (diag03 (rd_plane t (x - 1)) (rd_plane t x) (rd_plane c (x - 1)) (rd_plane c x) + rd_plane t x) / 2 ^ 1
+
+abbrev pub bottom_odd : (t c : List ℕ) (x : ℕ) → ℕ
+bottom_odd t c x =
+    (diag03 (rd_plane t (x - 1)) (rd_plane t x) (rd_plane c (x - 1)) (rd_plane c x) + rd_plane c (x - 1)) / 2 ^ 1
+
+abbrev pub bottom_even : (t c : List ℕ) (x : ℕ) → ℕ
+bottom_even t c x =
+    (diag12 (rd_plane t (x - 1)) (rd_plane t x) (rd_plane c (x - 1)) (rd_plane c x) + rd_plane c x) / 2 ^ 1
+
+-- ---- One call of the upsampler, on rows
+
+-- The first pixel of each row.
+unfoldable pub first_step : (ty : List ℕ) (by : Option (List ℕ)) (tu tv cu cv : List ℕ) (td bd : ℕ)
+    (out : List ℕ) → List ℕ
+first_step ty by tu tv cu cv td bd out =
+    let out : List ℕ =
+      put_at out td (rd_plane ty 0) (edge (rd_plane tu 0) (rd_plane cu 0)) (edge (rd_plane tv 0) (rd_plane cv 0)) in
+    elim by [
+      | None ↦ out
+      | Some row ↦
+        put_at out bd (rd_plane row 0) (edge (rd_plane cu 0) (rd_plane tu 0)) (edge (rd_plane cv 0) (rd_plane tv 0))
+    ]
+
+-- The pixels `2 x - 1` and `2 x` of each row.
+unfoldable pub pair_step : (ty : List ℕ) (by : Option (List ℕ)) (tu tv cu cv : List ℕ) (td bd : ℕ)
+    (x : ℕ) (out : List ℕ) → List ℕ
+pair_step ty by tu tv cu cv td bd x out =
+    let out : List ℕ =
+      put_at
+        (put_at out (td + (2 * x - 1) * 4) (rd_plane ty (2 * x - 1)) (top_odd tu cu x) (top_odd tv cv x))
+        (td + 2 * x * 4) (rd_plane ty (2 * x)) (top_even tu cu x) (top_even tv cv x) in
+    elim by [
+      | None ↦ out
+      | Some row ↦
+        put_at
+          (put_at out (bd + (2 * x - 1) * 4) (rd_plane row (2 * x - 1)) (bottom_odd tu cu x) (bottom_odd tv cv x))
+          (bd + 2 * x * 4) (rd_plane row (2 * x)) (bottom_even tu cu x) (bottom_even tv cv x)
+    ]
+
+-- The last pixel of each row of an even width.
+unfoldable pub last_step : (ty : List ℕ) (by : Option (List ℕ)) (tu tv cu cv : List ℕ) (td bd len : ℕ)
+    (out : List ℕ) → List ℕ
+last_step ty by tu tv cu cv td bd len out =
+    let last : ℕ = (len - 1) / 2 ^ 1 in
+    let out : List ℕ =
+      put_at out (td + (len - 1) * 4) (rd_plane ty (len - 1)) (edge (rd_plane tu last) (rd_plane cu last))
+        (edge (rd_plane tv last) (rd_plane cv last)) in
+    elim by [
+      | None ↦ out
+      | Some row ↦
+        put_at out (bd + (len - 1) * 4) (rd_plane row (len - 1)) (edge (rd_plane cu last) (rd_plane tu last))
+          (edge (rd_plane cv last) (rd_plane tv last))
+    ]
+
+-- `UpsampleRgbaLinePair_C(top_y, bottom_y, top_u, top_v, cur_u, cur_v, top_dst, bottom_dst, len)`:
+-- `ty`, `by` are the two rows of luma (`by = None` for a single row), `tu`, `tv` and `cu`, `cv`
+-- the two rows of chroma, `td` and `bd` the byte offsets in `out` of the two rows of pixels.
+unfoldable pub upsample_rows : (ty : List ℕ) (by : Option (List ℕ)) (tu tv cu cv : List ℕ) (out : List ℕ)
+    (td bd len : ℕ) → List ℕ
+upsample_rows ty by tu tv cu cv out td bd len =
+    let last : ℕ = (len - 1) / 2 ^ 1 in
+    let out : List ℕ = first_step ty by tu tv cu cv td bd out in
+    let out : List ℕ = for_range 1 (last + 1) out (pair_step ty by tu tv cu cv td bd) in
+    if eqb (len % 2) 0 then last_step ty by tu tv cu cv td bd len out else out
+
+-- ---- The loop of the port
+
+-- The invariant of the loop over the pairs of pixels: `dst`, `tl_uv`, `l_uv` and `x` after some
+-- turns, from the buffer `old` on entry.
+abbrev pub Pairs : (ty : List ℕ) (by : Option (List ℕ)) (tu tv cu cv old : List ℕ) (td bd len : ℕ)
+    (dst : List ℕ) (tl_uv l_uv x : ℕ) → Type 0
+Pairs ty by tu tv cu cv old td bd len dst tl_uv l_uv x =
+    (1 ≤ x) × (x ≤ (len - 1) / 2 ^ 1 + 1)
+    × (dst ≡ for_count (x - 1) 1 (first_step ty by tu tv cu cv td bd old) (pair_step ty by tu tv cu cv td bd))
+    × Packs tl_uv (rd_plane tu (x - 1)) (rd_plane tv (x - 1))
+    × Packs l_uv (rd_plane cu (x - 1)) (rd_plane cv (x - 1))
+
+-- ---- Loops of the specification
+
+-- The last turn of a loop.
+pub for_count_snoc : {S : Type 0} (n i : ℕ) (s : S) (f : ℕ → S → S)
+    → for_count (suc n) i s f ≡ f (i + n) (for_count n i s f)
+unfolding for_count
+for_count_snoc zero i s f = let same : i ≡ i + 0 = omega in ap (λ j. f j s) same
+for_count_snoc (suc n) i s f =
+    let same : suc i + n ≡ i + suc n = omega in
+    for_count_snoc n (suc i) (f i s) f ∙ ap (λ j. f j (for_count n (suc i) (f i s) f)) same
+
+-- One more turn of a loop that counts from 1.
+pub range_next : {S : Type 0} (f : ℕ → S → S) (s cur new : S) (x x' : ℕ) → 1 ≤ x → x' ≡ x + 1
+    → cur ≡ for_count (x - 1) 1 s f → new ≡ f x cur → new ≡ for_count (x' - 1) 1 s f
+range_next f s cur new x x' ge next at step =
+    let more : x' - 1 ≡ suc (x - 1) = omega in
+    let index : 1 + (x - 1) ≡ x = omega in
+    step
+    ∙ ap (f x) at
+    ∙ sym (ap (λ j. f j (for_count (x - 1) 1 s f)) index)
+    ∙ sym (for_count_snoc (x - 1) 1 s f)
+    ∙ sym (ap (λ n. for_count n 1 s f) more)
+
+-- ---- From the port's packed values to the samples
+
+-- The two chroma samples at `x`, as `LOAD_UV` packs them.
+pub packs_at : (us vs : List ℕ) (x a a' w : ℕ) → get_elem? us x ≡ Some a → get_elem? vs x ≡ Some a'
+    → a < 256 → a' < 256 → w ≡ a + 65536 * a' → Packs w (rd_plane us x) (rd_plane vs x)
+packs_at us vs x a a' w at at' small small' is =
+    let u_is : rd_plane us x ≡ a = byte_at us x a at in
+    let v_is : rd_plane vs x ≡ a' = byte_at vs x a' at' in
+    (omega (u_is, small), omega (v_is, small'), omega (u_is, v_is, is))
+
+-- The samples that the next turn starts from.
+pub packs_next : (us vs : List ℕ) (x x' w : ℕ) → x' ≡ x + 1 → Packs w (rd_plane us x) (rd_plane vs x)
+    → Packs w (rd_plane us (x' - 1)) (rd_plane vs (x' - 1))
+packs_next us vs x x' w next p =
+    let same : x ≡ x' - 1 = omega in
+    subst (λ j. Packs w (rd_plane us j) (rd_plane vs j)) same p
+
+-- A pixel at an end of a row, as the port writes it.
+pub edge_written : (out new d : List ℕ) (o i y a a' b b' tl l w : ℕ)
+    → get_elem? d i ≡ Some y → Packs tl a a' → Packs l b b' → w ≡ (3 * tl + l + 131074) / 2 ^ 2
+    → new ≡ put_at out o y (bit_and w 255 % 2 ^ 8) (w / 2 ^ 16 % 2 ^ 8)
+    → new ≡ put_at out o (rd_plane d i) (edge a b) (edge a' b')
+edge_written out new d o i y a a' b b' tl l w at pt pl ew written =
+    let lanes = edge_packed a a' b b' tl l w pt pl ew in
+    written
+    ∙ ap (λ s. put_at out o s (bit_and w 255 % 2 ^ 8) (w / 2 ^ 16 % 2 ^ 8)) (sym (byte_at d i y at))
+    ∙ ap (λ s. put_at out o (rd_plane d i) s (w / 2 ^ 16 % 2 ^ 8)) lanes.0
+    ∙ ap (λ s. put_at out o (rd_plane d i) (edge a b) s) lanes.1
+
+-- A pixel inside a row, as the port writes it.
+pub half_written : (out new d : List ℕ) (o i y du dv s_u s_v dg s w : ℕ)
+    → get_elem? d i ≡ Some y → Diag dg du dv → Packs s s_u s_v → w ≡ (dg + s) / 2 ^ 1
+    → new ≡ put_at out o y (bit_and w 255 % 2 ^ 8) (w / 2 ^ 16 % 2 ^ 8)
+    → new ≡ put_at out o (rd_plane d i) ((du + s_u) / 2 ^ 1) ((dv + s_v) / 2 ^ 1)
+half_written out new d o i y du dv s_u s_v dg s w at dgs ps ew written =
+    let lanes = half_packed du dv s_u s_v dg s w dgs ps ew in
+    written
+    ∙ ap (λ s. put_at out o s (bit_and w 255 % 2 ^ 8) (w / 2 ^ 16 % 2 ^ 8)) (sym (byte_at d i y at))
+    ∙ ap (λ s. put_at out o (rd_plane d i) s (w / 2 ^ 16 % 2 ^ 8)) lanes.0
+    ∙ ap (λ s. put_at out o (rd_plane d i) ((du + s_u) / 2 ^ 1) s) lanes.1
+
+-- ---- The steps, by whether there is a bottom row
+
+pub first_none : (ty : List ℕ) (by : Option (List ℕ)) (tu tv cu cv : List ℕ) (td bd : ℕ) (out n1 : List ℕ)
+    → by ≡ None
+    → n1 ≡ put_at out td (rd_plane ty 0) (edge (rd_plane tu 0) (rd_plane cu 0)) (edge (rd_plane tv 0) (rd_plane cv 0))
+    → n1 ≡ first_step ty by tu tv cu cv td bd out
+unfolding first_step
+first_none ty None tu tv cu cv td bd out n1 none e1 = e1
+first_none ty (Some row) tu tv cu cv td bd out n1 none e1 = absurd (cc none)
+
+pub first_some : (ty : List ℕ) (by : Option (List ℕ)) (row tu tv cu cv : List ℕ) (td bd : ℕ) (out n1 n2 : List ℕ)
+    → by ≡ Some row
+    → n1 ≡ put_at out td (rd_plane ty 0) (edge (rd_plane tu 0) (rd_plane cu 0)) (edge (rd_plane tv 0) (rd_plane cv 0))
+    → n2 ≡ put_at n1 bd (rd_plane row 0) (edge (rd_plane cu 0) (rd_plane tu 0)) (edge (rd_plane cv 0) (rd_plane tv 0))
+    → n2 ≡ first_step ty by tu tv cu cv td bd out
+first_some ty by row tu tv cu cv td bd out n1 n2 some e1 e2 =
+    e2
+    ∙ ap (λ l. put_at l bd (rd_plane row 0) (edge (rd_plane cu 0) (rd_plane tu 0)) (edge (rd_plane cv 0) (rd_plane tv 0))) e1
+    ∙ unfold first_step in refl
+    ∙ sym (ap (λ b. first_step ty b tu tv cu cv td bd out) some)
+
+pub pair_none : (ty : List ℕ) (by : Option (List ℕ)) (tu tv cu cv : List ℕ) (td bd x : ℕ) (out n1 n2 : List ℕ)
+    → by ≡ None
+    → n1 ≡ put_at out (td + (2 * x - 1) * 4) (rd_plane ty (2 * x - 1)) (top_odd tu cu x) (top_odd tv cv x)
+    → n2 ≡ put_at n1 (td + 2 * x * 4) (rd_plane ty (2 * x)) (top_even tu cu x) (top_even tv cv x)
+    → n2 ≡ pair_step ty by tu tv cu cv td bd x out
+pair_none ty by tu tv cu cv td bd x out n1 n2 none e1 e2 =
+    e2
+    ∙ ap (λ l. put_at l (td + 2 * x * 4) (rd_plane ty (2 * x)) (top_even tu cu x) (top_even tv cv x)) e1
+    ∙ unfold pair_step in refl
+    ∙ sym (ap (λ b. pair_step ty b tu tv cu cv td bd x out) none)
+
+pub pair_some : (ty : List ℕ) (by : Option (List ℕ)) (row tu tv cu cv : List ℕ) (td bd x : ℕ)
+    (out n1 n2 n3 n4 : List ℕ)
+    → by ≡ Some row
+    → n1 ≡ put_at out (td + (2 * x - 1) * 4) (rd_plane ty (2 * x - 1)) (top_odd tu cu x) (top_odd tv cv x)
+    → n2 ≡ put_at n1 (td + 2 * x * 4) (rd_plane ty (2 * x)) (top_even tu cu x) (top_even tv cv x)
+    → n3 ≡ put_at n2 (bd + (2 * x - 1) * 4) (rd_plane row (2 * x - 1)) (bottom_odd tu cu x) (bottom_odd tv cv x)
+    → n4 ≡ put_at n3 (bd + 2 * x * 4) (rd_plane row (2 * x)) (bottom_even tu cu x) (bottom_even tv cv x)
+    → n4 ≡ pair_step ty by tu tv cu cv td bd x out
+pair_some ty by row tu tv cu cv td bd x out n1 n2 n3 n4 some e1 e2 e3 e4 =
+    e4
+    ∙ ap (λ l. put_at l (bd + 2 * x * 4) (rd_plane row (2 * x)) (bottom_even tu cu x) (bottom_even tv cv x)) e3
+    ∙ ap (λ l. put_at
+            (put_at l (bd + (2 * x - 1) * 4) (rd_plane row (2 * x - 1)) (bottom_odd tu cu x) (bottom_odd tv cv x))
+            (bd + 2 * x * 4) (rd_plane row (2 * x)) (bottom_even tu cu x) (bottom_even tv cv x)) e2
+    ∙ ap (λ l. put_at
+            (put_at
+              (put_at l (td + 2 * x * 4) (rd_plane ty (2 * x)) (top_even tu cu x) (top_even tv cv x))
+              (bd + (2 * x - 1) * 4) (rd_plane row (2 * x - 1)) (bottom_odd tu cu x) (bottom_odd tv cv x))
+            (bd + 2 * x * 4) (rd_plane row (2 * x)) (bottom_even tu cu x) (bottom_even tv cv x)) e1
+    ∙ unfold pair_step in refl
+    ∙ sym (ap (λ b. pair_step ty b tu tv cu cv td bd x out) some)
+
+pub last_none : (ty : List ℕ) (by : Option (List ℕ)) (tu tv cu cv : List ℕ) (td bd len : ℕ) (out n1 : List ℕ)
+    → by ≡ None
+    → n1 ≡ put_at out (td + (len - 1) * 4) (rd_plane ty (len - 1))
+            (edge (rd_plane tu ((len - 1) / 2 ^ 1)) (rd_plane cu ((len - 1) / 2 ^ 1)))
+            (edge (rd_plane tv ((len - 1) / 2 ^ 1)) (rd_plane cv ((len - 1) / 2 ^ 1)))
+    → n1 ≡ last_step ty by tu tv cu cv td bd len out
+last_none ty by tu tv cu cv td bd len out n1 none e1 =
+    e1 ∙ unfold last_step in refl ∙ sym (ap (λ b. last_step ty b tu tv cu cv td bd len out) none)
+
+pub last_some : (ty : List ℕ) (by : Option (List ℕ)) (row tu tv cu cv : List ℕ) (td bd len : ℕ)
+    (out n1 n2 : List ℕ)
+    → by ≡ Some row
+    → n1 ≡ put_at out (td + (len - 1) * 4) (rd_plane ty (len - 1))
+            (edge (rd_plane tu ((len - 1) / 2 ^ 1)) (rd_plane cu ((len - 1) / 2 ^ 1)))
+            (edge (rd_plane tv ((len - 1) / 2 ^ 1)) (rd_plane cv ((len - 1) / 2 ^ 1)))
+    → n2 ≡ put_at n1 (bd + (len - 1) * 4) (rd_plane row (len - 1))
+            (edge (rd_plane cu ((len - 1) / 2 ^ 1)) (rd_plane tu ((len - 1) / 2 ^ 1)))
+            (edge (rd_plane cv ((len - 1) / 2 ^ 1)) (rd_plane tv ((len - 1) / 2 ^ 1)))
+    → n2 ≡ last_step ty by tu tv cu cv td bd len out
+last_some ty by row tu tv cu cv td bd len out n1 n2 some e1 e2 =
+    e2
+    ∙ ap (λ l. put_at l (bd + (len - 1) * 4) (rd_plane row (len - 1))
+            (edge (rd_plane cu ((len - 1) / 2 ^ 1)) (rd_plane tu ((len - 1) / 2 ^ 1)))
+            (edge (rd_plane cv ((len - 1) / 2 ^ 1)) (rd_plane tv ((len - 1) / 2 ^ 1)))) e1
+    ∙ unfold last_step in refl
+    ∙ sym (ap (λ b. last_step ty b tu tv cu cv td bd len out) some)
+
+-- The samples that the loop ends with are the last ones.
+pub packs_last : (us vs : List ℕ) (x len w : ℕ) → 1 ≤ x → x ≤ (len - 1) / 2 ^ 1 + 1 → (len - 1) / 2 ^ 1 < x
+    → Packs w (rd_plane us (x - 1)) (rd_plane vs (x - 1))
+    → Packs w (rd_plane us ((len - 1) / 2 ^ 1)) (rd_plane vs ((len - 1) / 2 ^ 1))
+packs_last us vs x len w ge le done p =
+    let same : x - 1 ≡ (len - 1) / 2 ^ 1 = omega in
+    subst (λ j. Packs w (rd_plane us j) (rd_plane vs j)) same p
+
+-- The whole call, for an even and for an odd width.
+pub rows_even : (ty : List ℕ) (by : Option (List ℕ)) (tu tv cu cv old : List ℕ) (td bd len x : ℕ)
+    (mid new : List ℕ)
+    → 1 ≤ x → x ≤ (len - 1) / 2 ^ 1 + 1 → (len - 1) / 2 ^ 1 < x
+    → mid ≡ for_count (x - 1) 1 (first_step ty by tu tv cu cv td bd old) (pair_step ty by tu tv cu cv td bd)
+    → bit_and len 1 ≡ 0
+    → new ≡ last_step ty by tu tv cu cv td bd len mid
+    → new ≡ upsample_rows ty by tu tv cu cv old td bd len
+rows_even ty by tu tv cu cv old td bd len x mid new ge le done at even e =
+    let first = first_step ty by tu tv cu cv td bd old in
+    let step = pair_step ty by tu tv cu cv td bd in
+    let turns : x - 1 ≡ (len - 1) / 2 ^ 1 + 1 - 1 = omega in
+    let rem : len % 2 ≡ 0 = omega (bit_and-two-pow-sub-one 1 len, even) in
+    let all = for_count ((len - 1) / 2 ^ 1 + 1 - 1) 1 first step in
+    e
+    ∙ ap (λ l. last_step ty by tu tv cu cv td bd len l) (at ∙ ap (λ n. for_count n 1 first step) turns)
+    ∙ sym (ap (λ r. if eqb r 0 then last_step ty by tu tv cu cv td bd len all else all) rem)
+    ∙ unfold upsample_rows in refl
+
+pub rows_odd : (ty : List ℕ) (by : Option (List ℕ)) (tu tv cu cv old : List ℕ) (td bd len x : ℕ)
+    (mid new : List ℕ)
+    → 1 ≤ x → x ≤ (len - 1) / 2 ^ 1 + 1 → (len - 1) / 2 ^ 1 < x
+    → mid ≡ for_count (x - 1) 1 (first_step ty by tu tv cu cv td bd old) (pair_step ty by tu tv cu cv td bd)
+    → bit_and len 1 ≢ 0
+    → new ≡ mid
+    → new ≡ upsample_rows ty by tu tv cu cv old td bd len
+rows_odd ty by tu tv cu cv old td bd len x mid new ge le done at odd e =
+    let first = first_step ty by tu tv cu cv td bd old in
+    let step = pair_step ty by tu tv cu cv td bd in
+    let turns : x - 1 ≡ (len - 1) / 2 ^ 1 + 1 - 1 = omega in
+    let low : bit_and len 1 ≡ len % 2 = bit_and-two-pow-sub-one 1 len in
+    let rem : len % 2 ≡ 1 = grind only (low, odd) in
+    let all = for_count ((len - 1) / 2 ^ 1 + 1 - 1) 1 first step in
+    e
+    ∙ at ∙ ap (λ n. for_count n 1 first step) turns
+    ∙ sym (ap (λ r. if eqb r 0 then last_step ty by tu tv cu cv td bd len all else all) rem)
+    ∙ unfold upsample_rows in refl

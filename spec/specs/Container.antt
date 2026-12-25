@@ -1,0 +1,219 @@
+-- The WebP container, as a declarative grammar.
+-- Translated from webp-lean/WebP/Spec/Container.lean (RFC 9649 §2).
+--
+-- `Demux d L` holds when the file `d` is a well-formed WebP file whose reconstruction-relevant
+-- content is `L`. It is a relation, written to mirror the RFC text; a parser is correct when it
+-- gives `L` exactly for the files `d` with `Demux d L` (soundness and completeness).
+--
+-- Reading decisions (all MUST-level requirements of §2 are enforced, plus the reader SHOULD of
+-- §2.7 to reject out-of-order reconstruction chunks):
+--
+-- * §2.4: the file size field gives the extent of the chunk list exactly ("the total size of the
+--   chunks that follow plus 4 bytes for the 'WEBP' FourCC"), is at most `2^32 - 10`, and trailing
+--   data after it is ignored ("Readers MAY parse such files, ignoring the trailing data").
+-- * §2.3: each chunk is header + payload + one padding byte if the size is odd. The padding
+--   byte's value is not checked (it only matters for RIFF conformance).
+-- * §2.5/§2.6: a simple file starts with one 'VP8 ' or 'VP8L' chunk. **[interp]** Strictly the
+--   simple layouts contain nothing else, and §2.7.1.6 only places unknown chunks in extended
+--   files; but "Readers SHOULD ignore these chunks", and libwebp's own conformance vectors are
+--   simple files followed by unknown chunks, so further chunks are accepted (and ignored) as long
+--   as none of them is a reconstruction chunk.
+-- * §2.7: extended files start with 'VP8X' (payload ≥ 10 bytes: "Future specifications may add
+--   more fields. Unknown fields MUST be ignored."). The chunks needed for reconstruction,
+--   'VP8X', 'ICCP', 'ANIM', 'ANMF', 'ALPH', 'VP8 ', 'VP8L', must appear in the order
+--   `VP8X ICCP* ANIM? (ALPH? bitstream | ANMF+)`; metadata ('EXIF', 'XMP ') and unknown chunks
+--   "MAY appear out of order", i.e. anywhere after 'VP8X'. Extra 'ICCP' chunks are allowed
+--   ("readers MAY ignore all except the first one").
+-- * Animation flag set: 'ANIM' (≥ 6 bytes) "MUST appear", followed by at least one 'ANMF'
+--   ("next chunk in image_data is ANMF MUST be TRUE") and no other image data. Frames must lie
+--   within the canvas ("VP8X.canvasWidth >= frame_right MUST be TRUE").
+-- * Animation flag clear: 'ANIM' chunks "MUST be ignored" (wherever they are); image data is an
+--   optional 'ALPH' and one bitstream chunk.
+-- * 'ANMF' payload: 16 header bytes then padded subchunks: at most one 'ALPH' before exactly one
+--   bitstream chunk ("alpha/bitstream subchunks not found in 'Frame Data' earlier MUST be TRUE"),
+--   plus unknown chunks, which are ignored. Other *known* chunks (e.g. a nested 'ANMF') are not
+--   unknown chunks (§2.7.1.6) and make the frame invalid.
+-- * "The product of Canvas Width and Canvas Height MUST be at most 2^32 - 1."
+-- * Reserved bits are ignored ("Readers MUST ignore this field"); the I/E/X/L flags are
+--   informational and not cross-checked against the chunks present.
+--
+-- How the Lean is rendered:
+-- * A `Prop` is a `Type 0`: an `inductive` relation is a `data` family, a `structure` of facts a
+--   `record`, `∧` is `×`, `=` is `≡`, and `∃ x, P x` is the pair type `(x : A) × P x` (each
+--   witness here is unique, so nothing is lost by not truncating it).
+-- * `∀ c ∈ l, P c` over a list is `ForAll P l`, a fact about each element in turn; over an
+--   `Option`, `a ∈ o` is `o ≡ Some a`, as in Lean.
+-- * `deriving DecidableEq, Repr, Inhabited` and the `Decidable` instance of `frameInCanvas` have
+--   no counterpart: they serve the Lean parser and its printing.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], eqb, false, length, not, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌,
+    ◌-◌, ◌/◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌
+from Rattle.webp_spec.specs.Bits use
+    ALPH, ANIM, ANMF, EXIF, ICCP, VP8, VP8L, VP8X, RIFF, WEBP, XMP, byte, u16, u24, u32
+from Rattle.webp_spec.specs.Core use ForAll, all, filter, to_list
+
+-- Lean `Spec.Chunk`: a chunk, its FourCC, the file offset of its payload, and its payload size.
+pub record Chunk : Type 0 where
+  pub tag : ℕ
+  pub off : ℕ
+  pub size : ℕ
+
+-- Lean `Spec.ChunkSeq`: §2.3, `[p, stop)` is exactly a sequence of (padded) chunks `cs`.
+pub data ChunkSeq (d : List ℕ) : ℕ → ℕ → List Chunk → Type 0 where
+  nil : (p : ℕ) → ChunkSeq d p p []
+  cons : (p stop : ℕ) (cs : List Chunk)
+      → ChunkSeq d (p + 8 + u32 d (p + 4) + u32 d (p + 4) % 2) stop cs
+      → ChunkSeq d p stop (record { tag = u32 d p; off = p + 8; size = u32 d (p + 4) } ∷ cs)
+
+-- Lean `Spec.RiffFile`: §2.4 WebP file header, with chunk list `cs`.
+pub record RiffFile (d : List ℕ) (cs : List Chunk) : Type 0 where
+  pub riff : u32 d 0 ≡ RIFF
+  pub webp : u32 d 8 ≡ WEBP
+  pub size_max : u32 d 4 ≤ 2 ^ 32 - 10
+  pub fits : 8 + u32 d 4 ≤ length d
+  pub chunks : ChunkSeq d 12 (8 + u32 d 4) cs
+
+-- Lean `Spec.isBitstream`.
+abbrev pub is_bitstream : ℕ → Bool
+is_bitstream tag = eqb tag VP8 || eqb tag VP8L
+
+-- Lean `Spec.isRecon`: §2.7, chunks "necessary for reconstruction and color correction".
+abbrev pub is_recon : Chunk → Bool
+is_recon c =
+    eqb c.tag VP8X || eqb c.tag ICCP || eqb c.tag ANIM || eqb c.tag ANMF || eqb c.tag ALPH
+      || is_bitstream c.tag
+
+-- Lean `Spec.isStillRecon`: reconstruction chunks of a still image: an 'ANIM' chunk "MUST be
+-- ignored" when the animation flag is not set (§2.7.1.1), wherever it appears.
+abbrev pub is_still_recon : Chunk → Bool
+is_still_recon c = is_recon c && not (eqb c.tag ANIM)
+
+-- Lean `Spec.isFrameData`: subchunks of 'ANMF' frame data that are not unknown chunks.
+abbrev pub is_frame_data : Chunk → Bool
+is_frame_data c = eqb c.tag ALPH || is_bitstream c.tag
+
+-- Lean `Spec.isKnown`: FourCCs defined by RFC 9649 §2.7.1. Any other FourCC is an *unknown
+-- chunk* (§2.7.1.6).
+abbrev pub is_known : ℕ → Bool
+is_known tag =
+    eqb tag VP8X || eqb tag ICCP || eqb tag ANIM || eqb tag ANMF || eqb tag ALPH || is_bitstream tag
+      || eqb tag EXIF || eqb tag XMP
+
+-- Lean `Spec.frameSubOk`: allowed subchunks of 'ANMF' frame data: "An optional alpha subchunk",
+-- "A bitstream subchunk", "An optional list of unknown chunks" (§2.7.1.1).
+abbrev pub frame_sub_ok : Chunk → Bool
+frame_sub_ok c = is_frame_data c || not (is_known c.tag)
+
+-- Lean `Spec.VP8XInfo`: contents of the 'VP8X' chunk (§2.7, Figure 7).
+pub record VP8XInfo : Type 0 where
+  pub flags : ℕ
+  pub canvas_width : ℕ
+  pub canvas_height : ℕ
+
+-- Lean `Spec.vp8xInfo`.
+abbrev pub vp8x_info : List ℕ → Chunk → VP8XInfo
+vp8x_info d c =
+    record {
+      flags = byte d c.off;
+      canvas_width = u24 d (c.off + 4) + 1;
+      canvas_height = u24 d (c.off + 7) + 1 }
+
+-- Lean `Spec.VP8XInfo.animation` and `Spec.VP8XInfo.alpha`: flag bits of Figure 7 (MSB-0
+-- numbering: `|Rsv|I|L|E|X|A|R|`).
+abbrev pub VP8XInfo-animation : VP8XInfo → Bool
+VP8XInfo-animation x = eqb (x.flags / 2 % 2) 1
+
+abbrev pub VP8XInfo-alpha : VP8XInfo → Bool
+VP8XInfo-alpha x = eqb (x.flags / 16 % 2) 1
+
+-- Lean `Spec.FrameInfo`: a frame: position/size on the canvas, timing, blending/disposal, and
+-- its chunks.
+pub record FrameInfo : Type 0 where
+  pub x : ℕ
+  pub y : ℕ
+  pub width : ℕ
+  pub height : ℕ
+  pub duration : ℕ
+  -- Blending method bit is 0: alpha-blend.
+  pub blend : Bool
+  -- Disposal method bit is 1: dispose to background.
+  pub dispose : Bool
+  pub alph : Option Chunk
+  pub bits : Chunk
+
+-- Lean `Spec.anmfInfo`: §2.7.1.1 'ANMF' header fields (Figure 9).
+abbrev pub anmf_info : List ℕ → Chunk → Option Chunk → Chunk → FrameInfo
+anmf_info d c alph bits =
+    record {
+      x = 2 * u24 d c.off;
+      y = 2 * u24 d (c.off + 3);
+      width = u24 d (c.off + 6) + 1;
+      height = u24 d (c.off + 9) + 1;
+      duration = u24 d (c.off + 12);
+      blend = eqb (byte d (c.off + 15) / 2 % 2) 0;
+      dispose = eqb (byte d (c.off + 15) % 2) 1;
+      alph = alph;
+      bits = bits }
+
+-- Lean `Spec.FrameData`: image data of a frame: optional 'ALPH' then one bitstream chunk.
+abbrev pub FrameData : List Chunk → Option Chunk → Chunk → Type 0
+FrameData core alph bits =
+    (core ≡ to_list alph ++ [ bits ]) × ((a : Chunk) → alph ≡ Some a → a.tag ≡ ALPH)
+      × (is_bitstream bits.tag ≡ true)
+
+-- Lean `Spec.FrameChunk`: §2.7.1.1, chunk `c` is a well-formed 'ANMF' chunk describing frame `f`.
+abbrev pub FrameChunk : List ℕ → Chunk → FrameInfo → Type 0
+FrameChunk d c f =
+    (c.tag ≡ ANMF) × (16 ≤ c.size)
+      × ((sub : List Chunk) × ChunkSeq d (c.off + 16) (c.off + c.size) sub
+          × (all sub frame_sub_ok ≡ true) × FrameData (filter is_frame_data sub) f.alph f.bits
+          × (f ≡ anmf_info d c f.alph f.bits))
+
+-- Lean `Spec.Frames`: the 'ANMF' chunks `cs` describe the frames `fs`, in order.
+pub data Frames (d : List ℕ) : List Chunk → List FrameInfo → Type 0 where
+  nil : Frames d [] []
+  cons : (c : Chunk) (f : FrameInfo) (cs : List Chunk) (fs : List FrameInfo)
+      → FrameChunk d c f → Frames d cs fs → Frames d (c ∷ cs) (f ∷ fs)
+
+-- Lean `Spec.Layout`: the reconstruction-relevant content of a file.
+pub data Layout : Type 0 where
+  -- A still image; `vp8x = None` for the simple formats (§2.5, §2.6).
+  still : (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk) → Layout
+  -- An animation (§2.7.1.1): canvas info, ANIM background color and loop count, frames.
+  animated : (vp8x : VP8XInfo) (background loop_count : ℕ) (frames : List FrameInfo) → Layout
+
+-- Lean `Spec.canvasOk`: canvas size constraint of §2.7.
+abbrev pub CanvasOk : VP8XInfo → Type 0
+CanvasOk x = x.canvas_width * x.canvas_height ≤ 2 ^ 32 - 1
+
+-- Lean `Spec.frameInCanvas`.
+abbrev pub FrameInCanvas : VP8XInfo → FrameInfo → Type 0
+FrameInCanvas x f = (f.x + f.width ≤ x.canvas_width) × (f.y + f.height ≤ x.canvas_height)
+
+-- Lean `Spec.Demux`, the **container specification**: `d` is a well-formed WebP file with
+-- content `L`.
+pub data Demux (d : List ℕ) : Layout → Type 0 where
+  -- §2.5, §2.6 simple formats.
+  simple : (c : Chunk) (rest : List Chunk)
+      → RiffFile d (c ∷ rest) → is_bitstream c.tag ≡ true → filter is_recon rest ≡ []
+      → Demux d (still None None c)
+  -- §2.7 extended format, still image.
+  still : (x : Chunk) (rest iccps : List Chunk) (alph : Option Chunk) (bits : Chunk)
+      → RiffFile d (x ∷ rest) → x.tag ≡ VP8X → 10 ≤ x.size
+      → CanvasOk (vp8x_info d x) → VP8XInfo-animation (vp8x_info d x) ≡ false
+      → filter is_still_recon rest ≡ (iccps ++ to_list alph) ++ [ bits ]
+      → ForAll (λ c. c.tag ≡ ICCP) iccps
+      → FrameData (to_list alph ++ [ bits ]) alph bits
+      → Demux d (still (Some (vp8x_info d x)) alph bits)
+  -- §2.7 extended format, animation (§2.7.1.1, §2.7.2).
+  animated : (x : Chunk) (rest iccps : List Chunk) (a : Chunk) (anmfs : List Chunk)
+      (frames : List FrameInfo)
+      → RiffFile d (x ∷ rest) → x.tag ≡ VP8X → 10 ≤ x.size
+      → CanvasOk (vp8x_info d x) → VP8XInfo-animation (vp8x_info d x) ≡ true
+      → filter is_recon rest ≡ iccps ++ (a ∷ anmfs)
+      → ForAll (λ c. c.tag ≡ ICCP) iccps → a.tag ≡ ANIM → 6 ≤ a.size → anmfs ≢ []
+      → Frames d anmfs frames
+      → ForAll (λ f. FrameInCanvas (vp8x_info d x) f) frames
+      → Demux d (animated (vp8x_info d x) (u32 d a.off) (u16 d (a.off + 4)) frames)

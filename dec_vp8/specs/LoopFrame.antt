@@ -1,0 +1,377 @@
+-- The loop filter of a row of macroblocks in libwebp's row cache against the specification's
+-- `loopfilter_process_row` on the frame buffer: the two run side by side over a window (Window.antt,
+-- Edge.antt) that holds the row and the rows of pixels above it that the filter reads.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+from std.Path use transport
+from RattleIntegers.Integer use eqb_ℤ
+from Rattle.dsp_dec.specs.Filter use three_edges
+from Rattle.webp_spec_vp8.specs.Basics use for_count, for_range, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.LoopFilter use
+    FilterParams, calculate_filter_parameters, filter_mb_edge_loop, filter_simple_edge_loop,
+    filter_subblock_edge_loop, loopfilter_process_row
+from Rattle.webp_spec_vp8.specs.Header use LoopFilterHdr, SegmentHdr
+from Rattle.webp_spec_vp8.specs.ModeMV use B_PRED, MbInfo, mb_info_zero
+from Rattle.webp_spec_vp8.specs.Predict use Geom, Img
+from Rattle.webp_spec_vp8.specs.Quirks use lib_row
+from Rattle.dec_vp8.specs.Codes use for_same
+from Rattle.dec_vp8.specs.MbInfo use lib_seen
+from Rattle.dec_vp8.types use vp8i_dec-VP8FInfo as VP8FInfo
+from Rattle.dec_vp8.specs.Edge use
+    Pair, Same, Wide, if_both, near_h, near_v, two_mb_loop, two_simple_loop, two_sub_loop, wide_h, wide_v
+from Rattle.dec_vp8.specs.LoopRow use
+    Edges, FiltersRow, RowHolds, at_col, chroma_normal, luma_normal, luma_simple, normal_row, normal_turn, simple_row, simple_turn
+from Rattle.dec_vp8.specs.TokenLaws use bool_cases
+from Rattle.dec_vp8.specs.Window use Room, Two, cell, for_two0
+
+-- A step taken where a flag is set, that may use that it is set.
+if_set : (R : List ℕ → List ℕ → Type 0) (b : Bool) (x x' y y' : List ℕ) → (b ≡ true → R x y) → R x' y'
+    → R (if b then x else x') (if b then y else y')
+if_set R true x x' y y' t f = t refl
+if_set R false x x' y y' t f = f
+
+mod _ (g : Two) (a1 a2 : List ℕ) (room : Room g a1 a2) where
+
+  -- The macroblock's first pixel is the window's cell (t, c); its size is `8 * size`.
+  mod _ (p1 p2 t c size : ℕ) (at1 : p1 ≡ cell g.o1 g.s1 t c) (at2 : p2 ≡ cell g.o2 g.s2 t c)
+        (hr : t + 8 * size ≤ g.H) (hc : c + 8 * size ≤ g.W) where
+
+    -- The edges: `k` pixels right of the macroblock's left border, or below its top border.
+    down : (k : ℕ) → 4 ≤ c + k → k + 4 ≤ 8 * size → (i : ℕ) → i < 8 * size
+        → Wide g a1 a2 room (p1 + k + i * g.s1) 1 (p2 + k + i * g.s2) 1
+    down k lo hi i lt =
+        wide_v g a1 a2 room (p1 + k + i * g.s1) (p2 + k + i * g.s2) (t + i) (c + k - 4) (omega (at1, lo)) (omega (at2, lo))
+          (omega (hr, lt)) (omega (hc, hi, lo))
+
+    across_row : (o s p : ℕ) (k r i : ℕ) → p ≡ cell o s t c → r + 4 ≡ t + k → p + k * s + i * 1 ≡ cell o s (r + 4) (c + i)
+    across_row o s p k r i at is =
+        let e : (r + 4) * s ≡ (t + k) * s = ap (λ z. z * s) is in
+        omega (at, e)
+
+    level : (k : ℕ) → 4 ≤ t + k → k + 4 ≤ 8 * size → (i : ℕ) → i < 8 * size
+        → Wide g a1 a2 room (p1 + k * g.s1 + i * 1) g.s1 (p2 + k * g.s2 + i * 1) g.s2
+    level k lo hi i lt =
+        let r : ℕ = t + k - 4 in
+        let is : r + 4 ≡ t + k = omega (lo) in
+        wide_h g a1 a2 room (p1 + k * g.s1 + i * 1) (p2 + k * g.s2 + i * 1) r (c + i)
+          (across_row g.o1 g.s1 p1 k r i at1 is) (across_row g.o2 g.s2 p2 k r i at2 is)
+          (omega (hr, hi, is)) (omega (hc, lt))
+
+    -- The left or top edge is `k = 0`.
+    down0 : 4 ≤ c → 1 ≤ size → (i : ℕ) → i < 8 * size → Wide g a1 a2 room (p1 + i * g.s1) 1 (p2 + i * g.s2) 1
+    down0 lo some i lt =
+        wide_v g a1 a2 room (p1 + i * g.s1) (p2 + i * g.s2) (t + i) (c - 4) (omega (at1, lo)) (omega (at2, lo))
+          (omega (hr, lt)) (omega (hc, some, lo))
+
+    level0 : 4 ≤ t → 1 ≤ size → (i : ℕ) → i < 8 * size → Wide g a1 a2 room (p1 + i * 1) g.s1 (p2 + i * 1) g.s2
+    level0 lo some i lt =
+        let r : ℕ = t - 4 in
+        let is : r + 4 ≡ t = omega (lo) in
+        let row : (o s p : ℕ) → p ≡ cell o s t c → p + i * 1 ≡ cell o s (r + 4) (c + i) =
+            λ o s p at. (let e : (r + 4) * s ≡ t * s = ap (λ z. z * s) is in omega (at, e)) in
+        wide_h g a1 a2 room (p1 + i * 1) (p2 + i * 1) r (c + i) (row g.o1 g.s1 p1 at1) (row g.o2 g.s2 p2 at2)
+          (omega (hr, some, is)) (omega (hc, lt))
+
+  -- One macroblock's luma plane, under the normal filter.
+  pub two_luma_normal : (b1 b2 : List ℕ) (p1 p2 t c : ℕ) (E I H : ℤ) (e : Edges)
+      → p1 ≡ cell g.o1 g.s1 t c → p2 ≡ cell g.o2 g.s2 t c → t + 16 ≤ g.H → c + 16 ≤ g.W
+      → (e.left ≡ true → 4 ≤ c) → (e.top ≡ true → 4 ≤ t) → Same g a1 a2 b1 b2
+      → Same g a1 a2 (luma_normal g.s1 E I H e p1 b1) (luma_normal g.s2 E I H e p2 b2)
+  two_luma_normal b1 b2 p1 p2 t c E I H e at1 at2 hr hc left top same =
+      let R : List ℕ → List ℕ → Type 0 = λ x y. Same g a1 a2 x y in
+      let V : (x y : List ℕ) (k : ℕ) → 4 ≤ c + k → k + 4 ≤ 16 → R x y
+              → R (filter_subblock_edge_loop x (p1 + k) 1 g.s1 E I H 2) (filter_subblock_edge_loop y (p2 + k) 1 g.s2 E I H 2) =
+          λ x y k lo hi s. two_sub_loop g a1 a2 room x y (p1 + k) (p2 + k) 1 1 g.s1 g.s2 s 2 (down p1 p2 t c 2 at1 at2 hr hc k lo hi) E I H in
+      let L : (x y : List ℕ) (k : ℕ) → 4 ≤ t + k → k + 4 ≤ 16 → R x y
+              → R (filter_subblock_edge_loop x (p1 + k * g.s1) g.s1 1 E I H 2) (filter_subblock_edge_loop y (p2 + k * g.s2) g.s2 1 E I H 2) =
+          λ x y k lo hi s. two_sub_loop g a1 a2 room x y (p1 + k * g.s1) (p2 + k * g.s2) g.s1 g.s2 1 1 s 2 (level p1 p2 t c 2 at1 at2 hr hc k lo hi) E I H in
+      let s1 = if_set R e.left _ _ _ _
+            (λ on. two_mb_loop g a1 a2 room b1 b2 p1 p2 1 1 g.s1 g.s2 same 2 (down0 p1 p2 t c 2 at1 at2 hr hc (left on) omega) (E +ℤ pos 2) I H) same in
+      let s2 = if_both R e.inner _ _ _ _ (V _ _ 12 omega omega (V _ _ 8 omega omega (V _ _ 4 omega omega s1))) s1 in
+      let s3 = if_set R e.top _ _ _ _
+            (λ on. two_mb_loop g a1 a2 room _ _ p1 p2 g.s1 g.s2 1 1 s2 2 (level0 p1 p2 t c 2 at1 at2 hr hc (top on) omega) (E +ℤ pos 2) I H) s2 in
+      if_both R (not (eqb_ℤ E (pos 0))) _ _ _ _
+        (if_both R e.inner _ _ _ _ (L _ _ 12 omega omega (L _ _ 8 omega omega (L _ _ 4 omega omega s3))) s3) same
+
+  -- A chroma plane.
+  pub two_chroma_normal : (b1 b2 : List ℕ) (p1 p2 t c : ℕ) (E I H : ℤ) (e : Edges)
+      → p1 ≡ cell g.o1 g.s1 t c → p2 ≡ cell g.o2 g.s2 t c → t + 8 ≤ g.H → c + 8 ≤ g.W
+      → (e.left ≡ true → 4 ≤ c) → (e.top ≡ true → 4 ≤ t) → Same g a1 a2 b1 b2
+      → Same g a1 a2 (chroma_normal g.s1 E I H e p1 b1) (chroma_normal g.s2 E I H e p2 b2)
+  two_chroma_normal b1 b2 p1 p2 t c E I H e at1 at2 hr hc left top same =
+      let R : List ℕ → List ℕ → Type 0 = λ x y. Same g a1 a2 x y in
+      let s1 = if_set R e.left _ _ _ _
+            (λ on. two_mb_loop g a1 a2 room b1 b2 p1 p2 1 1 g.s1 g.s2 same 1 (down0 p1 p2 t c 1 at1 at2 hr hc (left on) omega) (E +ℤ pos 2) I H) same in
+      let s2 = if_both R e.inner _ _ _ _
+            (two_sub_loop g a1 a2 room _ _ (p1 + 4) (p2 + 4) 1 1 g.s1 g.s2 s1 1 (down p1 p2 t c 1 at1 at2 hr hc 4 omega omega) E I H) s1 in
+      let s3 = if_set R e.top _ _ _ _
+            (λ on. two_mb_loop g a1 a2 room _ _ p1 p2 g.s1 g.s2 1 1 s2 1 (level0 p1 p2 t c 1 at1 at2 hr hc (top on) omega) (E +ℤ pos 2) I H) s2 in
+      if_both R (not (eqb_ℤ E (pos 0))) _ _ _ _
+        (if_both R e.inner _ _ _ _
+          (two_sub_loop g a1 a2 room _ _ (p1 + 4 * g.s1) (p2 + 4 * g.s2) g.s1 g.s2 1 1 s3 1 (level p1 p2 t c 1 at1 at2 hr hc 4 omega omega) E I H) s3) same
+
+  -- The luma plane under the simple filter, which looks at two pixels on each side.
+  pub two_luma_simple : (b1 b2 : List ℕ) (p1 p2 t c : ℕ) (E I : ℤ) (e : Edges)
+      → p1 ≡ cell g.o1 g.s1 t c → p2 ≡ cell g.o2 g.s2 t c → t + 16 ≤ g.H → c + 16 ≤ g.W
+      → (e.left ≡ true → 2 ≤ c) → (e.top ≡ true → 2 ≤ t) → Same g a1 a2 b1 b2
+      → Same g a1 a2 (luma_simple g.s1 E I e p1 b1) (luma_simple g.s2 E I e p2 b2)
+  two_luma_simple b1 b2 p1 p2 t c E I e at1 at2 hr hc left top same =
+      let R : List ℕ → List ℕ → Type 0 = λ x y. Same g a1 a2 x y in
+      let outer : ℤ = (E +ℤ pos 2) *ℤ pos 2 +ℤ I in
+      let within : ℤ = E *ℤ pos 2 +ℤ I in
+      let row : (o s p k r i : ℕ) → p ≡ cell o s t c → r + 2 ≡ t + k → p + k * s + i * 1 ≡ cell o s (r + 2) (c + i) =
+          λ o s p k r i at is. (let e : (r + 2) * s ≡ (t + k) * s = ap (λ z. z * s) is in omega (at, e)) in
+      let V : (x y : List ℕ) (k : ℕ) (lim : ℤ) → 2 ≤ c + k → k + 2 ≤ 16 → R x y
+              → R (filter_simple_edge_loop x (p1 + k) 1 g.s1 lim) (filter_simple_edge_loop y (p2 + k) 1 g.s2 lim) =
+          λ x y k lim lo hi s. two_simple_loop g a1 a2 room x y (p1 + k) (p2 + k) 1 1 g.s1 g.s2 s
+            (λ i lt. near_v g a1 a2 room (p1 + k + i * g.s1) (p2 + k + i * g.s2) (t + i) (c + k - 2) (omega (at1, lo)) (omega (at2, lo))
+              (omega (hr, lt)) (omega (hc, hi, lo))) lim in
+      let L : (x y : List ℕ) (k : ℕ) (lim : ℤ) → 2 ≤ t + k → k + 2 ≤ 16 → R x y
+              → R (filter_simple_edge_loop x (p1 + k * g.s1) g.s1 1 lim) (filter_simple_edge_loop y (p2 + k * g.s2) g.s2 1 lim) =
+          λ x y k lim lo hi s. two_simple_loop g a1 a2 room x y (p1 + k * g.s1) (p2 + k * g.s2) g.s1 g.s2 1 1 s
+            (λ i lt.
+              let r : ℕ = t + k - 2 in
+              let is : r + 2 ≡ t + k = omega (lo) in
+              near_h g a1 a2 room (p1 + k * g.s1 + i * 1) (p2 + k * g.s2 + i * 1) r (c + i)
+                (row g.o1 g.s1 p1 k r i at1 is) (row g.o2 g.s2 p2 k r i at2 is) (omega (hr, hi, is)) (omega (hc, lt))) lim in
+      let z1 : p1 + 0 ≡ p1 = omega in let z2 : p2 + 0 ≡ p2 = omega in
+      let y1 : p1 + 0 * g.s1 ≡ p1 = omega in let y2 : p2 + 0 * g.s2 ≡ p2 = omega in
+      let s1 = if_set R e.left _ _ _ _
+            (λ on. subst (λ q. R (filter_simple_edge_loop b1 p1 1 g.s1 outer) (filter_simple_edge_loop b2 q 1 g.s2 outer)) z2
+              (subst (λ q. R (filter_simple_edge_loop b1 q 1 g.s1 outer) (filter_simple_edge_loop b2 (p2 + 0) 1 g.s2 outer)) z1
+                (V b1 b2 0 outer (omega (left on)) omega same))) same in
+      let s2 = if_both R e.inner _ _ _ _ (V _ _ 12 within omega omega (V _ _ 8 within omega omega (V _ _ 4 within omega omega s1))) s1 in
+      let top0 : (x y : List ℕ) → R x y → 2 ≤ t → R (filter_simple_edge_loop x p1 g.s1 1 outer) (filter_simple_edge_loop y p2 g.s2 1 outer) =
+          λ x y s lo.
+            subst (λ q. R (filter_simple_edge_loop x p1 g.s1 1 outer) (filter_simple_edge_loop y q g.s2 1 outer)) y2
+              (subst (λ q. R (filter_simple_edge_loop x q g.s1 1 outer) (filter_simple_edge_loop y (p2 + 0 * g.s2) g.s2 1 outer)) y1
+                (L x y 0 outer (omega (lo)) omega s)) in
+      let s3 = if_set R e.top _ _ _ _ (λ on. top0 _ _ s2 (top on)) s2 in
+      if_both R (not (eqb_ℤ E (pos 0))) _ _ _ _
+        (if_both R e.inner _ _ _ _ (L _ _ 12 within omega omega (L _ _ 8 within omega omega (L _ _ 4 within omega omega s3))) s3) same
+
+  -- ---- A row of `n` macroblocks
+
+  -- `t` rows of pixels lie above the row in the window: four or more (two or more for the simple
+  -- filter), unless the row is the frame's first. `q1`, `q2` are the row's first pixels.
+  mod _ (n q1 q2 t mb_y : ℕ) (P : ℕ → FilterParams) (inner : ℕ → Bool) where
+
+    pub two_row_luma : q1 ≡ g.o1 + t * g.s1 → q2 ≡ g.o2 + t * g.s2 → t + 16 ≤ g.H → 16 * n ≤ g.W
+        → (mb_y ≢ 0 → 4 ≤ t) → (b1 b2 : List ℕ) → Same g a1 a2 b1 b2
+        → Same g a1 a2
+            (for_count n 0 b1 (λ c. luma_normal g.s1 (P c).edge_limit (P c).interior_limit (P c).hev_threshold (at_col mb_y inner c) (q1 + c * 16)))
+            (for_count n 0 b2 (λ c. luma_normal g.s2 (P c).edge_limit (P c).interior_limit (P c).hev_threshold (at_col mb_y inner c) (q2 + c * 16)))
+    two_row_luma at1 at2 hr hc above b1 b2 same =
+        for_two0 {S = List ℕ} {T = List ℕ} (λ c x y. Same g a1 a2 x y) n b1 b2 _ _
+          (λ c x y lt s.
+            two_luma_normal x y (q1 + c * 16) (q2 + c * 16) t (16 * c) (P c).edge_limit (P c).interior_limit (P c).hev_threshold
+              (at_col mb_y inner c) (omega (at1)) (omega (at2)) hr (omega (hc, lt))
+              (λ on. (let ne : c ≢ 0 = grind (on) in omega (ne)))
+              (λ on. above (grind (on))) s) same
+
+    pub two_row_chroma : q1 ≡ g.o1 + t * g.s1 → q2 ≡ g.o2 + t * g.s2 → t + 8 ≤ g.H → 8 * n ≤ g.W
+        → (mb_y ≢ 0 → 4 ≤ t) → (b1 b2 : List ℕ) → Same g a1 a2 b1 b2
+        → Same g a1 a2
+            (for_count n 0 b1 (λ c. chroma_normal g.s1 (P c).edge_limit (P c).interior_limit (P c).hev_threshold (at_col mb_y inner c) (q1 + c * 8)))
+            (for_count n 0 b2 (λ c. chroma_normal g.s2 (P c).edge_limit (P c).interior_limit (P c).hev_threshold (at_col mb_y inner c) (q2 + c * 8)))
+    two_row_chroma at1 at2 hr hc above b1 b2 same =
+        for_two0 {S = List ℕ} {T = List ℕ} (λ c x y. Same g a1 a2 x y) n b1 b2 _ _
+          (λ c x y lt s.
+            two_chroma_normal x y (q1 + c * 8) (q2 + c * 8) t (8 * c) (P c).edge_limit (P c).interior_limit (P c).hev_threshold
+              (at_col mb_y inner c) (omega (at1)) (omega (at2)) hr (omega (hc, lt))
+              (λ on. (let ne : c ≢ 0 = grind (on) in omega (ne)))
+              (λ on. above (grind (on))) s) same
+
+    pub two_row_simple : q1 ≡ g.o1 + t * g.s1 → q2 ≡ g.o2 + t * g.s2 → t + 16 ≤ g.H → 16 * n ≤ g.W
+        → (mb_y ≢ 0 → 2 ≤ t) → (b1 b2 : List ℕ) → Same g a1 a2 b1 b2
+        → Same g a1 a2
+            (for_count n 0 b1 (λ c. luma_simple g.s1 (P c).edge_limit (P c).interior_limit (at_col mb_y inner c) (q1 + c * 16)))
+            (for_count n 0 b2 (λ c. luma_simple g.s2 (P c).edge_limit (P c).interior_limit (at_col mb_y inner c) (q2 + c * 16)))
+    two_row_simple at1 at2 hr hc above b1 b2 same =
+        for_two0 {S = List ℕ} {T = List ℕ} (λ c x y. Same g a1 a2 x y) n b1 b2 _ _
+          (λ c x y lt s.
+            two_luma_simple x y (q1 + c * 16) (q2 + c * 16) t (16 * c) (P c).edge_limit (P c).interior_limit
+              (at_col mb_y inner c) (omega (at1)) (omega (at2)) hr (omega (hc, lt))
+              (λ on. (let ne : c ≢ 0 = grind (on) in omega (ne)))
+              (λ on. above (grind (on))) s) same
+
+-- ---- `FilterRow` against `loopfilter_process_row`
+
+-- The row as libwebp's filter sees it (`libwebp_quirks`), column by column.
+pub lib_row_length : (mbi : List MbInfo) (coeffs : List (List ℤ)) → length (lib_row mbi coeffs) ≡ length mbi
+unfolding lib_row
+lib_row_length [] coeffs = refl
+lib_row_length (m ∷ rest) coeffs = ap suc (lib_row_length rest (drop 1 coeffs))
+
+pub lib_row_at : (mbi : List MbInfo) (coeffs : List (List ℤ)) (c : ℕ) → c < length mbi
+    → get_or (lib_row mbi coeffs) c mb_info_zero ≡ lib_seen (get_or mbi c mb_info_zero) (get_or coeffs c [])
+unfolding lib_row
+lib_row_at [] coeffs c lt = absurd (omega only lt)
+lib_row_at (m ∷ rest) coeffs zero lt = refl
+lib_row_at (m ∷ rest) [] (suc c) lt = lib_row_at rest [] c (omega only lt)
+lib_row_at (m ∷ rest) (x ∷ coeffs) (suc c) lt = lib_row_at rest coeffs c (omega only lt)
+
+-- The parameters and the inner-edge test of the specification for the macroblock in column `c`.
+abbrev pub params_at : (seg : SegmentHdr) (lf : LoopFilterHdr) (seen : List MbInfo) (c : ℕ) → FilterParams
+params_at seg lf seen c = calculate_filter_parameters seg lf (get_or seen c mb_info_zero)
+
+abbrev pub inner_at : (seen : List MbInfo) (c : ℕ) → Bool
+inner_at seen c =
+    let m : MbInfo = get_or seen c mb_info_zero in
+    not (eqb m.eob_mask 0) || eqb m.y_mode B_PRED
+
+-- The three planes of a row's fold, each on its own.
+pub for_planes : (n i : ℕ) (y u v : List ℕ) (F U V : ℕ → List ℕ → List ℕ)
+    → for_count {S = Img} n i (record { y = y; u = u; v = v }) (λ c img. record { y = F c img.y; u = U c img.u; v = V c img.v })
+      ≡ record { y = for_count n i y F; u = for_count n i u U; v = for_count n i v V }
+unfolding for_count
+for_planes zero i y u v F U V = refl
+for_planes (suc n) i y u v F U V = for_planes n (suc i) (F i y) (U i u) (V i v) F U V
+
+-- The window of one plane for a row of macroblocks: the `size` lines of the row and `t` lines above
+-- it, `wide` pixels each. The row's first pixel is `q1` in the cache (stride `s1`) and `q2` in the
+-- frame buffer (stride `s2`).
+abbrev pub row_window : (q1 s1 q2 s2 t size wide : ℕ) → wide ≤ s1 → wide ≤ s2 → Two
+row_window q1 s1 q2 s2 t size wide w1 w2 =
+    record { o1 = q1 - t * s1; s1 = s1; o2 = q2 - t * s2; s2 = s2; H = t + size; W = wide; wide1 = w1; wide2 = w2 }
+
+-- Where row `row` of `n` macroblocks stands in the caches (slot `id`) and in the frame buffer:
+-- `t` luma and `tc` chroma lines above it are in both.
+pub record Stands (g : Geom) (row n id s us oy ou ov t tc : ℕ) : Type 0 where
+  pub wy1 : 16 * n ≤ s
+  pub wy2 : 16 * n ≤ g.stride
+  pub wu1 : 8 * n ≤ us
+  pub wu2 : 8 * n ≤ g.uv_stride
+  pub ly1 : t * s ≤ oy + id * 16 * s
+  pub ly2 : t * g.stride ≤ g.y_origin + g.stride * row * 16
+  pub lu1 : tc * us ≤ ou + id * 8 * us
+  pub lv1 : tc * us ≤ ov + id * 8 * us
+  pub lu2 : tc * g.uv_stride ≤ g.uv_origin + g.uv_stride * row * 8
+
+mod _ (g : Geom) (row n id s us oy ou ov t tc : ℕ) (st : Stands g row n id s us oy ou ov t tc) where
+
+  abbrev pub win_y : Two
+  win_y = row_window (oy + id * 16 * s) s (g.y_origin + g.stride * row * 16) g.stride t 16 (16 * n) st.wy1 st.wy2
+
+  abbrev pub win_u : Two
+  win_u = row_window (ou + id * 8 * us) us (g.uv_origin + g.uv_stride * row * 8) g.uv_stride tc 8 (8 * n) st.wu1 st.wu2
+
+  abbrev pub win_v : Two
+  win_v = row_window (ov + id * 8 * us) us (g.uv_origin + g.uv_stride * row * 8) g.uv_stride tc 8 (8 * n) st.wu1 st.wu2
+
+  mod _ (seg : SegmentHdr) (lf : LoopFilterHdr) (seen : List MbInfo) (is_n : length seen ≡ n)
+        (y0 u0 v0 y' u' v' : List ℕ) (img : Img) where
+
+    -- The normal filter, by the folds that the contracts give: after `FilterRow` the caches and the
+    -- filtered frame agree on the windows, if they did before; outside of the windows neither is touched (`kept1`, `kept2` of `Sim`).
+    pub folds_normal_agree : lf.use_simple ≡ false
+        → (row ≢ 0 → 4 ≤ t) → (row ≢ 0 → 4 ≤ tc)
+        → (y' ≡ for_count n 0 y0
+              (λ c. luma_normal s (params_at seg lf seen c).edge_limit (params_at seg lf seen c).interior_limit
+                (params_at seg lf seen c).hev_threshold (at_col row (inner_at seen) c) (oy + id * 16 * s + c * 16)))
+          × (u' ≡ for_count n 0 u0
+              (λ c. chroma_normal us (params_at seg lf seen c).edge_limit (params_at seg lf seen c).interior_limit
+                (params_at seg lf seen c).hev_threshold (at_col row (inner_at seen) c) (ou + id * 8 * us + c * 8)))
+          × (v' ≡ for_count n 0 v0
+              (λ c. chroma_normal us (params_at seg lf seen c).edge_limit (params_at seg lf seen c).interior_limit
+                (params_at seg lf seen c).hev_threshold (at_col row (inner_at seen) c) (ov + id * 8 * us + c * 8)))
+        → (a1 a2 c1 c2 d1 d2 : List ℕ) → Room win_y a1 a2 → Room win_u c1 c2 → Room win_v d1 d2
+        → Same win_y a1 a2 y0 img.y → Same win_u c1 c2 u0 img.u → Same win_v d1 d2 v0 img.v
+        → let after : Img = loopfilter_process_row g img.y img.u img.v seg lf row seen in
+          Same win_y a1 a2 y' after.y × Same win_u c1 c2 u' after.u × Same win_v d1 d2 v' after.v
+    unfolding loopfilter_process_row
+    folds_normal_agree normal above above_c p a1 a2 c1 c2 d1 d2 ry ru rv sy su sv =
+        let P : ℕ → FilterParams = params_at seg lf seen in
+        let inner : ℕ → Bool = inner_at seen in
+        let q : ℕ = g.y_origin + g.stride * row * 16 in
+        let qc : ℕ = g.uv_origin + g.uv_stride * row * 8 in
+        let F : ℕ → List ℕ → List ℕ =
+            λ c. luma_normal g.stride (P c).edge_limit (P c).interior_limit (P c).hev_threshold (at_col row inner c) (q + c * 16) in
+        let C : ℕ → List ℕ → List ℕ =
+            λ c. chroma_normal g.uv_stride (P c).edge_limit (P c).interior_limit (P c).hev_threshold (at_col row inner c) (qc + c * 8) in
+        let turns : (c : ℕ) (x : Img) → 0 ≤ c → c < 0 + n
+              → normal_turn g seg lf row seen c x ≡ record { y = F c x.y; u = C c x.u; v = C c x.v } =
+            λ c x lo hi i.
+              (let ey : g.y_origin + (g.stride * row + c) * 16 ≡ q + c * 16 = omega in
+              let ec : g.uv_origin + (g.uv_stride * row + c) * 8 ≡ qc + c * 8 = omega in
+              record {
+                y = luma_normal g.stride (P c).edge_limit (P c).interior_limit (P c).hev_threshold (at_col row inner c) (ey i) x.y;
+                u = chroma_normal g.uv_stride (P c).edge_limit (P c).interior_limit (P c).hev_threshold (at_col row inner c) (ec i) x.u;
+                v = chroma_normal g.uv_stride (P c).edge_limit (P c).interior_limit (P c).hev_threshold (at_col row inner c) (ec i) x.v;
+              }) in
+        let count : length seen - 0 ≡ n = omega (is_n) in
+        let after : loopfilter_process_row g img.y img.u img.v seg lf row seen
+              ≡ record { y = for_count n 0 img.y F; u = for_count n 0 img.u C; v = for_count n 0 img.v C } =
+            simp (normal) refl ∙ normal_row g img.y img.u img.v seg lf row seen
+            ∙ ap (λ k. for_count {S = Img} k 0 (record { y = img.y; u = img.u; v = img.v }) (normal_turn g seg lf row seen)) count
+            ∙ for_same {S = Img} n 0 (record { y = img.y; u = img.u; v = img.v }) (normal_turn g seg lf row seen) _ turns
+            ∙ for_planes n 0 img.y img.u img.v F C C in
+        ( transport (λ i. Same win_y a1 a2 (sym p.0 i) ((sym after i).y))
+            (two_row_luma win_y a1 a2 ry n (oy + id * 16 * s) q t row P inner (omega (st.ly1)) (omega (st.ly2)) omega omega above y0 img.y sy)
+        , transport (λ i. Same win_u c1 c2 (sym p.1 i) ((sym after i).u))
+            (two_row_chroma win_u c1 c2 ru n (ou + id * 8 * us) qc tc row P inner (omega (st.lu1)) (omega (st.lu2)) omega omega above_c u0 img.u su)
+        , transport (λ i. Same win_v d1 d2 (sym p.2 i) ((sym after i).v))
+            (two_row_chroma win_v d1 d2 rv n (ov + id * 8 * us) qc tc row P inner (omega (st.lv1)) (omega (st.lu2)) omega omega above_c v0 img.v sv) )
+
+    -- The simple filter: the same for luma, and the chroma planes are not touched by either.
+    pub folds_simple_agree : lf.use_simple ≡ true → (row ≢ 0 → 2 ≤ t)
+        → (y' ≡ for_count n 0 y0
+              (λ c. luma_simple s (params_at seg lf seen c).edge_limit (params_at seg lf seen c).interior_limit
+                (at_col row (inner_at seen) c) (oy + id * 16 * s + c * 16)))
+          × (u' ≡ u0) × (v' ≡ v0)
+        → (a1 a2 : List ℕ) → Room win_y a1 a2 → Same win_y a1 a2 y0 img.y
+        → let after : Img = loopfilter_process_row g img.y img.u img.v seg lf row seen in
+          Same win_y a1 a2 y' after.y × (u' ≡ u0) × (v' ≡ v0) × (after.u ≡ img.u) × (after.v ≡ img.v)
+    unfolding loopfilter_process_row
+    folds_simple_agree simple above p a1 a2 ry sy =
+        let P : ℕ → FilterParams = params_at seg lf seen in
+        let inner : ℕ → Bool = inner_at seen in
+        let q : ℕ = g.y_origin + g.stride * row * 16 in
+        let F : ℕ → List ℕ → List ℕ =
+            λ c. luma_simple g.stride (P c).edge_limit (P c).interior_limit (at_col row inner c) (q + c * 16) in
+        let count : length seen - 0 ≡ n = omega (is_n) in
+        let after : loopfilter_process_row g img.y img.u img.v seg lf row seen
+              ≡ record { y = for_count n 0 img.y F; u = img.u; v = img.v } =
+            simp (simple) refl
+            ∙ ap (λ y. record { y = y; u = img.u; v = img.v })
+                (simple_row g img.y seg lf row seen
+                 ∙ ap (λ k. for_count k 0 img.y (simple_turn g seg lf row seen)) count
+                 ∙ for_same n 0 img.y (simple_turn g seg lf row seen) F
+                     (λ c x lo hi.
+                       let e : g.y_origin + (g.stride * row + c) * 16 ≡ q + c * 16 = omega in
+                       ap (λ k. luma_simple g.stride (P c).edge_limit (P c).interior_limit (at_col row inner c) k x) e)) in
+        ( transport (λ i. Same win_y a1 a2 (sym p.0 i) ((sym after i).y))
+            (two_row_simple win_y a1 a2 ry n (oy + id * 16 * s) q t row P inner (omega (st.ly1)) (omega (st.ly2)) omega omega above y0 img.y sy)
+        , p.1, p.2, ap (λ x. x.u) after, ap (λ x. x.v) after )
+
+  mod _ (seg : SegmentHdr) (lf : LoopFilterHdr) (f_info : List VP8FInfo) (seen : List MbInfo) (is_n : length seen ≡ n)
+        (holds : RowHolds f_info 0 (0 + n) (params_at seg lf seen) (inner_at seen))
+        (y0 u0 v0 y' u' v' : List ℕ) (img : Img) where
+
+    -- The same from the contract of `filter_row`.
+    pub filter_row_normal_agrees : (filter_type : ℕ) → filter_type ≢ 1 → lf.use_simple ≡ false
+        → (row ≢ 0 → 4 ≤ t) → (row ≢ 0 → 4 ≤ tc)
+        → FiltersRow f_info filter_type 0 n row id s us oy ou ov y0 u0 v0 y' u' v'
+        → (a1 a2 c1 c2 d1 d2 : List ℕ) → Room win_y a1 a2 → Room win_u c1 c2 → Room win_v d1 d2
+        → Same win_y a1 a2 y0 img.y → Same win_u c1 c2 u0 img.u → Same win_v d1 d2 v0 img.v
+        → let after : Img = loopfilter_process_row g img.y img.u img.v seg lf row seen in
+          Same win_y a1 a2 y' after.y × Same win_u c1 c2 u' after.u × Same win_v d1 d2 v' after.v
+    filter_row_normal_agrees filter_type other normal above above_c port a1 a2 c1 c2 d1 d2 ry ru rv sy su sv =
+        folds_normal_agree seg lf seen is_n y0 u0 v0 y' u' v' img normal above above_c
+          ((port (params_at seg lf seen) (inner_at seen) holds).1 other) a1 a2 c1 c2 d1 d2 ry ru rv sy su sv
+
+    pub filter_row_simple_agrees : lf.use_simple ≡ true → (row ≢ 0 → 2 ≤ t)
+        → FiltersRow f_info 1 0 n row id s us oy ou ov y0 u0 v0 y' u' v'
+        → (a1 a2 : List ℕ) → Room win_y a1 a2 → Same win_y a1 a2 y0 img.y
+        → let after : Img = loopfilter_process_row g img.y img.u img.v seg lf row seen in
+          Same win_y a1 a2 y' after.y × (u' ≡ u0) × (v' ≡ v0) × (after.u ≡ img.u) × (after.v ≡ img.v)
+    filter_row_simple_agrees simple above port a1 a2 ry sy =
+        folds_simple_agree seg lf seen is_n y0 u0 v0 y' u' v' img simple above
+          ((port (params_at seg lf seen) (inner_at seen) holds).0 refl) a1 a2 ry sy

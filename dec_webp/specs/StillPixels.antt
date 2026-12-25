@@ -1,0 +1,274 @@
+-- **A still image file, from the specification's output to the buffer**: `webp_decode` and `webp_decode_rgba` on a file
+-- that the specification decodes. Lossless images without any hypothesis on the image; lossy ones, with or without an 'ALPH'
+-- chunk, under `LossyPasses`, which is about the bytes of the file.
+
+from Rattle.dec_common.types use VP8StatusCode, WebPCspMode, WebPDecBuffer
+from Rattle.dec_vp8l.specs.Whole use rows_rgba
+from Rattle.dec_vp8l.specs.Header use header_read
+from Rattle.dec_vp8l.specs.Monad use run_some
+from Rattle.webp_lemmas.specs.PrefixKeys use read_bits_val_lt
+from Rattle.dec_vp8l.specs.Linked use OutRows
+from Rattle.dec_webp.specs.AlphaData use AlphaPlain, PlaneFrom, lossy_sizes
+from Rattle.dec_webp.specs.Bitstream use Head, LosslessHead, LossyHead
+from Rattle.dec_webp.specs.Buffer use Allocable, Allocates, Fresh, new_buffer
+from Rattle.dec_webp.specs.Calls use picture
+from Rattle.dec_webp.specs.Decoded use lossy_head, opt_bind
+from Rattle.dec_webp.specs.Features use still_bits, still_decoded
+from Rattle.dec_webp.specs.FrameData use
+    LosslessCall, LossyCall, LossyDone, Painted, frame_alpha, lossless_painted, lossy_painted
+from Rattle.dec_webp.specs.Headers use Vp8xTen
+from Rattle.dec_webp.specs.Image use PlaneOf, lossless_image, lossy_image
+from Rattle.dec_webp.specs.Into use Provided, lossy_fresh, provided_ok
+from Rattle.dec_webp.specs.LossyJoin use StreamPasses, lossy_joined
+from Rattle.dec_webp.specs.Opening use FitsCanvas
+from Rattle.dec_webp.specs.StillData use StillLossless, StillLossy
+from Rattle.dec_webp.specs.StillFile use DecodesRgba, RgbaCall
+from Rattle.webp_spec.specs.AnimQuirks use AlphaReport, Quirks as AnimQuirks
+from Rattle.webp_spec.specs.Basic use RGBAImage
+from Rattle.webp_spec.specs.Bits use VP8, VP8L
+from Rattle.webp_spec.specs.Container use Chunk, Demux, Layout, VP8XInfo, VP8XInfo-alpha, is_bitstream
+from Rattle.webp_spec.specs.Core use if◌then◌else◌, ◌>>=◌
+from Rattle.webp_spec.specs.Decode use
+    Output, argb_to_rgba, decode_image, decode_layout, payload, spec_components
+from Rattle.webp_spec.specs.DecodeQuirks use Decodes_with, decode_layout_with, report_alpha, spec_components_with
+use Rattle.webp_spec.specs.Lossless
+from Rattle.webp_spec.specs.Lossless use Image, read_header, read_header_only, spec_prims
+from Rattle.webp_spec_vp8.specs.BoolDecoder use byte_at
+from Rattle.webp_spec_vp8.specs.Frame use Frame
+from Rattle.webp_spec_vp8.specs.Header use FrameHdr, parse_frame_header
+from Rattle.webp_spec_vp8.specs.Quirks use Quirks, decode_quirks, libwebp_quirks, lossy_with
+from RattleGenerated.Prelude use
+    Bool, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, eqb, false, inl, inr, length, not, refl, true, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌||◌, ◌⊎◌
+from native.List use length-replicate
+from native.Nat use mul_comm
+from native.Bits use bit_and-le_right
+from std.Option use none-ne-some, some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- What the buffer holds
+
+-- The picture `rgba` of `w` times `h` in the buffer. A buffer that the caller gave: the rows are at its stride, nothing else
+-- is changed (`Painted`). One that the library allocates: size, stride `4 * w` and bytes are exactly the picture's.
+abbrev pub Shown : (external : Bool) (b0 b1 : WebPDecBuffer) (w h : ℕ) (rgba : List ℕ) → Type 0
+Shown external b0 b1 w h rgba =
+    Painted external b0 b1 w h rgba
+    × (Fresh external b0 → b1 ≡ record b0 { width = w; height = h; stride = 4 * w; rgba = rgba })
+
+pub lossless_shown : {part : List ℕ} {img : Image} {external : Bool} {b0 b1 : WebPDecBuffer}
+    (c : LosslessCall part img external b0 b1) → b0.colorspace ≡ WebPCspMode.Rgba
+    → Shown external b0 b1 img.width img.height (argb_to_rgba img.pixels)
+lossless_shown {part} {img} {external} {b0} {b1} c mode =
+    ( lossless_painted c mode
+    , (λ fresh.
+        let w = img.width in
+        let h = img.height in
+        let is : c.given ≡ new_buffer b0 w h = (c.allocated.0 fresh).1 refl in
+        let s : c.given.stride ≡ w * 4 = ap (λ b. b.stride) is ∙ mul_comm 4 w in
+        let wrote = c.wrote (ap (λ b. b.colorspace) is ∙ mode) (omega (s)) in
+        let len : length b1.rgba ≡ h * c.given.stride =
+            wrote.2 ∙ ap (λ b. length b.rgba) is ∙ length-replicate {A = ℕ} (4 * w * h) 0 ∙ mul_comm (4 * w) h
+            ∙ ap (λ s. h * s) (sym (ap (λ b. b.stride) is)) in
+        let bytes : b1.rgba ≡ argb_to_rgba img.pixels =
+            rows_rgba img.pixels b1.rgba w h c.given.stride c.size.0 s c.size.1 len wrote.0 in
+        wrote.1 ∙ ap (λ b. record b { rgba = b1.rgba }) is
+        ∙ ap (λ l. record b0 { width = w; height = h; stride = 4 * w; rgba = l }) bytes) )
+
+pub lossy_shown : {pay : List ℕ} {alpha : Option (List ℕ)} {external : Bool} {b0 b1 : WebPDecBuffer} {r : VP8StatusCode}
+    (f : Frame) (plane : Option (List ℕ)) (c : LossyCall pay alpha external b0 b1 r) → LossyDone f plane c
+    → Provided external b0 f.width f.height
+    → (r ≡ VP8StatusCode.Ok) × Shown external b0 b1 f.width f.height (picture f plane)
+lossy_shown {pay} {alpha} {external} {b0} {b1} {r} f plane c done room =
+    let painted = lossy_painted f plane c done room in
+    let w = f.width in
+    let h = f.height in
+    let post : Allocates w h external b0 c.p0.output c.room =
+        subst (λ w. Allocates w h external b0 c.p0.output c.room) done.1
+          (subst (λ h. Allocates c.io.width h external b0 c.p0.output c.room) done.2 (c.allocated done.0)) in
+    let ok : c.room ≡ VP8StatusCode.Ok = provided_ok w h external b0 c.p0.output c.room post room in
+    let run = done.3 ok in
+    ( painted.0
+    , ( painted.1
+      , (λ fresh. (c.ends done.0 ok run.0).1 ∙ lossy_fresh f plane external b0 c.p0 c.p1 c.room fresh post ok run.1) ) )
+
+-- ---- The specification's output of a still image
+
+-- What the output of a still image is, in any mode: the one image of the bitstream chunk.
+abbrev pub StillIs : (vq : Quirks) (d : List ℕ) (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk) (out : Output) → Type 0
+StillIs vq d vp8x alph bits out =
+    (img : RGBAImage) × (decode_image (spec_components (lossy_with vq)) d alph bits ≡ Some img)
+    × (out.width ≡ img.width) × (out.height ≡ img.height) × (out.frames ≡ [ (0, img.rgba) ]) × (out.lossy ≡ eqb bits.tag VP8)
+
+unflag : (a : AlphaReport) (d : List ℕ) (L : Layout) (o : Option Output) (out : Output) → report_alpha a d L o ≡ Some out
+    → (o1 : Output) × (o ≡ Some o1) × (out ≡ record o1 { has_alpha = out.has_alpha })
+unflag AlphaReport.exact d L o out h = (out, h, refl)
+unflag AlphaReport.libwebp d L None out h = absurd (none-ne-some out h)
+unflag AlphaReport.libwebp d L (Some o) out h =
+    let e = some-injective _ out h in
+    (o, refl, sym e ∙ ap (λ b. record o { has_alpha = b }) (ap (λ o. o.has_alpha) e))
+
+still_plain : (q : AnimQuirks) (vq : Quirks) (d : List ℕ) (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk)
+    → decode_layout (spec_components_with q (lossy_with vq) d) d (Layout.still vp8x alph bits)
+      ≡ decode_layout (spec_components (lossy_with vq)) d (Layout.still vp8x alph bits)
+unfolding decode_layout decode_image
+still_plain q vq d vp8x alph bits = refl
+
+still_parts : (vq : Quirks) (d : List ℕ) (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk) (out : Output)
+    → decode_layout (spec_components (lossy_with vq)) d (Layout.still vp8x alph bits) ≡ Some out → StillIs vq d vp8x alph bits out
+unfolding decode_layout
+still_parts vq d None alph bits out h =
+    let s1 = opt_bind (decode_image (spec_components (lossy_with vq)) d alph bits) _ out h in
+    let s2 =
+        opt_bind
+          (if eqb bits.tag VP8L then (read_header_only (payload d bits) >>= λ hdr. Some hdr.2) else Some false) _ out s1.2 in
+    let e = some-injective _ out s2.2 in
+    ( s1.0, s1.1, sym (ap (λ o. o.width) e), sym (ap (λ o. o.height) e), sym (ap (λ o. o.frames) e), sym (ap (λ o. o.lossy) e) )
+still_parts vq d (Some x) alph bits out h =
+    let s1 = opt_bind (decode_image (spec_components (lossy_with vq)) d alph bits) _ out h in
+    let img = s1.0 in
+    let s2 =
+        opt_bind
+          (if not (eqb img.width x.canvas_width) || not (eqb img.height x.canvas_height) then None
+           else Some (VP8XInfo-alpha x)) _ out s1.2 in
+    let e = some-injective _ out s2.2 in
+    ( s1.0, s1.1, sym (ap (λ o. o.width) e), sym (ap (λ o. o.height) e), sym (ap (λ o. o.frames) e), sym (ap (λ o. o.lossy) e) )
+
+pub still_is : (q : AnimQuirks) (vq : Quirks) (d : List ℕ) (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk) (out : Output)
+    → is_bitstream bits.tag ≡ true → decode_layout_with q (lossy_with vq) d (Layout.still vp8x alph bits) ≡ Some out
+    → StillIs vq d vp8x alph bits out × FitsCanvas vp8x out.width out.height
+      × (a : Bool) × Head bits.tag (payload d bits) out.width out.height a
+still_is q vq d vp8x alph bits out tag h =
+    let u = unflag q.alpha_flag d (Layout.still vp8x alph bits) (decode_layout (spec_components_with q (lossy_with vq) d) d (Layout.still vp8x alph bits)) out h in
+    let e = sym (still_plain q vq d vp8x alph bits) ∙ u.1 in
+    let p = still_parts vq d vp8x alph bits u.0 e in
+    let dec = still_decoded vq d vp8x alph bits u.0 tag e in
+    let w_is : u.0.width ≡ out.width = sym (ap (λ o. o.width) u.2) in
+    let h_is : u.0.height ≡ out.height = sym (ap (λ o. o.height) u.2) in
+    ( ( p.0, p.1, sym w_is ∙ p.2, sym h_is ∙ p.3, ap (λ o. o.frames) u.2 ∙ p.4, ap (λ o. o.lossy) u.2 ∙ p.5 )
+    , subst (λ w. FitsCanvas vp8x w out.height) w_is (subst (λ h. FitsCanvas vp8x u.0.width h) h_is dec.2)
+    , dec.0
+    , subst (λ w. Head bits.tag (payload d bits) w out.height dec.0) w_is
+        (subst (λ h. Head bits.tag (payload d bits) u.0.width h dec.0) h_is dec.1) )
+
+-- ---- What is asked of a lossy file
+
+-- NAMED HYPOTHESIS, about the bytes of the file alone, and empty for a lossless image: the 'VP8 ' chunk is one that libwebp and the
+-- RFC read alike (`StreamPasses`, LossyJoin.antt), and the header byte of the 'ALPH' chunk, if there is one, has reserved bits 0 and a
+-- preprocessing value of 0 or 1 (`AlphaPlain`, AlphaData.antt; ../FINDINGS.md, 10).
+abbrev pub LossyPasses : (d : List ℕ) (alph : Option Chunk) (bits : Chunk) → Type 0
+LossyPasses d alph bits = eqb bits.tag VP8L ≡ false → StreamPasses (payload d bits) × AlphaPlain (frame_alpha d alph)
+
+-- The plane of the 'ALPH' chunk is that of the alpha data.
+pub plane_from : (d : List ℕ) (alph : Option Chunk) (f : Frame) (plane : Option (List ℕ)) → PlaneOf d alph f plane
+    → PlaneFrom (frame_alpha d alph) f plane
+plane_from d None f plane h = h
+plane_from d (Some a) f plane h = h
+
+-- ---- **The theorem for the call of `webp_decode`**
+
+-- The sizes that the two headers can have.
+less_sizes : (pay : List ℕ) (w h : ℕ) (a : Bool) → LosslessHead pay w h a → (1 ≤ w) × (w ≤ 16384) × (1 ≤ h) × (h ≤ 16384)
+unfolding read_header_only
+less_sizes pay w h a e =
+    let r = run_some (λ at. read_header spec_prims pay at) 0 (w, h, a) e in
+    let s = header_read pay 0 ((w, h, a), r.0) r.1 in
+    (omega (s.2), omega (s.2, read_bits_val_lt pay 14 (0 + 8)), omega (s.3), omega (s.3, read_bits_val_lt pay 14 (0 + 22)))
+
+bit : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+bit true = inl refl
+bit false = inr refl
+
+tag_is : (t : ℕ) → is_bitstream t ≡ true → eqb t VP8L ≡ false → t ≡ VP8
+tag_is t a b = grind (a, b)
+
+tag_less : (t : ℕ) → eqb t VP8L ≡ true → t ≡ VP8L
+tag_less t a = grind (a)
+
+-- `q` and the loop-filter mode: the specification in libwebp mode for the lossy chunk. (A lossless chunk is decoded alike
+-- in all modes.)
+pub still_shown : (d : List ℕ) (external : Bool) (b0 b1 : WebPDecBuffer) (r : VP8StatusCode)
+    → StillLossless d external b0 b1 r → StillLossy d external b0 b1 r
+    → (q : AnimQuirks) (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk) (out : Output)
+    → Demux d (Layout.still vp8x alph bits) → Vp8xTen d
+    → decode_layout_with q (lossy_with libwebp_quirks) d (Layout.still vp8x alph bits) ≡ Some out
+    → b0.colorspace ≡ WebPCspMode.Rgba → Provided external b0 out.width out.height → LossyPasses d alph bits
+    → (r ≡ VP8StatusCode.Ok)
+      × (rgba : List ℕ) × (out.frames ≡ [ (0, rgba) ]) × Shown external b0 b1 out.width out.height rgba
+still_shown d external b0 b1 r less lossy q vp8x alph bits out dm ten h mode room passes =
+    let tag = (still_bits dm ten).0 in
+    let s = still_is q libwebp_quirks d vp8x alph bits out tag h in
+    let img = s.0.0 in
+    let w_is = s.0.2 in
+    let h_is = s.0.3 in
+    elim (bit (eqb bits.tag VP8L)) [
+      inl yes_ ↦
+        (let i = lossless_image libwebp_quirks d alph bits img yes_ s.0.1 in
+         let wi : out.width ≡ i.0.width = w_is ∙ i.2 in
+         let hi : out.height ≡ i.0.height = h_is ∙ i.3 in
+         let got = less vp8x alph bits i.0 dm ten (tag_less bits.tag yes_) i.1
+               (subst (λ w. FitsCanvas vp8x w i.0.height) wi (subst (λ h. FitsCanvas vp8x out.width h) hi s.1))
+               (subst (λ w. Provided external b0 w i.0.height) wi (subst (λ h. Provided external b0 out.width h) hi room)) in
+         ( got.0, argb_to_rgba i.0.pixels, s.0.4 ∙ ap (λ l. [ (0, l) ]) i.4
+             , subst (λ w. Shown external b0 b1 w out.height (argb_to_rgba i.0.pixels)) (sym wi)
+                 (subst (λ h. Shown external b0 b1 i.0.width h (argb_to_rgba i.0.pixels)) (sym hi) (lossless_shown got.1 mode)) ))
+    | inr no_ ↦
+        (let i = lossy_image libwebp_quirks d alph bits img no_ s.0.1 in
+         let f = i.0 in
+         let ask = passes no_ in
+         let plane = i.1 in
+         let wi : out.width ≡ f.width = w_is ∙ i.4 in
+         let hi : out.height ≡ f.height = h_is ∙ i.5 in
+         let hd : LossyHead (payload d bits) out.width out.height =
+             elim s.3 [ inl l ↦ absurd (clash (eqb bits.tag VP8L) (ap (λ t. eqb t VP8L) l.0) no_) | inr y ↦ y.1 ] in
+         let c = lossy vp8x alph bits out.width out.height dm ten (tag_is bits.tag tag no_) hd s.1 in
+         let room' : Provided external b0 f.width f.height =
+             subst (λ w. Provided external b0 w f.height) wi (subst (λ h. Provided external b0 out.width h) hi room) in
+         let done = lossy_joined c f plane i.2 (plane_from d alph f plane i.3) ask.0 ask.1 room' in
+         let got = lossy_shown f plane c done room' in
+         ( got.0, picture f plane, s.0.4 ∙ ap (λ l. [ (0, l) ]) i.6
+         , subst (λ w. Shown external b0 b1 w out.height (picture f plane)) (sym wi)
+             (subst (λ h. Shown external b0 b1 f.width h (picture f plane)) (sym hi) got.1) ))
+    ]
+  where
+    clash : (b : Bool) → b ≡ true → b ≡ false → ⊥
+    clash b t f = grind (t, f)
+
+-- ---- **The theorem for `webp_decode_rgba`**
+
+-- The size in a bitstream header is one that the library allocates.
+pub head_allocable : (tag : ℕ) (pay : List ℕ) (w h : ℕ) (a : Bool) → Head tag pay w h a → Allocable w h
+head_allocable tag pay w h a hd =
+    elim hd [
+      inl l ↦ (let s = less_sizes pay w h a l.1 in room s.0 s.1 s.2 s.3)
+    | inr y ↦
+        (let s = lossy_sizes pay y.1.0 y.1.1 y.1.2 in
+         let e = y.1.5 in
+         let g = y.1.6 in
+         room (omega (s.0, e)) (omega (s.1, e)) (omega (s.2, g)) (omega (s.3, g)))
+    ]
+  where
+    room : {w h : ℕ} → 1 ≤ w → w ≤ 16384 → 1 ≤ h → h ≤ 16384 → Allocable w h
+    room {w} {h} w1 w2 h1 h2 =
+        (w1, h1, omega (w2), omega only (mul_le (4 * w) 65536 h 16384 (omega (w2)) h2))
+      where
+        mul_le : (a b c d : ℕ) → a ≤ b → c ≤ d → a * c ≤ b * d
+        mul_le a b c d p q = grind (p, q)
+
+-- The buffer that `webp_decode_rgba` returns for the picture `rgba`.
+abbrev pub rgba_buffer : (w h : ℕ) (rgba : List ℕ) → WebPDecBuffer
+rgba_buffer w h rgba = record { colorspace = WebPCspMode.Rgba; width = w; height = h; rgba = rgba; stride = 4 * w }
+
+-- A still file that the specification decodes: the result is `Ok` with exactly the specification's bytes, rows without a gap.
+-- For a lossy chunk: `LossyPasses`.
+pub rgba_shown : (d : List ℕ) (result : Result WebPDecBuffer VP8StatusCode) → DecodesRgba d result
+    → (q : AnimQuirks) (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk) (out : Output)
+    → Demux d (Layout.still vp8x alph bits) → Vp8xTen d
+    → decode_layout_with q (lossy_with libwebp_quirks) d (Layout.still vp8x alph bits) ≡ Some out → LossyPasses d alph bits
+    → (rgba : List ℕ) × (out.frames ≡ [ (0, rgba) ]) × (result ≡ Ok (rgba_buffer out.width out.height rgba))
+rgba_shown d result call q vp8x alph bits out dm ten h passes =
+    let s = still_is q libwebp_quirks d vp8x alph bits out (still_bits dm ten).0 h in
+    let c = call vp8x alph bits out.width out.height s.2 dm ten s.3 s.1 in
+    let room = head_allocable bits.tag (payload d bits) out.width out.height s.2 s.3 in
+    let got = still_shown d false c.b0 c.b1 c.r c.lossless c.lossy q vp8x alph bits out dm ten h c.mode (inl ((refl, c.empty), room)) passes in
+    ( got.1, got.2
+    , c.good got.0
+      ∙ ap (λ b. Ok b) (got.3.1 (refl, c.empty) ∙ ap (λ m. record { colorspace = m; width = out.width; height = out.height; rgba = got.1; stride = 4 * out.width }) c.mode) )

@@ -1,0 +1,381 @@
+-- libwebp's blend (`Blend.antt`) against the specification's (`spec/specs/Anim.antt`,
+-- `blend_alpha` and `blend_color`): where the two are equal, and how far apart they are where they
+-- are not. `Witness.antt` has an input for each kind of difference.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.demux.specs.Blend use
+    blend_pixel, blend_row, blend_step, chan, dst_factor, lib_alpha, lib_channel, lib_out, lib_scale, lib_scaled,
+    pack, pixel_at, put_px, turns
+from Rattle.demux.specs.BlendLaws use nonzero
+from Rattle.demux.specs.Rows use cond_all
+from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff
+from Rattle.webp_spec.specs.Anim use blend_alpha, blend_color, round_div
+from native.Nat use
+    add-mul, div-add-mod, div-eq_of_lt-le, lt-mul-div-succ, mul-add, mul-div-le, mul-le-mul_left,
+    mul-le-mul_right, mul_assoc, mul_comm, mul_left_comm
+
+-- ---- The specification's formulas, without the test on the denominator
+
+-- `round(n * k / k)` is `n`.
+pub round_exact : (n k : ℕ) → 0 < k → round_div (n * k) k ≡ n
+round_exact n k pos_k =
+    let e1 : n * (2 * k) ≡ 2 * (n * k) = mul_left_comm n 2 k in
+    let e2 : (n + 1) * (2 * k) ≡ n * (2 * k) + 1 * (2 * k) = add-mul n 1 (2 * k) in
+    div-eq_of_lt-le {k = n} (2 * k) {m = 2 * (n * k) + k} (omega (e1)) (omega (e1, e2, pos_k))
+
+pub color_is : (sc sa dc da : ℕ) → 0 < 255 * sa + da * (255 - sa)
+    → blend_color sc sa dc da ≡ round_div (255 * sc * sa + dc * da * (255 - sa)) (255 * sa + da * (255 - sa))
+unfolding blend_color
+color_is sc sa dc da pos_den =
+    ap (λ c. cond c 0 (round_div (255 * sc * sa + dc * da * (255 - sa)) (255 * sa + da * (255 - sa))))
+      (nonzero (255 * sa + da * (255 - sa)) (λ z. absurd (omega (z, pos_den))))
+
+-- ---- Source alpha 255: the specification gives the source pixel
+
+pub opaque_alpha : (da : ℕ) → blend_alpha 255 da ≡ 255
+unfolding blend_alpha
+opaque_alpha da = omega
+
+pub opaque_color : (sc dc da : ℕ) → blend_color sc 255 dc da ≡ sc
+opaque_color sc dc da = color_is sc 255 dc da omega ∙ omega
+
+-- ---- Source alpha 0: the specification gives the destination pixel, or transparent black
+
+pub clear_alpha : (da : ℕ) → blend_alpha 0 da ≡ da
+unfolding blend_alpha
+clear_alpha da = omega
+
+pub clear_color : (sc dc da : ℕ) → 0 < da → blend_color sc 0 dc da ≡ dc
+clear_color sc dc da pos_da =
+    let k = da * 255 in
+    let e1 : dc * da * 255 ≡ dc * k = mul_assoc dc da 255 in
+    let num : 255 * sc * 0 + dc * da * (255 - 0) ≡ dc * k = omega (e1) in
+    let den : 255 * 0 + da * (255 - 0) ≡ k = omega in
+    color_is sc 0 dc da (omega (pos_da)) ∙ (λ j. round_div (num j) (den j)) ∙ round_exact dc k (omega (pos_da))
+
+-- Both alphas 0: the specification's colour is 0, whatever the destination's is.
+pub clear_color_none : (sc dc : ℕ) → blend_color sc 0 dc 0 ≡ 0
+unfolding blend_color
+clear_color_none sc dc = refl
+
+-- ---- Destination alpha 0 (a transparent canvas): the specification gives the source pixel, or
+-- transparent black when the source's alpha is 0 too
+
+pub over_clear_alpha : (sa : ℕ) → blend_alpha sa 0 ≡ sa
+unfolding blend_alpha
+over_clear_alpha sa = omega
+
+pub over_clear_color : (sc sa dc : ℕ) → 0 < sa → blend_color sc sa dc 0 ≡ sc
+over_clear_color sc sa dc pos_sa =
+    let k = 255 * sa in
+    let e1 : 255 * sc * sa ≡ sc * k = ap (λ t. t * sa) (mul_comm 255 sc) ∙ mul_assoc sc 255 sa in
+    let num : 255 * sc * sa + dc * 0 * (255 - sa) ≡ sc * k = omega (e1) in
+    let den : 255 * sa + 0 * (255 - sa) ≡ k = omega in
+    color_is sc sa dc 0 (omega (pos_sa)) ∙ (λ j. round_div (num j) (den j)) ∙ round_exact sc k (omega (pos_sa))
+
+-- ---- libwebp's alpha is the specification's or next to it
+
+pub alpha_near : (sa da : ℕ) → sa ≤ 255 → da ≤ 255
+    → (lib_alpha sa da ≤ blend_alpha sa da + 1) × (blend_alpha sa da ≤ lib_alpha sa da + 1)
+unfolding blend_alpha
+alpha_near sa da hs hd =
+    let p = da * sa in
+    let s1 : (256 - sa) + sa ≡ 256 = omega (hs) in
+    let s2 : (255 - sa) + sa ≡ 255 = omega (hs) in
+    let a1 : da * (256 - sa) + p ≡ da * 256 = sym (mul-add da (256 - sa) sa) ∙ ap (λ t. da * t) s1 in
+    let a2 : da * (255 - sa) + p ≡ da * 255 = sym (mul-add da (255 - sa) sa) ∙ ap (λ t. da * t) s2 in
+    let b1 : p ≤ da * 255 = mul-le-mul_left da hs in
+    (omega (a1, a2, b1, hs, hd), omega (a1, a2, b1, hs, hd))
+
+-- Over a transparent or an opaque destination the two alphas are equal.
+pub lib_over_clear_alpha : (sa : ℕ) → lib_alpha sa 0 ≡ sa
+lib_over_clear_alpha sa = omega
+
+pub lib_over_opaque_alpha : (sa : ℕ) → sa ≤ 255 → lib_alpha sa 255 ≡ 255
+lib_over_opaque_alpha sa hs = omega (hs)
+
+pub over_opaque_alpha : (sa : ℕ) → sa ≤ 255 → blend_alpha sa 255 ≡ 255
+unfolding blend_alpha
+over_opaque_alpha sa hs = omega (hs)
+
+-- ---- A translucent source over an opaque destination: libwebp's colour is the
+-- specification's or one less
+
+-- libwebp: `u * 65793 >> 24`, which is `u / 255`, less one at the multiples of 255 above 0.
+pub lib_over_opaque : (sc sa dc : ℕ) → 1 ≤ sa → sa ≤ 255
+    → lib_channel sc sa dc 255 ≡ (sc * sa + dc * (255 - sa)) * 65793 / 16777216
+lib_over_opaque sc sa dc h1 h2 =
+    let f : dst_factor sa 255 ≡ 255 - sa = omega (h1, h2) in
+    let a : sa + dst_factor sa 255 ≡ 255 = omega (h1, h2) in
+    λ j. (sc * sa + dc * f j) * (16777216 / a j) / 16777216
+
+-- The specification: `u / 255`, rounded.
+pub spec_over_opaque : (sc sa dc : ℕ) → sa ≤ 255
+    → blend_color sc sa dc 255 ≡ (510 * (sc * sa + dc * (255 - sa)) + 65025) / 130050
+spec_over_opaque sc sa dc h2 =
+    let u = sc * sa + dc * (255 - sa) in
+    let e1 : 255 * sc * sa ≡ 255 * (sc * sa) = mul_assoc 255 sc sa in
+    let e2 : dc * 255 * (255 - sa) ≡ 255 * (dc * (255 - sa)) =
+        ap (λ t. t * (255 - sa)) (mul_comm dc 255) ∙ mul_assoc 255 dc (255 - sa) in
+    let num : 255 * sc * sa + dc * 255 * (255 - sa) ≡ 255 * u = omega (e1, e2) in
+    let den : 255 * sa + 255 * (255 - sa) ≡ 65025 = omega (h2) in
+    color_is sc sa dc 255 (omega (h2)) ∙ (λ j. round_div (num j) (den j)) ∙ omega
+
+-- `u = src * src_a + dst * (255 - src_a)` is at most 255 * 255.
+pub mix_small : (sc sa dc : ℕ) → sc ≤ 255 → dc ≤ 255 → sa ≤ 255 → sc * sa + dc * (255 - sa) ≤ 65025
+mix_small sc sa dc hs hd h2 =
+    let m1 : sc * sa ≤ 255 * sa = mul-le-mul_right sa hs in
+    let m2 : dc * (255 - sa) ≤ 255 * (255 - sa) = mul-le-mul_right (255 - sa) hd in
+    omega (m1, m2, h2)
+
+pub over_opaque_near : (sc sa dc : ℕ) → sc ≤ 255 → dc ≤ 255 → 1 ≤ sa → sa ≤ 255
+    → (lib_channel sc sa dc 255 ≤ blend_color sc sa dc 255)
+      × (blend_color sc sa dc 255 ≤ lib_channel sc sa dc 255 + 1)
+over_opaque_near sc sa dc hs hd h1 h2 =
+    let l = lib_over_opaque sc sa dc h1 h2 in
+    let s = spec_over_opaque sc sa dc h2 in
+    let small = mix_small sc sa dc hs hd h2 in
+    (omega (l, s, small), omega (l, s, small))
+
+-- Exactly when: with `u = src * src_a + dst * (255 - src_a)`, the two are equal if `u` is 0 or
+-- `u mod 255` is in 1 .. 127, and libwebp's is one less otherwise.
+pub over_opaque_same : (sc sa dc : ℕ) → sc ≤ 255 → dc ≤ 255 → 1 ≤ sa → sa ≤ 255
+    → (sc * sa + dc * (255 - sa) ≡ 0)
+      ⊎ ((1 ≤ (sc * sa + dc * (255 - sa)) % 255) × ((sc * sa + dc * (255 - sa)) % 255 ≤ 127))
+    → lib_channel sc sa dc 255 ≡ blend_color sc sa dc 255
+over_opaque_same sc sa dc hs hd h1 h2 which =
+    let l = lib_over_opaque sc sa dc h1 h2 in
+    let s = spec_over_opaque sc sa dc h2 in
+    let small = mix_small sc sa dc hs hd h2 in
+    elim which [ inl z ↦ omega (l, s, small, z) | inr m ↦ omega (l, s, small, m.0, m.1) ]
+
+pub over_opaque_less : (sc sa dc : ℕ) → sc ≤ 255 → dc ≤ 255 → 1 ≤ sa → sa ≤ 255
+    → 1 ≤ sc * sa + dc * (255 - sa)
+    → ((sc * sa + dc * (255 - sa)) % 255 ≡ 0) ⊎ (128 ≤ (sc * sa + dc * (255 - sa)) % 255)
+    → lib_channel sc sa dc 255 + 1 ≡ blend_color sc sa dc 255
+over_opaque_less sc sa dc hs hd h1 h2 some which =
+    let l = lib_over_opaque sc sa dc h1 h2 in
+    let s = spec_over_opaque sc sa dc h2 in
+    let small = mix_small sc sa dc hs hd h2 in
+    elim which [ inl z ↦ omega (l, s, small, some, z) | inr m ↦ omega (l, s, small, some, m) ]
+
+-- ---- A source that is not transparent over a transparent destination: the specification gives
+-- the source's colour (`over_clear_color`), libwebp that or one less
+
+-- libwebp: `src * (src_a * (2^24 / src_a)) >> 24`.
+pub lib_over_clear : (sc sa dc : ℕ)
+    → lib_channel sc sa dc 0 ≡ sc * (sa * (16777216 / sa)) / 16777216
+lib_over_clear sc sa dc =
+    let f : dst_factor sa 0 ≡ 0 = omega in
+    let a : sa + dst_factor sa 0 ≡ sa = omega in
+    let e1 : sc * sa + dc * 0 ≡ sc * sa = omega in
+    (λ j. (sc * sa + dc * f j) * (16777216 / a j) / 16777216)
+    ∙ (λ j. e1 j * (16777216 / sa) / 16777216)
+    ∙ ap (λ t. t / 16777216) (mul_assoc sc sa (16777216 / sa))
+
+pub over_clear_near : (sc sa dc : ℕ) → sc ≤ 255 → 1 ≤ sa → sa ≤ 255
+    → (lib_channel sc sa dc 0 ≤ sc) × (sc ≤ lib_channel sc sa dc 0 + 1)
+over_clear_near sc sa dc hs h1 h2 =
+    let m = sa * (16777216 / sa) in
+    let up : m ≤ 16777216 = mul-div-le 16777216 sa in
+    let low : 16777216 < sa * (16777216 / sa + 1) = lt-mul-div-succ 16777216 (omega (h1)) in
+    let low' : sa * (16777216 / sa + 1) ≡ m + sa * 1 = mul-add sa (16777216 / sa) 1 in
+    let low'' : 16776962 ≤ m = omega (low, low', h2) in
+    let b1 : sc * m ≤ sc * 16777216 = mul-le-mul_left sc up in
+    let b2 : sc * 16776962 ≤ sc * m = mul-le-mul_left sc low'' in
+    let l = lib_over_clear sc sa dc in
+    (omega (l, b1), omega (l, b2, hs))
+
+-- Equal when the alpha divides 2^24 (1, 2, 4, .., 128) or the colour is 0 ..
+pub over_clear_same : (sc sa dc : ℕ) → 1 ≤ sa → (16777216 % sa ≡ 0) ⊎ (sc ≡ 0)
+    → lib_channel sc sa dc 0 ≡ sc
+over_clear_same sc sa dc h1 which =
+    let l = lib_over_clear sc sa dc in
+    elim which [
+      inl d ↦
+        let whole : sa * (16777216 / sa) + 16777216 % sa ≡ 16777216 = div-add-mod 16777216 sa in
+        let m : sa * (16777216 / sa) ≡ 16777216 = omega (whole, d) in
+        l ∙ ap (λ t. sc * t / 16777216) m ∙ omega
+    | inr z ↦
+        let e : sc * (sa * (16777216 / sa)) ≡ 0 = ap (λ t. t * (sa * (16777216 / sa))) z ∙ omega in
+        l ∙ ap (λ t. t / 16777216) e ∙ omega (z)
+    ]
+
+-- .. and one less in every other case.
+pub over_clear_less : (sc sa dc : ℕ) → 1 ≤ sc → sc ≤ 255 → 1 ≤ sa → sa ≤ 255 → 16777216 % sa ≢ 0
+    → lib_channel sc sa dc 0 + 1 ≡ sc
+over_clear_less sc sa dc hc hs h1 h2 rest =
+    let m = sa * (16777216 / sa) in
+    let whole : m + 16777216 % sa ≡ 16777216 = div-add-mod 16777216 sa in
+    let up : m ≤ 16777215 = omega (whole, rest) in
+    let b1 : sc * m ≤ sc * 16777215 = mul-le-mul_left sc up in
+    let near = over_clear_near sc sa dc hs h1 h2 in
+    let l = lib_over_clear sc sa dc in
+    omega (l, b1, near.0, near.1, hc)
+
+-- ---- A channel of a pixel of the canvas: what the row loop leaves against what the
+-- specification's `render_frame` writes for a frame that blends
+
+-- `render_frame`'s value at channel `c` of a pixel in the frame, for `blend = true`: `sc`, `sa`
+-- are its `s c`, `s 3` (the frame's pixel) and `dc`, `da` its `t c`, `t 3` (the canvas's).
+abbrev pub spec_out : (c sc sa dc da : ℕ) → ℕ
+spec_out c sc sa dc da = cond (eqb c 3) (blend_alpha sa da) (blend_color sc sa dc da) % 256
+
+-- Channel `c` of two pixels: four bytes, and for `c = 3` the channels are the alphas.
+abbrev pub Reads : (c sc sa dc da : ℕ) → Type 0
+Reads c sc sa dc da =
+    (c < 4) × (sc < 256) × (sa < 256) × (dc < 256) × (da < 256) × (c ≡ 3 → (sc ≡ sa) × (dc ≡ da))
+
+is3 : (c : ℕ) → eqb c 3 ≡ true → c ≡ 3
+is3 c h = (eqb-eq-true_iff c 3).0 h
+
+not3 : (c : ℕ) → eqb c 3 ≡ false → c ≢ 3
+not3 c h = (eqb-eq-false_iff c 3).0 h
+
+cond_two : {A B : Type 0} (b : Bool) (P : A → B → Type 0) (x1 x2 : A) (y1 y2 : B)
+    → (b ≡ true → P x1 y1) → (b ≡ false → P x2 y2) → P (cond b x1 x2) (cond b y1 y2)
+cond_two true P x1 x2 y1 y2 ht hf = ht refl
+cond_two false P x1 x2 y1 y2 ht hf = hf refl
+
+pub alpha_byte : (sa da : ℕ) → sa ≤ 255 → da ≤ 255 → blend_alpha sa da ≤ 255
+unfolding blend_alpha
+alpha_byte sa da hs hd =
+    let m : da * (255 - sa) ≤ 255 * (255 - sa) = mul-le-mul_right (255 - sa) hd in
+    omega (m, hs)
+
+-- AGREEMENT 1. An opaque source pixel: the row loop leaves it alone, and it is the specification's
+-- blend.
+pub out_opaque : (c sc sa dc da : ℕ) → Reads c sc sa dc da → sa ≡ 255
+    → lib_out c sc sa dc da ≡ spec_out c sc sa dc da
+out_opaque c sc sa dc da r full =
+    let l : lib_out c sc sa dc da ≡ sc = ap (λ t. lib_out c sc t dc da) full in
+    let s : spec_out c sc sa dc da ≡ sc =
+        ap (λ t. spec_out c sc t dc da) full
+        ∙ cond_all (eqb c 3) (λ v. v % 256) (blend_alpha 255 da) (blend_color sc 255 dc da) sc
+            (λ h. omega (opaque_alpha da, (r.5 (is3 c h)).0, full))
+            (λ _. omega (opaque_color sc dc da, r.1)) in
+    l ∙ sym s
+
+-- AGREEMENT 2. A fully transparent source pixel: libwebp gives the destination pixel, and so
+-- does the specification unless the destination is fully transparent with a colour that is not 0.
+pub out_clear : (c sc sa dc da : ℕ) → Reads c sc sa dc da → sa ≡ 0 → (1 ≤ da) ⊎ (dc ≡ 0)
+    → lib_out c sc sa dc da ≡ spec_out c sc sa dc da
+out_clear c sc sa dc da r none which =
+    let l : lib_out c sc sa dc da ≡ dc = ap (λ t. lib_out c sc t dc da) none in
+    let colour : blend_color sc 0 dc da ≡ dc =
+        let cases : (1 ≤ da) ⊎ (da ≡ 0) = omega in
+        elim cases [
+          inl some ↦ clear_color sc dc da (omega (some))
+        | inr e0 ↦
+            ap (λ t. blend_color sc 0 dc t) e0 ∙ clear_color_none sc dc
+            ∙ elim which [ inl some ↦ absurd (omega (some, e0)) | inr z ↦ sym z ]
+        ] in
+    let s : spec_out c sc sa dc da ≡ dc =
+        ap (λ t. spec_out c sc t dc da) none
+        ∙ cond_all (eqb c 3) (λ v. v % 256) (blend_alpha 0 da) (blend_color sc 0 dc da) dc
+            (λ h. omega (clear_alpha da, (r.5 (is3 c h)).1, r.4))
+            (λ _. omega (colour, r.3)) in
+    l ∙ sym s
+
+-- DIFFERENCE 1. Both pixels fully transparent: libwebp keeps the destination's colour, the
+-- specification's is 0.
+pub out_clear_differs : (c sc sa dc da : ℕ) → c < 3 → sa ≡ 0 → da ≡ 0
+    → (lib_out c sc sa dc da ≡ dc) × (spec_out c sc sa dc da ≡ 0)
+out_clear_differs c sc sa dc da hc none none' =
+    ( ap (λ t. lib_out c sc t dc da) none
+    , (λ j. spec_out c sc (none j) dc (none' j))
+      ∙ cond_all (eqb c 3) (λ v. v % 256) (blend_alpha 0 0) (blend_color sc 0 dc 0) 0
+          (λ h. absurd (omega (is3 c h, hc))) (λ _. omega (clear_color_none sc dc)) )
+
+-- A translucent source pixel is blended by the formula.
+pub out_translucent : (c sc sa dc da : ℕ) → 1 ≤ sa → sa ≤ 254
+    → lib_out c sc sa dc da ≡ cond (eqb c 3) (lib_alpha sa da) (lib_channel sc sa dc da)
+out_translucent c sc sa dc da h1 h2 =
+    let n255 : eqb sa 255 ≡ false = grind (h2) in
+    let n0 : eqb sa 0 ≡ false = grind (h1) in
+    ap (λ b. cond b sc (cond (eqb sa 0) dc (cond (eqb c 3) (lib_alpha sa da) (lib_channel sc sa dc da)))) n255
+    ∙ ap (λ b. cond b dc (cond (eqb c 3) (lib_alpha sa da) (lib_channel sc sa dc da))) n0
+
+-- BOUND 1. The alpha that the row loop leaves is the specification's or next to it, for every
+-- pair of alphas.
+pub out_alpha_near : (sa da : ℕ) → sa ≤ 255 → da ≤ 255
+    → (lib_out 3 sa sa da da ≤ spec_out 3 sa sa da da + 1) × (spec_out 3 sa sa da da ≤ lib_out 3 sa sa da da + 1)
+out_alpha_near sa da hs hd =
+    let s : spec_out 3 sa sa da da ≡ blend_alpha sa da = omega (alpha_byte sa da hs hd) in
+    let c1 : (sa ≡ 255) ⊎ (sa ≤ 254) = omega (hs) in
+    elim c1 [
+      inl full ↦
+        let l : lib_out 3 sa sa da da ≡ sa = ap (λ t. lib_out 3 sa t da da) full in
+        let o : blend_alpha sa da ≡ 255 = ap (λ t. blend_alpha t da) full ∙ opaque_alpha da in
+        (omega (s, l, o, full), omega (s, l, o, full))
+    | inr less ↦
+        let c2 : (sa ≡ 0) ⊎ (1 ≤ sa) = omega in
+        elim c2 [
+          inl none ↦
+            let l : lib_out 3 sa sa da da ≡ da = ap (λ t. lib_out 3 sa t da da) none in
+            let o : blend_alpha sa da ≡ da = ap (λ t. blend_alpha t da) none ∙ clear_alpha da in
+            (omega (s, l, o), omega (s, l, o))
+        | inr some ↦
+            let l : lib_out 3 sa sa da da ≡ lib_alpha sa da = out_translucent 3 sa sa da da some less in
+            let near = alpha_near sa da hs hd in
+            (omega (s, l, near.0), omega (s, l, near.1))
+        ]
+    ]
+
+-- BOUND 2. A translucent source pixel over an opaque destination pixel: the alphas are equal
+-- (255), and libwebp's colour is the specification's or one less (`over_opaque_same`,
+-- `over_opaque_less` say which).
+pub out_over_opaque : (c sc sa dc : ℕ) → Reads c sc sa dc 255 → 1 ≤ sa → sa ≤ 254
+    → (lib_out c sc sa dc 255 ≤ spec_out c sc sa dc 255) × (spec_out c sc sa dc 255 ≤ lib_out c sc sa dc 255 + 1)
+      × (c ≡ 3 → lib_out c sc sa dc 255 ≡ spec_out c sc sa dc 255)
+out_over_opaque c sc sa dc r h1 h2 =
+    let l = out_translucent c sc sa dc 255 h1 h2 in
+    let hs : sa ≤ 255 = omega (h2) in
+    let both =
+        cond_two (eqb c 3)
+          (λ u v. (u ≤ v % 256) × (v % 256 ≤ u + 1) × (c ≡ 3 → u ≡ v % 256))
+          (lib_alpha sa 255) (lib_channel sc sa dc 255) (blend_alpha sa 255) (blend_color sc sa dc 255)
+          (λ _.
+            let a1 = lib_over_opaque_alpha sa hs in
+            let a2 = over_opaque_alpha sa hs in
+            (omega (a1, a2), omega (a1, a2), (λ _. omega (a1, a2))))
+          (λ h.
+            let near = over_opaque_near sc sa dc (omega (r.1)) (omega (r.3)) h1 hs in
+            let s = spec_over_opaque sc sa dc hs in
+            let small = mix_small sc sa dc (omega (r.1)) (omega (r.3)) hs in
+            (omega (near.0, s, small), omega (near.1, s, small), (λ e. absurd (not3 c h e)))) in
+    subst
+      (λ u. (u ≤ spec_out c sc sa dc 255) × (spec_out c sc sa dc 255 ≤ u + 1) × (c ≡ 3 → u ≡ spec_out c sc sa dc 255))
+      (sym l) both
+
+-- BOUND 3. A translucent source pixel over a fully transparent destination pixel: the
+-- specification gives the source pixel, libwebp the same alpha and the colour or one less
+-- (`over_clear_same`, `over_clear_less` say which).
+pub out_over_clear : (c sc sa dc : ℕ) → Reads c sc sa dc 0 → 1 ≤ sa → sa ≤ 254
+    → (spec_out c sc sa dc 0 ≡ sc) × (lib_out c sc sa dc 0 ≤ sc) × (sc ≤ lib_out c sc sa dc 0 + 1)
+      × (c ≡ 3 → lib_out c sc sa dc 0 ≡ sc)
+out_over_clear c sc sa dc r h1 h2 =
+    let l = out_translucent c sc sa dc 0 h1 h2 in
+    let both =
+        cond_two (eqb c 3)
+          (λ u v. (v % 256 ≡ sc) × (u ≤ sc) × (sc ≤ u + 1) × (c ≡ 3 → u ≡ sc))
+          (lib_alpha sa 0) (lib_channel sc sa dc 0) (blend_alpha sa 0) (blend_color sc sa dc 0)
+          (λ h.
+            let e : sc ≡ sa = (r.5 (is3 c h)).0 in
+            let a1 = lib_over_clear_alpha sa in
+            let a2 = over_clear_alpha sa in
+            (omega (a2, e, r.2), omega (a1, e), omega (a1, e), (λ _. omega (a1, e))))
+          (λ h.
+            let near = over_clear_near sc sa dc (omega (r.1)) h1 (omega (h2)) in
+            let s = over_clear_color sc sa dc (omega (h1)) in
+            (omega (s, r.1), near.0, near.1, (λ e. absurd (not3 c h e)))) in
+    let rest : (lib_out c sc sa dc 0 ≤ sc) × (sc ≤ lib_out c sc sa dc 0 + 1) × (c ≡ 3 → lib_out c sc sa dc 0 ≡ sc) =
+        subst (λ u. (u ≤ sc) × (sc ≤ u + 1) × (c ≡ 3 → u ≡ sc)) (sym l) (both.1, both.2, both.3) in
+    (both.0, rest.0, rest.1, rest.2)

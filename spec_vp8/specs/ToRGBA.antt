@@ -1,0 +1,159 @@
+-- Y'CbCr 4:2:0 → RGBA conversion (the application-chosen conversion of RFC 9649 §2.5).
+-- Translated from webp-lean/WebP/Spec/VP8/ToRGBA.lean.
+--
+-- RFC 6386 defines the decoded frame as Y'CbCr 4:2:0 planes; RFC 9649 §2.5 says the conversion
+-- to RGB SHOULD follow Rec. 601 but leaves the exact method (chroma upsampling, rounding) to
+-- the application. **[interp]** Our chosen conversion is libwebp's default (`WebPDecodeRGBA`):
+-- "fancy" upsampling (src/dsp/upsampling.c `UPSAMPLE_FUNC`, driven by src/dec/io_dec.c
+-- `EmitFancyRGB`) and the 14-bit fixed-point conversion of src/dsp/yuv.h (`VP8YUVToR/G/B`).
+-- The packed two-channel arithmetic of libwebp is equivalent to the per-channel formulas below
+-- (no carries cross the 16-bit lanes, and the masked/shifted lanes are exact).
+--
+-- Rendering: `if let some by' := botY` is an `elim` on the option; the variables that the loop
+-- over the pairs of pixels assigns are its state, `(out, tl_u, tl_v, l_u, l_v)`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    List, None, Option, Some, [], eqb, ltb, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌||◌, ◌∷◌
+from Rattle.webp_spec_vp8.specs.Basics use basics_computes, for_range, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.Frame use Frame
+from native.List use get_or, replicate, set
+
+-- Lean `rdPlane`: bounds-checked plane read (`0` out of range).
+abbrev pub rd_plane : (a : List ℕ) (i : ℕ) → ℕ
+rd_plane a i = get_or a i 0
+
+-- Lean `wrPlane`: bounds-checked byte write of a number truncated to 8 bits (no-op out of
+-- range).
+abbrev pub wr_plane : (a : List ℕ) (i : ℕ) (v : ℕ) → List ℕ
+wr_plane a i v = set a i (v % 256)
+
+-- Lean `mulHi`.
+abbrev pub mul_hi : (v c : ℕ) → ℕ
+mul_hi v c = v * c / 2 ^ 8
+
+-- Lean `clip8`: `VP8Clip8` applied to `pos - neg` (YUV_FIX2 = 6).
+unfoldable pub clip8 : (pos neg : ℕ) → ℕ
+clip8 pos neg =
+    if ltb pos neg then 0 else
+    let t : ℕ = pos - neg in
+    if ltb t 16384 then t / 2 ^ 6 else 255
+
+-- Lean `yuvToR`.
+unfoldable pub yuv_to_r : (y v : ℕ) → ℕ
+yuv_to_r y v = clip8 (mul_hi y 19077 + mul_hi v 26149) 14234
+
+-- Lean `yuvToG`.
+unfoldable pub yuv_to_g : (y u v : ℕ) → ℕ
+yuv_to_g y u v = clip8 (mul_hi y 19077 + 8708) (mul_hi u 6419 + mul_hi v 13320)
+
+-- Lean `yuvToB`.
+unfoldable pub yuv_to_b : (y u : ℕ) → ℕ
+yuv_to_b y u = clip8 (mul_hi y 19077 + mul_hi u 33050) 17685
+
+-- Lean `putRGBA`.
+unfoldable pub put_rgba : (out : List ℕ) (i : ℕ) (y u v : ℕ) → List ℕ
+put_rgba out i y u v =
+    let o : ℕ = 4 * i in
+    let out : List ℕ = wr_plane out o (yuv_to_r y v) in
+    let out : List ℕ = wr_plane out (o + 1) (yuv_to_g y u v) in
+    let out : List ℕ = wr_plane out (o + 2) (yuv_to_b y u) in
+    wr_plane out (o + 3) 255
+
+-- Lean `upsampleLinePair`: one call of libwebp's `UpsampleRgbaLinePair_C`.
+-- `top_y`/`bot_y`: luma row indices (`bot_y = None` for a single line), `tu`/`cu`: chroma row
+-- indices of the "top" and "current" chroma rows.
+unfoldable pub upsample_line_pair :
+    (f : Frame) (out : List ℕ) (top_y : ℕ) (bot_y : Option ℕ) (tu cu : ℕ) → List ℕ
+upsample_line_pair f out top_y bot_y tu cu =
+    let len : ℕ = f.width in
+    let uv_w : ℕ = (f.width + 1) / 2 in
+    let U : ℕ → ℕ → ℕ = λ r x. rd_plane f.u (r * uv_w + x) in
+    let V : ℕ → ℕ → ℕ = λ r x. rd_plane f.v (r * uv_w + x) in
+    let Y : ℕ → ℕ → ℕ = λ r x. rd_plane f.y (r * len + x) in
+    let last_pair : ℕ = (len - 1) / 2 ^ 1 in
+    let tl_u : ℕ = U tu 0 in
+    let tl_v : ℕ = V tu 0 in
+    let l_u : ℕ = U cu 0 in
+    let l_v : ℕ = V cu 0 in
+    let out : List ℕ =
+      put_rgba out (top_y * len) (Y top_y 0) ((3 * tl_u + l_u + 2) / 2 ^ 2)
+        ((3 * tl_v + l_v + 2) / 2 ^ 2) in
+    let out : List ℕ =
+      elim bot_y [
+        | None ↦ out
+        | Some by' ↦
+          put_rgba out (by' * len) (Y by' 0) ((3 * l_u + tl_u + 2) / 2 ^ 2)
+            ((3 * l_v + tl_v + 2) / 2 ^ 2)
+      ] in
+    let st : List ℕ × ℕ × ℕ × ℕ × ℕ =
+      for_range {S = List ℕ × ℕ × ℕ × ℕ × ℕ} 1 (last_pair + 1) (out, tl_u, tl_v, l_u, l_v) λ x st.
+        let out : List ℕ = st.0 in
+        let tl_u : ℕ = st.1 in
+        let tl_v : ℕ = st.2 in
+        let l_u : ℕ = st.3 in
+        let l_v : ℕ = st.4 in
+        let t_u : ℕ = U tu x in
+        let t_v : ℕ = V tu x in
+        let c_u : ℕ = U cu x in
+        let c_v : ℕ = V cu x in
+        let avg_u : ℕ = tl_u + t_u + l_u + c_u + 8 in
+        let avg_v : ℕ = tl_v + t_v + l_v + c_v + 8 in
+        let d12_u : ℕ = (avg_u + 2 * (t_u + l_u)) / 2 ^ 3 in
+        let d12_v : ℕ = (avg_v + 2 * (t_v + l_v)) / 2 ^ 3 in
+        let d03_u : ℕ = (avg_u + 2 * (tl_u + c_u)) / 2 ^ 3 in
+        let d03_v : ℕ = (avg_v + 2 * (tl_v + c_v)) / 2 ^ 3 in
+        let out : List ℕ =
+          put_rgba out (top_y * len + 2 * x - 1) (Y top_y (2 * x - 1)) ((d12_u + tl_u) / 2 ^ 1)
+            ((d12_v + tl_v) / 2 ^ 1) in
+        let out : List ℕ =
+          put_rgba out (top_y * len + 2 * x) (Y top_y (2 * x)) ((d03_u + t_u) / 2 ^ 1)
+            ((d03_v + t_v) / 2 ^ 1) in
+        let out : List ℕ =
+          elim bot_y [
+            | None ↦ out
+            | Some by' ↦
+              (let out : List ℕ =
+                  put_rgba out (by' * len + 2 * x - 1) (Y by' (2 * x - 1)) ((d03_u + l_u) / 2 ^ 1)
+                    ((d03_v + l_v) / 2 ^ 1) in
+                put_rgba out (by' * len + 2 * x) (Y by' (2 * x)) ((d12_u + c_u) / 2 ^ 1)
+                  ((d12_v + c_v) / 2 ^ 1))
+          ] in
+        (out, t_u, t_v, c_u, c_v) in
+    let out : List ℕ = st.0 in
+    let tl_u : ℕ = st.1 in
+    let tl_v : ℕ = st.2 in
+    let l_u : ℕ = st.3 in
+    let l_v : ℕ = st.4 in
+    if eqb (len % 2) 0 then
+      (let out : List ℕ =
+          put_rgba out (top_y * len + len - 1) (Y top_y (len - 1)) ((3 * tl_u + l_u + 2) / 2 ^ 2)
+            ((3 * tl_v + l_v + 2) / 2 ^ 2) in
+        elim bot_y as (λ _. List ℕ) [
+          | None ↦ out
+          | Some by' ↦
+            put_rgba out (by' * len + len - 1) (Y by' (len - 1)) ((3 * l_u + tl_u + 2) / 2 ^ 2)
+              ((3 * l_v + tl_v + 2) / 2 ^ 2)
+        ])
+    else out
+
+-- Lean `Frame.toRGBA`: YUV420 → RGBA (alpha = 255), bit-exact with libwebp's default fancy
+-- upsampling. Global row schedule of `EmitFancyRGB`: row 0 alone (chroma row 0 twice); then
+-- pairs `(2k-1, 2k)` using chroma rows `(k-1, k)`; for even heights the last row alone with the
+-- last chroma row twice.
+unfoldable pub frame_to_rgba : (f : Frame) → List ℕ
+frame_to_rgba f =
+    let out : List ℕ = replicate (4 * f.width * f.height) 0 in
+    if eqb f.width 0 || eqb f.height 0 then out else
+    let out : List ℕ = upsample_line_pair f out 0 None 0 0 in
+    -- pairs (2k-1, 2k) for all k ≥ 1 with 2k < height
+    let out : List ℕ =
+      for_range 1 ((f.height + 1) / 2) out λ k out.
+        upsample_line_pair f out (2 * k - 1) (Some (2 * k)) (k - 1) k in
+    if eqb (f.height % 2) 0 then
+      (let last : ℕ = f.height / 2 - 1 in
+        upsample_line_pair f out (f.height - 1) None last last)
+    else out
+
+pub unfolding to_rgba_computes =
+    (basics_computes, clip8, yuv_to_r, yuv_to_g, yuv_to_b, put_rgba, upsample_line_pair, frame_to_rgba)

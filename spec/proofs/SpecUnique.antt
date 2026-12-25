@@ -1,0 +1,226 @@
+-- The specification has at most one reading of a file.
+-- Translated from webp-lean/WebP/Proofs/SpecUnique.lean.
+--
+-- These proofs use only the specification (`specs/Container.antt`, `specs/Decode.antt`) and go by
+-- induction on the grammar's derivations.
+--
+-- * `ChunkSeq-unique`: a byte range splits into chunks in at most one way.
+-- * `RiffFile-unique`: the top-level chunk list is unique.
+-- * `Frames-unique`: the 'ANMF' chunks determine the frames.
+-- * `Demux-unique`: a file has at most one layout.
+-- * `Decodes-unique`: a file has at most one meaning (for any VP8 decoding function).
+--
+-- A Lean name `T.f` is `T-f` here. Lean's `∀ c ∈ l, P c` is `ForAll P l`, as in the grammar.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], false, refl, true, ℕ, ◌%◌, ◌++◌, ◌+◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌
+from Rattle.webp_spec.specs.Basic use RGBAImage
+from Rattle.webp_spec.specs.Bits use ALPH, ANIM, ICCP, VP8X, u16, u32
+from Rattle.webp_spec.specs.Container use
+    Chunk, ChunkSeq, Demux, FrameChunk, FrameData, FrameInfo, Frames, Layout, RiffFile,
+    VP8XInfo-animation, anmf_info, is_bitstream, is_frame_data, is_recon, is_still_recon, vp8x_info
+from Rattle.webp_spec.specs.Core use ForAll, filter, to_list
+from Rattle.webp_spec.specs.Decode use Decodes, Output, decode_layout, spec_components
+from std.Bool use false≢true
+from std.List use append_assoc, cons-ne-nil, head-eq_of_cons-eq, tail-eq_of_cons-eq
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Lean `ChunkSeq.start_le`: a chunk sequence never runs backwards.
+pub ChunkSeq-start_le :
+    {d : List ℕ} {p stop : ℕ} {cs : List Chunk} → ChunkSeq d p stop cs → p ≤ stop
+ChunkSeq-start_le (ChunkSeq.nil p) = omega
+ChunkSeq-start_le (ChunkSeq.cons p stop cs h) = omega (ChunkSeq-start_le h)
+
+-- `ChunkSeq.unique`, with the two derivations at their own indices and the indices equal: a
+-- clause for two derivations at the same `p` would have to delete the equation `p = p`, which
+-- AnTT does not do (it has no axiom K).
+chunk_seq_unique :
+    {d : List ℕ} {p stop p' stop' : ℕ} {cs cs' : List Chunk}
+    → ChunkSeq d p stop cs → ChunkSeq d p' stop' cs' → p ≡ p' → stop ≡ stop' → cs ≡ cs'
+chunk_seq_unique (ChunkSeq.nil p) (ChunkSeq.nil p') ep es = refl
+chunk_seq_unique (ChunkSeq.nil p) (ChunkSeq.cons p' stop' cs'' h'') ep es =
+    absurd (omega (ChunkSeq-start_le h''))
+chunk_seq_unique (ChunkSeq.cons p stop cs h) (ChunkSeq.nil p') ep es =
+    absurd (omega (ChunkSeq-start_le h))
+chunk_seq_unique {d} (ChunkSeq.cons p stop cs h) (ChunkSeq.cons p' stop' cs'' h'') ep es =
+    let ih : cs ≡ cs'' =
+      chunk_seq_unique h h'' (ap (λ q. q + 8 + u32 d (q + 4) + u32 d (q + 4) % 2) ep) es in
+    ap (λ q. record { tag = u32 d q; off = q + 8; size = u32 d (q + 4) } ∷ cs) ep
+      ∙ ap (λ t. record { tag = u32 d p'; off = p' + 8; size = u32 d (p' + 4) } ∷ t) ih
+
+-- Lean `ChunkSeq.unique`.
+pub ChunkSeq-unique :
+    {d : List ℕ} {p stop : ℕ} {cs cs' : List Chunk}
+    → ChunkSeq d p stop cs → ChunkSeq d p stop cs' → cs ≡ cs'
+ChunkSeq-unique h h' = chunk_seq_unique h h' refl refl
+
+-- Lean `RiffFile.unique`.
+pub RiffFile-unique :
+    {d : List ℕ} {cs cs' : List Chunk} → RiffFile d cs → RiffFile d cs' → cs ≡ cs'
+RiffFile-unique h h' = ChunkSeq-unique h.chunks h'.chunks
+
+-- The two shapes of a frame's image data, apart.
+frame_data_split :
+    (a a' : Option Chunk) (b b' : Chunk) → to_list a ++ [ b ] ≡ to_list a' ++ [ b' ]
+    → (a ≡ a') × (b ≡ b')
+frame_data_split None None b b' e = (refl, head-eq_of_cons-eq e)
+frame_data_split None (Some x') b b' e = absurd (cons-ne-nil b' [] (sym (tail-eq_of_cons-eq e)))
+frame_data_split (Some x) None b b' e = absurd (cons-ne-nil b [] (tail-eq_of_cons-eq e))
+frame_data_split (Some x) (Some x') b b' e =
+    (ap Some (head-eq_of_cons-eq e), head-eq_of_cons-eq (tail-eq_of_cons-eq e))
+
+-- Lean `FrameData.unique`: the image data of a frame determines its 'ALPH' and bitstream chunks.
+pub FrameData-unique :
+    {core : List Chunk} {a a' : Option Chunk} {b b' : Chunk}
+    → FrameData core a b → FrameData core a' b' → (a ≡ a') × (b ≡ b')
+FrameData-unique {core} {a} {a'} {b} {b'} h h' = frame_data_split a a' b b' (sym h.0 ∙ h'.0)
+
+-- Lean `FrameChunk.unique`.
+pub FrameChunk-unique :
+    {d : List ℕ} {c : Chunk} {f f' : FrameInfo} → FrameChunk d c f → FrameChunk d c f' → f ≡ f'
+FrameChunk-unique {d} {c} {f} {f'} h h' =
+    let same_sub : h.2.0 ≡ h'.2.0 = ChunkSeq-unique h.2.1 h'.2.1 in
+    let moved : FrameData (filter is_frame_data h'.2.0) f.alph f.bits =
+      subst (λ s. FrameData (filter is_frame_data s) f.alph f.bits) same_sub h.2.3 in
+    let same : (f.alph ≡ f'.alph) × (f.bits ≡ f'.bits) = FrameData-unique moved h'.2.3 in
+    h.2.4 ∙ ap (λ a. anmf_info d c a f.bits) same.0 ∙ ap (λ b. anmf_info d c f'.alph b) same.1
+      ∙ sym h'.2.4
+
+-- Lean `Frames.unique`.
+pub Frames-unique :
+    {d : List ℕ} {cs : List Chunk} {fs fs' : List FrameInfo}
+    → Frames d cs fs → Frames d cs fs' → fs ≡ fs'
+Frames-unique Frames.nil Frames.nil = refl
+Frames-unique (Frames.cons c f cs fs hf h) (Frames.cons _ f' _ fs'' hf' h'') =
+    ap (λ x. x ∷ fs) (FrameChunk-unique hf hf') ∙ ap (λ t. f' ∷ t) (Frames-unique h h'')
+
+-- Lean `split_iccp`: splitting a chunk list at its first non-'ICCP' chunk is unique.
+pub split_iccp :
+    (l1 l2 r1 r2 : List Chunk) (a a' : Chunk)
+    → ForAll (λ c. c.tag ≡ ICCP) l1 → ForAll (λ c. c.tag ≡ ICCP) l2
+    → a.tag ≢ ICCP → a'.tag ≢ ICCP → l1 ++ (a ∷ r1) ≡ l2 ++ (a' ∷ r2)
+    → (l1 ≡ l2) × (a ≡ a') × (r1 ≡ r2)
+split_iccp [] [] r1 r2 a a' h1 h2 ha ha' h = (refl, head-eq_of_cons-eq h, tail-eq_of_cons-eq h)
+split_iccp [] (c ∷ l2) r1 r2 a a' h1 h2 ha ha' h =
+    absurd (ha (ap (λ x. x.tag) (head-eq_of_cons-eq h) ∙ h2.0))
+split_iccp (c ∷ l1) [] r1 r2 a a' h1 h2 ha ha' h =
+    absurd (ha' (ap (λ x. x.tag) (sym (head-eq_of_cons-eq h)) ∙ h1.0))
+split_iccp (c ∷ l1) (c' ∷ l2) r1 r2 a a' h1 h2 ha ha' h =
+    let ih = split_iccp l1 l2 r1 r2 a a' h1.1 h2.1 ha ha' (tail-eq_of_cons-eq h) in
+    (ap (λ x. x ∷ l1) (head-eq_of_cons-eq h) ∙ ap (λ t. c' ∷ t) ih.0, ih.1, ih.2)
+
+-- Lean `ALPH_ne_ICCP`, `ANIM_ne_ICCP`.
+pub ALPH_ne_ICCP : ALPH ≢ ICCP
+ALPH_ne_ICCP e = absurd (omega e)
+
+pub ANIM_ne_ICCP : ANIM ≢ ICCP
+ANIM_ne_ICCP e = absurd (omega e)
+
+-- Lean `bitstream_ne_ICCP`.
+pub bitstream_ne_ICCP : {t : ℕ} → is_bitstream t ≡ true → t ≢ ICCP
+bitstream_ne_ICCP {t} h e = absurd grind
+
+-- Lean `bitstream_ne_VP8X`.
+pub bitstream_ne_VP8X : {t : ℕ} → is_bitstream t ≡ true → t ≢ VP8X
+bitstream_ne_VP8X {t} h e = absurd grind
+
+-- The image data of an extended still image, after its 'ICCP' chunks: the four cases of
+-- `Demux.unique`'s second `still` case in the Lean, one clause each.
+still_split :
+    (iccps iccps' : List Chunk) (alph alph' : Option Chunk) (bits bits' : Chunk)
+    → ForAll (λ c. c.tag ≡ ICCP) iccps → ForAll (λ c. c.tag ≡ ICCP) iccps'
+    → FrameData (to_list alph ++ [ bits ]) alph bits
+    → FrameData (to_list alph' ++ [ bits' ]) alph' bits'
+    → (iccps ++ to_list alph) ++ [ bits ] ≡ (iccps' ++ to_list alph') ++ [ bits' ]
+    → (alph ≡ alph') × (bits ≡ bits')
+still_split iccps iccps' None None bits bits' hi hi' hfd hfd' e =
+    let e' : iccps ++ [ bits ] ≡ iccps' ++ [ bits' ] =
+      sym (append_assoc iccps [] [ bits ]) ∙ e ∙ append_assoc iccps' [] [ bits' ] in
+    let s = split_iccp iccps iccps' [] [] bits bits' hi hi'
+              (bitstream_ne_ICCP hfd.2) (bitstream_ne_ICCP hfd'.2) e' in
+    (refl, s.1)
+still_split iccps iccps' None (Some a') bits bits' hi hi' hfd hfd' e =
+    let e' : iccps ++ [ bits ] ≡ iccps' ++ [ a', bits' ] =
+      sym (append_assoc iccps [] [ bits ]) ∙ e ∙ append_assoc iccps' [ a' ] [ bits' ] in
+    let na' : a'.tag ≢ ICCP = λ t. ALPH_ne_ICCP (sym (hfd'.1 a' refl) ∙ t) in
+    let s = split_iccp iccps iccps' [] [ bits' ] bits a' hi hi' (bitstream_ne_ICCP hfd.2) na' e' in
+    absurd (cons-ne-nil bits' [] (sym s.2))
+still_split iccps iccps' (Some a) None bits bits' hi hi' hfd hfd' e =
+    let e' : iccps ++ [ a, bits ] ≡ iccps' ++ [ bits' ] =
+      sym (append_assoc iccps [ a ] [ bits ]) ∙ e ∙ append_assoc iccps' [] [ bits' ] in
+    let na : a.tag ≢ ICCP = λ t. ALPH_ne_ICCP (sym (hfd.1 a refl) ∙ t) in
+    let s = split_iccp iccps iccps' [ bits ] [] a bits' hi hi' na (bitstream_ne_ICCP hfd'.2) e' in
+    absurd (cons-ne-nil bits [] s.2)
+still_split iccps iccps' (Some a) (Some a') bits bits' hi hi' hfd hfd' e =
+    let e' : iccps ++ [ a, bits ] ≡ iccps' ++ [ a', bits' ] =
+      sym (append_assoc iccps [ a ] [ bits ]) ∙ e ∙ append_assoc iccps' [ a' ] [ bits' ] in
+    let na : a.tag ≢ ICCP = λ t. ALPH_ne_ICCP (sym (hfd.1 a refl) ∙ t) in
+    let na' : a'.tag ≢ ICCP = λ t. ALPH_ne_ICCP (sym (hfd'.1 a' refl) ∙ t) in
+    let s = split_iccp iccps iccps' [ bits ] [ bits' ] a a' hi hi' na na' e' in
+    (ap Some s.1, head-eq_of_cons-eq s.2)
+
+-- Lean `Demux.unique`: **a file has at most one layout**, by the grammar alone.
+pub Demux-unique : {d : List ℕ} {L L' : Layout} → Demux d L → Demux d L' → L ≡ L'
+Demux-unique (Demux.simple c rest hr hb hn) (Demux.simple c' rest' hr' hb' hn') =
+    ap (λ k. Layout.still None None k) (head-eq_of_cons-eq (RiffFile-unique hr hr'))
+Demux-unique (Demux.simple c rest hr hb hn)
+    (Demux.still x' rest' iccps' alph' bits' hr' hx' hs' hc' hanim' hf' hi' hfd') =
+    absurd (bitstream_ne_VP8X hb
+      (ap (λ k. k.tag) (head-eq_of_cons-eq (RiffFile-unique hr hr')) ∙ hx'))
+Demux-unique (Demux.simple c rest hr hb hn)
+    (Demux.animated x' rest' iccps' a' anmfs' frames' hr' hx' hs' hc' hanim' hf' hi' ha' has' hne' hfr' hin') =
+    absurd (bitstream_ne_VP8X hb
+      (ap (λ k. k.tag) (head-eq_of_cons-eq (RiffFile-unique hr hr')) ∙ hx'))
+Demux-unique (Demux.still x rest iccps alph bits hr hx hs hc hanim hf hi hfd)
+    (Demux.simple c' rest' hr' hb' hn') =
+    absurd (bitstream_ne_VP8X hb'
+      (ap (λ k. k.tag) (head-eq_of_cons-eq (RiffFile-unique hr' hr)) ∙ hx))
+Demux-unique {d} (Demux.still x rest iccps alph bits hr hx hs hc hanim hf hi hfd)
+    (Demux.still x' rest' iccps' alph' bits' hr' hx' hs' hc' hanim' hf' hi' hfd') =
+    let same : x ∷ rest ≡ x' ∷ rest' = RiffFile-unique hr hr' in
+    let e : (iccps ++ to_list alph) ++ [ bits ] ≡ (iccps' ++ to_list alph') ++ [ bits' ] =
+      sym hf ∙ ap (λ r. filter is_still_recon r) (tail-eq_of_cons-eq same) ∙ hf' in
+    let s = still_split iccps iccps' alph alph' bits bits' hi hi' hfd hfd' e in
+    ap (λ k. Layout.still (Some (vp8x_info d k)) alph bits) (head-eq_of_cons-eq same)
+      ∙ ap (λ k. Layout.still (Some (vp8x_info d x')) k bits) s.0
+      ∙ ap (λ k. Layout.still (Some (vp8x_info d x')) alph' k) s.1
+Demux-unique {d} (Demux.still x rest iccps alph bits hr hx hs hc hanim hf hi hfd)
+    (Demux.animated x' rest' iccps' a' anmfs' frames' hr' hx' hs' hc' hanim' hf' hi' ha' has' hne' hfr' hin') =
+    absurd (false≢true
+      (sym hanim
+        ∙ ap (λ k. VP8XInfo-animation (vp8x_info d k)) (head-eq_of_cons-eq (RiffFile-unique hr hr'))
+        ∙ hanim'))
+Demux-unique (Demux.animated x rest iccps a anmfs frames hr hx hs hc hanim hf hi ha has hne hfr hin)
+    (Demux.simple c' rest' hr' hb' hn') =
+    absurd (bitstream_ne_VP8X hb'
+      (ap (λ k. k.tag) (head-eq_of_cons-eq (RiffFile-unique hr' hr)) ∙ hx))
+Demux-unique {d} (Demux.animated x rest iccps a anmfs frames hr hx hs hc hanim hf hi ha has hne hfr hin)
+    (Demux.still x' rest' iccps' alph' bits' hr' hx' hs' hc' hanim' hf' hi' hfd') =
+    absurd (false≢true
+      (sym hanim'
+        ∙ ap (λ k. VP8XInfo-animation (vp8x_info d k)) (head-eq_of_cons-eq (RiffFile-unique hr' hr))
+        ∙ hanim))
+Demux-unique {d} (Demux.animated x rest iccps a anmfs frames hr hx hs hc hanim hf hi ha has hne hfr hin)
+    (Demux.animated x' rest' iccps' a' anmfs' frames' hr' hx' hs' hc' hanim' hf' hi' ha' has' hne' hfr' hin') =
+    let same : x ∷ rest ≡ x' ∷ rest' = RiffFile-unique hr hr' in
+    let e : iccps ++ (a ∷ anmfs) ≡ iccps' ++ (a' ∷ anmfs') =
+      sym hf ∙ ap (λ r. filter is_recon r) (tail-eq_of_cons-eq same) ∙ hf' in
+    let na : a.tag ≢ ICCP = λ t. ANIM_ne_ICCP (sym ha ∙ t) in
+    let na' : a'.tag ≢ ICCP = λ t. ANIM_ne_ICCP (sym ha' ∙ t) in
+    let s = split_iccp iccps iccps' anmfs anmfs' a a' hi hi' na na' e in
+    let moved : Frames d anmfs' frames = subst (λ l. Frames d l frames) s.2 hfr in
+    let same_frames : frames ≡ frames' = Frames-unique moved hfr' in
+    ap (λ k. Layout.animated (vp8x_info d k) (u32 d a.off) (u16 d (a.off + 4)) frames)
+        (head-eq_of_cons-eq same)
+      ∙ ap (λ k. Layout.animated (vp8x_info d x') (u32 d k.off) (u16 d (k.off + 4)) frames) s.1
+      ∙ ap (λ k. Layout.animated (vp8x_info d x') (u32 d a'.off) (u16 d (a'.off + 4)) k) same_frames
+
+-- Lean `Decodes.unique`: **a file has at most one meaning**, for any VP8 decoding function.
+pub Decodes-unique :
+    {vp8 : List ℕ → Option RGBAImage} {d : List ℕ} {o o' : Output}
+    → Decodes vp8 d o → Decodes vp8 d o' → o ≡ o'
+Decodes-unique {vp8} {d} {o} {o'} h h' =
+    some-injective o o'
+      (sym h.2 ∙ ap (λ l. decode_layout (spec_components vp8) d l) (Demux-unique h.1 h'.1) ∙ h'.2)

@@ -1,0 +1,745 @@
+-- libwebp's summaries of the blocks of a macroblock (`NzCodeBits`, `non_zero_y`, `non_zero_uv`)
+-- against the specification's end positions and `eob_mask`. No code here.
+
+from Rattle.webp_spec_vp8.specs.Basics use for_count, for_range, if◌then◌else◌
+from Rattle.dec_vp8.specs.MbLaws use blk_c0, blk_eob, blk_nz
+from Rattle.dec_vp8.specs.Wrote use Wrote
+from Rattle.dsp_dec.specs.Wht use at_of
+from Rattle.dsp_dec.specs.Clip use eqb_ℤ_true
+from RattleIntegers.Integer use eqb_ℤ
+from native.Bits use
+    test_bit, test_bit-bit_or, test_bit-two-pow, zero-test_bit,
+    bit_or-eq-zero_iff, bit_or_comm, le-bit_or_left, le-bit_or_right, mul-two-pow-bit_or, two-pow-pos, zero-bit_or
+from native.List use
+    get_or-append, get_or-append_right, get_or-drop, get_or-replicate, get_or-take, length-append, length-drop,
+    length-replicate, length-take_of_le
+from native.Nat use pow-suc
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- The code of a block
+
+-- The two bits that `NzCodeBits` appends for a block: 3 for more than three coefficients, 2 for
+-- more than one, else whether the first coefficient is not zero.
+abbrev pub code3 : (nz : ℕ) (dc_nz : Bool) → ℕ
+code3 nz dc_nz = cond (ltb 3 nz) 3 (cond (ltb 1 nz) 2 (cond dc_nz 1 0))
+
+-- `NzCodeBits(nz_coeffs, nz, dc_nz)`.
+abbrev pub code_bits : (nz_coeffs nz : ℕ) (dc_nz : Bool) → ℕ
+code_bits nz_coeffs nz dc_nz = bit_or (nz_coeffs * 2 ^ 2 % 2 ^ 32) (code3 nz dc_nz)
+
+c3 : (a b c : Bool) → ℕ
+c3 a b c = cond a 3 (cond b 2 (cond c 1 0))
+
+abbrev C3Facts : (a b c : Bool) (k : ℕ) → Type 0
+C3Facts a b c k =
+    (k ≤ 3) × (k ≤ 2 → a ≡ false) × (k ≤ 1 → b ≡ false) × (k ≡ 0 → c ≡ false) × (b ≡ true → k ≢ 0)
+    × (c ≡ true → k ≢ 0)
+
+c3_is : (a b c : Bool) → C3Facts a b c (c3 a b c)
+unfolding c3
+c3_is true b c = (omega, (λ h. absurd (omega (h))), (λ h. absurd (omega (h))), (λ h. absurd (omega (h))), (λ h. omega), (λ h. omega))
+c3_is false true c = (omega, (λ h. refl), (λ h. absurd (omega (h))), (λ h. absurd (omega (h))), (λ h. omega), (λ h. omega))
+c3_is false false true = (omega, (λ h. refl), (λ h. refl), (λ h. absurd (omega (h))), (λ h. grind (h)), (λ h. omega))
+c3_is false false false = (omega, (λ h. refl), (λ h. refl), (λ h. refl), (λ h. grind (h)), (λ h. grind (h)))
+
+-- What a code says of the count `nz` and of the test `dc_nz`.
+abbrev pub CodeFacts : (nz : ℕ) (dc_nz : Bool) (k : ℕ) → Type 0
+CodeFacts nz dc_nz k =
+    (k ≤ 3) × (k ≤ 2 → nz ≤ 3) × (k ≤ 1 → nz ≤ 1) × (k ≡ 0 → dc_nz ≡ false) × (1 < nz → k ≢ 0)
+    × (dc_nz ≡ true → k ≢ 0)
+
+pub code3_is : (nz : ℕ) (dc_nz : Bool) → CodeFacts nz dc_nz (code3 nz dc_nz)
+unfolding c3
+code3_is nz dc_nz =
+    let f = c3_is (ltb 3 nz) (ltb 1 nz) dc_nz in
+    ( f.0, (λ h. grind (f.1 h)), (λ h. grind (f.2 h)), f.3
+    , (λ more. let t : ltb 1 nz ≡ true = grind (more) in f.4 t)
+    , f.5 )
+
+-- ---- The codes of the blocks, packed two bits each, the first block highest
+
+abbrev pub pk : (K : ℕ → ℕ) (a n : ℕ) → ℕ
+pk K a zero = 0
+pk K a (suc n) = 4 * pk K a n + K (a + n)
+
+-- The codes with that of block `i` replaced.
+abbrev pub upd : (K : ℕ → ℕ) (i c : ℕ) → ℕ → ℕ
+upd K i c j = cond (eqb j i) c (K j)
+
+pub upd_at : (K : ℕ → ℕ) (i c : ℕ) → upd K i c i ≡ c
+upd_at K i c =
+    let t : eqb i i ≡ true = grind in
+    ap (λ b. cond b c (K i)) t
+
+pub upd_ne : (K : ℕ → ℕ) (i c j : ℕ) → j ≢ i → upd K i c j ≡ K j
+upd_ne K i c j ne =
+    let t : eqb j i ≡ false = grind (ne) in
+    ap (λ b. cond b c (K j)) t
+
+pub pk_keep : (K : ℕ → ℕ) (i c a n : ℕ) → a + n ≤ i → pk (upd K i c) a n ≡ pk K a n
+pk_keep K i c a zero h = refl
+pk_keep K i c a (suc n) h =
+    let ih = pk_keep K i c a n (omega (h)) in
+    let last = upd_ne K i c (a + n) (omega (h)) in
+    omega (ih, last)
+
+pub pk_next : (K : ℕ → ℕ) (a n m : ℕ) → m ≡ n + 1 → pk K a m ≡ 4 * pk K a n + K (a + n)
+pk_next K a n m is =
+    let s : m ≡ suc n = omega (is) in
+    ap (λ k. pk K a k) s
+
+-- Sixteen codes are four rows; eight are two planes.
+pub pk_four : (K : ℕ → ℕ) (a m b t : ℕ) → b ≡ a + m → t ≡ m + 4 → pk K a t ≡ 256 * pk K a m + pk K b 4
+pk_four K a m b t b_is t_is =
+    let s : t ≡ suc (suc (suc (suc m))) = omega (t_is) in
+    let u : pk K a (suc (suc (suc (suc m))))
+            ≡ 4 * (4 * (4 * (4 * pk K a m + K (a + m)) + K (a + suc m)) + K (a + suc (suc m)))
+              + K (a + suc (suc (suc m))) = refl in
+    let v : pk K b 4 ≡ 4 * (4 * (4 * (4 * 0 + K (b + 0)) + K (b + 1)) + K (b + 2)) + K (b + 3) = refl in
+    let e0 : K (b + 0) ≡ K (a + m) = ap K (omega (b_is)) in
+    let e1 : K (b + 1) ≡ K (a + suc m) = ap K (omega (b_is)) in
+    let e2 : K (b + 2) ≡ K (a + suc (suc m)) = ap K (omega (b_is)) in
+    let e3 : K (b + 3) ≡ K (a + suc (suc (suc m))) = ap K (omega (b_is)) in
+    ap (λ k. pk K a k) s ∙ omega (u, v, e0, e1, e2, e3)
+
+-- All the codes are 0 if their packing is.
+pub pk_zero : (K : ℕ → ℕ) (a n : ℕ) → pk K a n ≡ 0 → (j : ℕ) → a ≤ j → j < a + n → K j ≡ 0
+pk_zero K a zero h j lo hi = absurd (omega (lo, hi))
+pk_zero K a (suc n) h j lo hi =
+    let cases : (j < a + n) ⊎ (j ≡ a + n) = omega (hi) in
+    elim cases [
+      inl lt ↦ pk_zero K a n (omega (h)) j lo lt
+    | inr last ↦ ap K last ∙ omega (h)
+    ]
+
+-- A packing that is not 0 holds a code that is not 0.
+pub pk_some : (K : ℕ → ℕ) (a n : ℕ) (X : Type 0) → ((j : ℕ) → a ≤ j → j < a + n → K j ≢ 0 → X)
+    → pk K a n ≢ 0 → X
+pk_some K a zero X each ne = absurd (ne refl)
+pk_some K a (suc n) X each ne =
+    let cases : (K (a + n) ≡ 0) ⊎ (K (a + n) ≢ 0) = omega in
+    elim cases [
+      inl none ↦
+        pk_some K a n X (λ j lo hi. each j lo (omega (hi))) (λ z. ne (omega (z, none)))
+    | inr some ↦ each (a + n) omega omega some
+    ]
+
+-- Fewer than four codes are below 64; four are below 256.
+pub four_pow : (n nzc : ℕ) → n ≤ 4 → nzc < 4 ^ n → nzc < 256
+four_pow zero nzc h lt = omega (lt)
+four_pow (suc zero) nzc h lt = omega (lt)
+four_pow (suc (suc zero)) nzc h lt = omega (lt)
+four_pow (suc (suc (suc zero))) nzc h lt = omega (lt)
+four_pow (suc (suc (suc (suc zero)))) nzc h lt = omega (lt)
+four_pow (suc (suc (suc (suc (suc n))))) nzc h lt = absurd (omega (h))
+
+-- `NzCodeBits` appends the code of block `i`.
+pub pk_push : (K : ℕ → ℕ) (a n n' i code nzc nzc' : ℕ) → i ≡ a + n → n' ≡ n + 1 → n < 4 → code ≤ 3
+    → nzc ≡ pk K a n → nzc < 4 ^ n → nzc' ≡ bit_or (nzc * 2 ^ 2 % 2 ^ 32) code
+    → (nzc' ≡ pk (upd K i code) a n') × (nzc' < 4 ^ n')
+pk_push K a n n' i code nzc nzc' i_is n_is few small is lt new_is =
+    let below : nzc < 256 = four_pow n nzc (omega (few)) lt in
+    let whole : nzc * 2 ^ 2 % 2 ^ 32 ≡ nzc * 2 ^ 2 = omega (below) in
+    let sum : nzc' ≡ nzc * 2 ^ 2 + code =
+        new_is ∙ ap (λ x. bit_or x code) whole ∙ mul-two-pow-bit_or 2 nzc code (omega (small)) in
+    let K' = upd K i code in
+    let keep : pk K' a n ≡ pk K a n = pk_keep K i code a n (omega (i_is)) in
+    let last : K' (a + n) ≡ code = ap K' (sym i_is) ∙ upd_at K i code in
+    let s : n' ≡ suc n = omega (n_is) in
+    let p4 : 4 ^ n' ≡ 4 ^ n * 4 = ap (λ k. 4 ^ k) s ∙ pow-suc 4 n in
+    ( omega (sum, pk_next K' a n n' n_is, keep, last, is)
+    , omega (sum, p4, lt, small) )
+
+-- ---- The blocks under their codes
+
+-- Block `j` of the coefficients `C` under the code `k`: with 2, only the coefficients 0, 1 and 4
+-- can be other than zero; with 1, only the first; with 0, none.
+abbrev pub Shape : (C : List ℤ) (j k : ℕ) → Type 0
+Shape C j k =
+    (k ≤ 3)
+    × (k ≤ 2 → (q : ℕ) → q < 16 → q ≢ 0 → q ≢ 1 → q ≢ 4 → get_or C (16 * j + q) (pos 0) ≡ pos 0)
+    × (k ≤ 1 → (q : ℕ) → q < 16 → q ≢ 0 → get_or C (16 * j + q) (pos 0) ≡ pos 0)
+    × (k ≡ 0 → get_or C (16 * j) (pos 0) ≡ pos 0)
+
+-- After `i` blocks, with the codes `K` and the specification's `eob_mask` `M`: the blocks read are
+-- as their codes say; a code that is not 0 has `M` not 0; the coefficients not read yet are zero,
+-- but for the DCs that the Y2 block gave to the luma blocks, and those too if `M` is 0. Last,
+-- exactly which of the blocks read have a code, and that the others' bits of `M` are not set yet.
+-- Block `j` has a code: its bit of `eob_mask` is set (it ended past position 1), or the first
+-- of its stored coefficients is not zero.
+abbrev pub Coded : (C : List ℤ) (M j : ℕ) → Bool
+Coded C M j = test_bit M j || not (eqb_ℤ (get_or C (16 * j) (pos 0)) (pos 0))
+
+abbrev pub Tr : (i4 : Bool) (C : List ℤ) (i : ℕ) (K : ℕ → ℕ) (M : ℕ) → Type 0
+Tr i4 C i K M =
+    ((j : ℕ) → j < i → Shape C j (K j))
+    × ((j : ℕ) → j < i → K j ≢ 0 → M ≢ 0)
+    × ((p : ℕ) → 16 * i ≤ p → p < 384 → (i4 ≡ true) ⊎ (p % 16 ≢ 0) ⊎ (256 ≤ p) → get_or C p (pos 0) ≡ pos 0)
+    × (M ≡ 0 → (p : ℕ) → 16 * i ≤ p → p < 384 → get_or C p (pos 0) ≡ pos 0)
+    × (length C ≡ 384)
+    × ((j : ℕ) → j < i → not (eqb (K j) 0) ≡ Coded C M j)
+    × ((j : ℕ) → i ≤ j → j < 24 → test_bit M j ≡ false)
+
+-- The same, for some codes that `R` relates to the port's variables.
+abbrev pub Trk : (i4 : Bool) (C : List ℤ) (i M : ℕ) (R : (ℕ → ℕ) → Type 0) → Type 0
+Trk i4 C i M R = (K : ℕ → ℕ) × R K × Tr i4 C i K M
+
+-- ---- The specification's `eob_mask`
+
+eobx : (f t : Bool) (i M : ℕ) → ℕ
+eobx f t i M =
+    if f then bit_or (if t then bit_or M (1 * 2 ^ i) else M) (1 * 2 ^ 31) else (if t then bit_or M (1 * 2 ^ i) else M)
+
+eobx_mono : (f t : Bool) (i M : ℕ) → M ≤ eobx f t i M
+unfolding eobx
+eobx_mono true true i M = omega (le-bit_or_left (bit_or M (1 * 2 ^ i)) (1 * 2 ^ 31), le-bit_or_left M (1 * 2 ^ i))
+eobx_mono true false i M = le-bit_or_left M (1 * 2 ^ 31)
+eobx_mono false true i M = le-bit_or_left M (1 * 2 ^ i)
+eobx_mono false false i M = omega
+
+eobx_flag : (t : Bool) (i M : ℕ) → eobx true t i M ≢ 0
+unfolding eobx
+eobx_flag t i M =
+    λ z. absurd (omega (z, le-bit_or_right (if t then bit_or M (1 * 2 ^ i) else M) (1 * 2 ^ 31)))
+
+eobx_big : (f : Bool) (i M : ℕ) → eobx f true i M ≢ 0
+unfolding eobx
+eobx_big true i M =
+    λ z. absurd (omega (z, le-bit_or_right (bit_or M (1 * 2 ^ i)) (1 * 2 ^ 31)))
+eobx_big false i M = λ z. absurd (omega (z, le-bit_or_right M (1 * 2 ^ i), two-pow-pos i))
+
+-- The mask only grows.
+pub eob_mono : (i type c M : ℕ) → M ≤ blk_eob i type c M
+unfolding eobx
+eob_mono i type c M = eobx_mono (eqb (blk_nz type c) 1) (ltb 1 c) i M
+
+-- A block that ends after position 1 sets its bit.
+pub eob_big : (i type c M : ℕ) → 1 < c → blk_eob i type c M ≢ 0
+unfolding eobx
+eob_big i type c M more =
+    let t : ltb 1 c ≡ true = grind (more) in
+    subst (λ b. eobx (eqb (blk_nz type c) 1) b i M ≢ 0) (sym t) (eobx_big (eqb (blk_nz type c) 1) i M)
+
+-- A block that does not end where it starts sets bit 31.
+pub eob_flag : (i type c M : ℕ) → c ≢ blk_c0 type → blk_eob i type c M ≢ 0
+unfolding eobx
+eob_flag i type c M ne =
+    let differ : eqb c (blk_c0 type) ≡ false = grind (ne) in
+    let is_one : blk_nz type c ≡ 1 = ap (λ t. if not t then 1 else 0) differ in
+    let f : eqb (blk_nz type c) 1 ≡ true = ap (λ k. eqb k 1) is_one in
+    subst (λ b. eobx b (ltb 1 c) i M ≢ 0) (sym f) (eobx_flag (ltb 1 c) i M)
+
+-- A block that ends at position 0 leaves the mask.
+pub eob_none : (i type c M : ℕ) → c ≡ 0 → blk_c0 type ≡ 0 → blk_eob i type c M ≡ M
+eob_none i type c M none first =
+    let same : eqb c (blk_c0 type) ≡ true = grind (none, first) in
+    let is_zero : blk_nz type c ≡ 0 = ap (λ t. if not t then 1 else 0) same in
+    let f : eqb (blk_nz type c) 1 ≡ false = ap (λ k. eqb k 1) is_zero in
+    let t : ltb 1 c ≡ false = grind (none) in
+    ap (λ b. if b then bit_or (if ltb 1 c then bit_or M (1 * 2 ^ i) else M) (1 * 2 ^ 31)
+               else (if ltb 1 c then bit_or M (1 * 2 ^ i) else M)) f
+    ∙ ap (λ b. if b then bit_or M (1 * 2 ^ i) else M) t
+
+-- A block sets its own bit, if it ends after position 1, and none of the others below 31.
+pub eob_bit : (i type c M j : ℕ) → j < 24 → test_bit (blk_eob i type c M) j ≡ (test_bit M j || (ltb 1 c && eqb j i))
+eob_bit i type c M j lt =
+    let top : test_bit (1 * 2 ^ 31) j ≡ false = test_bit-two-pow 31 j ∙ grind (lt) in
+    let own : test_bit (1 * 2 ^ i) j ≡ eqb j i = ap (λ x. test_bit x j) (let e : 1 * 2 ^ i ≡ 2 ^ i = omega in e) ∙ test_bit-two-pow i j in
+    let inner : (t : Bool) → test_bit (if t then bit_or M (1 * 2 ^ i) else M) j ≡ (test_bit M j || (t && eqb j i)) =
+        elim [
+          true ↦ test_bit-bit_or M (1 * 2 ^ i) j ∙ ap (λ x. test_bit M j || x) own
+        | false ↦ grind
+        ] in
+    let outer : (f : Bool) (x : ℕ) → test_bit (if f then bit_or x (1 * 2 ^ 31) else x) j ≡ test_bit x j =
+        λ f x. elim f as (λ f. test_bit (if f then bit_or x (1 * 2 ^ 31) else x) j ≡ test_bit x j) [
+          true ↦ test_bit-bit_or x (1 * 2 ^ 31) j ∙ grind (top)
+        | false ↦ refl
+        ] in
+    outer (eqb (blk_nz type c) 1) (if ltb 1 c then bit_or M (1 * 2 ^ i) else M) ∙ inner (ltb 1 c)
+
+-- `NzCodeBits` gives 0 exactly where at most one coefficient counts and the first is zero.
+code3_some : (nz : ℕ) (b : Bool) → not (eqb (code3 nz b) 0) ≡ (ltb 1 nz || b)
+code3_some nz b =
+    let cases : (3 < nz) ⊎ ((1 < nz) × (nz ≤ 3)) ⊎ (nz ≤ 1) = omega in
+    elim cases [
+      inl big ↦ grind (big)
+    | inr rest ↦ elim rest [
+        inl mid ↦ grind (mid)
+      | inr low ↦ elim b as (λ b. not (eqb (code3 nz b) 0) ≡ (ltb 1 nz || b)) [ true ↦ grind (low) | false ↦ grind (low) ]
+      ]
+    ]
+
+-- ---- One block
+
+not_false : (b : Bool) → not b ≡ false → b ≡ true
+not_false true h = refl
+not_false false h = absurd (grind (h))
+
+not_true : (b : Bool) → not b ≡ true → b ≡ false
+not_true false h = refl
+not_true true h = absurd (grind (h))
+
+-- With at most one coefficient counted and the first one zero, the code is 0.
+c3_small : (result : ℕ) → result ≤ 1 → code3 result false ≡ 0
+c3_small result small =
+    let t3 : ltb 3 result ≡ false = grind (small) in
+    let t1 : ltb 1 result ≡ false = grind (small) in
+    ap (λ t. cond t 3 (cond (ltb 1 result) 2 0)) t3 ∙ ap (λ t. cond t 2 0) t1
+
+-- `GetCoeffs` for block `i`, then its code from the count and from its first coefficient `v`.
+pub tr_block : (i4 : Bool) (C C' : List ℤ) (i type first result : ℕ) (out_old out_new : List ℤ) (M M' : ℕ)
+    (K : ℕ → ℕ) (v : ℤ)
+    → Tr i4 C i K M → i < 24
+    → out_old ≡ drop (16 * i) C → C' ≡ take (16 * i) C ++ out_new → length out_new ≡ length out_old
+    → Wrote first (min result 15) out_old out_new
+    → M' ≡ blk_eob i type (min result 15) M
+    → first ≡ blk_c0 type
+    → ((first ≡ 0) × ((i4 ≡ true) ⊎ (16 ≤ i))) ⊎ ((first ≡ 1) × (i < 16))
+    → get_elem? C' (16 * i) ≡ Some v
+    → Tr i4 C' (suc i) (upd K i (code3 result (not (eqb_ℤ v (pos 0))))) M'
+tr_block i4 C C' i type first result out_old out_new M M' K v tr room old_is new_is len_is w m_is first_is
+    mode v_at =
+    let e : ℕ = min result 15 in
+    let b : Bool = not (eqb_ℤ v (pos 0)) in
+    let code : ℕ = code3 result b in
+    let K' = upd K i code in
+    let cf = code3_is result b in
+    let Pfx = take (16 * i) C in
+    let lenP : length Pfx ≡ 16 * i = length-take_of_le (16 * i) C (omega (tr.4, room)) in
+    let below : (p : ℕ) → p < 16 * i → get_or C' p (pos 0) ≡ get_or C p (pos 0) =
+        λ p lt.
+          ap (λ l. get_or l p (pos 0)) new_is ∙ get_or-append Pfx out_new (pos 0) p (omega (lenP, lt))
+          ∙ get_or-take (16 * i) C p (pos 0) lt in
+    let same : (q : ℕ) → get_or out_new q (pos 0) ≡ get_or out_old q (pos 0)
+               → get_or C' (16 * i + q) (pos 0) ≡ get_or C (16 * i + q) (pos 0) =
+        λ q h.
+          let back : 16 * i + q - length Pfx ≡ q = omega (lenP) in
+          ap (λ l. get_or l (16 * i + q) (pos 0)) new_is
+          ∙ get_or-append_right Pfx out_new (pos 0) (16 * i + q) (omega (lenP))
+          ∙ ap (λ k. get_or out_new k (pos 0)) back ∙ h
+          ∙ ap (λ l. get_or l q (pos 0)) old_is ∙ get_or-drop (16 * i) C q (pos 0) in
+    let far : (p : ℕ) → 16 * suc i ≤ p → get_or C' p (pos 0) ≡ get_or C p (pos 0) =
+        λ p lo.
+          let split : p ≡ 16 * i + (p - 16 * i) = omega (lo) in
+          ap (λ k. get_or C' k (pos 0)) split ∙ same (p - 16 * i) (w.0 (p - 16 * i) (omega (lo)))
+          ∙ ap (λ k. get_or C k (pos 0)) (sym split) in
+    let grow : M ≤ M' = omega (m_is, eob_mono i type e M) in
+    let v_is : v ≡ get_or C' (16 * i) (pos 0) = at_of C' (16 * i) v v_at in
+    let dc_same : get_or out_new 0 (pos 0) ≡ get_or out_old 0 (pos 0)
+                  → get_or C' (16 * i) (pos 0) ≡ get_or C (16 * i) (pos 0) =
+        λ h.
+          let plus : 16 * i ≡ 16 * i + 0 = omega in
+          ap (λ k. get_or C' k (pos 0)) plus ∙ same 0 h ∙ ap (λ k. get_or C k (pos 0)) (sym plus) in
+    let shape_i : Shape C' i code =
+        ( cf.0
+        , (λ k2 q qlt n0 n1 n4.
+            same q (w.1 (omega (cf.1 k2)) q n0 n1 n4)
+            ∙ tr.2 (16 * i + q) omega (omega (qlt, room)) (inr (inl (omega (qlt, n0)))))
+        , (λ k1 q qlt n0.
+            same q (w.2 (omega (cf.2 k1)) q n0)
+            ∙ tr.2 (16 * i + q) omega (omega (qlt, room)) (inr (inl (omega (qlt, n0)))))
+        , (λ k0. sym v_is ∙ eqb_ℤ_true v (pos 0) (not_false (eqb_ℤ v (pos 0)) (cf.3 k0))) ) in
+    let mask_i : code ≢ 0 → M' ≢ 0 =
+        λ some.
+          let cases : (1 < result) ⊎ (result ≤ 1) = omega in
+          elim cases [
+            inl more ↦ subst (λ x. x ≢ 0) (sym m_is) (eob_big i type e M (omega (more)))
+          | inr small ↦
+              let cz : (code ≡ 0) ⊎ (code ≢ 0) = omega in
+              let v_ne : v ≢ pos 0 =
+                  λ vz.
+                    let t : eqb_ℤ v (pos 0) ≡ true = ap (λ x. eqb_ℤ x (pos 0)) vz in
+                    let bf : b ≡ false = ap not t in
+                    let k0 : code ≡ 0 = ap (λ x. code3 result x) bf ∙ c3_small result small in
+                    some k0 in
+              elim mode [
+                inl plain ↦
+                  let ez : (e ≡ 0) ⊎ (e ≢ 0) = omega in
+                  elim ez [
+                    inl none ↦
+                      let clean : get_or C (16 * i) (pos 0) ≡ pos 0 =
+                          tr.2 (16 * i) omega (omega (room))
+                            (elim plain.1 [ inl t ↦ inl t | inr hi ↦ inr (inr (omega (hi))) ]) in
+                      absurd (v_ne (v_is ∙ dc_same (w.3 none) ∙ clean))
+                  | inr one ↦
+                      subst (λ x. x ≢ 0) (sym m_is) (eob_flag i type e M (omega (one, plain.0, first_is)))
+                  ]
+              | inr y2 ↦
+                  let kept : get_or C' (16 * i) (pos 0) ≡ get_or C (16 * i) (pos 0) = dc_same (w.4 (omega (y2.0))) in
+                  let m_ne : M ≢ 0 = λ mz. v_ne (v_is ∙ kept ∙ tr.3 mz (16 * i) omega (omega (room))) in
+                  λ mz. m_ne (omega (mz, grow))
+              ]
+          ] in
+    ( (λ j lt.
+        let cases : (j < i) ⊎ (j ≡ i) = omega (lt) in
+        elim cases [
+          inl before ↦
+            let s = tr.0 j before in
+            let here : Shape C' j (K j) =
+                ( s.0
+                , (λ k2 q qlt n0 n1 n4. below (16 * j + q) (omega (before, qlt)) ∙ s.1 k2 q qlt n0 n1 n4)
+                , (λ k1 q qlt n0. below (16 * j + q) (omega (before, qlt)) ∙ s.2 k1 q qlt n0)
+                , (λ k0. below (16 * j) (omega (before)) ∙ s.3 k0) ) in
+            subst (λ k. Shape C' j k) (sym (upd_ne K i code j (omega (before)))) here
+        | inr last ↦
+            subst (λ x. Shape C' x (K' x)) (sym last) (subst (λ k. Shape C' i k) (sym (upd_at K i code)) shape_i)
+        ])
+    , (λ j lt some.
+        let cases : (j < i) ⊎ (j ≡ i) = omega (lt) in
+        elim cases [
+          inl before ↦
+            let old : K j ≢ 0 = λ z. some (upd_ne K i code j (omega (before)) ∙ z) in
+            let m_ne : M ≢ 0 = tr.1 j before old in
+            λ mz. m_ne (omega (mz, grow))
+        | inr last ↦
+            mask_i (λ z. some (ap K' last ∙ upd_at K i code ∙ z))
+        ])
+    , (λ p lo hi alt. far p lo ∙ tr.2 p (omega (lo)) hi alt)
+    , (λ mz p lo hi. far p lo ∙ tr.3 (omega (mz, grow)) p (omega (lo)) hi)
+    , omega (ap length new_is, length-append Pfx out_new, lenP, len_is, ap length old_is,
+             length-drop (16 * i) C, tr.4, room)
+    , (λ j lt.
+        let bit : test_bit M' j ≡ (test_bit M j || (ltb 1 e && eqb j i)) =
+            ap (λ x. test_bit x j) m_is ∙ eob_bit i type e M j (omega (lt, room)) in
+        let cases : (j < i) ⊎ (j ≡ i) = omega (lt) in
+        elim cases [
+          inl before ↦
+            let other : eqb j i ≡ false = grind (before) in
+            let bit2 : test_bit M' j ≡ test_bit M j = bit ∙ grind (other) in
+            ap (λ k. not (eqb k 0)) (upd_ne K i code j (omega (before))) ∙ tr.5 j before
+            ∙ (λ h. sym bit2 h || not (eqb_ℤ (sym (below (16 * j) (omega (before))) h) (pos 0)))
+        | inr last ↦
+            let here : eqb j i ≡ true = grind (last) in
+            let clear : test_bit M j ≡ false = tr.6 j (omega (last)) (omega (last, room)) in
+            let same_lt : ltb 1 e ≡ ltb 1 result = grind in
+            let bit2 : test_bit M' j ≡ ltb 1 result = bit ∙ grind (here, clear, same_lt) in
+            ap (λ k. not (eqb k 0)) (ap K' last ∙ upd_at K i code) ∙ code3_some result b
+            ∙ (λ h. sym bit2 h || not (eqb_ℤ (v_is h) (pos 0)))
+            ∙ ap (λ k. test_bit M' j || not (eqb_ℤ (get_or C' (16 * k) (pos 0)) (pos 0))) (sym last)
+        ])
+    , (λ j past lt.
+        let bit : test_bit M' j ≡ (test_bit M j || (ltb 1 e && eqb j i)) =
+            ap (λ x. test_bit x j) m_is ∙ eob_bit i type e M j lt in
+        let other : eqb j i ≡ false = grind (past) in
+        bit ∙ grind (other, tr.6 j (omega (past)) lt)) )
+
+-- ---- The port's variables in each loop of `ParseResiduals`
+
+-- `'ly`: `non_zero_y` holds the codes of `yn` rows.
+abbrev pub RLy : (nzy yn : ℕ) (K : ℕ → ℕ) → Type 0
+RLy nzy yn K = (nzy ≡ pk K 0 (4 * yn)) × (nzy < 256 ^ yn)
+
+-- `'lx`: and `nz_coeffs` those of `xn` blocks of the row.
+abbrev pub RLx : (nzy nzc yn xn : ℕ) (K : ℕ → ℕ) → Type 0
+RLx nzy nzc yn xn K =
+    (nzy ≡ pk K 0 (4 * yn)) × (nzy < 256 ^ yn) × (nzc ≡ pk K (4 * yn) xn) × (nzc < 4 ^ xn)
+
+-- `'ch`: `non_zero_uv` holds the codes of the planes before `chn / 2` (U in bits 0..7, V in 8..15).
+abbrev pub RCh : (nzy nzuv chn : ℕ) (K : ℕ → ℕ) → Type 0
+RCh nzy nzuv chn K =
+    (nzy ≡ pk K 0 16) × (chn ≡ 0 → nzuv ≡ 0) × (chn ≡ 2 → (nzuv ≡ pk K 16 4) × (nzuv < 256))
+    × (chn ≡ 4 → nzuv ≡ pk K 16 4 + 256 * pk K 20 4)
+
+-- `'cy`, `'cx`: and `nz_coeffs` those of `n` blocks of the plane.
+abbrev pub RCx : (nzy nzuv nzc chn n : ℕ) (K : ℕ → ℕ) → Type 0
+RCx nzy nzuv nzc chn n K =
+    (nzy ≡ pk K 0 16) × (chn ≡ 0 → nzuv ≡ 0) × (chn ≡ 2 → (nzuv ≡ pk K 16 4) × (nzuv < 256))
+    × (nzc ≡ pk K (16 + 2 * chn) n) × (nzc < 4 ^ n)
+
+-- Before any block of a macroblock whose coefficients are zero.
+pub tr_zero : (i4 : Bool) (K : ℕ → ℕ) (M i : ℕ) → i ≡ 0 → M ≡ 0 → Tr i4 (replicate 384 (pos 0)) i K M
+tr_zero i4 K M i none mask =
+    ( (λ j lt. absurd (omega (lt, none)))
+    , (λ j lt. absurd (omega (lt, none)))
+    , (λ p lo hi alt. get_or-replicate (pos 0) (pos 0) 384 hi)
+    , (λ mz p lo hi. get_or-replicate (pos 0) (pos 0) 384 hi)
+    , length-replicate 384 (pos 0)
+    , (λ j lt. absurd (omega (lt, none)))
+    , (λ j past lt. ap (λ m. test_bit m j) mask ∙ zero-test_bit j) )
+
+-- The same point, counted otherwise, with another relation that follows.
+pub trk_cast : (i4 : Bool) (C : List ℤ) (i i' M : ℕ) (R R' : (ℕ → ℕ) → Type 0) → Trk i4 C i M R → i ≡ i'
+    → ((K : ℕ → ℕ) → R K → Tr i4 C i K M → R' K) → Trk i4 C i' M R'
+trk_cast i4 C i i' M R R' t same f = (t.0, f t.0 t.1 t.2, subst (λ k. Tr i4 C k t.0 M) same t.2)
+
+pow256 : (yn nzy : ℕ) → yn < 4 → nzy < 256 ^ yn → nzy < 16777216
+pow256 zero nzy h lt = omega (lt)
+pow256 (suc zero) nzy h lt = omega (lt)
+pow256 (suc (suc zero)) nzy h lt = omega (lt)
+pow256 (suc (suc (suc zero))) nzy h lt = omega (lt)
+pow256 (suc (suc (suc (suc n)))) nzy h lt = absurd (omega (h))
+
+-- A row of luma blocks is done: `non_zero_y = (non_zero_y << 8) | nz_coeffs`.
+pub pk_row : (K : ℕ → ℕ) (yn nzy nzc nzy' : ℕ) → yn < 4 → nzy ≡ pk K 0 (4 * yn) → nzy < 256 ^ yn
+    → nzc ≡ pk K (4 * yn) 4 → nzc < 256 → nzy' ≡ bit_or (nzy * 2 ^ 8 % 2 ^ 32) nzc
+    → (nzy' ≡ pk K 0 (4 * (yn + 1))) × (nzy' < 256 ^ (yn + 1))
+pk_row K yn nzy nzc nzy' few is lt c_is c_lt new_is =
+    let below : nzy < 16777216 = pow256 yn nzy few lt in
+    let whole : nzy * 2 ^ 8 % 2 ^ 32 ≡ nzy * 2 ^ 8 = omega (below) in
+    let sum : nzy' ≡ nzy * 2 ^ 8 + nzc =
+        new_is ∙ ap (λ x. bit_or x nzc) whole ∙ mul-two-pow-bit_or 8 nzy nzc (omega (c_lt)) in
+    let four = pk_four K 0 (4 * yn) (4 * yn) (4 * (yn + 1)) omega omega in
+    let s : yn + 1 ≡ suc yn = omega in
+    let p : 256 ^ (yn + 1) ≡ 256 ^ yn * 256 = ap (λ k. 256 ^ k) s ∙ pow-suc 256 yn in
+    (omega (sum, four, is, c_is), omega (sum, p, lt, c_lt))
+
+-- A plane is done: `non_zero_uv |= nz_coeffs << (4 * ch)`.
+pub uv_push : (K : ℕ → ℕ) (chn nzuv nzc nzuv' sh : ℕ) → (chn ≡ 0) ⊎ (chn ≡ 2) → sh ≡ 4 * chn
+    → (chn ≡ 0 → nzuv ≡ 0) → (chn ≡ 2 → (nzuv ≡ pk K 16 4) × (nzuv < 256))
+    → nzc ≡ pk K (16 + 2 * chn) 4 → nzc < 256 → nzuv' ≡ bit_or nzuv (nzc * 2 ^ sh % 2 ^ 32)
+    → (chn + 2 ≡ 2 → (nzuv' ≡ pk K 16 4) × (nzuv' < 256))
+      × (chn + 2 ≡ 4 → nzuv' ≡ pk K 16 4 + 256 * pk K 20 4)
+uv_push K chn nzuv nzc nzuv' sh which sh_is u0 u2 c_is c_lt new_is =
+    elim which [
+      inl c0 ↦
+        let s0 : sh ≡ 0 = omega (sh_is, c0) in
+        let whole : nzc * 2 ^ 0 % 2 ^ 32 ≡ nzc = omega (c_lt) in
+        let val : nzuv' ≡ nzc =
+            new_is ∙ ap (λ s. bit_or nzuv (nzc * 2 ^ s % 2 ^ 32)) s0 ∙ ap (λ x. bit_or nzuv x) whole
+            ∙ ap (λ x. bit_or x nzc) (u0 c0) ∙ zero-bit_or nzc in
+        let a_is : 16 + 2 * chn ≡ 16 = omega (c0) in
+        let c16 : nzc ≡ pk K 16 4 = c_is ∙ ap (λ a. pk K a 4) a_is in
+        ( (λ two. (val ∙ c16, omega (val, c_lt)))
+        , (λ four. absurd (omega (four, c0))) )
+    | inr c2 ↦
+        let s8 : sh ≡ 8 = omega (sh_is, c2) in
+        let whole : nzc * 2 ^ 8 % 2 ^ 32 ≡ nzc * 2 ^ 8 = omega (c_lt) in
+        let u = u2 c2 in
+        let val : nzuv' ≡ nzc * 2 ^ 8 + nzuv =
+            new_is ∙ ap (λ s. bit_or nzuv (nzc * 2 ^ s % 2 ^ 32)) s8 ∙ ap (λ x. bit_or nzuv x) whole
+            ∙ bit_or_comm nzuv (nzc * 2 ^ 8) ∙ mul-two-pow-bit_or 8 nzc nzuv (omega (u.1)) in
+        let a_is : 16 + 2 * chn ≡ 20 = omega (c2) in
+        let c20 : nzc ≡ pk K 20 4 = c_is ∙ ap (λ a. pk K a 4) a_is in
+        ( (λ two. absurd (omega (two, c2)))
+        , (λ four. omega (val, c20, u.0)) )
+    ]
+
+-- ---- What `ParseResiduals` leaves in `non_zero_y` and `non_zero_uv`
+
+-- With `M` the specification's `eob_mask` of the macroblock: there are codes `K` of the 24 blocks
+-- (16 Y in raster order, 4 U, 4 V) with
+--   `non_zero_y` the sixteen luma codes, two bits each, block 0 in bits 30..31;
+--   `non_zero_uv` the U codes in bits 0..7 (block 16 in bits 6..7) and the V codes in bits 8..15;
+--   each block as its code says (`Shape`): 0 none, 1 DC only, 2 at most the coefficients 0, 1, 4;
+--   and a code that is not 0 only where `M` is not 0;
+--   exactly the blocks have one that ended past position 1 or have a first coefficient not zero.
+abbrev pub Summary : (C : List ℤ) (nzy nzuv M : ℕ) → Type 0
+Summary C nzy nzuv M =
+    (K : ℕ → ℕ)
+    × (nzy ≡ pk K 0 16) × (nzuv ≡ pk K 16 4 + 256 * pk K 20 4)
+    × ((j : ℕ) → j < 24 → Shape C j (K j))
+    × ((j : ℕ) → j < 24 → K j ≢ 0 → M ≢ 0)
+    × ((j : ℕ) → j < 24 → not (eqb (K j) 0) ≡ Coded C M j)
+
+-- After the last block.
+pub summary_of : (i4 : Bool) (C : List ℤ) (nzy nzuv chn i M : ℕ) → chn ≡ 4 → i ≡ 24
+    → Trk i4 C i M (RCh nzy nzuv chn) → Summary C nzy nzuv M
+summary_of i4 C nzy nzuv chn i M c4 i_is t =
+    ( t.0, t.1.0, t.1.3 c4
+    , (λ j lt. t.2.0 j (omega (lt, i_is)))
+    , (λ j lt. t.2.1 j (omega (lt, i_is)))
+    , (λ j lt. t.2.5 j (omega (lt, i_is))) )
+
+-- `ParseResiduals` returns `(non_zero_y | non_zero_uv) == 0`. If that is false, the
+-- specification's `eob_mask` is not 0.
+pub summary_sound : (C : List ℤ) (nzy nzuv M : ℕ) → Summary C nzy nzuv M → bit_or nzy nzuv ≢ 0 → M ≢ 0
+summary_sound C nzy nzuv M s some =
+    let K = s.0 in
+    let cases : (nzy ≢ 0) ⊎ ((nzy ≡ 0) × (pk K 16 4 ≢ 0)) ⊎ ((nzy ≡ 0) × (pk K 16 4 ≡ 0) × (pk K 20 4 ≢ 0))
+                ⊎ ((nzy ≡ 0) × (nzuv ≡ 0)) = omega (s.2) in
+    elim cases [
+      inl y ↦
+        pk_some K 0 16 (M ≢ 0) (λ j lo hi ne. s.4 j (omega (hi)) ne) (λ z. y (s.1 ∙ z))
+    | inr rest ↦ elim rest [
+        inl u ↦ pk_some K 16 4 (M ≢ 0) (λ j lo hi ne. s.4 j (omega (hi)) ne) u.1
+      | inr rest2 ↦ elim rest2 [
+          inl v ↦ pk_some K 20 4 (M ≢ 0) (λ j lo hi ne. s.4 j (omega (hi)) ne) v.2
+        | inr none ↦
+            absurd (some (omega ((bit_or-eq-zero_iff nzy nzuv).1 (none.0, none.1))))
+        ]
+      ]
+    ]
+
+-- If it is true, the 384 coefficients are zero.
+pub summary_skip : (C : List ℤ) (nzy nzuv M : ℕ) → Summary C nzy nzuv M → bit_or nzy nzuv ≡ 0
+    → (p : ℕ) → p < 384 → get_or C p (pos 0) ≡ pos 0
+summary_skip C nzy nzuv M s none p lt =
+    let K = s.0 in
+    let both = (bit_or-eq-zero_iff nzy nzuv).0 none in
+    let j : ℕ = p / 16 in
+    let q : ℕ = p % 16 in
+    let y0 : pk K 0 16 ≡ 0 = omega (s.1, both.0) in
+    let u0 : pk K 16 4 ≡ 0 = omega (s.2, both.1) in
+    let v0 : pk K 20 4 ≡ 0 = omega (s.2, both.1) in
+    let where_ : (j < 16) ⊎ ((16 ≤ j) × (j < 20)) ⊎ ((20 ≤ j) × (j < 24)) = omega (lt) in
+    let kz : K j ≡ 0 = elim where_ [
+          inl y ↦ pk_zero K 0 16 y0 j omega (omega (y))
+        | inr rest ↦ elim rest [
+            inl u ↦ pk_zero K 16 4 u0 j u.0 (omega (u.1))
+          | inr v ↦ pk_zero K 20 4 v0 j v.0 (omega (v.1))
+          ]
+        ] in
+    let sh = s.3 j (omega (lt)) in
+    let split : p ≡ 16 * j + q = omega in
+    let cases : (q ≡ 0) ⊎ (q ≢ 0) = omega in
+    elim cases [
+      inl dc ↦
+        let at_dc : p ≡ 16 * j = omega (dc) in
+        ap (λ k. get_or C k (pos 0)) at_dc ∙ sh.3 kz
+    | inr ac ↦ ap (λ k. get_or C k (pos 0)) split ∙ sh.2 (omega (kz)) q omega ac
+    ]
+
+-- ---- Small facts for the loops
+
+pub rly_zero : (K : ℕ → ℕ) (yn : ℕ) → yn ≡ 0 → RLy 0 yn K
+rly_zero K yn none =
+    let n : 4 * yn ≡ 0 = omega (none) in
+    (ap (λ k. pk K 0 k) (sym n), subst (λ k. 0 < 256 ^ k) (sym none) omega)
+
+pub none_packed : (K : ℕ → ℕ) (a n : ℕ) → n ≡ 0 → (0 ≡ pk K a n) × (0 < 4 ^ n)
+none_packed K a n none = (ap (λ k. pk K a k) (sym none), subst (λ k. 0 < 4 ^ k) (sym none) omega)
+
+pub rcx_cast : (nzy nzuv nzc chn n n' : ℕ) (K : ℕ → ℕ) → n ≡ n' → RCx nzy nzuv nzc chn n K
+    → RCx nzy nzuv nzc chn n' K
+rcx_cast nzy nzuv nzc chn n n' K same r = subst (λ k. RCx nzy nzuv nzc chn k K) same r
+
+-- ---- The returned flag against the specification's `eob_mask`
+
+-- The named hypothesis under which libwebp's flag is the specification's test `eob_mask == 0`: the
+-- mask is not 0 only if some coefficient that the port stored is not zero. (It fails for a Y2
+-- block of sixteen zero tokens, and for a coefficient whose dequantized value is a multiple of
+-- 65536: notes/P8b.md.)
+abbrev pub Loud : (C : List ℤ) (M : ℕ) → Type 0
+Loud C M = M ≢ 0 → (p : ℕ) × (p < 384) × (get_or C p (pos 0) ≢ pos 0)
+
+-- `ParseResiduals` returns `!(non_zero_y | non_zero_uv)`: false only if the specification's mask
+-- is not 0; true only if the 384 coefficients are zero; and under `Loud` it is `eob_mask == 0`.
+pub skip_reads : (C : List ℤ) (nzy nzuv M : ℕ) (result : Bool) → Summary C nzy nzuv M
+    → result ≡ eqb (bit_or nzy nzuv) 0
+    → (result ≡ false → M ≢ 0) × (result ≡ true → (p : ℕ) → p < 384 → get_or C p (pos 0) ≡ pos 0)
+      × (Loud C M → result ≡ eqb M 0)
+skip_reads C nzy nzuv M result s is =
+    let x : ℕ = bit_or nzy nzuv in
+    let cases : (x ≡ 0) ⊎ (x ≢ 0) = omega in
+    elim cases [
+      inl none ↦
+        let t : eqb x 0 ≡ true = grind (none) in
+        let zeros = summary_skip C nzy nzuv M s none in
+        ( (λ f. absurd (grind (sym is ∙ f, t)))
+        , (λ tr. zeros)
+        , (λ loud.
+            let mc : (M ≡ 0) ⊎ (M ≢ 0) = omega in
+            elim mc [
+              inl mz ↦
+                let tm : eqb M 0 ≡ true = grind (mz) in
+                is ∙ t ∙ sym tm
+            | inr mn ↦
+                let w = loud mn in
+                absurd (w.2 (zeros w.0 w.1))
+            ]) )
+    | inr some ↦
+        let f : eqb x 0 ≡ false = grind (some) in
+        let mn : M ≢ 0 = summary_sound C nzy nzuv M s some in
+        let fm : eqb M 0 ≡ false = grind (mn) in
+        ( (λ r. mn)
+        , (λ tr. absurd (grind (sym is ∙ tr, f)))
+        , (λ loud. is ∙ f ∙ sym fm) )
+    ]
+
+-- ---- The returned flag, exactly
+
+-- Two loops whose turns do the same.
+pub for_same : {S : Type 0} (n i : ℕ) (s : S) (f h : ℕ → S → S)
+    → ((j : ℕ) (x : S) → i ≤ j → j < i + n → f j x ≡ h j x) → for_count n i s f ≡ for_count n i s h
+unfolding for_count
+for_same zero i s f h same = refl
+for_same {S} (suc n) i s f h same =
+    ap (λ x. for_count n (suc i) x f) (same i s omega omega)
+    ∙ for_same n (suc i) (h i s) f h (λ j x lo hi. same j x (omega (lo)) (omega (hi)))
+
+-- Whether a test holds for some `i` below `n`, as a loop.
+abbrev pub any_to : (n : ℕ) (f : ℕ → Bool) → Bool
+any_to n f = for_range 0 n false λ i b. b || f i
+
+any_go : (n i : ℕ) (b : Bool) (f : ℕ → Bool)
+    → (((j : ℕ) → i ≤ j → j < i + n → f j ≡ false) → for_count n i b (λ i b. b || f i) ≡ b)
+      × (b ≡ true → for_count n i b (λ i b. b || f i) ≡ true)
+      × ((j : ℕ) → i ≤ j → j < i + n → f j ≡ true → for_count n i b (λ i b. b || f i) ≡ true)
+unfolding for_count
+any_go zero i b f = ((λ none. refl), (λ t. t), (λ j lo hi t. absurd (omega (lo, hi))))
+any_go (suc n) i b f =
+    let r = any_go n (suc i) (b || f i) f in
+    ( (λ none. r.0 (λ j lo hi. none j (omega (lo)) (omega (hi))) ∙ grind (none i omega omega))
+    , (λ t. r.1 (grind (t)))
+    , (λ j lo hi t.
+        let cases : (j ≡ i) ⊎ (suc i ≤ j) = omega (lo) in
+        elim cases [
+          inl here ↦ r.1 (grind (ap f (sym here) ∙ t))
+        | inr later ↦ r.2 j later (omega (hi)) t
+        ]) )
+
+pub any_none : (n : ℕ) (f : ℕ → Bool) → ((j : ℕ) → j < n → f j ≡ false) → any_to n f ≡ false
+any_none n f none = (any_go (n - 0) 0 false f).0 (λ j lo hi. none j (omega (hi)))
+
+pub any_some : (n j : ℕ) (f : ℕ → Bool) → j < n → f j ≡ true → any_to n f ≡ true
+any_some n j f lt t = (any_go (n - 0) 0 false f).2 j omega (omega (lt)) t
+
+pub any_same : (n : ℕ) (f h : ℕ → Bool) → ((j : ℕ) → j < n → f j ≡ h j) → any_to n f ≡ any_to n h
+any_same n f h same =
+    for_same (n - 0) 0 false (λ i b. b || f i) (λ i b. b || h i) (λ i b lo hi k. b || same i (omega (hi)) k)
+
+-- `ParseResiduals` returns that no block has a code. No hypothesis.
+pub flag_is : (C : List ℤ) (nzy nzuv M : ℕ) → Summary C nzy nzuv M
+    → not (eqb (bit_or nzy nzuv) 0) ≡ any_to 24 (Coded C M)
+flag_is C nzy nzuv M s =
+    let K = s.0 in
+    let some_one : (j : ℕ) → j < 24 → K j ≢ 0 → any_to 24 (Coded C M) ≡ true =
+        λ j lt ne.
+          let t : not (eqb (K j) 0) ≡ true = grind (ne) in
+          any_some 24 j (Coded C M) lt (sym (s.5 j lt) ∙ t) in
+    let zero_or : (bit_or nzy nzuv ≡ 0) ⊎ (bit_or nzy nzuv ≢ 0) = omega in
+    elim zero_or [
+      inl none ↦
+        let both = (bit_or-eq-zero_iff nzy nzuv).0 none in
+        let y0 : pk K 0 16 ≡ 0 = omega (s.1, both.0) in
+        let u0 : pk K 16 4 ≡ 0 = omega (s.2, both.1) in
+        let v0 : pk K 20 4 ≡ 0 = omega (s.2, both.1) in
+        let all : (j : ℕ) → j < 24 → Coded C M j ≡ false =
+            λ j lt.
+              let where_ : (j < 16) ⊎ ((16 ≤ j) × (j < 20)) ⊎ ((20 ≤ j) × (j < 24)) = omega (lt) in
+              let kz : K j ≡ 0 = elim where_ [
+                    inl y ↦ pk_zero K 0 16 y0 j omega (omega (y))
+                  | inr rest ↦ elim rest [
+                      inl u ↦ pk_zero K 16 4 u0 j u.0 (omega (u.1))
+                    | inr v ↦ pk_zero K 20 4 v0 j v.0 (omega (v.1))
+                    ]
+                  ] in
+              let f : not (eqb (K j) 0) ≡ false = grind (kz) in
+              sym (s.5 j lt) ∙ f in
+        let l : not (eqb (bit_or nzy nzuv) 0) ≡ false = grind (none) in
+        l ∙ sym (any_none 24 (Coded C M) all)
+    | inr some ↦
+        let l : not (eqb (bit_or nzy nzuv) 0) ≡ true = grind (some) in
+        let cases : (nzy ≢ 0) ⊎ ((nzy ≡ 0) × (pk K 16 4 ≢ 0)) ⊎ ((nzy ≡ 0) × (pk K 16 4 ≡ 0) × (pk K 20 4 ≢ 0))
+                    ⊎ ((nzy ≡ 0) × (nzuv ≡ 0)) = omega (s.2) in
+        let Goal : Type 0 = any_to 24 (Coded C M) ≡ true in
+        let found : Goal =
+            elim cases [
+              inl y ↦ pk_some K 0 16 Goal (λ j lo hi ne. some_one j (omega (hi)) ne) (λ z. y (s.1 ∙ z))
+            | inr rest ↦ elim rest [
+                inl u ↦ pk_some K 16 4 Goal (λ j lo hi ne. some_one j (omega (hi)) ne) u.1
+              | inr rest2 ↦ elim rest2 [
+                  inl v ↦ pk_some K 20 4 Goal (λ j lo hi ne. some_one j (omega (hi)) ne) v.2
+                | inr none ↦ absurd (some (omega ((bit_or-eq-zero_iff nzy nzuv).1 (none.0, none.1))))
+                ]
+              ]
+            ] in
+        l ∙ sym found
+    ]

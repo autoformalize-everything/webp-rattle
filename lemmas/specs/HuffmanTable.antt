@@ -1,0 +1,321 @@
+-- libwebp's two-level Huffman lookup table (src/utils/huffman_utils.c) against the
+-- specification's canonical prefix code: what the table must hold, and that looking a window
+-- value up in such a table (`ReadSymbol` of src/dec/vp8l_dec.c) is the specification's `decode`.
+--
+-- A table is given by its two columns: `B i` is `table[i].bits`, `V i` is `table[i].value`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, cond, eqb, false, inl, inr, leb, length, ltb, refl, true, ℕ, ◌%◌,
+    ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.webp_lemmas.specs.BitLaws use mod_mod_two_pow
+from Rattle.webp_lemmas.specs.PrefixBuild use build_cases, build_sound
+from Rattle.webp_lemmas.specs.PrefixKeys use
+    msb_eq_iff_key, next_key, next_key_and, next_key_zero, rev_bits, rev_bits_lt, rev_bits_rev_bits,
+    rev_bits_split
+from Rattle.webp_lemmas.specs.PrefixKraft use codeword_lt, kraft_complete
+from Rattle.webp_lemmas.specs.PrefixLaws use matches_iff, pos_of_ne
+from Rattle.webp_lemmas.specs.PrefixOrder use codeword_not_prefix
+from Rattle.webp_spec.specs.Bits use read_bits_val
+from Rattle.webp_spec.specs.Prefix use Code, build, codeword, coded, kraft
+from native.Bits use
+    bit_and-zero, eq_of_test_bit-eq, test_bit-div-two-pow, test_bit-mod-two-pow, two-pow-lt-two-pow, two-pow-pos
+from native.List use get_or
+from native.Nat use
+    add-mul-div_right, add-mul-mod_self_right, div-eq_of_lt, div-lt_iff_lt-mul, mod-eq_of_lt, mod-lt, pow-add,
+    pow-suc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Bits
+
+-- Bits `a .. a + b` of `w`, taken either way.
+pub div_mod_two_pow : (w a b : ℕ) → w / 2 ^ a % 2 ^ b ≡ w % 2 ^ (a + b) / 2 ^ a
+div_mod_two_pow w a b =
+    eq_of_test_bit-eq (w / 2 ^ a % 2 ^ b) (w % 2 ^ (a + b) / 2 ^ a) (λ i.
+        grind (test_bit-mod-two-pow b (w / 2 ^ a) i, test_bit-div-two-pow a w i,
+               test_bit-div-two-pow a (w % 2 ^ (a + b)) i, test_bit-mod-two-pow (a + b) w (a + i)))
+
+-- The low bits of a reversed codeword are the reversal of its leading bits.
+pub rev_low : (n k c : ℕ) → rev_bits (n + k) c % 2 ^ n ≡ rev_bits n (c / 2 ^ k)
+rev_low n k c =
+    ap (λ x. x % 2 ^ n) (rev_bits_split n k c)
+    ∙ add-mul-mod_self_right (rev_bits n (c / 2 ^ k)) (rev_bits k c) (2 ^ n)
+    ∙ mod-eq_of_lt (rev_bits_lt n (c / 2 ^ k))
+
+-- The high bits of a reversed codeword are the reversal of its trailing bits.
+pub rev_high : (n k c : ℕ) → rev_bits (n + k) c / 2 ^ n ≡ rev_bits k c
+rev_high n k c =
+    let none : rev_bits n (c / 2 ^ k) / 2 ^ n ≡ 0 = div-eq_of_lt (rev_bits_lt n (c / 2 ^ k)) in
+    ap (λ x. x / 2 ^ n) (rev_bits_split n k c)
+    ∙ add-mul-div_right (rev_bits n (c / 2 ^ k)) (rev_bits k c) (two-pow-pos n)
+    ∙ omega (none)
+
+-- The leading bits of a number below `2 ^ (n + k)`.
+pub lead_lt : (n k c : ℕ) → c < 2 ^ (n + k) → c / 2 ^ k < 2 ^ n
+lead_lt n k c small = (div-lt_iff_lt-mul (two-pow-pos k)).1 (omega (small, pow-add 2 n k))
+
+-- Two codewords of which the shorter is no prefix of the longer: no table index has both keys.
+pub rev_apart : (n k c1 c2 : ℕ) → c1 < 2 ^ n → c2 < 2 ^ (n + k) → c1 ≢ c2 / 2 ^ k
+    → rev_bits (n + k) c2 % 2 ^ n ≢ rev_bits n c1
+rev_apart n k c1 c2 small1 small2 ne same =
+    let lead : c2 / 2 ^ k < 2 ^ n = lead_lt n k c2 small2 in
+    let eq : rev_bits n (c2 / 2 ^ k) ≡ rev_bits n c1 = sym (rev_low n k c2) ∙ same in
+    let back : c2 / 2 ^ k ≡ c1 =
+        sym (rev_bits_rev_bits n (c2 / 2 ^ k) lead) ∙ ap (rev_bits n) eq ∙ rev_bits_rev_bits n c1 small1 in
+    ne (sym back)
+
+-- ---- The lookup (`ReadSymbol`)
+
+-- The index of the second-level entry: `table += table->value; table += val & ((1 << nbits) - 1)`.
+abbrev pub second : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ → ℕ
+second B V root w = w % 2 ^ root + V (w % 2 ^ root) + w / 2 ^ root % 2 ^ (B (w % 2 ^ root) - root)
+
+-- `ReadSymbol` at a window value `w` whose bit 0 is the stream's next bit: the symbol, and the
+-- number of bits to skip.
+abbrev pub lookup : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ → ℕ × ℕ
+lookup B V root w =
+    cond (ltb root (B (w % 2 ^ root)))
+      (V (second B V root w), root + B (second B V root w))
+      (V (w % 2 ^ root), B (w % 2 ^ root))
+
+-- ---- What a table must hold
+
+-- A code of one symbol: every root entry gives it and takes no bit.
+abbrev pub Single : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ → Type 0
+Single B V root s = (i : ℕ) → i < 2 ^ root → (B i ≡ 0) × (V i ≡ s)
+
+-- A symbol of length `l ≤ root` whose reversed codeword is `key`: every root index that ends in
+-- the key gives it.
+abbrev pub Short : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ → Type 0
+Short B V root l key s = (i : ℕ) → i < 2 ^ root → i % 2 ^ l ≡ key → (B i ≡ l) × (V i ≡ s)
+
+-- A symbol of length `l > root`: the root entry at the key's low bits links to a second-level
+-- table of `2 ^ tb` entries at `t`, and every index of that table that ends in the key's high bits
+-- gives the symbol.
+abbrev pub LongAt : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+LongAt B V root l key s t tb =
+    (B (key % 2 ^ root) ≡ root + tb) × (key % 2 ^ root + V (key % 2 ^ root) ≡ t) × (l ≤ root + tb)
+    × ((j : ℕ) → j < 2 ^ tb → j % 2 ^ (l - root) ≡ key / 2 ^ root → (B (t + j) ≡ l - root) × (V (t + j) ≡ s))
+
+-- The same, with the second-level table read off the root entry.
+abbrev pub Long : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ → Type 0
+Long B V root l key s =
+    LongAt B V root l key s (key % 2 ^ root + V (key % 2 ^ root)) (B (key % 2 ^ root) - root)
+
+-- The entries of symbol `s` of the code `lens`.
+abbrev pub Coded : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → List ℕ → ℕ → Type 0
+Coded B V root lens s =
+    (get_or lens s 0 ≤ root → Short B V root (get_or lens s 0) (rev_bits (get_or lens s 0) (codeword lens s)) s)
+    × (root < get_or lens s 0 → Long B V root (get_or lens s 0) (rev_bits (get_or lens s 0) (codeword lens s)) s)
+
+-- The table of the code `lens`, in both of the cases where `build` accepts.
+abbrev pub Decodes : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → List ℕ → Type 0
+Decodes B V root lens =
+    ((s : ℕ) → coded lens ≡ [ s ] → Single B V root s)
+    × (2 ≤ length (coded lens) → (s : ℕ) → 1 ≤ get_or lens s 0 → Coded B V root lens s)
+
+pub long_at : (B V : ℕ → ℕ) (root l key s t tb : ℕ) → LongAt B V root l key s t tb → Long B V root l key s
+long_at B V root l key s t tb at =
+    let low = key % 2 ^ root in
+    let bits : tb ≡ B low - root = omega (at.0) in
+    ( omega (at.0)
+    , refl
+    , omega (at.0, at.2)
+    , (λ j small ends.
+        let found = at.3 j (omega (small, ap (λ e. 2 ^ e) bits)) ends in
+        ( ap (λ x. B (x + j)) at.1 ∙ found.0
+        , ap (λ x. V (x + j)) at.1 ∙ found.1
+        ))
+    )
+
+-- ---- Looking up is decoding
+
+pub lookup_single : (B V : ℕ → ℕ) (root s w : ℕ) → Single B V root s → lookup B V root w ≡ (s, 0)
+lookup_single B V root s w single =
+    let i = w % 2 ^ root in
+    let found = single i (mod-lt w (two-pow-pos root)) in
+    let direct : ltb root (B i) ≡ false = grind (found.0) in
+    ap (λ t. cond t (V (second B V root w), root + B (second B V root w)) (V i, B i)) direct
+    ∙ ap (λ v. (v, B i)) found.1
+    ∙ ap (λ b. (s, b)) found.0
+
+pub lookup_short : (B V : ℕ → ℕ) (root l key s w : ℕ) → l ≤ root → Short B V root l key s
+    → w % 2 ^ l ≡ key → lookup B V root w ≡ (s, l)
+lookup_short B V root l key s w le short ends =
+    let i = w % 2 ^ root in
+    let found = short i (mod-lt w (two-pow-pos root)) (mod_mod_two_pow w l root le ∙ ends) in
+    let direct : ltb root (B i) ≡ false = grind (found.0) in
+    ap (λ t. cond t (V (second B V root w), root + B (second B V root w)) (V i, B i)) direct
+    ∙ ap (λ v. (v, B i)) found.1
+    ∙ ap (λ b. (s, b)) found.0
+
+pub lookup_long : (B V : ℕ → ℕ) (root l key s w : ℕ) → root < l → Long B V root l key s
+    → w % 2 ^ l ≡ key → lookup B V root w ≡ (s, l)
+lookup_long B V root l key s w lt long ends =
+    let i = w % 2 ^ root in
+    let low : key % 2 ^ root ≡ i = sym (ap (λ x. x % 2 ^ root) ends) ∙ mod_mod_two_pow w root l omega in
+    let tb = B i - root in
+    let j = w / 2 ^ root % 2 ^ tb in
+    let wide : l ≤ root + (B (key % 2 ^ root) - root) = long.2 in
+    let deep : l - root ≤ tb = omega (wide, ap (λ x. B x - root) low) in
+    let whole : root + (l - root) ≡ l = omega in
+    let high : j % 2 ^ (l - root) ≡ key / 2 ^ root =
+        mod_mod_two_pow (w / 2 ^ root) (l - root) tb deep
+        ∙ div_mod_two_pow w root (l - root)
+        ∙ ap (λ e. w % 2 ^ e / 2 ^ root) whole
+        ∙ ap (λ x. x / 2 ^ root) ends in
+    let small : j < 2 ^ (B (key % 2 ^ root) - root) =
+        omega (mod-lt (w / 2 ^ root) (two-pow-pos tb), ap (λ x. 2 ^ (B x - root)) low) in
+    let found = long.3 j small high in
+    let at : key % 2 ^ root + V (key % 2 ^ root) + j ≡ second B V root w = ap (λ x. x + V x + j) low in
+    let bits : B (second B V root w) ≡ l - root = sym (ap B at) ∙ found.0 in
+    let value : V (second B V root w) ≡ s = sym (ap V at) ∙ found.1 in
+    let linked : ltb root (B i) ≡ true = grind (wide, ap B low) in
+    ap (λ t. cond t (V (second B V root w), root + B (second B V root w)) (V i, B i)) linked
+    ∙ ap (λ v. (v, root + B (second B V root w))) value
+    ∙ ap (λ b. (s, root + b)) bits
+    ∙ ap (λ b. (s, b)) whole
+
+-- Wherever the specification decodes a symbol, `ReadSymbol` on a table of the code gives that
+-- symbol and skips the bits of its codeword. Of the window only the bits of the codeword are
+-- asked to be the stream's (`read_bits_val` reads zeros past the end of the stream).
+pub lookup_decode : (B V : ℕ → ℕ) (root : ℕ) (d lens : List ℕ) (code : Code) → build d lens ≡ Some code
+    → Decodes B V root lens → (pos s q w : ℕ) → code.decode pos ≡ Some (s, q)
+    → w % 2 ^ (q - pos) ≡ read_bits_val d pos (q - pos)
+    → lookup B V root w ≡ (s, q - pos)
+lookup_decode B V root d lens code built table pos s q w decoded window =
+    let cases = build_cases d lens code built in
+    elim cases.1 [
+      inl one ↦
+        let same : Some (s, q) ≡ Some (one.0, pos) = sym decoded ∙ one.2 pos in
+        let sym_is : s ≡ one.0 = cc same in
+        let end_is : q ≡ pos = cc same in
+        let none : 0 ≡ q - pos = omega in
+        lookup_single B V root one.0 w (table.0 one.0 one.1)
+        ∙ ap (λ x. (x, 0)) (sym sym_is)
+        ∙ ap (λ n. (s, n)) none
+    | inr many ↦
+        let l = get_or lens s 0 in
+        let c = codeword lens s in
+        let sound = build_sound d lens code built many.0 pos s q decoded in
+        let parts = (matches_iff d lens pos s).0 sound.0 in
+        let used = (kraft_complete lens cases.0 many.1).1 in
+        let has : 1 ≤ l = pos_of_ne l parts.0 in
+        let small : c < 2 ^ l = codeword_lt lens used s has (cases.0 s) in
+        let key : read_bits_val d pos l ≡ rev_bits l c = (msb_eq_iff_key d pos l c small).0 parts.2 in
+        let width : q - pos ≡ l = omega (sound.1) in
+        let ends : w % 2 ^ l ≡ rev_bits l c =
+            sym (ap (λ n. w % 2 ^ n) width) ∙ window ∙ ap (read_bits_val d pos) width ∙ key in
+        let entries = table.1 many.0 s has in
+        let depth : (l ≤ root) ⊎ (root < l) = omega in
+        elim depth [
+          inl short ↦ lookup_short B V root l (rev_bits l c) s w short (entries.0 short) ends ∙ ap (λ n. (s, n)) (sym width)
+        | inr long ↦ lookup_long B V root l (rev_bits l c) s w long (entries.1 long) ends ∙ ap (λ n. (s, n)) (sym width)
+        ]
+    ]
+
+-- ---- `NextTableBitSize`
+
+-- The loop of `NextTableBitSize` at length `len` with `left` codes of that length still free in
+-- the second-level table, for `fuel = 15 - len` more lengths: the length at which the table is full.
+unfoldable pub ntbs_go : List ℕ → ℕ → ℕ → ℕ → ℕ
+ntbs_go cnt zero len left = len
+ntbs_go cnt (suc fuel) len left =
+    cond (leb left (get_or cnt len 0)) len (ntbs_go cnt fuel (suc len) (2 * (left - get_or cnt len 0)))
+
+-- `NextTableBitSize(count, len, root_bits)`, with its `root_bits` added back.
+abbrev pub ntbs : List ℕ → ℕ → ℕ → ℕ
+ntbs cnt len root = ntbs_go cnt (15 - len) len (2 ^ (len - root))
+
+pub ntbs_go_end : (cnt : List ℕ) (fuel len left : ℕ) → fuel ≡ 0 → ntbs_go cnt fuel len left ≡ len
+unfolding ntbs_go
+ntbs_go_end cnt zero len left e = refl
+ntbs_go_end cnt (suc fuel) len left e = absurd omega
+
+pub ntbs_go_full : (cnt : List ℕ) (fuel len left : ℕ) → left ≤ get_or cnt len 0 → ntbs_go cnt fuel len left ≡ len
+unfolding ntbs_go
+ntbs_go_full cnt zero len left full = refl
+ntbs_go_full cnt (suc fuel) len left full = grind
+
+pub ntbs_go_next : (cnt : List ℕ) (fuel len left : ℕ) → 1 ≤ fuel → get_or cnt len 0 < left
+    → ntbs_go cnt fuel len left ≡ ntbs_go cnt (fuel - 1) (len + 1) (2 * (left - get_or cnt len 0))
+unfolding ntbs_go
+ntbs_go_next cnt zero len left some more = absurd omega
+ntbs_go_next cnt (suc fuel) len left some more =
+    let f : fuel ≡ suc fuel - 1 = omega in
+    let n : suc len ≡ len + 1 = omega in
+    let step : ntbs_go cnt (suc fuel) len left ≡ ntbs_go cnt fuel (suc len) (2 * (left - get_or cnt len 0)) = grind in
+    step
+    ∙ ap (λ x. ntbs_go cnt x (suc len) (2 * (left - get_or cnt len 0))) f
+    ∙ ap (λ x. ntbs_go cnt (suc fuel - 1) x (2 * (left - get_or cnt len 0))) n
+
+-- ---- `GetNextKey`
+
+-- The `step` of `GetNextKey`'s loop: `2 ^ i` at `suc i`, and 0 at the end.
+abbrev pub pstep : ℕ → ℕ
+pstep zero = 0
+pstep (suc i) = 2 ^ i
+
+pub pstep_start : (len : ℕ) → 1 ≤ len → len - 1 < 32 → 1 * 2 ^ (len - 1) % 2 ^ 32 ≡ pstep len
+pstep_start zero some small = absurd omega
+pstep_start (suc i) some small =
+    let e : suc i - 1 ≡ i = omega in
+    let lt : 2 ^ i < 2 ^ 32 = two-pow-lt-two-pow i 32 omega in
+    ap (λ x. 1 * 2 ^ x % 2 ^ 32) e ∙ omega (lt)
+
+half_step : (i : ℕ) → 2 ^ i / 2 ^ 1 ≡ pstep i
+half_step zero = refl
+half_step (suc k) = omega (pow-suc 2 k)
+
+-- One turn of the loop: `step >>= 1` while `key & step`.
+pub key_step : (key e : ℕ) → bit_and key (pstep e) ≢ 0
+    → (e' : ℕ) × (pstep e / 2 ^ 1 ≡ pstep e') × (next_key key e' ≡ next_key key e)
+key_step key zero set = absurd (set (bit_and-zero key))
+key_step key (suc i) set = (i, half_step i, sym (grind (next_key_and key i)))
+
+pub key_last : (key e : ℕ) → pstep e ≡ 0 → next_key key e ≡ key
+key_last key zero none = next_key_zero key
+key_last key (suc i) none = absurd (omega (two-pow-pos i))
+
+pub key_found : (key e : ℕ) → pstep e ≢ 0 → bit_and key (pstep e) ≡ 0
+    → next_key key e ≡ bit_and key (pstep e - 1) + pstep e
+key_found key zero some clear = absurd (some refl)
+key_found key (suc i) some clear = grind (next_key_and key i)
+
+-- ---- A table inside a larger store
+
+-- A table that decodes still does where it is read from a store that agrees with it on its
+-- `n` entries (libwebp builds a table in place, at an offset of a segment).
+pub decodes_at : (B V B' V' : ℕ → ℕ) (root n : ℕ) (lens : List ℕ)
+    → ((i : ℕ) → i < n → (B' i ≡ B i) × (V' i ≡ V i)) → 2 ^ root ≤ n → ((i : ℕ) → B i ≢ 0 → i < n)
+    → Decodes B V root lens → Decodes B' V' root lens
+decodes_at B V B' V' root n lens same big inside table =
+    ( (λ s only i lt.
+        let e = same i (omega (lt, big)) in
+        let was = table.0 s only i lt in
+        (e.0 ∙ was.0, e.1 ∙ was.1))
+    , (λ two s some.
+        let l = get_or lens s 0 in
+        let key = rev_bits l (codeword lens s) in
+        let was = table.1 two s some in
+        ( (λ le i lt ends.
+            let e = same i (omega (lt, big)) in
+            let got = was.0 le i lt ends in
+            (e.0 ∙ got.0, e.1 ∙ got.1))
+        , (λ deep.
+            let lw = key % 2 ^ root in
+            let long = was.1 deep in
+            let e = same lw (omega (mod-lt key (two-pow-pos root), big)) in
+            ( omega (e.0, long.0)
+            , refl
+            , omega (e.0, long.2)
+            , (λ j lt ends.
+                let lt2 : j < 2 ^ (B lw - root) = subst (λ x. j < 2 ^ (x - root)) e.0 lt in
+                let got = long.3 j lt2 ends in
+                let in_n : lw + V lw + j < n = inside (lw + V lw + j) (omega (got.0, deep)) in
+                let f = same (lw + V lw + j) in_n in
+                subst (λ v. (B' (lw + v + j) ≡ l - root) × (V' (lw + v + j) ≡ s)) (sym e.1)
+                  (f.0 ∙ got.0, f.1 ∙ got.1))
+            ))
+        ))
+    )

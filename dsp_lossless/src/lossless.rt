@@ -1,0 +1,1128 @@
+//! Image transforms and color space conversion methods for lossless decoder: the plain C
+//! functions of libwebp's `src/dsp/lossless.c`, with what they use of `src/dsp/lossless.h` and
+//! `src/dsp/lossless_common.h`.
+//!
+//! What differs from the C:
+//! - The C functions take pointers `in`, `upper` and `out` into the decoder's buffer of pixels
+//!   (`VP8LDecoder.pixels`, which ends with the row above the ARGB cache and the cache itself),
+//!   and `in` may be `out`. Here they take that buffer as one slice `data` and an offset for
+//!   each pointer. The predictors take `left` and `top` the same way.
+//! - `VP8LTransform` (`src/dec/vp8li_dec.h`) and `VP8LImageTransformType`
+//!   (`src/webp/format_constants.h`) are defined here, since `lossless.c` uses them and the
+//!   decoder's crate depends on this one.
+//! - `VP8LPredictorsAdd[16]` is the function `vp8l_predictors_add` with a `match`; the other
+//!   pointers that `VP8LDspInit` sets are calls of the `*_C` function.
+//! - Of `VP8LConvertFromBGRA`, only `MODE_RGBA` and `MODE_BGRA` are ported.
+//! - Sizes, counts and offsets are `usize`.
+
+use dec_common::WebPCspMode;
+
+ghost { from RattleIntegers.Integer use ◌/ℤ◌ };
+ghost { from native.List use get_or };
+
+/// `ARGB_BLACK` of `src/webp/format_constants.h`
+pub const ARGB_BLACK: u32 = 0xff000000;
+
+/// `VP8LImageTransformType` of `src/webp/format_constants.h`
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum VP8LImageTransformType {
+    PredictorTransform = 0,
+    CrossColorTransform = 1,
+    SubtractGreenTransform = 2,
+    ColorIndexingTransform = 3,
+}
+
+/// `VP8LTransform` of `src/dec/vp8li_dec.h`
+pub struct VP8LTransform {
+    /// transform type.
+    pub type_: VP8LImageTransformType,
+    /// subsampling bits defining transform window.
+    pub bits: usize,
+    /// transform window X index.
+    pub xsize: usize,
+    /// transform window Y index.
+    pub ysize: usize,
+    /// transform data. (Empty for the C's NULL.)
+    pub data: Vec<u32>,
+}
+
+impl VP8LTransform {
+    /// A transform of the zeroed decoder (`VP8LNew` uses `WebPSafeCalloc`).
+    pub fn new() -> VP8LTransform {
+        VP8LTransform {
+            type_: VP8LImageTransformType::PredictorTransform,
+            bits: 0,
+            xsize: 0,
+            ysize: 0,
+            data: Vec::new(),
+        }
+    }
+}
+
+//------------------------------------------------------------------------------
+// lossless_common.h
+
+// color mapping related functions.
+
+/// `VP8GetARGBIndex`
+fn vp8_get_argb_index(idx: u32) -> u32
+    ensures { result ≡ specs.vp8l.ch_g idx }
+{
+    (idx >> 8) & 0xff
+}
+
+/// `VP8GetAlphaIndex`
+fn vp8_get_alpha_index(idx: u8) -> u8
+    ensures { result ≡ idx }
+{
+    idx
+}
+
+/// `VP8GetARGBValue`
+fn vp8_get_argb_value(val: u32) -> u32
+    ensures { result ≡ val }
+{
+    val
+}
+
+/// `VP8GetAlphaValue`
+fn vp8_get_alpha_value(val: u32) -> u8
+    ensures { result ≡ specs.vp8l.ch_g val }
+{
+    ((val >> 8) & 0xff) as u8
+}
+
+/// `VP8LSubSampleSize`: Computes sampled size of 'size' when sampling using 'sampling bits'.
+pub fn vp8l_sub_sample_size(size: usize, sampling_bits: usize) -> usize
+    ensures { result ≡ specs.vp8l.sub_sample_size size sampling_bits }
+{
+    (size + (1 << sampling_bits) - 1) >> sampling_bits
+}
+
+/// `VP8LAddPixels`: Sum of each component, mod 256.
+/// The C adds `uint32_t`s, which wraps (it is marked to ignore unsigned overflow).
+pub fn vp8l_add_pixels(a: u32, b: u32) -> u32
+    ensures { result ≡ specs.vp8l.add_pixels a b }
+{
+    let alpha_and_green = (a & 0xff00ff00).wrapping_add(b & 0xff00ff00);
+    let red_and_blue = (a & 0x00ff00ff).wrapping_add(b & 0x00ff00ff);
+    (alpha_and_green & 0xff00ff00) | (red_and_blue & 0x00ff00ff)
+}
+
+//------------------------------------------------------------------------------
+// Image transforms.
+
+/// `Average2`
+fn average2(a0: u32, a1: u32) -> u32
+    ensures { result ≡ specs.vp8l.average2 a0 a1 }
+{
+    (((a0 ^ a1) & 0xfefefefe) >> 1) + (a0 & a1)
+}
+
+/// `Average3`
+fn average3(a0: u32, a1: u32, a2: u32) -> u32
+    ensures { result ≡ specs.vp8l.average2 (specs.vp8l.average2 a0 a2) a1 }
+{
+    average2(average2(a0, a2), a1)
+}
+
+/// `Average4`
+fn average4(a0: u32, a1: u32, a2: u32, a3: u32) -> u32
+    ensures { result ≡ specs.vp8l.average2 (specs.vp8l.average2 a0 a1) (specs.vp8l.average2 a2 a3) }
+{
+    average2(average2(a0, a1), average2(a2, a3))
+}
+
+/// `Clip255`
+fn clip255(a: u32) -> u32
+    ensures small { a < 256 → result ≡ a }
+    ensures large { 256 ≤ a → result ≡ (2 ^ 32 - 1 - a) / 2 ^ 24 }
+{
+    if a < 256 {
+        return a;
+    }
+    // return 0, when a is a negative integer.
+    // return 255, when a is positive.
+    !a >> 24
+}
+
+/// `AddSubtractComponentFull`
+fn add_subtract_component_full(a: i32, b: i32, c: i32) -> u32
+    ensures {
+        (x y z : ℕ) → x < 256 → y < 256 → z < 256 → a ≡ pos x → b ≡ pos y → c ≡ pos z
+        → result ≡ specs.vp8l.clamp (pos x +ℤ pos y -ℤ pos z)
+    }
+{
+    clip255((a + b - c) as u32)
+}
+
+/// `ClampedAddSubtractFull`
+fn clamped_add_subtract_full(c0: u32, c1: u32, c2: u32) -> u32
+    ensures { result ≡ specs.vp8l.clamp_add_subtract_full c0 c1 c2 }
+{
+    let a = add_subtract_component_full((c0 >> 24) as i32, (c1 >> 24) as i32, (c2 >> 24) as i32);
+    let r = add_subtract_component_full(
+        ((c0 >> 16) & 0xff) as i32,
+        ((c1 >> 16) & 0xff) as i32,
+        ((c2 >> 16) & 0xff) as i32,
+    );
+    let g = add_subtract_component_full(
+        ((c0 >> 8) & 0xff) as i32,
+        ((c1 >> 8) & 0xff) as i32,
+        ((c2 >> 8) & 0xff) as i32,
+    );
+    let b = add_subtract_component_full((c0 & 0xff) as i32, (c1 & 0xff) as i32, (c2 & 0xff) as i32);
+    (a << 24) | (r << 16) | (g << 8) | b
+}
+
+/// `AddSubtractComponentHalf`
+fn add_subtract_component_half(a: i32, b: i32) -> u32
+    ensures {
+        (x y : ℕ) → x < 256 → y < 256 → a ≡ pos x → b ≡ pos y
+        → result ≡ specs.vp8l.clamp (pos x +ℤ (pos x -ℤ pos y) /ℤ pos 2)
+    }
+{
+    clip255((a + (a - b) / 2) as u32)
+}
+
+/// `ClampedAddSubtractHalf`
+fn clamped_add_subtract_half(c0: u32, c1: u32, c2: u32) -> u32
+    ensures { result ≡ specs.vp8l.clamp_add_subtract_half (specs.vp8l.average2 c0 c1) c2 }
+{
+    let ave = average2(c0, c1);
+    let a = add_subtract_component_half((ave >> 24) as i32, (c2 >> 24) as i32);
+    let r = add_subtract_component_half(((ave >> 16) & 0xff) as i32, ((c2 >> 16) & 0xff) as i32);
+    let g = add_subtract_component_half(((ave >> 8) & 0xff) as i32, ((c2 >> 8) & 0xff) as i32);
+    let b = add_subtract_component_half((ave & 0xff) as i32, (c2 & 0xff) as i32);
+    (a << 24) | (r << 16) | (g << 8) | b
+}
+
+/// `abs` of `<stdlib.h>`, for the small differences of `Sub3`.
+fn abs(x: i32) -> i32
+    ensures { result ≡ pos (specs.magnitude x) }
+{
+    if x < 0 { -x } else { x }
+}
+
+/// `Sub3`
+fn sub3(a: i32, b: i32, c: i32) -> i32
+    ensures {
+        (x y z : ℕ) → a ≡ pos x → b ≡ pos y → c ≡ pos z
+        → result ≡ pos (specs.magnitude (pos y -ℤ pos z)) -ℤ pos (specs.magnitude (pos x -ℤ pos z))
+    }
+{
+    let pb = b - c;
+    let pa = a - c;
+    abs(pb) - abs(pa)
+}
+
+/// `Select`
+fn select(a: u32, b: u32, c: u32) -> u32
+    ensures { result ≡ specs.vp8l.select b a c }
+{
+    let pa_minus_pb = sub3((a >> 24) as i32, (b >> 24) as i32, (c >> 24) as i32)
+        + sub3(((a >> 16) & 0xff) as i32, ((b >> 16) & 0xff) as i32, ((c >> 16) & 0xff) as i32)
+        + sub3(((a >> 8) & 0xff) as i32, ((b >> 8) & 0xff) as i32, ((c >> 8) & 0xff) as i32)
+        + sub3((a & 0xff) as i32, (b & 0xff) as i32, (c & 0xff) as i32);
+    if pa_minus_pb <= 0 { a } else { b }
+}
+
+//------------------------------------------------------------------------------
+// Predictors
+//
+// `left` and `top` are pointers in the C: here offsets in `data`, so that `top[-1]` is
+// `data[top - 1]`.
+
+/// `VP8LPredictor0_C`
+pub fn vp8l_predictor0_c(_data: &[u32], _left: usize, _top: usize) -> u32
+    ensures {
+        result ≡ specs.vp8l.predict 0 (get_or _data.now _left 0) (get_or _data.now _top 0) (get_or _data.now (_top + 1) 0)
+                   (get_or _data.now (_top - 1) 0)
+    }
+{
+    ARGB_BLACK
+}
+
+/// `VP8LPredictor1_C`
+pub fn vp8l_predictor1_c(data: &[u32], left: usize, _top: usize) -> u32
+    ensures {
+        result ≡ specs.vp8l.predict 1 (get_or data.now left 0) (get_or data.now _top 0) (get_or data.now (_top + 1) 0)
+                   (get_or data.now (_top - 1) 0)
+    }
+{
+    data[left]
+}
+
+/// `VP8LPredictor2_C`
+pub fn vp8l_predictor2_c(data: &[u32], _left: usize, top: usize) -> u32
+    ensures {
+        result ≡ specs.vp8l.predict 2 (get_or data.now _left 0) (get_or data.now top 0) (get_or data.now (top + 1) 0)
+                   (get_or data.now (top - 1) 0)
+    }
+{
+    data[top]
+}
+
+/// `VP8LPredictor3_C`
+pub fn vp8l_predictor3_c(data: &[u32], _left: usize, top: usize) -> u32
+    ensures {
+        result ≡ specs.vp8l.predict 3 (get_or data.now _left 0) (get_or data.now top 0) (get_or data.now (top + 1) 0)
+                   (get_or data.now (top - 1) 0)
+    }
+{
+    data[top + 1]
+}
+
+/// `VP8LPredictor4_C`
+pub fn vp8l_predictor4_c(data: &[u32], _left: usize, top: usize) -> u32
+    ensures {
+        result ≡ specs.vp8l.predict 4 (get_or data.now _left 0) (get_or data.now top 0) (get_or data.now (top + 1) 0)
+                   (get_or data.now (top - 1) 0)
+    }
+{
+    data[top - 1]
+}
+
+/// `VP8LPredictor5_C`
+pub fn vp8l_predictor5_c(data: &[u32], left: usize, top: usize) -> u32
+    ensures {
+        result ≡ specs.vp8l.predict 5 (get_or data.now left 0) (get_or data.now top 0) (get_or data.now (top + 1) 0)
+                   (get_or data.now (top - 1) 0)
+    }
+{
+    average3(data[left], data[top], data[top + 1])
+}
+
+/// `VP8LPredictor6_C`
+pub fn vp8l_predictor6_c(data: &[u32], left: usize, top: usize) -> u32
+    ensures {
+        result ≡ specs.vp8l.predict 6 (get_or data.now left 0) (get_or data.now top 0) (get_or data.now (top + 1) 0)
+                   (get_or data.now (top - 1) 0)
+    }
+{
+    average2(data[left], data[top - 1])
+}
+
+/// `VP8LPredictor7_C`
+pub fn vp8l_predictor7_c(data: &[u32], left: usize, top: usize) -> u32
+    ensures {
+        result ≡ specs.vp8l.predict 7 (get_or data.now left 0) (get_or data.now top 0) (get_or data.now (top + 1) 0)
+                   (get_or data.now (top - 1) 0)
+    }
+{
+    average2(data[left], data[top])
+}
+
+/// `VP8LPredictor8_C`
+pub fn vp8l_predictor8_c(data: &[u32], _left: usize, top: usize) -> u32
+    ensures {
+        result ≡ specs.vp8l.predict 8 (get_or data.now _left 0) (get_or data.now top 0) (get_or data.now (top + 1) 0)
+                   (get_or data.now (top - 1) 0)
+    }
+{
+    average2(data[top - 1], data[top])
+}
+
+/// `VP8LPredictor9_C`
+pub fn vp8l_predictor9_c(data: &[u32], _left: usize, top: usize) -> u32
+    ensures {
+        result ≡ specs.vp8l.predict 9 (get_or data.now _left 0) (get_or data.now top 0) (get_or data.now (top + 1) 0)
+                   (get_or data.now (top - 1) 0)
+    }
+{
+    average2(data[top], data[top + 1])
+}
+
+/// `VP8LPredictor10_C`
+pub fn vp8l_predictor10_c(data: &[u32], left: usize, top: usize) -> u32
+    ensures {
+        result ≡ specs.vp8l.predict 10 (get_or data.now left 0) (get_or data.now top 0) (get_or data.now (top + 1) 0)
+                   (get_or data.now (top - 1) 0)
+    }
+{
+    average4(data[left], data[top - 1], data[top], data[top + 1])
+}
+
+/// `VP8LPredictor11_C`
+pub fn vp8l_predictor11_c(data: &[u32], left: usize, top: usize) -> u32
+    ensures {
+        result ≡ specs.vp8l.predict 11 (get_or data.now left 0) (get_or data.now top 0) (get_or data.now (top + 1) 0)
+                   (get_or data.now (top - 1) 0)
+    }
+{
+    select(data[top], data[left], data[top - 1])
+}
+
+/// `VP8LPredictor12_C`
+pub fn vp8l_predictor12_c(data: &[u32], left: usize, top: usize) -> u32
+    ensures {
+        result ≡ specs.vp8l.predict 12 (get_or data.now left 0) (get_or data.now top 0) (get_or data.now (top + 1) 0)
+                   (get_or data.now (top - 1) 0)
+    }
+{
+    clamped_add_subtract_full(data[left], data[top], data[top - 1])
+}
+
+/// `VP8LPredictor13_C`
+pub fn vp8l_predictor13_c(data: &[u32], left: usize, top: usize) -> u32
+    ensures {
+        result ≡ specs.vp8l.predict 13 (get_or data.now left 0) (get_or data.now top 0) (get_or data.now (top + 1) 0)
+                   (get_or data.now (top - 1) 0)
+    }
+{
+    clamped_add_subtract_half(data[left], data[top], data[top - 1])
+}
+
+
+/// `PredictorAdd2_C`: `GENERATE_PREDICTOR_ADD(VP8LPredictor2_C, PredictorAdd2_C)`
+fn predictor_add2_c(data: &mut [u32], in_: usize, upper: usize, num_pixels: usize, out: usize)
+    ensures { specs.Added (specs.vp8l.predict 2) data.old in_ upper num_pixels out data.new }
+    ensures top { specs.TopAdded data.old in_ upper num_pixels out data.new }
+    ensures frame { specs.Under out data.old data.new }
+{
+    'pixels: for x in 0..num_pixels {
+        let pred = vp8l_predictor2_c(data, out + x - 1, upper + x);
+        data[out + x] = vp8l_add_pixels(data[in_ + x], pred);
+    }
+}
+
+/// `PredictorAdd3_C`: `GENERATE_PREDICTOR_ADD(VP8LPredictor3_C, PredictorAdd3_C)`
+fn predictor_add3_c(data: &mut [u32], in_: usize, upper: usize, num_pixels: usize, out: usize)
+    ensures { specs.Added (specs.vp8l.predict 3) data.old in_ upper num_pixels out data.new }
+    ensures frame { specs.Under out data.old data.new }
+{
+    'pixels: for x in 0..num_pixels {
+        let pred = vp8l_predictor3_c(data, out + x - 1, upper + x);
+        data[out + x] = vp8l_add_pixels(data[in_ + x], pred);
+    }
+}
+
+/// `PredictorAdd4_C`: `GENERATE_PREDICTOR_ADD(VP8LPredictor4_C, PredictorAdd4_C)`
+fn predictor_add4_c(data: &mut [u32], in_: usize, upper: usize, num_pixels: usize, out: usize)
+    ensures { specs.Added (specs.vp8l.predict 4) data.old in_ upper num_pixels out data.new }
+    ensures frame { specs.Under out data.old data.new }
+{
+    'pixels: for x in 0..num_pixels {
+        let pred = vp8l_predictor4_c(data, out + x - 1, upper + x);
+        data[out + x] = vp8l_add_pixels(data[in_ + x], pred);
+    }
+}
+
+/// `PredictorAdd5_C`: `GENERATE_PREDICTOR_ADD(VP8LPredictor5_C, PredictorAdd5_C)`
+fn predictor_add5_c(data: &mut [u32], in_: usize, upper: usize, num_pixels: usize, out: usize)
+    ensures { specs.Added (specs.vp8l.predict 5) data.old in_ upper num_pixels out data.new }
+    ensures frame { specs.Under out data.old data.new }
+{
+    'pixels: for x in 0..num_pixels {
+        let pred = vp8l_predictor5_c(data, out + x - 1, upper + x);
+        data[out + x] = vp8l_add_pixels(data[in_ + x], pred);
+    }
+}
+
+/// `PredictorAdd6_C`: `GENERATE_PREDICTOR_ADD(VP8LPredictor6_C, PredictorAdd6_C)`
+fn predictor_add6_c(data: &mut [u32], in_: usize, upper: usize, num_pixels: usize, out: usize)
+    ensures { specs.Added (specs.vp8l.predict 6) data.old in_ upper num_pixels out data.new }
+    ensures frame { specs.Under out data.old data.new }
+{
+    'pixels: for x in 0..num_pixels {
+        let pred = vp8l_predictor6_c(data, out + x - 1, upper + x);
+        data[out + x] = vp8l_add_pixels(data[in_ + x], pred);
+    }
+}
+
+/// `PredictorAdd7_C`: `GENERATE_PREDICTOR_ADD(VP8LPredictor7_C, PredictorAdd7_C)`
+fn predictor_add7_c(data: &mut [u32], in_: usize, upper: usize, num_pixels: usize, out: usize)
+    ensures { specs.Added (specs.vp8l.predict 7) data.old in_ upper num_pixels out data.new }
+    ensures frame { specs.Under out data.old data.new }
+{
+    'pixels: for x in 0..num_pixels {
+        let pred = vp8l_predictor7_c(data, out + x - 1, upper + x);
+        data[out + x] = vp8l_add_pixels(data[in_ + x], pred);
+    }
+}
+
+/// `PredictorAdd8_C`: `GENERATE_PREDICTOR_ADD(VP8LPredictor8_C, PredictorAdd8_C)`
+fn predictor_add8_c(data: &mut [u32], in_: usize, upper: usize, num_pixels: usize, out: usize)
+    ensures { specs.Added (specs.vp8l.predict 8) data.old in_ upper num_pixels out data.new }
+    ensures frame { specs.Under out data.old data.new }
+{
+    'pixels: for x in 0..num_pixels {
+        let pred = vp8l_predictor8_c(data, out + x - 1, upper + x);
+        data[out + x] = vp8l_add_pixels(data[in_ + x], pred);
+    }
+}
+
+/// `PredictorAdd9_C`: `GENERATE_PREDICTOR_ADD(VP8LPredictor9_C, PredictorAdd9_C)`
+fn predictor_add9_c(data: &mut [u32], in_: usize, upper: usize, num_pixels: usize, out: usize)
+    ensures { specs.Added (specs.vp8l.predict 9) data.old in_ upper num_pixels out data.new }
+    ensures frame { specs.Under out data.old data.new }
+{
+    'pixels: for x in 0..num_pixels {
+        let pred = vp8l_predictor9_c(data, out + x - 1, upper + x);
+        data[out + x] = vp8l_add_pixels(data[in_ + x], pred);
+    }
+}
+
+/// `PredictorAdd10_C`: `GENERATE_PREDICTOR_ADD(VP8LPredictor10_C, PredictorAdd10_C)`
+fn predictor_add10_c(data: &mut [u32], in_: usize, upper: usize, num_pixels: usize, out: usize)
+    ensures { specs.Added (specs.vp8l.predict 10) data.old in_ upper num_pixels out data.new }
+    ensures frame { specs.Under out data.old data.new }
+{
+    'pixels: for x in 0..num_pixels {
+        let pred = vp8l_predictor10_c(data, out + x - 1, upper + x);
+        data[out + x] = vp8l_add_pixels(data[in_ + x], pred);
+    }
+}
+
+/// `PredictorAdd11_C`: `GENERATE_PREDICTOR_ADD(VP8LPredictor11_C, PredictorAdd11_C)`
+fn predictor_add11_c(data: &mut [u32], in_: usize, upper: usize, num_pixels: usize, out: usize)
+    ensures { specs.Added (specs.vp8l.predict 11) data.old in_ upper num_pixels out data.new }
+    ensures frame { specs.Under out data.old data.new }
+{
+    'pixels: for x in 0..num_pixels {
+        let pred = vp8l_predictor11_c(data, out + x - 1, upper + x);
+        data[out + x] = vp8l_add_pixels(data[in_ + x], pred);
+    }
+}
+
+/// `PredictorAdd12_C`: `GENERATE_PREDICTOR_ADD(VP8LPredictor12_C, PredictorAdd12_C)`
+fn predictor_add12_c(data: &mut [u32], in_: usize, upper: usize, num_pixels: usize, out: usize)
+    ensures { specs.Added (specs.vp8l.predict 12) data.old in_ upper num_pixels out data.new }
+    ensures frame { specs.Under out data.old data.new }
+{
+    'pixels: for x in 0..num_pixels {
+        let pred = vp8l_predictor12_c(data, out + x - 1, upper + x);
+        data[out + x] = vp8l_add_pixels(data[in_ + x], pred);
+    }
+}
+
+/// `PredictorAdd13_C`: `GENERATE_PREDICTOR_ADD(VP8LPredictor13_C, PredictorAdd13_C)`
+fn predictor_add13_c(data: &mut [u32], in_: usize, upper: usize, num_pixels: usize, out: usize)
+    ensures { specs.Added (specs.vp8l.predict 13) data.old in_ upper num_pixels out data.new }
+    ensures frame { specs.Under out data.old data.new }
+{
+    'pixels: for x in 0..num_pixels {
+        let pred = vp8l_predictor13_c(data, out + x - 1, upper + x);
+        data[out + x] = vp8l_add_pixels(data[in_ + x], pred);
+    }
+}
+/// `PredictorAdd0_C`. `upper` is not used (the C is given NULL for the first row).
+fn predictor_add0_c(data: &mut [u32], in_: usize, _upper: usize, num_pixels: usize, out: usize)
+    ensures { specs.RowMapped specs.add_black data.old in_ num_pixels out data.new }
+    ensures frame { specs.Under out data.old data.new }
+{
+    'pixels: for x in 0..num_pixels {
+        data[out + x] = vp8l_add_pixels(data[in_ + x], ARGB_BLACK);
+    }
+}
+
+/// `PredictorAdd1_C`. `upper` is not used (the C is given NULL for the first row).
+fn predictor_add1_c(data: &mut [u32], in_: usize, _upper: usize, num_pixels: usize, out: usize)
+    ensures { specs.LeftAdded data.old in_ num_pixels out data.new }
+    ensures frame { specs.Under out data.old data.new }
+{
+    let mut left = data[out - 1];
+    'pixels: for i in 0..num_pixels {
+        left = vp8l_add_pixels(data[in_ + i], left);
+        data[out + i] = left;
+    }
+}
+
+/// `VP8LPredictorsAdd[mode]`, as `VP8LDspInit` fills it with the C functions: the 14 modes,
+/// then `PredictorAdd0_C` twice (padding security sentinels).
+/// These Add/Sub function expects upper[-1] and out[-1] to be readable.
+pub fn vp8l_predictors_add(mode: usize, data: &mut [u32], in_: usize, upper: usize, num_pixels: usize, out: usize)
+    ensures { specs.Added (specs.vp8l.predict mode) data.old in_ upper num_pixels out data.new }
+    ensures frame { specs.Under out data.old data.new }
+{
+    match mode {
+        0 => predictor_add0_c(data, in_, upper, num_pixels, out),
+        1 => predictor_add1_c(data, in_, upper, num_pixels, out),
+        2 => predictor_add2_c(data, in_, upper, num_pixels, out),
+        3 => predictor_add3_c(data, in_, upper, num_pixels, out),
+        4 => predictor_add4_c(data, in_, upper, num_pixels, out),
+        5 => predictor_add5_c(data, in_, upper, num_pixels, out),
+        6 => predictor_add6_c(data, in_, upper, num_pixels, out),
+        7 => predictor_add7_c(data, in_, upper, num_pixels, out),
+        8 => predictor_add8_c(data, in_, upper, num_pixels, out),
+        9 => predictor_add9_c(data, in_, upper, num_pixels, out),
+        10 => predictor_add10_c(data, in_, upper, num_pixels, out),
+        11 => predictor_add11_c(data, in_, upper, num_pixels, out),
+        12 => predictor_add12_c(data, in_, upper, num_pixels, out),
+        13 => predictor_add13_c(data, in_, upper, num_pixels, out),
+        // 14 and 15
+        _ => predictor_add0_c(data, in_, upper, num_pixels, out),
+    }
+}
+
+//------------------------------------------------------------------------------
+
+/// `PredictorInverseTransform_C`: Inverse prediction.
+fn predictor_inverse_transform_c(
+    transform: &VP8LTransform,
+    y_start: usize,
+    y_end: usize,
+    data: &mut [u32],
+    in_: usize,
+    out: usize,
+)
+    ensures {
+        specs.PredBand transform.now.data transform.now.bits transform.now.xsize y_start y_end in_ out data.old
+          data.new
+    }
+    ensures frame { specs.Under out data.old data.new }
+{
+    let mut y_start = y_start;
+    let mut in_ = in_;
+    let mut out = out;
+    let width = transform.xsize;
+    if y_start == 0 {
+        // First Row follows the L (mode=1) mode.
+        predictor_add0_c(data, in_, 0, 1, out);
+        predictor_add1_c(data, in_ + 1, 0, width - 1, out + 1);
+        in_ += width;
+        out += width;
+        y_start += 1;
+    }
+
+    {
+        let mut y = y_start;
+        let tile_width: usize = 1 << transform.bits;
+        let mask = tile_width - 1;
+        let tiles_per_row = vp8l_sub_sample_size(width, transform.bits);
+        // an offset in transform.data
+        let mut pred_mode_base = (y >> transform.bits) * tiles_per_row;
+
+        'rows: while y < y_end {
+            let mut pred_mode_src = pred_mode_base;
+            let mut x: usize = 1;
+            // First pixel follows the T (mode=2) mode.
+            predictor_add2_c(data, in_, out - width, 1, out);
+            // .. the rest:
+            'tiles: while x < width {
+                let pred_func = ((transform.data[pred_mode_src] >> 8) & 0xf) as usize;
+                pred_mode_src += 1;
+                let mut x_end = (x & !mask) + tile_width;
+                if x_end > width {
+                    x_end = width;
+                }
+                vp8l_predictors_add(pred_func, data, in_ + x, out + x - width, x_end - x, out + x);
+                x = x_end;
+            }
+            in_ += width;
+            out += width;
+            y += 1;
+            if (y & mask) == 0 {
+                // Use the same mask, since tiles are squares.
+                pred_mode_base += tiles_per_row;
+            }
+        }
+    }
+}
+
+/// `VP8LAddGreenToBlueAndRed_C`: Add green to blue and red channels (i.e. perform the inverse
+/// transform of 'subtract green').
+pub fn vp8l_add_green_to_blue_and_red_c(data: &mut [u32], src: usize, num_pixels: usize, dst: usize)
+    ensures { specs.RowMapped specs.vp8l.add_green_pixel data.old src num_pixels dst data.new }
+    ensures frame { specs.Under dst data.old data.new }
+{
+    'pixels: for i in 0..num_pixels {
+        let argb = data[src + i];
+        let green = (argb >> 8) & 0xff;
+        let mut red_blue = argb & 0x00ff00ff;
+        red_blue += (green << 16) | green;
+        red_blue &= 0x00ff00ff;
+        data[dst + i] = (argb & 0xff00ff00) | red_blue;
+    }
+}
+
+/// `VP8LMultipliers`
+pub struct VP8LMultipliers {
+    // Note: the members are uint8_t, so that any negative values are
+    // automatically converted to "mod 256" values.
+    pub green_to_red: u8,
+    pub green_to_blue: u8,
+    pub red_to_blue: u8,
+}
+
+/// `ColorTransformDelta`
+fn color_transform_delta(color_pred: i8, color: i8) -> i32
+    ensures { result ≡ specs.floor_div (color_pred *ℤ color) 32 }
+{
+    ((color_pred as i32) * (color as i32)) >> 5
+}
+
+/// `ColorCodeToMultipliers`
+fn color_code_to_multipliers(color_code: u32, m: &mut VP8LMultipliers)
+    ensures {
+        (m.new.green_to_red ≡ specs.vp8l.ch_b color_code) × (m.new.green_to_blue ≡ specs.vp8l.ch_g color_code)
+        × (m.new.red_to_blue ≡ specs.vp8l.ch_r color_code)
+    }
+{
+    m.green_to_red = (color_code & 0xff) as u8;
+    m.green_to_blue = ((color_code >> 8) & 0xff) as u8;
+    m.red_to_blue = ((color_code >> 16) & 0xff) as u8;
+}
+
+/// `VP8LTransformColorInverse_C`
+pub fn vp8l_transform_color_inverse_c(
+    m: &VP8LMultipliers,
+    data: &mut [u32],
+    src: usize,
+    num_pixels: usize,
+    dst: usize,
+)
+    ensures {
+        specs.RowMapped (specs.color_pixel m.now.green_to_red m.now.green_to_blue m.now.red_to_blue) data.old src
+          num_pixels dst data.new
+    }
+    ensures frame { specs.Under dst data.old data.new }
+{
+    'pixels: for i in 0..num_pixels {
+        let argb = data[src + i];
+        let green = (argb >> 8) as i8;
+        let red = argb >> 16;
+        let mut new_red: i32 = (red & 0xff) as i32;
+        let mut new_blue: i32 = (argb & 0xff) as i32;
+        new_red += color_transform_delta(m.green_to_red as i8, green);
+        new_red &= 0xff;
+        new_blue += color_transform_delta(m.green_to_blue as i8, green);
+        new_blue += color_transform_delta(m.red_to_blue as i8, new_red as i8);
+        new_blue &= 0xff;
+        data[dst + i] = (argb & 0xff00ff00) | ((new_red as u32) << 16) | (new_blue as u32);
+    }
+}
+
+/// `ColorSpaceInverseTransform_C`: Color space inverse transform.
+fn color_space_inverse_transform_c(
+    transform: &VP8LTransform,
+    y_start: usize,
+    y_end: usize,
+    data: &mut [u32],
+    src: usize,
+    dst: usize,
+)
+    ensures {
+        specs.ColorBand transform.now.data transform.now.bits transform.now.xsize y_start y_end src dst data.old
+          data.new
+    }
+    ensures frame { specs.Under dst data.old data.new }
+{
+    let mut src = src;
+    let mut dst = dst;
+    let width = transform.xsize;
+    let tile_width: usize = 1 << transform.bits;
+    let mask = tile_width - 1;
+    let safe_width = width & !mask;
+    let remaining_width = width - safe_width;
+    let tiles_per_row = vp8l_sub_sample_size(width, transform.bits);
+    let mut y = y_start;
+    // an offset in transform.data
+    let mut pred_row = (y >> transform.bits) * tiles_per_row;
+
+    'rows: while y < y_end {
+        let mut pred = pred_row;
+        let mut m = VP8LMultipliers { green_to_red: 0, green_to_blue: 0, red_to_blue: 0 };
+        let src_safe_end = src + safe_width;
+        let src_end = src + width;
+        'tiles: while src < src_safe_end {
+            color_code_to_multipliers(transform.data[pred], &mut m);
+            pred += 1;
+            vp8l_transform_color_inverse_c(&m, data, src, tile_width, dst);
+            src += tile_width;
+            dst += tile_width;
+        }
+        if src < src_end {
+            // Left-overs using C-version.
+            color_code_to_multipliers(transform.data[pred], &mut m);
+            pred += 1;
+            vp8l_transform_color_inverse_c(&m, data, src, remaining_width, dst);
+            src += remaining_width;
+            dst += remaining_width;
+        }
+        y += 1;
+        if (y & mask) == 0 {
+            pred_row += tiles_per_row;
+        }
+    }
+}
+
+// Separate out pixels packed together using pixel-bundling.
+// We define two methods for ARGB data (uint32_t) and alpha-only data (uint8_t).
+// (The C's macro COLOR_INDEX_INVERSE, written out twice.)
+
+/// `MapARGB_C` (`VP8LMapColor32b`)
+fn map_argb_c(data: &mut [u32], src: usize, color_map: &[u32], dst: usize, y_start: usize, y_end: usize, width: usize)
+    ensures {
+        specs.RowMapped (specs.palette_pixel color_map.now) data.old src ((y_end - y_start) * width) dst data.new
+    }
+    ensures frame { specs.Under dst data.old data.new }
+{
+    let mut src = src;
+    let mut dst = dst;
+    'rows: for _y in y_start..y_end {
+        'pixels: for _x in 0..width {
+            data[dst] = vp8_get_argb_value(color_map[vp8_get_argb_index(data[src]) as usize]);
+            dst += 1;
+            src += 1;
+        }
+    }
+}
+
+/// `ColorIndexInverseTransform_C`
+fn color_index_inverse_transform_c(
+    transform: &VP8LTransform,
+    y_start: usize,
+    y_end: usize,
+    data: &mut [u32],
+    src: usize,
+    dst: usize,
+)
+    ensures {
+        specs.IndexBand transform.now.data transform.now.bits transform.now.xsize y_start y_end src dst data.old
+          data.new
+    }
+    ensures frame { specs.Under dst data.old data.new }
+{
+    let mut src = src;
+    let mut dst = dst;
+    let bits_per_pixel: usize = 8 >> transform.bits;
+    let width = transform.xsize;
+    let color_map: &[u32] = &transform.data;
+    if bits_per_pixel < 8 {
+        let pixels_per_byte: usize = 1 << transform.bits;
+        let bit_mask: u32 = (1 << bits_per_pixel) - 1;
+        'rows: for _y in y_start..y_end {
+            let mut x: usize = 0;
+            'bytes: while x + pixels_per_byte <= width {
+                let mut packed: u32 = vp8_get_argb_index(data[src]);
+                src += 1;
+                if bits_per_pixel == 1 {
+                    data[dst] = vp8_get_argb_value(color_map[(packed & 1) as usize]);
+                    dst += 1;
+                    packed >>= 1;
+                    data[dst] = vp8_get_argb_value(color_map[(packed & 1) as usize]);
+                    dst += 1;
+                    packed >>= 1;
+                    data[dst] = vp8_get_argb_value(color_map[(packed & 1) as usize]);
+                    dst += 1;
+                    packed >>= 1;
+                    data[dst] = vp8_get_argb_value(color_map[(packed & 1) as usize]);
+                    dst += 1;
+                    packed >>= 1;
+                    data[dst] = vp8_get_argb_value(color_map[(packed & 1) as usize]);
+                    dst += 1;
+                    packed >>= 1;
+                    data[dst] = vp8_get_argb_value(color_map[(packed & 1) as usize]);
+                    dst += 1;
+                    packed >>= 1;
+                    data[dst] = vp8_get_argb_value(color_map[(packed & 1) as usize]);
+                    dst += 1;
+                    packed >>= 1;
+                    data[dst] = vp8_get_argb_value(color_map[(packed & 1) as usize]);
+                    dst += 1;
+                } else if bits_per_pixel == 2 {
+                    data[dst] = vp8_get_argb_value(color_map[(packed & 3) as usize]);
+                    dst += 1;
+                    packed >>= 2;
+                    data[dst] = vp8_get_argb_value(color_map[(packed & 3) as usize]);
+                    dst += 1;
+                    packed >>= 2;
+                    data[dst] = vp8_get_argb_value(color_map[(packed & 3) as usize]);
+                    dst += 1;
+                    packed >>= 2;
+                    data[dst] = vp8_get_argb_value(color_map[(packed & 3) as usize]);
+                    dst += 1;
+                } else {
+                    data[dst] = vp8_get_argb_value(color_map[(packed & 15) as usize]);
+                    dst += 1;
+                    packed >>= 4;
+                    data[dst] = vp8_get_argb_value(color_map[(packed & 15) as usize]);
+                    dst += 1;
+                }
+                x += pixels_per_byte;
+            }
+            if x < width {
+                let mut packed: u32 = vp8_get_argb_index(data[src]);
+                src += 1;
+                'tail: while x < width {
+                    data[dst] = vp8_get_argb_value(color_map[(packed & bit_mask) as usize]);
+                    dst += 1;
+                    packed >>= bits_per_pixel;
+                    x += 1;
+                }
+            }
+        }
+    } else {
+        map_argb_c(data, src, color_map, dst, y_start, y_end, width);
+    }
+}
+
+/// `MapAlpha_C` (`VP8LMapColor8b`)
+fn map_alpha_c(
+    src: &[u8],
+    src_pos: usize,
+    color_map: &[u32],
+    dst: &mut [u8],
+    dst_pos: usize,
+    y_start: usize,
+    y_end: usize,
+    width: usize,
+)
+    ensures {
+        specs.MapPart (specs.palette_alpha color_map.now) src.now src_pos dst.old dst_pos ((y_end - y_start) * width)
+          dst.new
+    }
+{
+    let mut src_pos = src_pos;
+    let mut dst_pos = dst_pos;
+    'rows: for _y in y_start..y_end {
+        'pixels: for _x in 0..width {
+            dst[dst_pos] = vp8_get_alpha_value(color_map[vp8_get_alpha_index(src[src_pos]) as usize]);
+            dst_pos += 1;
+            src_pos += 1;
+        }
+    }
+}
+
+/// `VP8LColorIndexInverseTransformAlpha`: Similar to the static method
+/// ColorIndexInverseTransform() that is part of lossless.c, but used only for alpha decoding.
+/// It takes uint8_t (rather than uint32_t) arguments for 'src' and 'dst'.
+pub fn vp8l_color_index_inverse_transform_alpha(
+    transform: &VP8LTransform,
+    y_start: usize,
+    y_end: usize,
+    src: &[u8],
+    src_pos: usize,
+    dst: &mut [u8],
+    dst_pos: usize,
+)
+    ensures {
+        specs.AlphaBand transform.now.data transform.now.bits transform.now.xsize y_start y_end src.now src_pos
+          dst_pos dst.old dst.new
+    }
+{
+    let mut src_pos = src_pos;
+    let mut dst_pos = dst_pos;
+    let bits_per_pixel: usize = 8 >> transform.bits;
+    let width = transform.xsize;
+    let color_map: &[u32] = &transform.data;
+    if bits_per_pixel < 8 {
+        let pixels_per_byte: usize = 1 << transform.bits;
+        let bit_mask: u32 = (1 << bits_per_pixel) - 1;
+        'rows: for _y in y_start..y_end {
+            let mut x: usize = 0;
+            'bytes: while x + pixels_per_byte <= width {
+                let mut packed: u32 = vp8_get_alpha_index(src[src_pos]) as u32;
+                src_pos += 1;
+                if bits_per_pixel == 1 {
+                    dst[dst_pos] = vp8_get_alpha_value(color_map[(packed & 1) as usize]);
+                    dst_pos += 1;
+                    packed >>= 1;
+                    dst[dst_pos] = vp8_get_alpha_value(color_map[(packed & 1) as usize]);
+                    dst_pos += 1;
+                    packed >>= 1;
+                    dst[dst_pos] = vp8_get_alpha_value(color_map[(packed & 1) as usize]);
+                    dst_pos += 1;
+                    packed >>= 1;
+                    dst[dst_pos] = vp8_get_alpha_value(color_map[(packed & 1) as usize]);
+                    dst_pos += 1;
+                    packed >>= 1;
+                    dst[dst_pos] = vp8_get_alpha_value(color_map[(packed & 1) as usize]);
+                    dst_pos += 1;
+                    packed >>= 1;
+                    dst[dst_pos] = vp8_get_alpha_value(color_map[(packed & 1) as usize]);
+                    dst_pos += 1;
+                    packed >>= 1;
+                    dst[dst_pos] = vp8_get_alpha_value(color_map[(packed & 1) as usize]);
+                    dst_pos += 1;
+                    packed >>= 1;
+                    dst[dst_pos] = vp8_get_alpha_value(color_map[(packed & 1) as usize]);
+                    dst_pos += 1;
+                } else if bits_per_pixel == 2 {
+                    dst[dst_pos] = vp8_get_alpha_value(color_map[(packed & 3) as usize]);
+                    dst_pos += 1;
+                    packed >>= 2;
+                    dst[dst_pos] = vp8_get_alpha_value(color_map[(packed & 3) as usize]);
+                    dst_pos += 1;
+                    packed >>= 2;
+                    dst[dst_pos] = vp8_get_alpha_value(color_map[(packed & 3) as usize]);
+                    dst_pos += 1;
+                    packed >>= 2;
+                    dst[dst_pos] = vp8_get_alpha_value(color_map[(packed & 3) as usize]);
+                    dst_pos += 1;
+                } else {
+                    dst[dst_pos] = vp8_get_alpha_value(color_map[(packed & 15) as usize]);
+                    dst_pos += 1;
+                    packed >>= 4;
+                    dst[dst_pos] = vp8_get_alpha_value(color_map[(packed & 15) as usize]);
+                    dst_pos += 1;
+                }
+                x += pixels_per_byte;
+            }
+            if x < width {
+                let mut packed: u32 = vp8_get_alpha_index(src[src_pos]) as u32;
+                src_pos += 1;
+                'tail: while x < width {
+                    dst[dst_pos] = vp8_get_alpha_value(color_map[(packed & bit_mask) as usize]);
+                    dst_pos += 1;
+                    packed >>= bits_per_pixel;
+                    x += 1;
+                }
+            }
+        }
+    } else {
+        map_alpha_c(src, src_pos, color_map, dst, dst_pos, y_start, y_end, width);
+    }
+}
+
+/// `VP8LInverseTransform`: Performs inverse transform of data given transform information,
+/// start and end rows. Transform will be applied to rows [row_start, row_end[.
+/// The *in and *out pointers refer to source and destination data respectively
+/// corresponding to the intermediate row (row_start).
+/// Here `in_` and `out` are offsets in `data`.
+pub fn vp8l_inverse_transform(
+    transform: &VP8LTransform,
+    row_start: usize,
+    row_end: usize,
+    data: &mut [u32],
+    in_: usize,
+    out: usize,
+)
+    ensures {
+        specs.TransformBand transform.now.type_ transform.now.data transform.now.bits transform.now.xsize
+          transform.now.ysize row_start row_end in_ out data.old data.new
+    }
+    ensures frame { specs.Under (out - transform.now.xsize) data.old data.new }
+{
+    let width = transform.xsize;
+    match transform.type_ {
+        VP8LImageTransformType::SubtractGreenTransform => {
+            vp8l_add_green_to_blue_and_red_c(data, in_, (row_end - row_start) * width, out);
+        }
+        VP8LImageTransformType::PredictorTransform => {
+            predictor_inverse_transform_c(transform, row_start, row_end, data, in_, out);
+            if row_end != transform.ysize {
+                // The last predicted row in this iteration will be the top-pred row
+                // for the first row in next iteration.
+                // memcpy(out - width, out + (row_end - row_start - 1) * width, width * sizeof(*out));
+                let last = out + (row_end - row_start - 1) * width;
+                data.copy_within(last..last + width, out - width);
+            }
+        }
+        VP8LImageTransformType::CrossColorTransform => {
+            color_space_inverse_transform_c(transform, row_start, row_end, data, in_, out);
+        }
+        VP8LImageTransformType::ColorIndexingTransform => {
+            if in_ == out && transform.bits > 0 {
+                // Move packed pixels to the end of unpacked region, so that unpacking
+                // can occur seamlessly.
+                // Also, note that this is the only transform that applies on
+                // the effective width of VP8LSubSampleSize(xsize, bits). All other
+                // transforms work on effective width of 'xsize'.
+                let out_stride = (row_end - row_start) * width;
+                let in_stride = (row_end - row_start) * vp8l_sub_sample_size(transform.xsize, transform.bits);
+                let src = out + out_stride - in_stride;
+                // memmove(src, out, in_stride * sizeof(*src));
+                data.copy_within(out..out + in_stride, src);
+                color_index_inverse_transform_c(transform, row_start, row_end, data, src, out);
+            } else {
+                color_index_inverse_transform_c(transform, row_start, row_end, data, in_, out);
+            }
+        }
+    }
+}
+
+//------------------------------------------------------------------------------
+// Color space conversion.
+
+/// `is_big_endian`. The port's target is x86-64.
+fn is_big_endian() -> bool {
+    false
+}
+
+/// `VP8LConvertBGRAToRGBA_C`
+pub fn vp8l_convert_bgra_to_rgba_c(src: &[u32], src_pos: usize, num_pixels: usize, dst: &mut [u8], dst_pos: usize)
+    ensures { specs.Converted src.now src_pos num_pixels dst_pos dst.old dst.new }
+{
+    let mut src_pos = src_pos;
+    let mut dst_pos = dst_pos;
+    let src_end = src_pos + num_pixels;
+    'pixels: while src_pos < src_end {
+        let argb = src[src_pos];
+        src_pos += 1;
+        dst[dst_pos] = ((argb >> 16) & 0xff) as u8;
+        dst_pos += 1;
+        dst[dst_pos] = ((argb >> 8) & 0xff) as u8;
+        dst_pos += 1;
+        dst[dst_pos] = (argb & 0xff) as u8;
+        dst_pos += 1;
+        dst[dst_pos] = ((argb >> 24) & 0xff) as u8;
+        dst_pos += 1;
+    }
+}
+
+/// `WebPUint32ToMem` of `src/utils/utils.h` on a little-endian machine: the four bytes of
+/// `val`, lowest first.
+fn webp_uint32_to_mem(dst: &mut [u8], pos: usize, val: u32) {
+    dst[pos] = (val & 0xff) as u8;
+    dst[pos + 1] = ((val >> 8) & 0xff) as u8;
+    dst[pos + 2] = ((val >> 16) & 0xff) as u8;
+    dst[pos + 3] = ((val >> 24) & 0xff) as u8;
+}
+
+/// `BSwap32` of `src/utils/endian_inl_utils.h`
+fn bswap32(x: u32) -> u32 {
+    (x >> 24) | ((x >> 8) & 0xff00) | ((x << 8) & 0xff0000) | (x << 24)
+}
+
+/// `CopyOrSwap`
+fn copy_or_swap(
+    src: &[u32],
+    src_pos: usize,
+    num_pixels: usize,
+    dst: &mut [u8],
+    dst_pos: usize,
+    swap_on_big_endian: bool,
+) {
+    let mut src_pos = src_pos;
+    let mut dst_pos = dst_pos;
+    if is_big_endian() == swap_on_big_endian {
+        let src_end = src_pos + num_pixels;
+        while src_pos < src_end {
+            let argb = src[src_pos];
+            src_pos += 1;
+            webp_uint32_to_mem(dst, dst_pos, bswap32(argb));
+            dst_pos += 4;
+        }
+    } else {
+        // memcpy(dst, src, num_pixels * sizeof(*src));
+        for i in 0..num_pixels {
+            webp_uint32_to_mem(dst, dst_pos + 4 * i, src[src_pos + i]);
+        }
+    }
+}
+
+/// `VP8LConvertFromBGRA`: Converts from BGRA to other color spaces.
+/// Only `MODE_RGBA` and `MODE_BGRA` are ported.
+pub fn vp8l_convert_from_bgra(
+    in_data: &[u32],
+    in_pos: usize,
+    num_pixels: usize,
+    out_colorspace: WebPCspMode,
+    rgba: &mut [u8],
+    rgba_pos: usize,
+)
+    ensures {
+        out_colorspace ≡ specs.Rgba → specs.Converted in_data.now in_pos num_pixels rgba_pos rgba.old rgba.new
+    }
+{
+    match out_colorspace {
+        WebPCspMode::Rgba => {
+            vp8l_convert_bgra_to_rgba_c(in_data, in_pos, num_pixels, rgba, rgba_pos);
+        }
+        WebPCspMode::Bgra => {
+            copy_or_swap(in_data, in_pos, num_pixels, rgba, rgba_pos, true);
+        }
+    }
+}

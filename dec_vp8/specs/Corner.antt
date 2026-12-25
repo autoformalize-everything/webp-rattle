@@ -1,0 +1,257 @@
+-- The first macroblock of the frame: when its chroma is predicted, the borders are still the 127
+-- above and the 129 to the left that `ReconstructRow` started with, whatever luma has written.
+-- (A buffer run against itself in `Window.antt`: what is outside of the window is kept.)
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌, transport
+from native.List use get_or-set-ne, get_or-set_same, length-set
+from Rattle.dec_vp8.specs.Blocks use copied_in, filled
+from Rattle.dec_vp8.specs.Edge use All, Same, if_both
+from Rattle.dec_vp8.specs.LoopRow use for_last
+from Rattle.dec_vp8.specs.Recon use Grows, Writes, sim_4x4, sim_dc, sim_h, sim_idct, sim_tm, sim_v
+from Rattle.dec_vp8.specs.Window use Room, Two, cell, for_two0, sim_start
+from Rattle.dec_vp8.specs.WorkBuffer use
+    block4, left_uv, left_y, luma16, luma4, place, pred4, pred_n, residual, row_begins, top_right
+from Rattle.dsp_dec.specs.Predict use Borders
+from Rattle.webp_spec_vp8.specs.Basics use for_count, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.IdctAdd use px
+from Rattle.webp_spec_vp8.specs.Predict use predict4x4, predict_dc_nxn, predict_h_nxn, predict_tm_nxn, predict_v_nxn
+
+-- The same length, and the same bytes from `lo` on.
+abbrev pub KeepsFrom : (lo : ℕ) (b b' : List ℕ) → Type 0
+KeepsFrom lo b b' = (length b' ≡ length b) × ((k : ℕ) → lo ≤ k → get_or b' k 0 ≡ get_or b k 0)
+
+pub keeps_then : (lo : ℕ) (a b c : List ℕ) → KeepsFrom lo a b → KeepsFrom lo b c → KeepsFrom lo a c
+keeps_then lo a b c f s = (s.0 ∙ f.0, (λ k at. s.1 k at ∙ f.1 k at))
+
+-- ---- Loops of `set`s
+
+pub set_in : (b : List ℕ) (j k v : ℕ) → j ≡ k → k < length b → get_or (set b j v) k 0 ≡ v
+set_in b j k v here inside = ap (λ z. get_or (set b z v) k 0) here ∙ get_or-set_same b k v 0 inside
+
+pub set_out : (b : List ℕ) (j k v : ℕ) → j ≢ k → get_or (set b j v) k 0 ≡ get_or b k 0
+set_out b j k v away = get_or-set-ne b j k v 0 away
+
+pub set_stays : (b : List ℕ) (j k v : ℕ) → k < length b → get_or b k 0 ≡ v → get_or (set b j v) k 0 ≡ v
+set_stays b j k v inside is =
+    let ways : (j ≡ k) ⊎ (j ≢ k) = omega in
+    elim ways [ inl here ↦ set_in b j k v here inside | inr away ↦ set_out b j k v away ∙ is ]
+
+pub loop_length : (n : ℕ) (b : List ℕ) (f : ℕ → List ℕ → List ℕ) → ((j : ℕ) (b : List ℕ) → length (f j b) ≡ length b)
+    → length (for_count n 0 b f) ≡ length b
+unfolding for_count
+loop_length zero b f len = refl
+loop_length (suc n) b f len = ap length (for_last n 0 b f) ∙ len (0 + n) (for_count n 0 b f) ∙ loop_length n b f len
+
+pub loop_miss : (n k : ℕ) (b : List ℕ) (f : ℕ → List ℕ → List ℕ)
+    → ((j : ℕ) (b : List ℕ) → j < n → get_or (f j b) k 0 ≡ get_or b k 0) → get_or (for_count n 0 b f) k 0 ≡ get_or b k 0
+unfolding for_count
+loop_miss zero k b f miss = refl
+loop_miss (suc n) k b f miss =
+    ap (λ l. get_or l k 0) (for_last n 0 b f) ∙ miss (0 + n) (for_count n 0 b f) omega
+    ∙ loop_miss n k b f (λ j b lt. miss j b (omega (lt)))
+
+pub loop_hit : (n k v at : ℕ) (b : List ℕ) (f : ℕ → List ℕ → List ℕ) → ((j : ℕ) (b : List ℕ) → length (f j b) ≡ length b)
+    → ((j : ℕ) (b : List ℕ) → k < length b → get_or b k 0 ≡ v → get_or (f j b) k 0 ≡ v)
+    → ((b : List ℕ) → k < length b → get_or (f at b) k 0 ≡ v) → at < n → k < length b
+    → get_or (for_count n 0 b f) k 0 ≡ v
+unfolding for_count
+loop_hit zero k v at b f len stays hit lt inside = absurd (omega (lt))
+loop_hit (suc n) k v at b f len stays hit lt inside =
+    let before : List ℕ = for_count n 0 b f in
+    let there : k < length before = omega (inside, loop_length n b f len) in
+    let ways : (at ≡ 0 + n) ⊎ (at < n) = omega (lt) in
+    ap (λ l. get_or l k 0) (for_last n 0 b f)
+    ∙ elim ways [
+        inl last ↦ ap (λ j. get_or (f j before) k 0) (sym last) ∙ hit before there
+      | inr early ↦ stays (0 + n) before there (loop_hit n k v at b f len stays hit early inside)
+      ]
+
+pub filled_length : (n at v : ℕ) (b : List ℕ) → length (filled n at v b) ≡ length b
+filled_length n at v b = loop_length n b (λ i b. set b (at + i) v) (λ j b. length-set b (at + j) v)
+
+pub filled_in : (n at v k : ℕ) (b : List ℕ) → at ≤ k → k < at + n → k < length b → get_or (filled n at v b) k 0 ≡ v
+filled_in n at v k b lo hi inside =
+    loop_hit n k v (k - at) b (λ i b. set b (at + i) v) (λ j b. length-set b (at + j) v)
+      (λ j b there is. set_stays b (at + j) k v there is) (λ b there. set_in b (at + (k - at)) k v (omega (lo)) there)
+      (omega (lo, hi)) inside
+
+pub filled_out : (n at v k : ℕ) (b : List ℕ) → (k < at) ⊎ (at + n ≤ k) → get_or (filled n at v b) k 0 ≡ get_or b k 0
+filled_out n at v k b away =
+    loop_miss n k b (λ i b. set b (at + i) v) (λ j b lt. set_out b (at + j) k v (λ e. omega (away, lt, e)))
+
+pub copied_keeps : (n dst src : ℕ) (b : List ℕ) → KeepsFrom (dst + n) b (copied_in n dst src b)
+copied_keeps n dst src b =
+    ( loop_length n b (λ i b. set b (dst + i) (get_or b (src + i) 0)) (λ j b. length-set b (dst + j) (get_or b (src + j) 0))
+    , (λ k lo. loop_miss n k b (λ i b. set b (dst + i) (get_or b (src + i) 0))
+        (λ j b lt. set_out b (dst + j) k (get_or b (src + j) 0) (λ e. omega (lo, lt, e)))) )
+
+-- ---- The borders at the start of the frame's first row
+
+pub begins_length : (b0 : List ℕ) → length (row_begins 0 b0) ≡ length b0
+begins_length b0 =
+    let b1 : List ℕ = for_count 16 0 b0 left_y in
+    let b2 : List ℕ = for_count 8 0 b1 left_uv in
+    filled_length 9 567 127 _ ∙ filled_length 9 551 127 _ ∙ filled_length 21 7 127 b2
+    ∙ loop_length 8 b1 left_uv (λ j b. length-set _ (600 + j * 32 - 1) 129 ∙ length-set b (584 + j * 32 - 1) 129)
+    ∙ loop_length 16 b0 left_y (λ j b. length-set b (40 + j * 32 - 1) 129)
+
+pub first_borders : (b0 : List ℕ) → 832 ≤ length b0
+    → let b : List ℕ = row_begins 0 b0 in Borders b 40 16 × Borders b 584 8 × Borders b 600 8
+first_borders b0 room =
+    let b1 : List ℕ = for_count 16 0 b0 left_y in
+    let b2 : List ℕ = for_count 8 0 b1 left_uv in
+    let f1 : List ℕ = filled 21 7 127 b2 in
+    let f2 : List ℕ = filled 9 551 127 f1 in
+    let l1 : length b1 ≡ length b0 = loop_length 16 b0 left_y (λ j b. length-set b (40 + j * 32 - 1) 129) in
+    let l2 : length b2 ≡ length b1 =
+        loop_length 8 b1 left_uv (λ j b. length-set _ (600 + j * 32 - 1) 129 ∙ length-set b (584 + j * 32 - 1) 129) in
+    let l3 : length f1 ≡ length b2 = filled_length 21 7 127 b2 in
+    let l4 : length f2 ≡ length f1 = filled_length 9 551 127 f1 in
+    let out : (k : ℕ) → (28 ≤ k) → (k < 551) ⊎ ((560 ≤ k) × (k < 567)) ⊎ (576 ≤ k) → get_or (filled 9 567 127 f2) k 0 ≡ get_or b2 k 0 =
+        λ k a b. filled_out 9 567 127 k f2 (omega (b)) ∙ filled_out 9 551 127 k f1 (omega (b)) ∙ filled_out 21 7 127 k b2 (omega (a)) in
+    let uv_len : (j : ℕ) (b : List ℕ) → length (left_uv j b) ≡ length b =
+        λ j b. length-set _ (600 + j * 32 - 1) 129 ∙ length-set b (584 + j * 32 - 1) 129 in
+    let uv_stays : (k j : ℕ) (b : List ℕ) → k < length b → get_or b k 0 ≡ 129 → get_or (left_uv j b) k 0 ≡ 129 =
+        λ k j b inside is.
+          set_stays (set b (584 + j * 32 - 1) 129) (600 + j * 32 - 1) k 129 (omega (inside, length-set b (584 + j * 32 - 1) 129))
+            (set_stays b (584 + j * 32 - 1) k 129 inside is) in
+    ( (λ i lt.
+        ( ap pos (filled_out 9 567 127 (40 - 32 + i) f2 (omega (lt)) ∙ filled_out 9 551 127 (40 - 32 + i) f1 (omega (lt))
+                  ∙ filled_in 21 7 127 (40 - 32 + i) b2 omega (omega (lt)) (omega (lt, room, l1, l2)))
+        , ap pos (out (40 - 1 + i * 32) omega (omega (lt))
+                  ∙ loop_miss 8 (40 - 1 + i * 32) b1 left_uv
+                      (λ j b lj. set_out _ (600 + j * 32 - 1) (40 - 1 + i * 32) 129 (λ e. omega (e, lt))
+                                 ∙ set_out b (584 + j * 32 - 1) (40 - 1 + i * 32) 129 (λ e. omega (e, lt)))
+                  ∙ loop_hit 16 (40 - 1 + i * 32) 129 i b0 left_y (λ j b. length-set b (40 + j * 32 - 1) 129)
+                      (λ j b inside is. set_stays b (40 + j * 32 - 1) (40 - 1 + i * 32) 129 inside is)
+                      (λ b inside. set_in b (40 + i * 32 - 1) (40 - 1 + i * 32) 129 omega inside) lt (omega (lt, room))) ))
+    , (λ i lt.
+        ( ap pos (filled_out 9 567 127 (584 - 32 + i) f2 (omega (lt))
+                  ∙ filled_in 9 551 127 (584 - 32 + i) f1 omega (omega (lt)) (omega (lt, room, l1, l2, l3)))
+        , ap pos (out (584 - 1 + i * 32) omega (omega (lt))
+                  ∙ loop_hit 8 (584 - 1 + i * 32) 129 i b1 left_uv uv_len (uv_stays (584 - 1 + i * 32))
+                      (λ b inside. set_stays _ (600 + i * 32 - 1) (584 - 1 + i * 32) 129
+                                     (omega (inside, length-set b (584 + i * 32 - 1) 129))
+                                     (set_in b (584 + i * 32 - 1) (584 - 1 + i * 32) 129 omega inside)) lt (omega (lt, room, l1))) ))
+    , (λ i lt.
+        ( ap pos (filled_in 9 567 127 (600 - 32 + i) f2 omega (omega (lt)) (omega (lt, room, l1, l2, l3, l4)))
+        , ap pos (out (600 - 1 + i * 32) omega (omega (lt))
+                  ∙ loop_hit 8 (600 - 1 + i * 32) 129 i b1 left_uv uv_len (uv_stays (600 - 1 + i * 32))
+                      (λ b inside. set_in _ (600 + i * 32 - 1) (600 - 1 + i * 32) 129 omega
+                                     (omega (inside, length-set b (584 + i * 32 - 1) 129))) lt (omega (lt, room, l1))) )) )
+
+-- ---- Luma writes below 544
+
+abbrev pub luma_window : Two
+luma_window = record { o1 = 0; s1 = 32; o2 = 0; s2 = 32; H = 17; W = 32; wide1 = omega; wide2 = omega }
+
+-- The U block and its borders; those of the V block are outside.
+abbrev pub u_window : Two
+u_window = record { o1 = 551; s1 = 32; o2 = 551; s2 = 32; H = 9; W = 9; wide1 = omega; wide2 = omega }
+
+all_grow : (g : Two) (q d n : ℕ) → Grows g All All q d n
+all_grow g q d n r c lr lc k = inl refl
+
+all_writes : (q d n : ℕ) → Writes All q d n
+all_writes q d n i j li lj = refl
+
+-- One predictor or residual on a buffer against itself: all cells of the window known.
+mod _ (g : Two) (a : List ℕ) (room : Room g a a) (same_o : g.o1 ≡ g.o2) (same_s : g.s1 ≡ g.s2) where
+
+  pub self : Same g a a a a
+  self = sim_start g All All a a (λ r c lr lc k. λ i. get_or a (same_o i + r * same_s i + c) 0)
+
+-- A whole block predicted at the window's cell (q + 1, d + 1).
+mod _ (g : Two) (a b : List ℕ) (room : Room g a a) (p q d n : ℕ) (hr : suc q + n ≤ g.H) (hc : suc d + n ≤ g.W)
+      (at1 : p ≡ cell g.o1 g.s1 (suc q) (suc d)) (at2 : p ≡ cell g.o2 g.s2 (suc q) (suc d))
+      (s1 : g.s1 ≡ 32) (s2 : g.s2 ≡ 32) (s : Same g a a b b) where
+
+  pub self_pred : (mode : ℕ) → Same g a a (pred_n mode b p n) (pred_n mode b p n)
+  self_pred mode =
+      let R : List ℕ → List ℕ → Type 0 = λ x y. Same g a a x y in
+      let T : (f : List ℕ → ℕ → ℕ → ℕ → List ℕ) → R (f b p g.s1 n) (f b p g.s2 n) → R (f b p 32 n) (f b p 32 n) =
+          λ f r. transport (λ i. R (f b p (s1 i) n) (f b p (s2 i) n)) r in
+      if_both R (eqb mode 0) _ _ _ _ (T predict_dc_nxn (sim_dc g All All All a a b b p p q d n room hr hc at1 at2 (all_writes q d n) (all_grow g q d n) (λ i li. refl) (λ j lj. refl) s))
+        (if_both R (eqb mode 1) _ _ _ _ (T predict_tm_nxn (sim_tm g All All All a a b b p p q d n room hr hc at1 at2 (all_writes q d n) (all_grow g q d n) (λ i li. refl) (λ j lj. refl) refl s))
+          (if_both R (eqb mode 2) _ _ _ _ (T predict_v_nxn (sim_v g All All All a a b b p p q d n room hr hc at1 at2 (all_writes q d n) (all_grow g q d n) (λ j lj. refl) s))
+            (T predict_h_nxn (sim_h g All All All a a b b p p q d n room hr hc at1 at2 (all_writes q d n) (all_grow g q d n) (λ i li. refl) s))))
+
+mod _ (a : List ℕ) (long : 544 ≤ length a) where
+
+  pub luma_room : Room luma_window a a
+  luma_room r c lr lc = (omega (lr, lc, long), omega (lr, lc, long))
+
+  pub self_residual : (coeffs : List ℤ) (n : ℕ) (b : List ℕ) → n < 16 → Same luma_window a a b b
+      → Same luma_window a a (residual coeffs n b) (residual coeffs n b)
+  self_residual coeffs n b lt s =
+      let q : n / 4 < 4 = omega (lt) in
+      let m : n % 4 < 4 = omega in
+      sim_idct luma_window All All All a a b b (place n) (place n) ((n / 4) * 4) (7 + (n % 4) * 4) luma_room (omega (q)) (omega (m))
+        omega omega (λ i j li lj. refl) (drop (n * 16) coeffs) 0 (λ i j li lj. refl) s
+
+  self_pred4 : (mode n : ℕ) (b : List ℕ) → n < 16 → Same luma_window a a b b
+      → Same luma_window a a (pred4 mode b (place n)) (pred4 mode b (place n))
+  self_pred4 mode n b lt s =
+      let R : List ℕ → List ℕ → Type 0 = λ x y. Same luma_window a a x y in
+      let q : n / 4 < 4 = omega (lt) in
+      let m : n % 4 < 4 = omega in
+      let four : (sub : ℕ) → R (predict4x4 b (place n) 32 sub) (predict4x4 b (place n) 32 sub) =
+          λ sub. sim_4x4 luma_window All All All a a b b (place n) (place n) ((n / 4) * 4) (7 + (n % 4) * 4) luma_room (omega (q))
+                   (omega (m)) omega omega (all_writes ((n / 4) * 4) (7 + (n % 4) * 4) 4) sub (all_grow luma_window ((n / 4) * 4) (7 + (n % 4) * 4) 4) (omega (m)) (λ j lj. refl) (λ i li. refl) s in
+      if_both R (eqb mode 0) _ _ _ _
+        (sim_dc luma_window All All All a a b b (place n) (place n) ((n / 4) * 4) (7 + (n % 4) * 4) 4 luma_room (omega (q)) (omega (m)) omega omega (all_writes ((n / 4) * 4) (7 + (n % 4) * 4) 4) (all_grow luma_window ((n / 4) * 4) (7 + (n % 4) * 4) 4) (λ i li. refl) (λ j lj. refl) s)
+        (if_both R (eqb mode 1) _ _ _ _
+          (sim_tm luma_window All All All a a b b (place n) (place n) ((n / 4) * 4) (7 + (n % 4) * 4) 4 luma_room (omega (q)) (omega (m)) omega omega (all_writes ((n / 4) * 4) (7 + (n % 4) * 4) 4) (all_grow luma_window ((n / 4) * 4) (7 + (n % 4) * 4) 4) (λ i li. refl) (λ j lj. refl) refl s)
+          (if_both R (eqb mode 4) _ _ _ _ (four 5) (if_both R (eqb mode 5) _ _ _ _ (four 6) (if_both R (eqb mode 6) _ _ _ _ (four 4) (four mode)))))
+
+  pub from_same : (b : List ℕ) → Same luma_window a a b b → KeepsFrom 544 a b
+  from_same b s = (s.len1, (λ k lo. s.kept1 k (λ r c lr lc in_it e. omega (lo, lr, lc, e))))
+
+  pub start_same : Same luma_window a a a a
+  start_same = self luma_window a luma_room refl refl
+
+  pub blocks4_keep : (modes : List ℕ) (coeffs : List ℤ) → KeepsFrom 544 a (for_count 16 0 a (block4 modes coeffs))
+  blocks4_keep modes coeffs =
+      from_same _ (for_two0 {S = List ℕ} {T = List ℕ} (λ i x y. (x ≡ y) × Same luma_window a a x x) 16 a a _ _
+        (λ n x y lt r. (ap (block4 modes coeffs n) r.0
+                       , self_residual coeffs n _ lt (self_pred4 (get_or modes n 0) n x lt r.1)))
+        (refl, start_same)).1
+
+  pub luma16_keeps : (mode : ℕ) (coeffs : List ℤ) → KeepsFrom 544 a (luma16 0 0 mode coeffs a)
+  luma16_keeps mode coeffs =
+      from_same _ (for_two0 {S = List ℕ} {T = List ℕ} (λ i x y. (x ≡ y) × Same luma_window a a x x) 16 _ _ _ _
+        (λ n x y lt r. (ap (residual coeffs n) r.0, self_residual coeffs n x lt r.1))
+        (refl, self_pred luma_window a a luma_room 40 0 7 16 omega omega omega omega refl refl start_same mode)).1
+
+pub luma4_keeps : (last : Bool) (y next modes : List ℕ) (coeffs : List ℤ) (b : List ℕ) → 544 ≤ length b
+    → KeepsFrom 544 b (luma4 0 last y next modes coeffs b)
+luma4_keeps last y next modes coeffs b long =
+    let c1 : List ℕ = copied_in 4 152 24 b in
+    let c2 : List ℕ = copied_in 4 280 24 c1 in
+    let c3 : List ℕ = copied_in 4 408 24 c2 in
+    let k1 = copied_keeps 4 152 24 b in
+    let k2 = copied_keeps 4 280 24 c1 in
+    let k3 = copied_keeps 4 408 24 c2 in
+    let k : KeepsFrom 544 b c3 =
+        ( k3.0 ∙ k2.0 ∙ k1.0, (λ i lo. k3.1 i (omega (lo)) ∙ k2.1 i (omega (lo)) ∙ k1.1 i (omega (lo))) ) in
+    keeps_then 544 b c3 _ k (blocks4_keep c3 (omega (k.0, long)) modes coeffs)
+
+-- The borders of both chroma blocks after luma, and those of V after U's prediction.
+pub borders_kept : (b b' : List ℕ) (p : ℕ) → KeepsFrom 544 b b' → 576 ≤ p → Borders b p 8 → Borders b' p 8
+borders_kept b b' p keeps high is i lt =
+    ( ap pos (keeps.1 (p - 32 + i) (omega (high))) ∙ (is i lt).0
+    , ap pos (keeps.1 (p - 1 + i * 32) (omega (high))) ∙ (is i lt).1 )
+
+pub v_borders_kept : (mode : ℕ) (b : List ℕ) → 832 ≤ length b → Borders b 600 8 → Borders (pred_n mode b 584 8) 600 8
+v_borders_kept mode b long is i lt =
+    let room : Room u_window b b = λ r c lr lc. (omega (lr, lc, long), omega (lr, lc, long)) in
+    let s = self_pred u_window b b room 584 0 0 8 omega omega omega omega refl refl (self u_window b room refl refl) mode in
+    ( ap pos (s.kept1 (600 - 32 + i) (λ r c lr lc in_it e. omega (lt, lr, lc, e))) ∙ (is i lt).0
+    , ap pos (s.kept1 (600 - 1 + i * 32) (λ r c lr lc in_it e. omega (lt, lr, lc, e))) ∙ (is i lt).1 )

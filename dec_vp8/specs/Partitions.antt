@@ -1,0 +1,595 @@
+-- `ParsePartitions` against the specification's `token_partitions`
+-- (spec_vp8/specs/Header.antt) and `init_bool_decoder`.
+
+from Rattle.webp_spec_vp8.specs.Basics use and_then, for_count_opt, for_each, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.BoolDecoder use BoolDecoder, get_uint, init_bool_decoder, spec_prims
+from Rattle.webp_spec_vp8.specs.BoolDecoder use byte_at as spec_byte
+from Rattle.webp_spec_vp8.specs.Header use Partitions, token_partitions
+from Rattle.utils_vp8.specs use GetsValue, Inits, Part, Rel, init_refused
+from Rattle.dec_vp8.specs.TokenLaws use bool_cases
+from Rattle.dec_vp8.specs.Quant use Reads, reads_value, goes_of
+from Rattle.dec_vp8.specs.Dry use Goes
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_other, at_set_same, same_or_not
+from native.Bits use bit_or_comm, mul-two-pow-bit_or
+from native.List use get_or-drop, get_or-take, length-append, length-drop, length-take_of_le
+from Rattle.utils_vp8.types use bit_reader_utils-VP8BitReader as VP8BitReader
+from Rattle.dec_common.types use VP8StatusCode
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The byte `i` of the port's slice.
+abbrev pub at : List ℕ → ℕ → ℕ
+at buf i = get_or buf i 0
+
+abbrev pub Bytes : List ℕ → Type 0
+Bytes buf = (i : ℕ) → i < length buf → at buf i < 256
+
+-- The size of partition `j` in the table of 3-byte sizes at the start of `buf`.
+abbrev pub size_at : (buf : List ℕ) (j : ℕ) → ℕ
+size_at buf j = at buf (3 * j) + at buf (3 * j + 1) * 256 + at buf (3 * j + 2) * 65536
+
+-- The sizes of the partitions before `j`, together.
+unfoldable pub total : (buf : List ℕ) (j : ℕ) → ℕ
+total buf zero = 0
+total buf (suc j) = total buf j + size_at buf j
+
+-- `n` bytes of `buf` from `s` on.
+abbrev pub slice : (buf : List ℕ) (s n : ℕ) → List ℕ
+slice buf s n = take n (drop s buf)
+
+-- `&buf[s..s + n]`, as the library states it.
+pub between_is : (buf : List ℕ) (s n : ℕ) → drop s (take (s + n) buf) ≡ slice buf s n
+between_is buf zero n = ap (λ k. take k buf) (zero_add n)
+  where
+    zero_add : (k : ℕ) → 0 + k ≡ k
+    zero_add k = omega
+between_is [] (suc s) n = nil_both (suc s + n) n
+  where
+    nil_both : (a b : ℕ) → drop {A = ℕ} (suc s) (take a []) ≡ take b (drop (suc s) [])
+    nil_both a b = grind (elements)
+between_is (x ∷ buf) (suc s) n =
+    let same : suc s + n ≡ suc (s + n) = omega in
+    ap (λ k. drop (suc s) (take k (x ∷ buf))) same ∙ between_is buf s n
+
+-- ---- The specification's two loops
+
+abbrev size_step : (whole : List ℕ) (last off : ℕ) → ℕ → ℕ × List ℕ → Option (ℕ × List ℕ)
+size_step whole last off i st =
+    let sz : ℕ = st.0 in
+    let sizes : List ℕ = st.1 in
+    let psz : ℕ =
+      if ltb i last then
+        (let p : ℕ = off + 3 * i in
+          bit_or (bit_or (spec_byte whole (p + 2) * 2 ^ 16) (spec_byte whole (p + 1) * 2 ^ 8)) (spec_byte whole p))
+      else sz in
+    if ltb sz psz then None else Some (sz - psz, sizes ++ [ psz ])
+
+unfoldable sizes_from : (buf : List ℕ) (i k : ℕ) → List ℕ
+sizes_from buf i zero = []
+sizes_from buf i (suc k) = size_at buf i ∷ sizes_from buf (suc i) k
+
+unfoldable pairs : (s : ℕ) → List ℕ → Partitions
+pairs s [] = []
+pairs s (x ∷ xs) = (s, x) ∷ pairs (s + x) xs
+
+pub total_mono : (buf : List ℕ) (i k : ℕ) → total buf i ≤ total buf (i + k)
+unfolding total
+total_mono buf i zero = omega (ap (total buf) (add_zero i))
+  where
+    add_zero : (n : ℕ) → n + 0 ≡ n
+    add_zero n = omega
+total_mono buf i (suc k) =
+    let same : i + suc k ≡ suc (i + k) = omega in
+    omega (total_mono buf i k, ap (total buf) same)
+
+le24 : (x y z : ℕ) → x < 256 → y < 256 → bit_or (bit_or (z * 2 ^ 16) (y * 2 ^ 8)) x ≡ x + y * 256 + z * 65536
+le24 x y z hx hy =
+    let inner : bit_or (z * 2 ^ 16) (y * 2 ^ 8) ≡ z * 2 ^ 16 + y * 2 ^ 8 =
+        mul-two-pow-bit_or 16 z (y * 2 ^ 8) (omega (hy)) in
+    let join : z * 2 ^ 16 + y * 2 ^ 8 ≡ (z * 256 + y) * 2 ^ 8 = omega in
+    ap (λ t. bit_or t x) (inner ∙ join) ∙ mul-two-pow-bit_or 8 (z * 256 + y) x (omega (hx)) ∙ omega
+
+-- The port's order of the same bytes, with its 64-bit shifts.
+pub size_port : (buf : List ℕ) (j : ℕ) (b0 b1 b2 : ℕ) → Bytes buf
+    → get_elem? buf (3 * j) ≡ Some b0 → get_elem? buf (3 * j + 1) ≡ Some b1 → get_elem? buf (3 * j + 2) ≡ Some b2
+    → bit_or (bit_or b0 (b1 * 2 ^ 8 % 2 ^ 64)) (b2 * 2 ^ 16 % 2 ^ 64) ≡ size_at buf j
+size_port buf j b0 b1 b2 bytes a0 a1 a2 =
+    let v0 : at buf (3 * j) ≡ b0 = val (3 * j) b0 a0 in
+    let v1 : at buf (3 * j + 1) ≡ b1 = val (3 * j + 1) b1 a1 in
+    let v2 : at buf (3 * j + 2) ≡ b2 = val (3 * j + 2) b2 a2 in
+    let h0 : b0 < 256 = omega (bytes (3 * j) (at_bound buf (3 * j) a0), v0) in
+    let h1 : b1 < 256 = omega (bytes (3 * j + 1) (at_bound buf (3 * j + 1) a1), v1) in
+    let h2 : b2 < 256 = omega (bytes (3 * j + 2) (at_bound buf (3 * j + 2) a2), v2) in
+    let s1 : b1 * 2 ^ 8 % 2 ^ 64 ≡ b1 * 2 ^ 8 = omega (h1) in
+    let s2 : b2 * 2 ^ 16 % 2 ^ 64 ≡ b2 * 2 ^ 16 = omega (h2) in
+    let inner : bit_or b0 (b1 * 2 ^ 8) ≡ b1 * 2 ^ 8 + b0 =
+        bit_or_comm b0 (b1 * 2 ^ 8) ∙ mul-two-pow-bit_or 8 b1 b0 (omega (h0)) in
+    ap (λ t. bit_or (bit_or b0 t) (b2 * 2 ^ 16 % 2 ^ 64)) s1
+    ∙ ap (λ t. bit_or (bit_or b0 (b1 * 2 ^ 8)) t) s2
+    ∙ ap (λ t. bit_or t (b2 * 2 ^ 16)) inner
+    ∙ bit_or_comm (b1 * 2 ^ 8 + b0) (b2 * 2 ^ 16)
+    ∙ mul-two-pow-bit_or 16 b2 (b1 * 2 ^ 8 + b0) (omega (h0, h1))
+    ∙ omega (v0, v1, v2)
+  where
+    val : (i b : ℕ) → get_elem? buf i ≡ Some b → at buf i ≡ b
+    val i b is = grind (get_elem?-eq-get_or buf 0 (at_bound buf i is), is)
+
+-- The specification's size is the same number.
+spec_size : (whole buf : List ℕ) (off j : ℕ) → Bytes buf → Part whole off buf → 3 * j + 2 < length buf
+    → bit_or (bit_or (spec_byte whole (off + 3 * j + 2) * 2 ^ 16) (spec_byte whole (off + 3 * j + 1) * 2 ^ 8))
+        (spec_byte whole (off + 3 * j)) ≡ size_at buf j
+spec_size whole buf off j bytes part lt =
+    let e0 : spec_byte whole (off + 3 * j) ≡ at buf (3 * j) = part (3 * j) (omega (lt)) in
+    let a1 : off + (3 * j + 1) ≡ off + 3 * j + 1 = omega in
+    let a2 : off + (3 * j + 2) ≡ off + 3 * j + 2 = omega in
+    let e1 : spec_byte whole (off + 3 * j + 1) ≡ at buf (3 * j + 1) =
+        ap (spec_byte whole) (sym a1) ∙ part (3 * j + 1) (omega (lt)) in
+    let e2 : spec_byte whole (off + 3 * j + 2) ≡ at buf (3 * j + 2) =
+        ap (spec_byte whole) (sym a2) ∙ part (3 * j + 2) lt in
+    ap (λ t. bit_or (bit_or (t * 2 ^ 16) (spec_byte whole (off + 3 * j + 1) * 2 ^ 8)) (spec_byte whole (off + 3 * j))) e2
+    ∙ ap (λ t. bit_or (bit_or (at buf (3 * j + 2) * 2 ^ 16) (t * 2 ^ 8)) (spec_byte whole (off + 3 * j))) e1
+    ∙ ap (λ t. bit_or (bit_or (at buf (3 * j + 2) * 2 ^ 16) (at buf (3 * j + 1) * 2 ^ 8)) t) e0
+    ∙ le24 (at buf (3 * j)) (at buf (3 * j + 1)) (at buf (3 * j + 2)) (bytes (3 * j) (omega (lt)))
+        (bytes (3 * j + 1) (omega (lt)))
+
+total_next : (buf : List ℕ) (j : ℕ) → total buf (suc j) ≡ total buf j + size_at buf j
+unfolding total
+total_next buf j = refl
+
+none_stays : {S : Type 0} (n i : ℕ) (f : ℕ → S → Option S) (st : S) → for_count_opt (suc n) i None f ≢ Some st
+unfolding for_count_opt
+none_stays n i f st is = grind only (is)
+
+-- The first loop from its turn `i` on: where it succeeds, the sizes fit.
+sizes_loop : (whole buf : List ℕ) (last off : ℕ) → Bytes buf → Part whole off buf → 3 * last ≤ length buf
+    → (k i sz : ℕ) (acc : List ℕ) (st : ℕ × List ℕ) → i + k ≡ last
+    → for_count_opt (suc k) i (Some (sz, acc)) (size_step whole last off) ≡ Some st
+    → (total buf last - total buf i ≤ sz)
+      × (st.1 ≡ acc ++ (sizes_from buf i k ++ [ sz - (total buf last - total buf i) ]))
+unfolding for_count_opt sizes_from
+sizes_loop whole buf last off bytes part room zero i sz acc st at_last run =
+    let here : i ≡ last = omega (at_last) in
+    let t1 : ltb i last ≡ false = grind (here) in
+    let t2 : ltb sz sz ≡ false = grind in
+    let turn : size_step whole last off i (sz, acc) ≡ Some (0, acc ++ [ sz ]) =
+        ap (λ b. if ltb sz (if b then bit_or (bit_or (spec_byte whole (off + 3 * i + 2) * 2 ^ 16)
+                    (spec_byte whole (off + 3 * i + 1) * 2 ^ 8)) (spec_byte whole (off + 3 * i)) else sz) then None
+                 else Some (sz - (if b then bit_or (bit_or (spec_byte whole (off + 3 * i + 2) * 2 ^ 16)
+                    (spec_byte whole (off + 3 * i + 1) * 2 ^ 8)) (spec_byte whole (off + 3 * i)) else sz)
+                   , acc ++ [ if b then bit_or (bit_or (spec_byte whole (off + 3 * i + 2) * 2 ^ 16)
+                    (spec_byte whole (off + 3 * i + 1) * 2 ^ 8)) (spec_byte whole (off + 3 * i)) else sz ])) t1
+        ∙ ap (λ b. if b then None else Some (sz - sz, acc ++ [ sz ])) t2
+        ∙ ap (λ n. Some (n, acc ++ [ sz ])) (self sz) in
+    let same : total buf last - total buf i ≡ 0 = omega (ap (total buf) here) in
+    let st_is : st ≡ (0, acc ++ [ sz ]) = some_inj (sym run ∙ turn) in
+    ( omega (same)
+    , ap (λ s. s.1) st_is ∙ ap (λ n. acc ++ [ n ]) (omega (same)) )
+  where
+    self : (n : ℕ) → n - n ≡ 0
+    self n = omega
+    some_inj : {A : Type 0} {x y : A} → Some x ≡ Some y → x ≡ y
+    some_inj e = grind (e)
+sizes_loop whole buf last off bytes part room (suc k) i sz acc st at_last run =
+    let t1 : ltb i last ≡ true = grind (at_last) in
+    let g : ℕ = size_at buf i in
+    let raw : ℕ = bit_or (bit_or (spec_byte whole (off + 3 * i + 2) * 2 ^ 16)
+        (spec_byte whole (off + 3 * i + 1) * 2 ^ 8)) (spec_byte whole (off + 3 * i)) in
+    let g_is : raw ≡ g = spec_size whole buf off i bytes part (omega (at_last, room)) in
+    let turn : size_step whole last off i (sz, acc) ≡ (if ltb sz g then None else Some (sz - g, acc ++ [ g ])) =
+        ap (λ b. if ltb sz (if b then raw else sz) then None
+                 else Some (sz - (if b then raw else sz), acc ++ [ if b then raw else sz ])) t1
+        ∙ ap (λ r. if ltb sz r then None else Some (sz - r, acc ++ [ r ])) g_is in
+    let next : suc i + k ≡ last = omega (at_last) in
+    let grows : total buf i + g ≤ total buf last =
+        omega (total_mono buf (suc i) k, total_suc i, ap (total buf) next) in
+    elim (bool_cases (ltb sz g)) [
+      inl over ↦
+        absurd (none_stays k (suc i) (size_step whole last off) st
+          (sym (ap (λ o. for_count_opt (suc k) (suc i) o (size_step whole last off))
+                 (turn ∙ ap (λ b. if b then None else Some (sz - g, acc ++ [ g ])) over)) ∙ run))
+    | inr fits ↦
+        let rest = sizes_loop whole buf last off bytes part room k (suc i) (sz - g) (acc ++ [ g ]) st next
+            (sym (ap (λ o. for_count_opt (suc k) (suc i) o (size_step whole last off))
+                   (turn ∙ ap (λ b. if b then None else Some (sz - g, acc ++ [ g ])) fits)) ∙ run) in
+        let enough : g ≤ sz = grind (fits) in
+        let left : sz - g - (total buf last - total buf (suc i)) ≡ sz - (total buf last - total buf i) =
+            omega (total_suc i, grows, enough) in
+        ( omega (rest.0, total_suc i, grows, enough)
+        , rest.1 ∙ assoc1 acc g (sizes_from buf (suc i) k ++ [ sz - g - (total buf last - total buf (suc i)) ])
+          ∙ ap (λ n. acc ++ (g ∷ (sizes_from buf (suc i) k ++ [ n ]))) left )
+    ]
+  where
+    total_suc : (j : ℕ) → total buf (suc j) ≡ total buf j + size_at buf j
+    total_suc j = total_next buf j
+    assoc1 : (a : List ℕ) (x : ℕ) (b : List ℕ) → (a ++ [ x ]) ++ b ≡ a ++ (x ∷ b)
+    assoc1 [] x b = refl
+    assoc1 (y ∷ a) x b = ap (λ l. y ∷ l) (assoc1 a x b)
+
+-- The second loop.
+abbrev pair_step : ℕ → ℕ × Partitions → ℕ × Partitions
+pair_step psz st = (st.0 + psz, st.1 ++ [ (st.0, psz) ])
+
+pairs_loop : (xs : List ℕ) (s : ℕ) (acc : Partitions) → (for_each xs (s, acc) pair_step).1 ≡ acc ++ pairs s xs
+unfolding for_each pairs
+pairs_loop [] s acc = sym (right acc)
+  where
+    right : (l : Partitions) → l ++ [] ≡ l
+    right [] = refl
+    right (x ∷ l) = ap (λ t. x ∷ t) (right l)
+pairs_loop (x ∷ xs) s acc = pairs_loop xs (s + x) (acc ++ [ (s, x) ]) ∙ assoc acc (s, x) (pairs (s + x) xs)
+  where
+    assoc : (a : Partitions) (y : ℕ × ℕ) (b : Partitions) → (a ++ [ y ]) ++ b ≡ a ++ (y ∷ b)
+    assoc [] y b = refl
+    assoc (z ∷ a) y b = ap (λ l. z ∷ l) (assoc a y b)
+
+pairs_at : (buf : List ℕ) (base r k i j : ℕ) → j < k
+    → get_elem? (pairs (base + total buf i) (sizes_from buf i k ++ [ r ])) j
+      ≡ Some (base + total buf (i + j), size_at buf (i + j))
+unfolding pairs sizes_from
+pairs_at buf base r zero i j lt = absurd (omega (lt))
+pairs_at buf base r (suc k) i zero lt =
+    let same : i ≡ i + 0 = omega in
+    ap (λ n. Some (base + total buf n, size_at buf n)) same
+pairs_at buf base r (suc k) i (suc j) lt =
+    let step : base + total buf i + size_at buf i ≡ base + total buf (suc i) = omega (total_next buf i) in
+    let same : suc i + j ≡ i + suc j = omega in
+    ap (λ n. get_elem? (pairs n (sizes_from buf (suc i) k ++ [ r ])) j) step
+    ∙ pairs_at buf base r k (suc i) j (omega (lt))
+    ∙ ap (λ n. Some (base + total buf n, size_at buf n)) same
+
+pairs_last : (buf : List ℕ) (base r k i : ℕ)
+    → get_elem? (pairs (base + total buf i) (sizes_from buf i k ++ [ r ])) k ≡ Some (base + total buf (i + k), r)
+unfolding pairs sizes_from
+pairs_last buf base r zero i =
+    let same : i ≡ i + 0 = omega in
+    ap (λ n. Some (base + total buf n, r)) same
+pairs_last buf base r (suc k) i =
+    let step : base + total buf i + size_at buf i ≡ base + total buf (suc i) = omega (total_next buf i) in
+    let same : suc i + k ≡ i + suc k = omega in
+    ap (λ n. get_elem? (pairs n (sizes_from buf (suc i) k ++ [ r ])) k) step
+    ∙ pairs_last buf base r k (suc i)
+    ∙ ap (λ n. Some (base + total buf n, r)) same
+
+pairs_len : (buf : List ℕ) (r k i s : ℕ) → length (pairs s (sizes_from buf i k ++ [ r ])) ≡ suc k
+unfolding pairs sizes_from
+pairs_len buf r zero i s = refl
+pairs_len buf r (suc k) i s = ap suc (pairs_len buf r k (suc i) (s + size_at buf i))
+
+-- What the specification's partitions are, in the port's terms: `last` partitions with their
+-- sizes from the table, and the last one with what is left.
+abbrev pub Layout : (buf : List ℕ) (last off : ℕ) (ps : Partitions) → Type 0
+Layout buf last off ps =
+    (3 * last + total buf last ≤ length buf) × (length ps ≡ suc last)
+    × ((j : ℕ) → j < last → get_elem? ps j ≡ Some (off + (3 * last + total buf j), size_at buf j))
+    × (get_elem? ps last ≡ Some (off + (3 * last + total buf last), length buf - (3 * last + total buf last)))
+
+abbrev second : (last off : ℕ) (st : ℕ × List ℕ) → Option Partitions
+second last off st = Some (for_each {S = ℕ × Partitions} st.1 (off + 3 * last, []) pair_step).1
+
+layout_of : (whole buf : List ℕ) (last off : ℕ) (ps : Partitions) → Bytes buf → Part whole off buf
+    → 3 * last ≤ length buf → (o : Option (ℕ × List ℕ))
+    → for_count_opt (suc last) 0 (Some (length buf - 3 * last, [])) (size_step whole last off) ≡ o
+    → and_then o (second last off) ≡ Some ps → Layout buf last off ps
+unfolding total
+layout_of whole buf last off ps bytes part room None run is = absurd (grind only (is))
+layout_of whole buf last off ps bytes part room (Some st) run is =
+    let h = sizes_loop whole buf last off bytes part room last 0 (length buf - 3 * last) [] st omega run in
+    let z : total buf 0 ≡ 0 = refl in
+    let r : ℕ = length buf - 3 * last - (total buf last - total buf 0) in
+    let base : ℕ = off + 3 * last in
+    let start : base ≡ base + total buf 0 = omega (z) in
+    let ps_is : ps ≡ pairs (base + total buf 0) (sizes_from buf 0 last ++ [ r ]) =
+        some_inj (sym is)
+        ∙ pairs_loop st.1 base []
+        ∙ ap (pairs base) h.1
+        ∙ ap (λ n. pairs n (sizes_from buf 0 last ++ [ r ])) start in
+    ( omega (h.0, z, room)
+    , ap length ps_is ∙ pairs_len buf r last 0 (base + total buf 0)
+    , (λ j lt.
+        let same : 0 + j ≡ j = omega in
+        let sum : base + total buf j ≡ off + (3 * last + total buf j) = omega in
+        ap (λ l. get_elem? l j) ps_is ∙ pairs_at buf base r last 0 j lt
+        ∙ ap (λ n. Some (base + total buf n, size_at buf n)) same
+        ∙ ap (λ n. Some (n, size_at buf j)) sum)
+    , (let same : 0 + last ≡ last = omega in
+        let sum : base + total buf last ≡ off + (3 * last + total buf last) = omega in
+        let left : r ≡ length buf - (3 * last + total buf last) = omega (z) in
+        ap (λ l. get_elem? l last) ps_is ∙ pairs_last buf base r last 0
+        ∙ ap (λ n. Some (base + total buf n, r)) same
+        ∙ ap (λ n. Some (n, r)) sum
+        ∙ ap (λ n. Some (off + (3 * last + total buf last), n)) left) )
+  where
+    some_inj : {A : Type 0} {x y : A} → Some x ≡ Some y → x ≡ y
+    some_inj e = grind (e)
+
+-- `token_partitions` for `suc last` partitions, `m` being `suc last - 1` and `k` `suc last - 0`.
+abbrev tp_body : (whole buf : List ℕ) (k m off : ℕ) → Option Partitions
+tp_body whole buf k m off =
+    if ltb (length buf) (3 * m) then None else
+    and_then (for_count_opt k 0 (Some (length buf - 3 * m, [])) (size_step whole m off)) (second m off)
+
+tp_is : (whole buf : List ℕ) (last off : ℕ)
+    → token_partitions whole (suc last) off (length buf) ≡ tp_body whole buf (suc last - 0) (suc last - 1) off
+unfolding token_partitions
+tp_is whole buf last off = refl
+
+pub layout : (whole buf : List ℕ) (n last off : ℕ) (ps : Partitions) → Bytes buf → Part whole off buf
+    → n ≡ suc last → token_partitions whole n off (length buf) ≡ Some ps → Layout buf last off ps
+layout whole buf n last off ps bytes part n_is accepts =
+    let m_is : suc last - 1 ≡ last = omega in
+    let k_is : suc last - 0 ≡ suc last = omega in
+    let acc : tp_body whole buf (suc last) last off ≡ Some ps =
+        ap (λ m. tp_body whole buf (suc last) m off) (sym m_is)
+        ∙ ap (λ k. tp_body whole buf k (suc last - 1) off) (sym k_is) ∙ sym (tp_is whole buf last off)
+        ∙ ap (λ m. token_partitions whole m off (length buf)) (sym n_is) ∙ accepts in
+    let rest : Option Partitions =
+        and_then (for_count_opt (suc last) 0 (Some (length buf - 3 * last, [])) (size_step whole last off))
+          (second last off) in
+    elim (bool_cases (ltb (length buf) (3 * last))) [
+      inl short ↦ absurd (no_none (sym (ap (λ b. if b then None else rest) short) ∙ acc))
+    | inr room ↦
+        layout_of whole buf last off ps bytes part (grind (room))
+          (for_count_opt (suc last) 0 (Some (length buf - 3 * last, [])) (size_step whole last off)) refl
+          (sym (ap (λ b. if b then None else rest) room) ∙ acc)
+    ]
+  where
+    no_none : None ≢ Some ps
+    no_none e = grind (e)
+
+-- ---- The port's loop
+
+-- `VP8InitBitReader` accepted the partition `part` and left `br`.
+abbrev pub Opened : (buf : List ℕ) (s n : ℕ) (br : VP8BitReader) → Type 0
+Opened buf s n br = Inits (slice buf s n) br true
+
+-- Before partition `p` of the `last` that have a size in the table; `part_start` is where it
+-- begins. Where the sizes so far fit in `buf` (the specification refuses the others, libwebp cuts
+-- them), the first `p` readers are open on their partitions.
+abbrev pub PartLoop : (buf : List ℕ) (last p sz part_start size_left : ℕ) (parts : List VP8BitReader) → Type 0
+PartLoop buf last p sz part_start size_left parts =
+    (p ≤ last) × (sz ≡ 3 * p) × (part_start + size_left ≡ length buf) × (3 * last ≤ part_start)
+    × (3 * last + total buf p ≤ length buf
+        → (part_start ≡ 3 * last + total buf p)
+          × ((j : ℕ) (br : VP8BitReader) → j < p → get_elem? parts j ≡ Some br
+              → Opened buf (3 * last + total buf j) (size_at buf j) br))
+
+pub part_start_ : (buf : List ℕ) (last : ℕ) (parts : List VP8BitReader) (s left : ℕ) → 3 * last ≤ length buf
+    → s ≡ last * 3 → left ≡ length buf - last * 3 → PartLoop buf last 0 0 s left parts
+unfolding total
+part_start_ buf last parts s left room s_is left_is =
+    ( omega, omega, omega (s_is, left_is, room), omega (s_is)
+    , (λ _. (omega (s_is), (λ j br lt at_. absurd (omega (lt))))) )
+
+-- A clipped size `n` where partition `p` fits is its size.
+fits_exact : (buf : List ℕ) (last p s left n g : ℕ) → s + left ≡ length buf → s ≡ 3 * last + total buf p
+    → g ≡ size_at buf p → 3 * last + total buf (suc p) ≤ length buf
+    → ((left < g) × (n ≡ left)) ⊎ ((g ≤ left) × (n ≡ g)) → n ≡ size_at buf p
+fits_exact buf last p s left n g sum s_is g_is fits ways =
+    let t = total_next buf p in
+    elim ways [ inl w ↦ omega (w.0, sum, s_is, g_is, fits, t) | inr w ↦ w.1 ∙ g_is ]
+
+pub part_next : (buf : List ℕ) (last p p' sz sz' s s' left left' g n : ℕ) (parts parts' : List VP8BitReader)
+    (br : VP8BitReader) → PartLoop buf last p sz s left parts → p < last → p < length parts → g ≡ size_at buf p
+    → ((left < g) × (n ≡ left)) ⊎ ((g ≤ left) × (n ≡ g))
+    → Inits (slice buf s n) br true → parts' ≡ set parts p br
+    → p' ≡ p + 1 → sz' ≡ sz + 3 → s' ≡ s + n → left' ≡ left - n
+    → PartLoop buf last p' sz' s' left' parts'
+part_next buf last p p' sz sz' s s' left left' g n parts parts' br inv lt inside g_is ways opened parts_is p_is sz_is
+    s_is left_is =
+    let n_le : n ≤ left = elim ways [ inl w ↦ omega (w.1) | inr w ↦ omega (w.0, w.1) ] in
+    let t = total_next buf p in
+    let sucs : p' ≡ suc p = omega (p_is) in
+    let tp : total buf p' ≡ total buf p + size_at buf p = ap (total buf) sucs ∙ t in
+    ( omega (p_is, lt), omega (sz_is, inv.1, p_is), omega (s_is, left_is, inv.2, n_le), omega (s_is, inv.3)
+    , (λ fits.
+        let before = inv.4 (omega (fits, tp)) in
+        let exact : n ≡ size_at buf p =
+            fits_exact buf last p s left n g inv.2 before.0 g_is (omega (fits, tp, t)) ways in
+        ( omega (s_is, before.0, exact, tp)
+        , (λ j b j_lt at_.
+            let at' : get_elem? (set parts p br) j ≡ Some b = ap (λ l. get_elem? l j) (sym parts_is) ∙ at_ in
+            let cases : (j < p) ⊎ (j ≡ p) = omega (j_lt, p_is) in
+            elim cases [
+              inl old ↦
+                before.1 j b old (sym (at_set_other parts p j br (omega (old))) ∙ at')
+            | inr now ↦
+                let here : get_elem? (set parts p br) p ≡ Some b = ap (get_elem? (set parts p br)) (sym now) ∙ at' in
+                let same : br ≡ b = some_inj (sym (at_set_same parts p br inside) ∙ here) in
+                subst (λ k. Opened buf (3 * last + total buf k) (size_at buf k) b) (sym now)
+                  (subst (λ x. Opened buf (3 * last + total buf p) (size_at buf p) x) same
+                    (subst (λ m. Opened buf (3 * last + total buf p) m br) exact
+                      (subst (λ m. Opened buf m n br) before.0 opened)))
+            ])) ) )
+  where
+    some_inj : {A : Type 0} {x y : A} → Some x ≡ Some y → x ≡ y
+    some_inj e = grind (e)
+
+-- ---- The contract
+
+-- HYPOTHESIS (FINDINGS.md, libwebp vs RFC 6386, 3): no partition of two bytes or more starts with the
+-- byte 0xff, which `VP8InitBitReader` refuses.
+abbrev pub NoFirstFF : (whole : List ℕ) (ps : Partitions) → Type 0
+NoFirstFF whole ps =
+    (i s n : ℕ) → get_elem? ps i ≡ Some (s, n) → 2 ≤ n → spec_byte whole s ≢ 255
+
+-- HYPOTHESIS (FINDINGS.md, libwebp vs RFC 6386, 4): the last partition is not empty.
+abbrev pub LastNotEmpty : (ps : Partitions) → Type 0
+LastNotEmpty ps = (s n : ℕ) → get_elem? ps (length ps - 1) ≡ Some (s, n) → 1 ≤ n
+
+-- `br` is the reader of the partition `whole[s, s + n)`.
+abbrev pub SamePart : (whole : List ℕ) (s n : ℕ) (br : VP8BitReader) → Type 0
+SamePart whole s n br =
+    ((br.eof ≡ false) ↔ (1 ≤ n)) × (1 ≤ n → Rel br (init_bool_decoder whole s n)) × (length br.buf.now ≡ n)
+
+-- The readers `parts` are the specification's decoders of the partitions `ps`, those of one byte
+-- included. The reader of an empty partition is at `eof` from the start.
+abbrev pub SameParts : (whole : List ℕ) (ps : Partitions) (parts : List VP8BitReader) → Type 0
+SameParts whole ps parts =
+    (i s n : ℕ) (br : VP8BitReader) → get_elem? ps i ≡ Some (s, n) → get_elem? parts i ≡ Some br
+    → SamePart whole s n br
+
+-- `ParsePartitions(dec, buf)`: `buf` is the frame from the end of the first partition on (offset
+-- `off` in the specification's buffer `whole`). Where the specification finds the partitions `ps`:
+-- libwebp returns `Ok` under the two hypotheses, and wherever it returns `Ok`, its readers are the
+-- specification's.
+abbrev pub ParsesPartitions : (br0 : VP8BitReader) (buf : List ℕ) (br' : VP8BitReader) (last : ℕ)
+    (parts' : List VP8BitReader) (result : VP8StatusCode) → Type 0
+ParsesPartitions br0 buf br' last parts' result =
+    (br'.buf.now ≡ br0.buf.now) × (br0.eof ≡ true → br'.eof ≡ true)
+    × ((d : BoolDecoder) → Rel br0 d → br'.eof ≡ false
+        → Rel br' (get_uint spec_prims 2 d).1
+          × (last + 1 ≡ 1 * 2 ^ (get_uint spec_prims 2 d).0)
+          × ((whole : List ℕ) (off : ℕ) (ps : Partitions) → Part whole off buf
+              → token_partitions whole (1 * 2 ^ (get_uint spec_prims 2 d).0) off (length buf) ≡ Some ps
+              → (length ps ≡ last + 1)
+                × (NoFirstFF whole ps → LastNotEmpty ps → result ≡ VP8StatusCode.Ok)
+                × (result ≡ VP8StatusCode.Ok → SameParts whole ps parts')))
+    × ((d : BoolDecoder) → Goes br0 br' d (get_uint spec_prims 2 d).1)
+
+-- What is left to show at each return, the number of partitions read.
+abbrev pub Outcome : (buf : List ℕ) (last : ℕ) (parts' : List VP8BitReader) (result : VP8StatusCode) → Type 0
+Outcome buf last parts' result =
+    (whole : List ℕ) (off : ℕ) (ps : Partitions) → Part whole off buf → Layout buf last off ps
+    → (NoFirstFF whole ps → LastNotEmpty ps → result ≡ VP8StatusCode.Ok)
+      × (result ≡ VP8StatusCode.Ok → SameParts whole ps parts')
+
+pub parts_done : (br0 br' : VP8BitReader) (buf : List ℕ) (v last : ℕ) (parts' : List VP8BitReader)
+    (result : VP8StatusCode) → Bytes buf → GetsValue br0 2 br' v → last + 1 ≡ 2 ^ v → Outcome buf last parts' result
+    → ParsesPartitions br0 buf br' last parts' result
+parts_done br0 br' buf v last parts' result bytes g last_is out =
+    let r : Reads (get_uint spec_prims 2) br0 br' v = reads_value br0 br' 2 v omega g in
+    ( r.0, r.1
+    , (λ d rel open_.
+        let h = r.2 d rel open_ in
+        let count : last + 1 ≡ 1 * 2 ^ (get_uint spec_prims 2 d).0 =
+            last_is ∙ ap (λ n. 2 ^ n) h.0 ∙ omega in
+        ( h.1, count
+        , (λ whole off ps part accepts.
+            let lay = layout whole buf (1 * 2 ^ (get_uint spec_prims 2 d).0) last off ps bytes part (omega (count)) accepts in
+            let o = out whole off ps part lay in
+            (omega (lay.1), o.0, o.1)) ))
+    , (λ d. goes_of (get_uint spec_prims 2) br0 br' v r d) )
+
+slice_len : (buf : List ℕ) (s n : ℕ) → s + n ≤ length buf → length (slice buf s n) ≡ n
+slice_len buf s n fits = length-take_of_le n (drop s buf) (omega (length-drop s buf, fits))
+
+slice_at : (buf : List ℕ) (s n i : ℕ) → i < n → at (slice buf s n) i ≡ at buf (s + i)
+slice_at buf s n i lt = get_or-take n (drop s buf) i 0 lt ∙ get_or-drop s buf i 0
+
+-- An open reader is the specification's decoder.
+open_same : (whole buf : List ℕ) (off s n : ℕ) (br : VP8BitReader) → Part whole off buf → s + n ≤ length buf
+    → Opened buf s n br → SamePart whole (off + s) n br
+open_same whole buf off s n br part fits opened =
+    let len = slice_len buf s n fits in
+    let sub : Part whole (off + s) (slice buf s n) =
+        λ i lt.
+          let lt' : i < n = omega (lt, len) in
+          let move : off + s + i ≡ off + (s + i) = omega in
+          ap (spec_byte whole) move ∙ part (s + i) (omega (lt', fits)) ∙ sym (slice_at buf s n i lt') in
+    ( ( (λ o. omega (opened.2.0 o, len)), (λ one. opened.2.1 (omega (one, len))) )
+    , (λ one.
+        subst (λ m. Rel br (init_bool_decoder whole (off + s) m)) len
+          (opened.3 (omega (one, len)) refl whole (off + s) sub))
+    , ap length opened.0 ∙ len )
+
+-- A refused reader: the partition has two bytes or more and starts with 0xff.
+shut_ff : (whole buf : List ℕ) (off s n : ℕ) (br : VP8BitReader) → Bytes buf → Part whole off buf
+    → s + n ≤ length buf → Inits (slice buf s n) br false → (2 ≤ n) × (spec_byte whole (off + s) ≡ 255)
+shut_ff whole buf off s n br bytes part fits refused =
+    let len = slice_len buf s n fits in
+    let ff = init_refused (slice buf s n) br refused in
+    let some : 2 ≤ n = omega (ff.0, len) in
+    let same : s + 0 ≡ s = omega in
+    let here : at (slice buf s n) 0 ≡ at buf s = slice_at buf s n 0 (omega (some)) ∙ ap (at buf) same in
+    let small : at buf s < 256 = bytes s (omega (some, fits)) in
+    (some, part s (omega (some, fits)) ∙ omega (ff.1, here, small))
+
+-- The table of sizes does not fit.
+pub out_short : (buf : List ℕ) (last : ℕ) (parts' : List VP8BitReader) (result : VP8StatusCode)
+    → length buf < 3 * last → Outcome buf last parts' result
+out_short buf last parts' result short whole off ps part lay = absurd (omega (short, lay.0))
+
+-- Partition `p` refused.
+pub out_refused : (buf : List ℕ) (last p sz s left g n : ℕ) (parts parts' : List VP8BitReader) (br : VP8BitReader)
+    (result : VP8StatusCode) → Bytes buf → PartLoop buf last p sz s left parts → p < last → g ≡ size_at buf p
+    → ((left < g) × (n ≡ left)) ⊎ ((g ≤ left) × (n ≡ g))
+    → Inits (slice buf s n) br false → result ≢ VP8StatusCode.Ok → Outcome buf last parts' result
+out_refused buf last p sz s left g n parts parts' br result bytes inv lt g_is ways refused bad whole off ps part lay =
+    let t = total_next buf p in
+    let le : suc p + (last - suc p) ≡ last = omega (lt) in
+    let mono : total buf (suc p) ≤ total buf last = omega (total_mono buf (suc p) (last - suc p), ap (total buf) le) in
+    let before = inv.4 (omega (lay.0, mono, t)) in
+    let exact : n ≡ size_at buf p = fits_exact buf last p s left n g inv.2 before.0 g_is (omega (lay.0, mono)) ways in
+    let ff = shut_ff whole buf off s n br bytes part (omega (before.0, exact, mono, t, lay.0)) refused in
+    ( (λ no_ff _.
+        absurd (no_ff p (off + (3 * last + total buf p)) (size_at buf p) (lay.2 p lt) (omega (ff.0, exact))
+          (ap (λ k. spec_byte whole (off + k)) (sym before.0) ∙ ff.1)))
+    , (λ ok. absurd (bad ok)) )
+
+-- The last partition refused.
+pub out_last_refused : (buf : List ℕ) (last p sz s left : ℕ) (parts parts' : List VP8BitReader) (br : VP8BitReader)
+    (result : VP8StatusCode) → Bytes buf → PartLoop buf last p sz s left parts → last ≤ p
+    → Inits (slice buf s left) br false → result ≢ VP8StatusCode.Ok → Outcome buf last parts' result
+out_last_refused buf last p sz s left parts parts' br result bytes inv done refused bad whole off ps part lay =
+    let p_is : p ≡ last = omega (inv.0, done) in
+    let before = inv.4 (omega (lay.0, ap (total buf) p_is)) in
+    let s_is : s ≡ 3 * last + total buf last = before.0 ∙ ap (λ k. 3 * last + total buf k) p_is in
+    let ff = shut_ff whole buf off s left br bytes part (omega (inv.2)) refused in
+    ( (λ no_ff _.
+        absurd (no_ff last (off + (3 * last + total buf last)) (length buf - (3 * last + total buf last)) lay.3
+          (omega (ff.0, s_is, inv.2)) (ap (λ k. spec_byte whole (off + k)) (sym s_is) ∙ ff.1)))
+    , (λ ok. absurd (bad ok)) )
+
+-- All opened.
+pub out_opened : (buf : List ℕ) (last p sz s left : ℕ) (parts parts' : List VP8BitReader) (br : VP8BitReader)
+    (result : VP8StatusCode) → PartLoop buf last p sz s left parts → last ≤ p → last < length parts
+    → Inits (slice buf s left) br true → parts' ≡ set parts last br
+    → ((s < length buf) × (result ≡ VP8StatusCode.Ok)) ⊎ (length buf ≤ s) → Outcome buf last parts' result
+out_opened buf last p sz s left parts parts' br result inv done inside opened parts_is ways whole off ps part lay =
+    let p_is : p ≡ last = omega (inv.0, done) in
+    let before = inv.4 (omega (lay.0, ap (total buf) p_is)) in
+    let s_is : s ≡ 3 * last + total buf last = before.0 ∙ ap (λ k. 3 * last + total buf k) p_is in
+    let left_is : left ≡ length buf - (3 * last + total buf last) = omega (s_is, inv.2) in
+    ( (λ _ some.
+        elim ways [
+          inl w ↦ w.1
+        | inr none ↦
+            let at_last : length ps - 1 ≡ last = omega (lay.1) in
+            absurd (omega ( some (off + (3 * last + total buf last)) (length buf - (3 * last + total buf last))
+                              (ap (get_elem? ps) at_last ∙ lay.3)
+                          , none, s_is ))
+        ])
+    , (λ ok i a n b at_i at_b.
+        let i_lt : i < suc last = omega (at_bound ps i at_i, lay.1) in
+        let cases : (i < last) ⊎ (i ≡ last) = omega (i_lt) in
+        let at_b' : get_elem? (set parts last br) i ≡ Some b = ap (λ l. get_elem? l i) (sym parts_is) ∙ at_b in
+        elim cases [
+          inl old ↦
+            let was : get_elem? parts i ≡ Some b = sym (at_set_other parts last i br (omega (old))) ∙ at_b' in
+            let le : suc i + (last - suc i) ≡ last = omega (old) in
+            let mono : total buf (suc i) ≤ total buf last =
+                omega (total_mono buf (suc i) (last - suc i), ap (total buf) le) in
+            let same = open_same whole buf off (3 * last + total buf i) (size_at buf i) b part
+                (omega (mono, total_next buf i, lay.0)) (before.1 i b (omega (old, p_is)) was) in
+            let pair : ◌≡◌ {A = ℕ × ℕ} (off + (3 * last + total buf i), size_at buf i) (a, n) =
+                some_inj (sym (lay.2 i old) ∙ at_i) in
+            subst (λ (q : ℕ × ℕ). SamePart whole q.0 q.1 b) pair same
+        | inr now ↦
+            let here : get_elem? (set parts last br) last ≡ Some b = ap (get_elem? (set parts last br)) (sym now) ∙ at_b' in
+            let br_is : br ≡ b = some_inj (sym (at_set_same parts last br inside) ∙ here) in
+            let same = open_same whole buf off s left br part (omega (inv.2)) opened in
+            let pair : ◌≡◌ {A = ℕ × ℕ} (off + s, left) (a, n) =
+                ap (λ k. (off + k, left)) s_is ∙ ap (λ k. (off + (3 * last + total buf last), k)) left_is
+                ∙ some_inj (sym lay.3 ∙ ap (get_elem? ps) (sym now) ∙ at_i) in
+            subst (SamePart whole a n) br_is
+              (subst (λ (q : ℕ × ℕ). SamePart whole q.0 q.1 br) pair same)
+        ]) )
+  where
+    some_inj : {A : Type 0} {x y : A} → Some x ≡ Some y → x ≡ y
+    some_inj e = grind (e)

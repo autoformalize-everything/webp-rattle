@@ -1,0 +1,303 @@
+-- `WebPAnimDecoderNew` on an animation of the specification, and the hypothesis `FramesShow` of
+-- specs/Run.antt as a theorem (`frames_show`): for a file that the specification accepts and
+-- decodes, the frames of the decoder's demuxer are the specification's. With it the theorem on a
+-- run of calls speaks of the file (`run_is_decodes`).
+--
+-- That `webp_anim_decoder_new` gives a decoder is a hypothesis (`DecoderShows` is of a result
+-- `Some dec`): it is false for some files that the specification accepts, see notes/P16.md.
+
+from Rattle.dec_webp.specs.Bitstream use Head, LosslessHead
+from Rattle.dec_webp.specs.Bytes use le24_lt
+from Rattle.dec_webp.specs.Decoded use image_head
+from Rattle.dec_webp.specs.Headers use has_chunk
+from Rattle.demux.specs.Animation use AllShown, FrameShown, shown_at
+from Rattle.demux.specs.Run use FramesShow, Ready, Run, RunDecoded, canvases, run_from_new
+from Rattle.demux.specs.Store use image_alpha
+from Rattle.demux.types use
+    anim_decode-WebPAnimDecoder as Decoder, demux-Frame as Frame, demux-WebPDemuxer as Demuxer,
+    demux-WebPFormatFeature as Feature
+from Rattle.webp_lemmas.specs.BitLaws use Bytes
+from Rattle.webp_spec.specs.AnimQuirks use
+    AlphaReport, compose_go_with, compose_with, lib_key_frame, libwebp_quirks, step_with
+from Rattle.webp_spec.specs.Basic use RGBAImage
+from Rattle.webp_spec.specs.Bits use VP8, VP8L, u24
+from Rattle.webp_spec.specs.Container use
+    Chunk, Demux, FrameChunk, FrameInCanvas, FrameInfo, Frames, Layout, VP8XInfo, is_bitstream, vp8x_info
+from Rattle.webp_spec.specs.Core use ForAll, if◌then◌else◌, ◌>>=◌
+from Rattle.webp_spec.specs.Decode use
+    Output, decode_frames, decode_image, decode_layout, payload, spec_components
+from Rattle.webp_spec.specs.DecodeQuirks use
+    decode_layout_with, has_alph, lib_alpha_hint, lib_has_alpha, report_alpha, spec_components_with
+from Rattle.webp_spec.specs.Lossless use read_header_only
+from Rattle.webp_spec_vp8.specs.Quirks use Quirks as LoopQuirks, lossy_with
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, length, not, refl, take, true, ℕ, ℤ, ◌%◌, ◌+◌, ◌<◌,
+    ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from RattleIntegers.Integer use modulo
+from native.List use get_elem?
+from std.Bool use false≢true
+from std.List use map, zip
+from std.Option use none-ne-some, some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- `WebPDemuxGetI`: the canvas is an `i32` there, and is cast to `u32`.
+abbrev pub feature_value : Demuxer → Feature → ℕ
+feature_value dm Feature.FormatFlags = dm.feature_flags
+feature_value dm Feature.CanvasWidth = modulo dm.canvas_width (2 ^ 32)
+feature_value dm Feature.CanvasHeight = modulo dm.canvas_height (2 ^ 32)
+feature_value dm Feature.LoopCount = dm.loop_count
+feature_value dm Feature.BackgroundColor = dm.bgcolor
+feature_value dm Feature.FrameCount = dm.num_frames % 2 ^ 32
+
+-- **The decoder object of an animation**: canvas size, loop count, background and frame count of
+-- `WebPAnimDecoderGetInfo`, and the frames of its demuxer, in order, are the specification's.
+abbrev pub DecoderShows : List ℕ → Decoder → Type 0
+DecoderShows d dec =
+    (x : VP8XInfo) (bg loops : ℕ) (frames : List FrameInfo) → Demux d (Layout.animated x bg loops frames)
+    → (dec.info.canvas_width ≡ x.canvas_width) × (dec.info.canvas_height ≡ x.canvas_height)
+      × (dec.info.loop_count ≡ loops) × (dec.info.bgcolor ≡ bg) × (dec.info.frame_count ≡ length frames % 2 ^ 32)
+      × AllShown d 1 dec.demux.frames frames × (dec.demux.num_frames ≡ length frames)
+      × (dec.demux.mem.buf.now ≡ d)
+
+-- The canvas of a file fits in a `u32`.
+pub canvas_small : {d : List ℕ} {x : VP8XInfo} {bg loops : ℕ} {frames : List FrameInfo} → Bytes d
+    → Demux d (Layout.animated x bg loops frames) → (x.canvas_width < 2 ^ 32) × (x.canvas_height < 2 ^ 32)
+canvas_small {d} by (Demux.animated c rest iccps a anmfs frames hr hx hs hc hanim hf hi ha has hne hfr hin) =
+    (up (u24 d (c.off + 4)) (le24_lt d by (c.off + 4)), up (u24 d (c.off + 7)) (le24_lt d by (c.off + 7)))
+  where
+    up : (n : ℕ) → n < 2 ^ 24 → n + 1 < 2 ^ 32
+    up n h = omega (h)
+
+-- ---- The frames of a file that decodes
+
+forall_at : {A : Type 0} {P : A → Type 0} (xs : List A) (j : ℕ) (y : A) → ForAll P xs → get_elem? xs j ≡ Some y → P y
+forall_at [] j y h e = absurd (none-ne-some y e)
+forall_at {P = P} (x ∷ xs) zero y h e = subst P (some-injective x y e) h.0
+forall_at {P = P} (x ∷ xs) (suc j) y h e = forall_at {P = P} xs j y h.1 e
+
+-- A frame of the specification is not empty, and its image chunk is a bitstream chunk.
+abbrev pub Well : FrameInfo → Type 0
+Well f = (1 ≤ f.width) × (1 ≤ f.height) × (is_bitstream f.bits.tag ≡ true)
+
+frames_well : {d : List ℕ} {cs : List Chunk} {fs : List FrameInfo} → Frames d cs fs → ForAll Well fs
+frames_well Frames.nil = tt
+frames_well {d} (Frames.cons c f cs fs fc rest) =
+    let i = fc.2.4 in
+    ( ( subst (λ w. 1 ≤ w) (sym (ap (λ z. z.width) i)) (pos1 (u24 d (c.off + 6)))
+      , subst (λ w. 1 ≤ w) (sym (ap (λ z. z.height) i)) (pos1 (u24 d (c.off + 9))), fc.2.3.2 )
+    , frames_well rest )
+  where
+    pos1 : (n : ℕ) → 1 ≤ n + 1
+    pos1 n = omega
+
+pub animated_frames : {d : List ℕ} {x : VP8XInfo} {bg loops : ℕ} {frames : List FrameInfo}
+    → Demux d (Layout.animated x bg loops frames)
+    → ForAll Well frames × ForAll (λ f. FrameInCanvas x f) frames × (1 ≤ x.canvas_width)
+animated_frames {d} (Demux.animated c rest iccps a anmfs frames hr hx hs hc hanim hf hi ha has hne hfr hin) =
+    (frames_well hfr, hin, one (u24 d (c.off + 4)))
+  where
+    one : (n : ℕ) → 1 ≤ n + 1
+    one n = omega
+
+bind_split : {A B : Type 0} (o : Option A) (k : A → Option B) (b : B) → (o >>= k) ≡ Some b
+    → (a : A) × (o ≡ Some a) × (k a ≡ Some b)
+bind_split None k b h = absurd (none-ne-some b h)
+bind_split (Some a) k b h = (a, refl, h)
+
+sized : {T : Type 0} (a b c e : ℕ) (X : Option T) (r : T)
+    → (if not (eqb a b) || not (eqb c e) then None else X) ≡ Some r → (a ≡ b) × (c ≡ e) × (X ≡ Some r)
+sized {T} a b c e X r h = go (eqb a b) (eqb c e) refl refl h
+  where
+    eq : (a b : ℕ) → eqb a b ≡ true → a ≡ b
+    eq a b h = grind
+    go : (s t : Bool) → eqb a b ≡ s → eqb c e ≡ t → (if not s || not t then None else X) ≡ Some r
+        → (a ≡ b) × (c ≡ e) × (X ≡ Some r)
+    go true true p q h = (eq a b p, eq c e q, h)
+    go true false p q h = absurd (none-ne-some r h)
+    go false t p q h = absurd (none-ne-some r h)
+
+abbrev pub first_frame : (vq : LoopQuirks) (d : List ℕ) (f : FrameInfo) (fs : List FrameInfo) (decoded : List (FrameInfo × List ℕ)) → Type 0
+first_frame vq d f fs decoded =
+    (img : RGBAImage) × (rest : List (FrameInfo × List ℕ))
+    × (decode_image (spec_components (lossy_with vq)) d f.alph f.bits ≡ Some img) × (img.width ≡ f.width) × (img.height ≡ f.height)
+    × (decode_frames (spec_components (lossy_with vq)) d fs ≡ Some rest) × ((f, img.rgba) ∷ rest ≡ decoded)
+
+pub split_frame : (vq : LoopQuirks) (d : List ℕ) (f : FrameInfo) (fs : List FrameInfo) (decoded : List (FrameInfo × List ℕ))
+    → decode_frames (spec_components (lossy_with vq)) d (f ∷ fs) ≡ Some decoded → first_frame vq d f fs decoded
+unfolding decode_frames
+split_frame vq d f fs decoded h =
+    let C = spec_components (lossy_with vq) in
+    let s =
+        bind_split (decode_image C d f.alph f.bits)
+          (λ img. if not (eqb img.width f.width) || not (eqb img.height f.height) then None
+              else (decode_frames C d fs >>= λ rest. Some ((f, img.rgba) ∷ rest))) decoded h in
+    let z =
+        sized s.0.width f.width s.0.height f.height
+          (decode_frames C d fs >>= λ rest. Some ((f, s.0.rgba) ∷ rest)) decoded s.2 in
+    let t = bind_split (decode_frames C d fs) (λ rest. Some ((f, s.0.rgba) ∷ rest)) decoded z.2 in
+    (s.0, t.0, s.1, z.0, z.1, t.1, some-injective _ decoded t.2)
+
+no_frames : (vq : LoopQuirks) (d : List ℕ) (decoded : List (FrameInfo × List ℕ)) → decode_frames (spec_components (lossy_with vq)) d [] ≡ Some decoded
+    → decoded ≡ []
+unfolding decode_frames
+no_frames vq d decoded h = sym (some-injective [] decoded h)
+
+-- The decoded frames are the file's, and each has a header of the size of its 'ANMF' chunk.
+pub decoded_at : (vq : LoopQuirks) (d : List ℕ) (fs : List FrameInfo) (decoded : List (FrameInfo × List ℕ)) (j : ℕ) (y : FrameInfo × List ℕ)
+    → ForAll Well fs → decode_frames (spec_components (lossy_with vq)) d fs ≡ Some decoded → get_elem? decoded j ≡ Some y
+    → (get_elem? fs j ≡ Some y.0) × ((a : Bool) × Head y.0.bits.tag (payload d y.0.bits) y.0.width y.0.height a)
+decoded_at vq d [] decoded j y w h e =
+    absurd (none-ne-some y (ap (λ l. get_elem? l j) (sym (no_frames vq d decoded h)) ∙ e))
+decoded_at vq d (f ∷ fs) decoded zero y w h e =
+    let s = split_frame vq d f fs decoded h in
+    let same : (f, s.0.rgba) ≡ y = some-injective _ y (ap (λ l. get_elem? l 0) s.6 ∙ e) in
+    let f_is : f ≡ y.0 = ap (λ z. z.0) same in
+    let hd = image_head vq d f.alph f.bits s.0 w.0.2 s.2 in
+    ( ap (λ z. Some z) f_is
+    , ( hd.0
+      , subst (λ g. Head g.bits.tag (payload d g.bits) g.width g.height hd.0) f_is
+          (subst (λ n. Head f.bits.tag (payload d f.bits) n f.height hd.0) s.3
+            (subst (λ n. Head f.bits.tag (payload d f.bits) s.0.width n hd.0) s.4 hd.1)) ) )
+decoded_at vq d (f ∷ fs) decoded (suc j) y w h e =
+    let s = split_frame vq d f fs decoded h in
+    decoded_at vq d fs s.1 j y w.1 s.5 (ap (λ l. get_elem? l (suc j)) s.6 ∙ e)
+
+-- The flag of `StoreFrame` is the one that the libwebp mode of the specification uses.
+alpha_is_lib : (d : List ℕ) (f : FrameInfo) (w h : ℕ) (a : Bool) → Head f.bits.tag (payload d f.bits) w h a
+    → image_alpha f.bits.tag f.alph a ≡ lib_has_alpha d f
+unfolding lib_has_alpha lib_alpha_hint
+alpha_is_lib d f w h a hd =
+    let hint = lib_alpha_hint (payload d f.bits) in
+    elim hd [
+      inl l ↦
+        let t = is_l f.bits.tag l.0 in
+        let same : a ≡ hint = sym (ap (λ o. elim o [ Some t ↦ t.2 | None ↦ false ]) l.1) in
+        ap (λ c. cond c a (has_chunk f.alph || a)) t ∙ same ∙ sym (ap (λ c. cond c hint (has_alph f.alph)) t)
+    | inr l ↦
+        let t = not_l f.bits.tag l.0 in
+        ap (λ c. cond c a (has_chunk f.alph || a)) t ∙ ap (λ b. has_chunk f.alph || b) l.2 ∙ plain f.alph
+          ∙ sym (ap (λ c. cond c hint (has_alph f.alph)) t)
+    ]
+  where
+    is_l : (t : ℕ) → t ≡ VP8L → eqb t VP8L ≡ true
+    is_l t e = grind
+    not_l : (t : ℕ) → t ≡ VP8 → eqb t VP8L ≡ false
+    not_l t e = grind
+    plain : (alph : Option Chunk) → (has_chunk alph || false) ≡ has_alph alph
+    plain None = refl
+    plain (Some c) = refl
+
+-- **`FramesShow` is a theorem**: for an animation `d` of the specification whose frames decode,
+-- and a decoder that `webp_anim_decoder_new` gave for it.
+pub frames_show : (vq : LoopQuirks) {d : List ℕ} {x : VP8XInfo} {bg loops : ℕ} {frames : List FrameInfo}
+    {decoded : List (FrameInfo × List ℕ)} {dec : Decoder}
+    → DecoderShows d dec → Demux d (Layout.animated x bg loops frames)
+    → decode_frames (spec_components (lossy_with vq)) d frames ≡ Some decoded
+    → FramesShow dec.info.canvas_width dec.info.canvas_height (lib_has_alpha d) dec.demux.frames 1 decoded
+frames_show vq {d} {x} {bg} {loops} {frames} {decoded} {dec} sh dem ran i j fr y at num elem =
+    let s = sh x bg loops frames dem in
+    let w = animated_frames dem in
+    let k = decoded_at vq d frames decoded j y w.0 ran elem in
+    let one : FrameShown d (1 + j) fr y.0 = shown_at d 1 dec.demux.frames frames i j fr y.0 s.5 at num k.0 in
+    let img = one.1.1 y.0.width y.0.height k.1.0 k.1.1 in
+    let fit = forall_at {P = λ f. FrameInCanvas x f} frames j y.0 w.1 k.0 in
+    let well = forall_at {P = Well} frames j y.0 w.0 k.0 in
+    let cr = one.0 in
+    ( cr.0, cr.1, img.0, img.1, img.2 ∙ alpha_is_lib d y.0 y.0.width y.0.height k.1.0 k.1.1, cr.3, cr.4
+    , subst (λ n. 1 ≤ n) (sym s.0) w.2, well.1, subst (λ n. y.0.x + y.0.width ≤ n) (sym s.0) fit.0
+    , subst (λ n. y.0.y + y.0.height ≤ n) (sym s.1) fit.1 )
+
+-- ---- A run of calls against the output of the specification in libwebp mode
+
+length_composed : (ha : FrameInfo → Bool) (W H : ℕ) (frames : List (FrameInfo × List ℕ)) (canvas : List ℕ)
+    (prev : Option FrameInfo) (key : Bool)
+    → length (compose_go_with libwebp_quirks ha W H canvas prev key frames) ≡ length frames
+unfolding compose_go_with
+length_composed ha W H [] canvas prev key = refl
+length_composed ha W H (y ∷ frames) canvas prev key =
+    ap suc
+      (length_composed ha W H frames (step_with libwebp_quirks W H canvas prev key y.0 (ha y.0) y.1) (Some y.0)
+        (lib_key_frame W H prev key y.0 (ha y.0)))
+
+length_decoded : (vq : LoopQuirks) (d : List ℕ) (fs : List FrameInfo) (decoded : List (FrameInfo × List ℕ))
+    → decode_frames (spec_components (lossy_with vq)) d fs ≡ Some decoded → length decoded ≡ length fs
+length_decoded vq d [] decoded h = ap (λ l. length l) (no_frames vq d decoded h)
+length_decoded vq d (f ∷ fs) decoded h =
+    let s = split_frame vq d f fs decoded h in
+    sym (ap (λ l. length l) s.6) ∙ ap suc (length_decoded vq d fs s.1 s.5)
+
+zip_snd : (fs : List FrameInfo) (cs : List (List ℕ)) → length cs ≡ length fs
+    → map (λ z. z.1) (zip (map (λ f. f.duration) fs) cs) ≡ cs
+unfolding zip
+zip_snd [] [] e = refl
+zip_snd [] (c ∷ cs) e = absurd (omega (e))
+zip_snd (f ∷ fs) [] e = absurd (omega (e))
+zip_snd (f ∷ fs) (c ∷ cs) e = ap (λ l. c ∷ l) (zip_snd fs cs (omega (e)))
+
+-- The way of assembling the canvases does not enter into the decoding of the frames.
+same_frames : (vq : LoopQuirks) (d : List ℕ) (fs : List FrameInfo)
+    → decode_frames (spec_components_with libwebp_quirks (lossy_with vq) d) d fs ≡ decode_frames (spec_components (lossy_with vq)) d fs
+unfolding decode_frames decode_image
+same_frames vq d [] = refl
+same_frames vq d (f ∷ fs) =
+    ap (λ o. decode_image (spec_components (lossy_with vq)) d f.alph f.bits >>= λ img.
+          if not (eqb img.width f.width) || not (eqb img.height f.height) then None
+          else (o >>= λ rest. Some ((f, img.rgba) ∷ rest)))
+      (same_frames vq d fs)
+
+unreport : (d : List ℕ) (L : Layout) (o : Option Output) (out : Output)
+    → report_alpha AlphaReport.libwebp d L o ≡ Some out → (o1 : Output) × (o ≡ Some o1) × (o1.frames ≡ out.frames)
+unreport d L None out h = absurd (none-ne-some out h)
+unreport d L (Some o) out h = (o, refl, ap (λ z. z.frames) (some-injective _ out h))
+
+-- What the output of an animation in libwebp mode is.
+animated_output : (vq : LoopQuirks) (d : List ℕ) (x : VP8XInfo) (bg loops : ℕ) (frames : List FrameInfo) (out : Output)
+    → decode_layout_with libwebp_quirks (lossy_with vq) d (Layout.animated x bg loops frames) ≡ Some out
+    → (decoded : List (FrameInfo × List ℕ)) × (decode_frames (spec_components (lossy_with vq)) d frames ≡ Some decoded)
+      × (zip (map (λ f. f.duration) frames)
+            (compose_with libwebp_quirks (lib_has_alpha d) x.canvas_width x.canvas_height decoded)
+          ≡ out.frames)
+unfolding decode_layout
+animated_output vq d x bg loops frames out h =
+    let C = spec_components_with libwebp_quirks (lossy_with vq) d in
+    let L = Layout.animated x bg loops frames in
+    let u = unreport d L (decode_layout C d L) out h in
+    let s = bind_split (decode_frames C d frames) _ u.0 u.1 in
+    (s.0, sym (same_frames vq d frames) ∙ s.1, ap (λ z. z.frames) (some-injective _ u.0 s.2) ∙ u.2)
+
+-- **The canvases of an animation.** `d` is an animation of the specification and `out` its output
+-- in libwebp mode (`Decodes_with libwebp_quirks`). If `webp_anim_decoder_new` gave `dec` for it,
+-- there are decoded frames such that `n` successful calls of `webp_anim_decoder_get_next` show the
+-- first `n` canvases of `out`, provided that each call's inner `WebPDecode` gave its frame's pixels
+-- (HYPOTHESIS `RunDecoded`).
+pub run_is_decodes : (vq : LoopQuirks) {d : List ℕ} {x : VP8XInfo} {bg loops : ℕ} {frames : List FrameInfo} {out : Output} {dec : Decoder}
+    (after : List Decoder) → Ready dec → DecoderShows d dec → Demux d (Layout.animated x bg loops frames)
+    → decode_layout_with libwebp_quirks (lossy_with vq) d (Layout.animated x bg loops frames) ≡ Some out
+    → (run : Run dec after)
+    → (decoded : List (FrameInfo × List ℕ)) × (decode_frames (spec_components (lossy_with vq)) d frames ≡ Some decoded)
+      × (RunDecoded dec after run decoded → canvases after ≡ take (length after) (map (λ z. z.1) out.frames))
+      × (length (map (λ z. z.1) out.frames) ≡ length frames) × (length decoded ≡ length frames)
+unfolding compose_with
+run_is_decodes vq {d} {x} {bg} {loops} {frames} {out} {dec} after ready sh dem h run =
+    let o = animated_output vq d x bg loops frames out h in
+    let s = sh x bg loops frames dem in
+    let ha = lib_has_alpha d in
+    let cs = compose_with libwebp_quirks ha x.canvas_width x.canvas_height o.0 in
+    let len : length cs ≡ length frames =
+        length_composed ha x.canvas_width x.canvas_height o.0 _ None false ∙ length_decoded vq d frames o.0 o.1 in
+    ( o.0, o.1
+    , λ rd.
+        run_from_new dec after ha o.0 ready (frames_show vq {dec = dec} sh dem o.1) run rd
+          ∙ (λ j. take (length after) (compose_with libwebp_quirks ha (s.0 j) (s.1 j) o.0))
+          ∙ ap (take (length after)) (sym (zip_snd frames cs len) ∙ ap (map (λ z. z.1)) o.2)
+    , ap (λ l. length (map (λ z. z.1) l)) (sym o.2) ∙ ap (λ l. length l) (zip_snd frames cs len) ∙ len
+    , length_decoded vq d frames o.0 o.1 )
+
+-- The frames of a file with an output decode.
+pub decoded_frames : (vq : LoopQuirks) {d : List ℕ} {x : VP8XInfo} {bg loops : ℕ} {frames : List FrameInfo} {out : Output}
+    → decode_layout_with libwebp_quirks (lossy_with vq) d (Layout.animated x bg loops frames) ≡ Some out
+    → (decoded : List (FrameInfo × List ℕ)) × (decode_frames (spec_components (lossy_with vq)) d frames ≡ Some decoded)
+decoded_frames vq {d} {x} {bg} {loops} {frames} {out} h =
+    let o = animated_output vq d x bg loops frames out h in
+    (o.0, o.1)

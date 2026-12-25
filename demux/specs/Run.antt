@@ -1,0 +1,260 @@
+-- A run of calls of `webp_anim_decoder_get_next` (`WebPAnimDecoderGetNext`) after
+-- `webp_anim_decoder_reset`, against the specification's whole composition in libwebp-quirks mode
+-- (`AnimQuirks.compose_with libwebp_quirks`): `n` successful calls give its first `n` canvases.
+--
+-- `Call` is what one successful call leaves (the clause `call` of the function, proved in
+-- `proofs/Run.antt`); the theorem `run_is_compose_with` is an induction over a list of such calls.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], false, length, refl, take, true, ℕ, ⊤, ◌*◌, ◌+◌, ◌∷◌, ◌≡◌, ◌≢◌,
+    ◌≤◌
+from native.List use get_elem?, length-replicate, replicate
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.demux.specs.Called use DecodesFrame, IterFrame
+from Rattle.demux.specs.Frames use blend_of, dispose_of
+from Rattle.demux.specs.Quirks use PrevShows, Shows
+from Rattle.demux.specs.StepLaws use FrameDecoded, IterOf, SpecBefore, StepQuirks, handed
+from Rattle.demux.types use
+    anim_decode-WebPAnimDecoder as Decoder, demux-Frame as Frame, demux-WebPIterator as Iter
+from Rattle.webp_spec.specs.AnimQuirks use
+    compose_go_with, compose_with, lib_key_frame, libwebp_quirks, step_with
+from Rattle.webp_spec.specs.Container use FrameInfo
+
+-- ---- The decoder object
+
+-- What `WebPAnimDecoderReset` leaves: the first frame is next and no frame was a key frame. The
+-- two canvases, the canvas size and the demuxer stay.
+abbrev pub Reset : (old new : Decoder) → Type 0
+Reset old new =
+    (new.next_frame ≡ 1) × (new.prev_frame_was_keyframe ≡ false) × (new.info ≡ old.info)
+    × (new.curr_frame ≡ old.curr_frame) × (new.prev_frame_disposed ≡ old.prev_frame_disposed)
+    × (new.demux ≡ old.demux)
+
+-- The two canvas buffers have the canvas's size.
+abbrev pub Sized : Decoder → Type 0
+Sized d =
+    (length d.curr_frame ≡ d.info.canvas_width * d.info.canvas_height * 4)
+    × (length d.prev_frame_disposed ≡ d.info.canvas_width * d.info.canvas_height * 4)
+
+-- What `WebPAnimDecoderNew` gives: a decoder that is ready for the first frame.
+abbrev pub Ready : Decoder → Type 0
+Ready d = (d.next_frame ≡ 1) × (d.prev_frame_was_keyframe ≡ false) × Sized d
+
+-- ---- One call
+
+-- The clause `call` of `webp_anim_decoder_get_next`: what a successful call leaves. Its last component has the call
+-- of `webp_decode`, and the buffer `cfg1.output.rgba` that this call left.
+abbrev pub Call : (old new : Decoder) → Type 0
+Call old new =
+    StepQuirks old.info.canvas_width old.info.canvas_height old.curr_frame old.prev_frame_disposed old.prev_iter
+      old.prev_frame_was_keyframe new.curr_frame new.prev_frame_disposed new.prev_iter
+      new.prev_frame_was_keyframe
+    × IterFrame old.demux.frames old.next_frame new.prev_iter
+    × (new.info ≡ old.info) × (new.next_frame ≡ old.next_frame + 1) × (new.demux ≡ old.demux)
+    × DecodesFrame old new
+
+-- The buffer that this call of `webp_decode` left.
+abbrev pub left_buffer : {old new : Decoder} → Call old new → List ℕ
+left_buffer c = c.5.0.output.rgba
+
+-- The decoder holds the specification's state between two frames: the canvas shown last
+-- (`canvas`), the previous frame (`None` before the first) and libwebp's key-frame flag, as
+-- `AnimQuirks.compose_go_with` carries them.
+abbrev pub PrevIs : Decoder → Option FrameInfo → Type 0
+PrevIs d None = d.next_frame ≡ 1
+PrevIs d (Some p) = (2 ≤ d.next_frame) × Shows d.prev_iter p
+
+abbrev pub Holds : (d : Decoder) (canvas : List ℕ) (prev : Option FrameInfo) (prev_key : Bool) → Type 0
+Holds d canvas prev prev_key =
+    SpecBefore d.info.canvas_width d.info.canvas_height d.curr_frame d.prev_frame_disposed canvas prev
+    × PrevIs d prev × (d.prev_frame_was_keyframe ≡ prev_key)
+
+-- ---- The hypotheses
+
+-- HYPOTHESIS `FramesShow` (the demuxer): the frame of the port's demuxer with number `n + j` is
+-- the specification's frame `frames[j]`: its position, size and methods, libwebp's `has_alpha`
+-- (`DecodeQuirks.lib_has_alpha`), and it is well formed (in the canvas and not empty).
+-- For a whole animation `n = 1`: frame numbers start at 1. (P12's `Frames.Stored` proves the
+-- position and the methods of one stored frame; the rest is open, see notes/P13.md.)
+abbrev pub FramesShow : (W H : ℕ) (has_alpha : FrameInfo → Bool) (port : List Frame) (n : ℕ)
+    (frames : List (FrameInfo × List ℕ)) → Type 0
+FramesShow W H has_alpha port n frames =
+    (i j : ℕ) (fr : Frame) (x : FrameInfo × List ℕ)
+    → get_elem? port i ≡ Some fr → fr.frame_num ≡ n + j → get_elem? frames j ≡ Some x
+    → (fr.x_offset ≡ x.0.x) × (fr.y_offset ≡ x.0.y) × (fr.width ≡ x.0.width) × (fr.height ≡ x.0.height)
+      × (fr.has_alpha ≡ has_alpha x.0) × (fr.blend_method ≡ blend_of x.0.blend)
+      × (fr.dispose_method ≡ dispose_of x.0.dispose) × (1 ≤ W) × (1 ≤ x.0.height) × (x.0.x + x.0.width ≤ W)
+      × (x.0.y + x.0.height ≤ H)
+
+-- `d`, then the decoders after each of a sequence of successful calls.
+abbrev pub Run : Decoder → List Decoder → Type 0
+Run d [] = ⊤
+Run d (next ∷ rest) = Call d next × Run next rest
+
+-- `RunDecoded` (`FrameDecoded` for each call): the buffer that the `j`-th call's own call of `webp_decode` left, with
+-- status OK, holds the pixels of `frames[j]`. There are no more calls than frames. `Playing.antt` derives it from
+-- the clauses of `webp_decode`.
+abbrev pub RunDecoded : (d : Decoder) (after : List Decoder) → Run d after → List (FrameInfo × List ℕ) → Type 0
+RunDecoded d [] run frames = ⊤
+RunDecoded d (next ∷ rest) run [] = ⊥
+RunDecoded d (next ∷ rest) run (x ∷ frames) =
+    FrameDecoded
+      (handed d.info.canvas_width d.info.canvas_height next.prev_frame_was_keyframe d.curr_frame
+        d.prev_frame_disposed x.0)
+      (left_buffer {old = d} {new = next} run.0) (d.info.canvas_width * 4) x.0.width x.0.height x.1
+    × RunDecoded next rest run.1 frames
+
+-- The canvases that the calls showed (`dec.curr_frame` after each).
+abbrev pub canvases : List Decoder → List (List ℕ)
+canvases [] = []
+canvases (d ∷ rest) = d.curr_frame ∷ canvases rest
+
+-- ---- The state relation starts at reset and is carried by each call
+
+pub reset_holds : (old new : Decoder) → Reset old new → Sized old
+    → Holds new (replicate (new.info.canvas_width * new.info.canvas_height * 4) 0) None false
+reset_holds old new r s =
+    let size : old.info.canvas_width * old.info.canvas_height * 4 ≡ new.info.canvas_width * new.info.canvas_height * 4 =
+        λ j. (sym r.2 j).canvas_width * (sym r.2 j).canvas_height * 4 in
+    ( ( length-replicate {A = ℕ} (new.info.canvas_width * new.info.canvas_height * 4) 0
+      , ap (λ l. length l) r.3 ∙ s.0 ∙ size
+      , ap (λ l. length l) r.4 ∙ s.1 ∙ size
+      , tt )
+    , r.0, r.1 )
+
+-- `Ready` (after `WebPAnimDecoderNew`) is such a state too.
+pub ready_holds : (d : Decoder) → Ready d
+    → Holds d (replicate (d.info.canvas_width * d.info.canvas_height * 4) 0) None false
+ready_holds d r =
+    ( (length-replicate {A = ℕ} (d.info.canvas_width * d.info.canvas_height * 4) 0, r.2.0, r.2.1, tt), r.0, r.1 )
+
+prev_shows : (d : Decoder) (n : ℕ) (prev : Option FrameInfo) → PrevIs d prev → n ≡ d.next_frame
+    → PrevShows n d.prev_iter prev
+prev_shows d n None h e = e ∙ h
+prev_shows d n (Some p) h e = ((λ one. absurd (omega (one, e, h.0))), h.1)
+
+pub next_positive : (d : Decoder) (prev : Option FrameInfo) → PrevIs d prev → 1 ≤ d.next_frame
+next_positive d None h = omega (h)
+next_positive d (Some p) h = omega (h.0)
+
+-- One call carries the state from before frame `x` to after it, and shows the specification's
+-- canvas.
+pub call_step : (d next : Decoder) (canvas : List ℕ) (prev : Option FrameInfo) (prev_key : Bool)
+    (has_alpha : FrameInfo → Bool) (x : FrameInfo × List ℕ) (frames : List (FrameInfo × List ℕ))
+    → Holds d canvas prev prev_key
+    → FramesShow d.info.canvas_width d.info.canvas_height has_alpha d.demux.frames d.next_frame (x ∷ frames)
+    → (c : Call d next)
+    → FrameDecoded
+        (handed d.info.canvas_width d.info.canvas_height next.prev_frame_was_keyframe d.curr_frame
+          d.prev_frame_disposed x.0)
+        (left_buffer {old = d} {new = next} c) (d.info.canvas_width * 4) x.0.width x.0.height x.1
+    → (next.curr_frame
+        ≡ step_with libwebp_quirks d.info.canvas_width d.info.canvas_height canvas prev prev_key x.0
+            (has_alpha x.0) x.1)
+      × Holds next next.curr_frame (Some x.0)
+          (lib_key_frame d.info.canvas_width d.info.canvas_height prev prev_key x.0 (has_alpha x.0))
+      × FramesShow next.info.canvas_width next.info.canvas_height has_alpha next.demux.frames next.next_frame frames
+call_step d next canvas prev prev_key has_alpha x frames h shows c fd =
+    let W = d.info.canvas_width in
+    let H = d.info.canvas_height in
+    let it = next.prev_iter in
+    let fi = c.1 in
+    let fr = fi.1 in
+    let from = fi.4 in
+    let pos = next_positive d prev h.1 in
+    let num : fr.frame_num ≡ d.next_frame = fi.3 (λ z. absurd (omega (z, pos))) in
+    let s = shows fi.0 0 fr x fi.2 (omega (num)) refl in
+    let sh : Shows it x.0 =
+        ( from.1 ∙ s.0, from.2 ∙ s.1, from.3 ∙ s.2, from.4 ∙ s.3, from.6 ∙ s.5, from.7 ∙ s.6 ) in
+    let it_num : it.frame_num ≡ d.next_frame = from.0 ∙ num in
+    let io : IterOf W H it x.0 (has_alpha x.0) =
+        (sh, from.5 ∙ s.4, omega (it_num, pos), s.7, s.8, s.9, s.10) in
+    let r =
+        c.0 (left_buffer {old = d} {new = next} c) c.5.2 canvas prev prev_key x.0 (has_alpha x.0) x.1 h.0 (prev_shows d it.frame_num prev h.1 it_num)
+          h.2 io fd in
+    ( r.0
+    , ( subst (λ info. SpecBefore info.canvas_width info.canvas_height next.curr_frame next.prev_frame_disposed next.curr_frame (Some x.0))
+          (sym c.2) r.3
+      , (omega (c.3, pos), sh)
+      , r.2 )
+    , λ i j fr2 y at number elem.
+        subst (λ info.
+            (fr2.x_offset ≡ y.0.x) × (fr2.y_offset ≡ y.0.y) × (fr2.width ≡ y.0.width) × (fr2.height ≡ y.0.height)
+            × (fr2.has_alpha ≡ has_alpha y.0) × (fr2.blend_method ≡ blend_of y.0.blend)
+            × (fr2.dispose_method ≡ dispose_of y.0.dispose) × (1 ≤ info.canvas_width) × (1 ≤ y.0.height)
+            × (y.0.x + y.0.width ≤ info.canvas_width) × (y.0.y + y.0.height ≤ info.canvas_height))
+          (sym c.2)
+          (shows i (suc j) fr2 y (ap (λ dm. get_elem? dm.frames i) (sym c.4) ∙ at) (omega (number, c.3)) elem) )
+
+-- ---- The theorem
+
+-- From any state that holds the specification's: the canvases of the calls are the first ones of
+-- the specification's composition of the remaining frames.
+pub run_is_compose_go : (d : Decoder) (after : List Decoder) (canvas : List ℕ) (prev : Option FrameInfo)
+    (prev_key : Bool) (has_alpha : FrameInfo → Bool) (frames : List (FrameInfo × List ℕ))
+    → Holds d canvas prev prev_key
+    → FramesShow d.info.canvas_width d.info.canvas_height has_alpha d.demux.frames d.next_frame frames
+    → (run : Run d after) → RunDecoded d after run frames
+    → canvases after
+      ≡ take (length after)
+          (compose_go_with libwebp_quirks has_alpha d.info.canvas_width d.info.canvas_height canvas prev prev_key
+            frames)
+unfolding compose_go_with
+run_is_compose_go d [] canvas prev prev_key has_alpha frames h shows run dec = refl
+run_is_compose_go d (next ∷ rest) canvas prev prev_key has_alpha [] h shows run dec = absurd dec
+run_is_compose_go d (next ∷ rest) canvas prev prev_key has_alpha (x ∷ frames) h shows run dec =
+    let W = d.info.canvas_width in
+    let H = d.info.canvas_height in
+    let key = lib_key_frame W H prev prev_key x.0 (has_alpha x.0) in
+    let st = call_step d next canvas prev prev_key has_alpha x frames h shows run.0 dec.0 in
+    let tail =
+        run_is_compose_go next rest next.curr_frame (Some x.0) key has_alpha frames st.1 st.2 run.1 dec.1 in
+    λ j.
+      st.0 j
+      ∷ (tail
+          ∙ (λ i.
+              take (length rest)
+                (compose_go_with libwebp_quirks has_alpha (run.0.2 i).canvas_width (run.0.2 i).canvas_height
+                  (st.0 i) (Some x.0) key frames))) j
+
+-- **n calls after a reset give the first n canvases of the specification in libwebp-quirks mode.**
+-- For a decoder `old` whose buffers have the canvas's size, `d` what `WebPAnimDecoderReset`
+-- makes of it, and `after` the decoders after each of `n = length after` successful calls of
+-- `WebPAnimDecoderGetNext`: if the demuxer's frames are the specification's (`FramesShow`) and
+-- each call's inner `WebPDecode` gave its frame's pixels (`RunDecoded`), the canvases shown are
+-- the first `n` of `compose_with libwebp_quirks`.
+pub run_is_compose_with : (old d : Decoder) (after : List Decoder) (has_alpha : FrameInfo → Bool)
+    (frames : List (FrameInfo × List ℕ))
+    → Sized old → Reset old d
+    → FramesShow d.info.canvas_width d.info.canvas_height has_alpha d.demux.frames 1 frames
+    → (run : Run d after) → RunDecoded d after run frames
+    → canvases after
+      ≡ take (length after)
+          (compose_with libwebp_quirks has_alpha d.info.canvas_width d.info.canvas_height frames)
+unfolding compose_with
+run_is_compose_with old d after has_alpha frames s r shows run dec =
+    run_is_compose_go d after (replicate (d.info.canvas_width * d.info.canvas_height * 4) 0) None false has_alpha
+      frames (reset_holds old d r s)
+      (subst
+        (λ n. FramesShow d.info.canvas_width d.info.canvas_height has_alpha d.demux.frames n frames)
+        (sym r.0) shows)
+      run dec
+
+-- The same from `WebPAnimDecoderNew`.
+pub run_from_new : (d : Decoder) (after : List Decoder) (has_alpha : FrameInfo → Bool)
+    (frames : List (FrameInfo × List ℕ))
+    → Ready d
+    → FramesShow d.info.canvas_width d.info.canvas_height has_alpha d.demux.frames 1 frames
+    → (run : Run d after) → RunDecoded d after run frames
+    → canvases after
+      ≡ take (length after)
+          (compose_with libwebp_quirks has_alpha d.info.canvas_width d.info.canvas_height frames)
+unfolding compose_with
+run_from_new d after has_alpha frames r shows run dec =
+    run_is_compose_go d after (replicate (d.info.canvas_width * d.info.canvas_height * 4) 0) None false has_alpha
+      frames (ready_holds d r)
+      (subst
+        (λ n. FramesShow d.info.canvas_width d.info.canvas_height has_alpha d.demux.frames n frames)
+        (sym r.0) shows)
+      run dec

@@ -1,0 +1,354 @@
+-- `ReadHuffmanCodesHelper` against the specification's `read_groups`: the bits read.
+
+from Rattle.dec_vp8l.specs.Lengths use
+    CodeAsked, CodeRead, NormalRead, RepeatOf, SimpleRead, StepOf, TailRead, code_read, lengths_done, lengths_step,
+    order_step, range_done, range_step
+from Rattle.dec_vp8l.specs.Symbol use decode_span
+from Rattle.webp_spec.specs.Bits use read_bits_val
+from Rattle.webp_spec.specs.Lossless use for_range_m, read_code_lengths, read_code_lengths_fuel
+from Rattle.webp_spec.specs.Prefix use build
+from native.List use lengths, replicate
+from Rattle.dec_vp8l.specs.Monad use bind_some, pure_some
+from Rattle.dec_vp8l.specs.Reader use room_less
+from Rattle.utils_vp8l.specs.BitReader use Loaded, Room, position
+from Rattle.utils_vp8l.types use bit_reader_utils-VP8LBitReader as BitReader
+from Rattle.webp_spec.specs.Core use if◌then◌else◌
+from Rattle.webp_spec.specs.Lossless use
+    Group, M, and_then, cache_size, pure, read_group, read_groups, read_prefix_code, spec_prims, ◌>>=◌, ◌>>◌
+from Rattle.webp_spec.specs.Prefix use Code
+from Rattle.dec_vp8l.types use vp8l_dec-K_ALPHABET_SIZE as K_ALPHA
+from Rattle.webp_lemmas.specs.BitLaws use byte_at
+from native.Bits use two-pow-lt-two-pow
+from native.Bool use eq_of_all_below
+from native.List use get_elem?, get_or
+from native.Nat use mod-eq_of_lt
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], eqb, false, inl, inr, length, refl, true, ℕ, ⊤, ◌*◌, ◌++◌, ◌+◌, ◌-◌,
+    ◌%◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The alphabet of the `j`-th code of a group (§3.7.2.1, §3.7.2.3; `kAlphabetSize`).
+abbrev pub alphabet : ℕ → ℕ → ℕ
+alphabet cb j = if eqb j 0 then 256 + 24 + cache_size cb else if eqb j 4 then 40 else 256
+
+-- `k` codes of a group, from its `j`-th, read from `at`, end at `q`.
+pub Rest : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Rest d cb j zero at q = at ≡ q
+Rest d cb j (suc k) at q =
+    (c : Code) × (m : ℕ) × (read_prefix_code spec_prims d (alphabet cb j) at ≡ Some (c, m)) × Rest d cb (suc j) k m q
+
+pub group_rest : (d : List ℕ) (cb at : ℕ) (r : Group × ℕ) → read_group spec_prims d cb at ≡ Some r
+    → Rest d cb 0 5 at r.1
+unfolding read_group Rest
+group_rest d cb at r given =
+    let s0 = bind_some (read_prefix_code spec_prims d (256 + 24 + cache_size cb) at) _ r given in
+    let s1 = bind_some (read_prefix_code spec_prims d 256 s0.1) _ r s0.3 in
+    let s2 = bind_some (read_prefix_code spec_prims d 256 s1.1) _ r s1.3 in
+    let s3 = bind_some (read_prefix_code spec_prims d 256 s2.1) _ r s2.3 in
+    let s4 = bind_some (read_prefix_code spec_prims d 40 s3.1) _ r s3.3 in
+    let fin = pure_some _ s4.1 r s4.3 in
+    (s0.0, s0.1, s0.2, (s1.0, s1.1, s1.2, (s2.0, s2.1, s2.2, (s3.0, s3.1, s3.2, (s4.0, s4.1, s4.2, sym fin.1)))))
+
+pub groups_step : (d : List ℕ) (cb k : ℕ) (acc : List Group) (at : ℕ) (r : List Group × ℕ)
+    → read_groups spec_prims d cb (suc k) acc at ≡ Some r
+    → (g : Group) × (m : ℕ) × (read_group spec_prims d cb at ≡ Some (g, m))
+      × (read_groups spec_prims d cb k (acc ++ [ g ]) m ≡ Some r)
+unfolding read_groups
+groups_step d cb k acc at r given = bind_some (read_group spec_prims d cb at) _ r given
+
+pub groups_done : (d : List ℕ) (cb : ℕ) (acc : List Group) (at : ℕ) (r : List Group × ℕ)
+    → read_groups spec_prims d cb 0 acc at ≡ Some r → r.1 ≡ at
+unfolding read_groups
+groups_done d cb acc at r given = (pure_some acc at r given).1
+
+-- ---- The loops of `ReadHuffmanCodesHelper`
+
+-- Before the `i`-th group: the specification's remaining groups are read from here.
+abbrev pub Outer : List ℕ → ℕ → ℕ → List Group × ℕ → BitReader → ℕ → Type 0
+Outer d cb total r br i =
+    Loaded br × Room br 1 × (br.buf.now ≡ d) × (i ≤ total)
+    × (acc : List Group) × (read_groups spec_prims d cb (total - i) acc (position br) ≡ Some r)
+
+-- Before the `j`-th code of the `i`-th group.
+abbrev pub Mid : List ℕ → ℕ → ℕ → List Group × ℕ → BitReader → ℕ → ℕ → Type 0
+Mid d cb total r br i j =
+    Loaded br × Room br 1 × (br.buf.now ≡ d) × (i < total) × (j ≤ 5)
+    × (acc : List Group) × (m : ℕ) × Rest d cb j (5 - j) (position br) m
+    × (read_groups spec_prims d cb (total - (i + 1)) acc m ≡ Some r)
+
+-- The hypotheses: a reader in place and the specification's read of `total` groups.
+abbrev pub GroupsGiven : ℕ → ℕ → BitReader → List Group × ℕ → Type 0
+GroupsGiven cb total start r =
+    Loaded start × Room start 1 × (read_groups spec_prims start.buf.now cb total [] (position start) ≡ Some r)
+
+abbrev pub GroupsLoop : ℕ → ℕ → BitReader → BitReader → ℕ → Type 0
+GroupsLoop cb total start br i = (r : List Group × ℕ) → GroupsGiven cb total start r → Outer start.buf.now cb total r br i
+
+abbrev pub CodesLoop : ℕ → ℕ → BitReader → BitReader → ℕ → ℕ → Type 0
+CodesLoop cb total start br i j =
+    (r : List Group × ℕ) → GroupsGiven cb total start r → Mid start.buf.now cb total r br i j
+
+-- `ReadHuffmanCodesHelper`: where the specification reads `total` groups, the port succeeds and
+-- its reader ends where the specification does.
+abbrev pub GroupsRead : ℕ → ℕ → BitReader → BitReader → Bool → Type 0
+GroupsRead cb total old new result =
+    (r : List Group × ℕ) → GroupsGiven cb total old r
+    → (result ≡ true) × Loaded new × Room new 1 × (position new ≡ r.1) × (new.buf.now ≡ old.buf.now)
+
+pub outer_init : (cb total : ℕ) (start : BitReader) → GroupsLoop cb total start start 0
+outer_init cb total start r given =
+    let whole : total ≡ total - 0 = omega in
+    ( given.0, given.1, refl, omega, []
+    , subst (λ k. read_groups spec_prims start.buf.now cb k [] (position start) ≡ Some r) whole given.2 )
+
+pub mid_init : (d : List ℕ) (cb total : ℕ) (r : List Group × ℕ) (br : BitReader) (i : ℕ)
+    → Outer d cb total r br i → i < total → Mid d cb total r br i 0
+mid_init d cb total r br i outer more =
+    let count : total - i ≡ suc (total - (i + 1)) = omega (more) in
+    let st = groups_step d cb (total - (i + 1)) outer.4 (position br) r
+        (subst (λ k. read_groups spec_prims d cb k outer.4 (position br) ≡ Some r) count outer.5) in
+    ( outer.0, outer.1, outer.2, more, omega, outer.4 ++ [ st.0 ], st.1
+    , group_rest d cb (position br) (st.0, st.1) st.2, st.3 )
+
+pub alphabet_small : (cb j : ℕ) → cb < 12 → alphabet cb j ≤ 2 ^ 16
+alphabet_small cb j small = grind (two-pow-lt-two-pow cb 12 small)
+
+pub mid_step : (d : List ℕ) (cb total : ℕ) (r : List Group × ℕ) (br br' : BitReader) (i j j' n result : ℕ)
+    (cl1 : List ℕ) → Mid d cb total r br i j → j < 5 → j' ≡ j + 1 → cb < 12 → n ≡ alphabet cb j
+    → ((code : Code) (q : ℕ) → CodeAsked n br code q → CodeRead n br br' cl1 code q result)
+    → (1 ≤ result) × Mid d cb total r br' i j'
+unfolding Rest
+mid_step d cb total r br br' i j j' n result cl1 mid more j_is small n_is reads =
+    let count : 5 - j ≡ suc (5 - j') = omega (more, j_is) in
+    let rest : Rest d cb j (suc (5 - j')) (position br) mid.6 =
+        subst (λ k. Rest d cb j k (position br) mid.6) count mid.7 in
+    let asked : CodeAsked n br rest.0 rest.1 =
+        ( mid.0, mid.1, subst (λ x. x ≤ 2 ^ 16) (sym n_is) (alphabet_small cb j small)
+        , subst (λ x. read_prefix_code spec_prims x n (position br) ≡ Some (rest.0, rest.1)) (sym mid.2)
+            (subst (λ x. read_prefix_code spec_prims d x (position br) ≡ Some (rest.0, rest.1)) (sym n_is) rest.2) ) in
+    let got = reads rest.0 rest.1 asked in
+    let next : suc j ≡ j' = omega (j_is) in
+    ( got.1
+    , ( got.2, room_less br' 25 1 got.3 omega, got.5 ∙ mid.2, mid.3, omega (more, j_is), mid.5, mid.6
+      , subst (λ x. Rest d cb j' (5 - j') x mid.6) (sym got.4)
+          (subst (λ x. Rest d cb x (5 - j') rest.1 mid.6) next rest.3)
+      , mid.8 ) )
+
+pub mid_done : (d : List ℕ) (cb total : ℕ) (r : List Group × ℕ) (br : BitReader) (i i' j : ℕ)
+    → Mid d cb total r br i j → 5 ≤ j → i' ≡ i + 1 → Outer d cb total r br i'
+unfolding Rest
+mid_done d cb total r br i i' j mid over i_is =
+    let none : 5 - j ≡ 0 = omega (over) in
+    let here : Rest d cb j 0 (position br) mid.6 = subst (λ k. Rest d cb j k (position br) mid.6) none mid.7 in
+    let left : total - (i + 1) ≡ total - i' = omega (i_is) in
+    ( mid.0, mid.1, mid.2, omega (mid.3, i_is), mid.5
+    , subst (λ k. read_groups spec_prims d cb k mid.5 (position br) ≡ Some r) left
+        (subst (λ x. read_groups spec_prims d cb (total - (i + 1)) mid.5 x ≡ Some r) (sym here) mid.8) )
+
+pub groups_finish : (d : List ℕ) (cb total : ℕ) (r : List Group × ℕ) (br : BitReader) (i : ℕ)
+    → Outer d cb total r br i → total ≤ i → position br ≡ r.1
+groups_finish d cb total r br i outer over =
+    let none : total - i ≡ 0 = omega (over) in
+    sym (groups_done d cb outer.4 (position br) r
+      (subst (λ k. read_groups spec_prims d cb k outer.4 (position br) ≡ Some r) none outer.5))
+
+-- ---- The port's steps
+
+base : ℕ → ℕ
+base j = if eqb j 0 then 280 else if eqb j 4 then 40 else 256
+
+base_at : (j : ℕ) → j < 5 → get_or K_ALPHA j 0 ≡ base j
+unfolding base
+base_at = eq_of_all_below 5 (λ j. get_or K_ALPHA j 0) base refl
+
+-- How the port computes the alphabet of the `j`-th code: `kAlphabetSize[j]`, plus the size of
+-- the color cache for the first.
+abbrev pub PortAlphabet : ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+PortAlphabet cb j sp x a =
+    ((j ≡ 0) × (0 < cb) × (a ≡ x + (1 * 2 ^ cb) % sp)) ⊎ (((j ≢ 0) ⊎ (cb ≤ 0)) × (a ≡ x))
+
+pub port_alphabet : (cb j ev x a sp : ℕ) → j < 5 → cb < 12 → sp ≡ 2 ^ 64 → get_elem? K_ALPHA j ≡ Some ev → x ≡ ev
+    → PortAlphabet cb j sp x a → a ≡ alphabet cb j
+unfolding base
+port_alphabet cb j ev x a sp below small sp_is at x_ev which =
+    let x_is : x ≡ base j = x_ev ∙ sym (byte_at K_ALPHA j ev at) ∙ base_at j below in
+    let fits : 2 ^ cb < 2 ^ 12 = two-pow-lt-two-pow cb 12 small in
+    let unwrapped : (1 * 2 ^ cb) % sp ≡ 1 * 2 ^ cb =
+        ap (λ k. (1 * 2 ^ cb) % k) sp_is ∙ mod-eq_of_lt (omega (fits)) in
+    elim which [
+      inl w ↦ grind (x_is, w.0, w.1, w.2, unwrapped)
+    | inr w ↦
+        elim w.0 [
+          inl nz ↦ grind (x_is, nz, w.1)
+        | inr z ↦ grind (x_is, z, w.1)
+        ]
+    ]
+
+pub wrap_five : (j a : ℕ) → a ≡ 2 ^ 64 → j < 5 → (j + 1) % a ≡ j + 1
+wrap_five j a a_is lt = ap (λ x. (j + 1) % x) a_is ∙ mod-eq_of_lt (omega (lt))
+
+-- One `ReadHuffmanCode` of a group.
+pub codes_step : (cb total : ℕ) (start br br' : BitReader) (i j j' ev x n result sp : ℕ) (cl1 : List ℕ)
+    → CodesLoop cb total start br i j → j < 5 → j' ≡ j + 1 → cb < 12 → sp ≡ 2 ^ 64
+    → get_elem? K_ALPHA j ≡ Some ev → x ≡ ev → PortAlphabet cb j sp x n
+    → ((code : Code) (q : ℕ) → CodeAsked n br code q → CodeRead n br br' cl1 code q result)
+    → (r : List Group × ℕ) → GroupsGiven cb total start r
+    → (1 ≤ result) × Mid start.buf.now cb total r br' i j'
+codes_step cb total start br br' i j j' ev x n result sp cl1 inv more j_is small sp_is at x_ev which reads r given =
+    mid_step start.buf.now cb total r br br' i j j' n result cl1 (inv r given) more j_is small
+      (port_alphabet cb j ev x n sp more small sp_is at x_ev which) reads
+
+pub codes_start : (cb total : ℕ) (start br : BitReader) (i : ℕ) → GroupsLoop cb total start br i → i < total
+    → CodesLoop cb total start br i 0
+codes_start cb total start br i inv more r given = mid_init start.buf.now cb total r br i (inv r given) more
+
+pub groups_keep : (cb total : ℕ) (start br br' : BitReader) (i i' j : ℕ) → CodesLoop cb total start br i j
+    → 5 ≤ j → i' ≡ i + 1 → br' ≡ br → GroupsLoop cb total start br' i'
+groups_keep cb total start br br' i i' j inv over i_is same r given =
+    subst (λ x. Outer start.buf.now cb total r x i') (sym same)
+      (mid_done start.buf.now cb total r br i i' j (inv r given) over i_is)
+
+pub groups_end : (cb total : ℕ) (start br new : BitReader) (i : ℕ) → GroupsLoop cb total start br i → total ≤ i
+    → new ≡ br → (r : List Group × ℕ) → GroupsGiven cb total start r
+    → Loaded new × Room new 1 × (position new ≡ r.1) × (new.buf.now ≡ start.buf.now)
+groups_end cb total start br new i inv over same r given =
+    let outer = inv r given in
+    subst (λ x. Loaded x × Room x 1 × (position x ≡ r.1) × (x.buf.now ≡ start.buf.now)) (sym same)
+      (outer.0, outer.1, groups_finish start.buf.now cb total r br i outer over, outer.2)
+
+-- ---- Every prefix code takes at least 4 bits
+
+-- libwebp refuses, before reading, a stream with less than 20 bits for each group ("Each Huffman
+-- group has 5 trees, each requiring at least 4 bits in the bitstream"): the specification cannot
+-- read the groups from such a stream either.
+abbrev pub Enough : BitReader → ℕ → Type 0
+Enough old total = total * 20 ≤ (length old.buf.now - old.pos) * 8 + 64
+
+pub lengths_span : (k fuel : ℕ) (d cl : List ℕ) (code : Code) (n mx prev : ℕ) (ls : List ℕ) (at : ℕ)
+    (r : List ℕ × ℕ) → build d cl ≡ Some code → n - length ls ≤ k → n - length ls ≤ fuel
+    → read_code_lengths_fuel fuel spec_prims d code n mx prev ls at ≡ Some r → at ≤ 8 * length d
+    → (at ≤ r.1) × (r.1 ≤ 8 * length d)
+lengths_span zero fuel d cl code n mx prev ls at r built few fueled given inside =
+    let done = lengths_done fuel d code n mx prev ls at r given (inl (omega (few))) in
+    (omega (done.1), omega (done.1, inside))
+lengths_span (suc k) fuel d cl code n mx prev ls at r built few fueled given inside =
+    let c1 : (n ≤ length ls) ⊎ (length ls < n) = omega in
+    let c2 : (mx ≡ 0) ⊎ (mx ≢ 0) = omega in
+    elim c1 [
+      inl over ↦
+        let done = lengths_done fuel d code n mx prev ls at r given (inl over) in
+        (omega (done.1), omega (done.1, inside))
+    | inr more ↦
+        elim c2 [
+          inl none ↦
+            let done = lengths_done fuel d code n mx prev ls at r given (inr none) in
+            (omega (done.1), omega (done.1, inside))
+        | inr some ↦
+            let st = lengths_step fuel d code n mx prev ls at r given more some fueled in
+            let span = decode_span d cl code built at st.0 st.1 st.3 in
+            let q1_in : st.1 ≤ 8 * length d =
+                elim span.2 [
+                  inl same ↦ omega (same, inside)
+                | inr below ↦ below
+                ] in
+            elim st.5 [
+              inl lit ↦
+                let len1 : length (ls ++ [ st.0 ]) ≡ length ls + 1 = grind lengths in
+                let rec = lengths_span k st.2 d cl code n (mx - 1) (if eqb st.0 0 then prev else st.0)
+                    (ls ++ [ st.0 ]) st.1 r built (omega (few, more, len1)) (omega (st.4, len1)) lit.1 q1_in in
+                (omega (span.0, rec.0), rec.1)
+            | inr rep ↦
+                let count = read_bits_val d st.1 rep.1 + rep.2 in
+                let off3 : 3 ≤ rep.2 =
+                    elim rep.4 [
+                      inl a ↦ omega (a.2)
+                    | inr b ↦
+                        elim b [
+                          inl a ↦ omega (a.2)
+                        | inr a ↦ omega (a.2)
+                        ]
+                    ] in
+                let len2 : length (ls ++ replicate count rep.3) ≡ length ls + count = grind lengths in
+                let rec = lengths_span k st.2 d cl code n (mx - 1) prev (ls ++ replicate count rep.3)
+                    (st.1 + rep.1) r built (omega (few, more, len2, off3)) (omega (st.4, len2, off3)) rep.7
+                    rep.5 in
+                (omega (span.0, rec.0), rec.1)
+            ]
+        ]
+    ]
+
+pub tail_span : (d cl : List ℕ) (code : Code) (n at : ℕ) (lens : List ℕ) (q : ℕ) → build d cl ≡ Some code
+    → TailRead d code n at lens q → (at + 1 ≤ q) × (q ≤ 8 * length d)
+tail_span d cl code n at lens q built tail =
+    let none : n - length {A = ℕ} [] ≤ n = grind lengths in
+    elim tail.1 [
+      inl all ↦
+        let sp = lengths_span n _ d cl code n _ 8 [] (at + 1) (lens, q) built none omega all.1 tail.0 in
+        (omega (sp.0), sp.1)
+    | inr some ↦
+        let sp = lengths_span n _ d cl code n _ 8 [] _ (lens, q) built none omega some.4 some.2 in
+        (omega (sp.0), sp.1)
+    ]
+
+pub range_span : (d : List ℕ) (k lo : ℕ) (s : List ℕ) (at : ℕ) (r : List ℕ × ℕ)
+    → for_range_m lo k (order_step d) s at ≡ Some r → at ≤ 8 * length d → (at ≤ r.1) × (r.1 ≤ 8 * length d)
+range_span d zero lo s at r given inside =
+    let done = range_done lo 0 (order_step d) s at r refl given in
+    (omega (done.1), omega (done.1, inside))
+range_span d (suc k) lo s at r given inside =
+    let st = range_step d lo k s at r given in
+    let rec = range_span d k (suc lo) _ (at + 3) r st.1 st.0 in
+    (omega (rec.0), rec.1)
+
+pub code_span : (d : List ℕ) (n at : ℕ) (code : Code) (q : ℕ) → read_prefix_code spec_prims d n at ≡ Some (code, q)
+    → (at + 4 ≤ q) × (q ≤ 8 * length d)
+code_span d n at code q given =
+    let cr = code_read d n at code q given in
+    elim cr.1 [
+      inl simple ↦
+        let sr = simple.1 in
+        elim sr.3 [
+          inl two ↦ (omega (two.3), omega (two.3, two.1))
+        | inr one ↦ (omega (one.2), omega (one.2, sr.2))
+        ]
+    | inr normal ↦
+        let nr = normal.1 in
+        let rs = range_span d _ 0 (replicate 19 0) (at + 1 + 4) (nr.1, nr.2) nr.3 nr.0 in
+        let ts = tail_span d nr.1 nr.4 n nr.2 nr.6 nr.7 nr.5 nr.8 in
+        (omega (rs.0, ts.0, nr.10), omega (ts.1, nr.10))
+    ]
+
+pub rest_span : (d : List ℕ) (cb k j at q : ℕ) → Rest d cb j k at q → at ≤ 8 * length d
+    → (at + 4 * k ≤ q) × (q ≤ 8 * length d)
+unfolding Rest
+rest_span d cb zero j at q rest inside = (omega (rest), omega (rest, inside))
+rest_span d cb (suc k) j at q rest inside =
+    let cs = code_span d (alphabet cb j) at rest.0 rest.1 rest.2 in
+    let rec = rest_span d cb k (suc j) rest.1 q rest.3 cs.1 in
+    (omega (cs.0, rec.0), rec.1)
+
+pub groups_span : (d : List ℕ) (cb k : ℕ) (acc : List Group) (at : ℕ) (r : List Group × ℕ)
+    → read_groups spec_prims d cb k acc at ≡ Some r → at ≤ 8 * length d
+    → (at + 20 * k ≤ r.1) × (r.1 ≤ 8 * length d)
+groups_span d cb zero acc at r given inside =
+    let done = groups_done d cb acc at r given in
+    (omega (done), omega (done, inside))
+groups_span d cb (suc k) acc at r given inside =
+    let st = groups_step d cb k acc at r given in
+    let rs = rest_span d cb 5 0 at st.1 (group_rest d cb at (st.0, st.1) st.2) inside in
+    let rec = groups_span d cb k (acc ++ [ st.0 ]) st.1 r st.3 rs.1 in
+    (omega (rs.0, rec.0), rec.1)
+
+-- Where the specification reads the groups, libwebp's check of the stream's length passes.
+pub enough_bits : (cb total : ℕ) (old : BitReader) (r : List Group × ℕ) → GroupsGiven cb total old r
+    → Enough old total
+unfolding Rest
+enough_bits cb zero old r given = omega
+enough_bits cb (suc k) old r given =
+    let d = old.buf.now in
+    let st = groups_step d cb k [] (position old) r given.2 in
+    let first = group_rest d cb (position old) (st.0, st.1) st.2 in
+    let cr = code_read d (alphabet cb 0) (position old) first.0 first.1 first.2 in
+    let gs = groups_span d cb (suc k) [] (position old) r given.2 (omega (cr.0)) in
+    omega (gs.0, gs.1)

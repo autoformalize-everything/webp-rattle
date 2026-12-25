@@ -1,0 +1,393 @@
+-- A row of macroblocks in one plane, the same for luma and both chroma planes: what is true before
+-- each macroblock of the work buffer `W` and of the specification's plane `F`, and how a macroblock
+-- (`Step` of MbPlanes.antt) carries it on.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+from native.List use length-set
+from Rattle.dec_vp8.specs.Blocks use filled
+from Rattle.dec_vp8.specs.Borders use side
+from Rattle.dec_vp8.specs.EdgeDc use EdgeSame, copied
+from Rattle.dec_vp8.specs.Corner use filled_in, filled_length, filled_out, loop_hit, loop_length, loop_miss, set_in, set_out, set_stays
+from Rattle.dec_vp8.specs.MbPlanes use Holds, Step
+from Rattle.dec_vp8.specs.TokenLaws use bool_cases
+from Rattle.dec_vp8.specs.Window use cell_inj
+from Rattle.dec_vp8.specs.WorkBuffer use no_edge
+from Rattle.dsp_dec.specs.Idct use Bytes
+from Rattle.webp_spec_vp8.specs.Basics use for_count, for_range, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.IdctAdd use set_px
+from Rattle.webp_spec_vp8.specs.Predict use fixup_above, fixup_left
+
+-- ---- The specification's borders
+
+-- Not a DC prediction on the frame's top or left edge, its corner excepted.
+abbrev pub NoEdge : (x row mode : ℕ) → Type 0
+NoEdge x row mode = mode ≡ 0 → (x ≡ 0 → row ≡ 0) × (row ≡ 0 → x ≡ 0)
+
+-- In the first row: 127 above, or for a DC prediction a copy of the left column.
+above_copied : (b : List ℕ) (p z s x mode : ℕ) → (eqb mode 0 && not (eqb x 0)) ≡ true
+    → fixup_above b p z s x mode
+      ≡ filled 4 (p - s + z) 127 (for_count z 0 b (λ i b. set b (p - s + i) (get_or b (p - 1 + i * s) 0 % 256)))
+unfolding fixup_above
+above_copied b p z s x mode dc =
+    let count : z - 0 ≡ z = omega in
+    simp (dc) refl ∙ ap (λ n. filled 4 (p - s + z) 127 (for_count n 0 b (λ i b. set b (p - s + i) (get_or b (p - 1 + i * s) 0 % 256)))) count
+
+above_filled : (b : List ℕ) (p z s x mode : ℕ) → (eqb mode 0 && not (eqb x 0)) ≡ false
+    → fixup_above b p z s x mode ≡ filled 4 (p - s + z) 127 (filled (z + 1) (p - s - 1) 127 b)
+unfolding fixup_above
+above_filled b p z s x mode plain =
+    let count : z + 1 - 0 ≡ z + 1 = omega in
+    simp (plain) refl ∙ ap (λ n. filled 4 (p - s + z) 127 (filled n (p - s - 1) 127 b)) count
+
+-- The plane as a macroblock finds it: in the first row, 127 is put above it.
+abbrev pub lifted : (row z s p x mode : ℕ) (F : List ℕ) → List ℕ
+lifted row z s p x mode F = if eqb row 0 then fixup_above F p z s x mode else F
+
+pub record Lifted (row z s p x mode : ℕ) (F G : List ℕ) : Type 0 where
+  pub len : length G ≡ length F
+  pub on : row ≡ 0 → (mode ≡ 0 → x ≡ 0) → (k : ℕ) → p - s - 1 ≤ k → k < p - s + z + 4 → get_or G k 0 ≡ 127
+  pub copy : row ≡ 0 → mode ≡ 0 → x ≢ 0 → (j : ℕ) → j < z → get_or G (p - s + j) 0 ≡ get_or F (p - 1 + j * s) 0 % 256
+  pub out : (k : ℕ) → (row ≢ 0) ⊎ (k < p - s - 1) ⊎ (p - s + z + 4 ≤ k) → get_or G k 0 ≡ get_or F k 0
+
+pub lifted_is : (row z s p x mode : ℕ) (F : List ℕ) → z + 1 ≤ s → s + 1 ≤ p → p - s + z + 4 ≤ length F
+    → Lifted row z s p x mode F (lifted row z s p x mode F)
+lifted_is zero z s p x mode F narrow far room =
+    let ways : ((mode ≡ 0) × (x ≢ 0)) ⊎ (mode ≡ 0 → x ≡ 0) =
+        (let w : ((mode ≡ 0) × (x ≢ 0)) ⊎ (mode ≢ 0) ⊎ (x ≡ 0) = omega in
+         elim w [ inl a ↦ inl a | inr w ↦ elim w [ inl ne ↦ inr (λ e. absurd (ne e)) | inr x0 ↦ inr (λ _. x0) ] ]) in
+    elim ways [
+      inl dc ↦
+        (let yes_ : (eqb mode 0 && not (eqb x 0)) ≡ true = grind (dc.0, dc.1) in
+         let a : List ℕ = for_count z 0 F (λ i b. set b (p - s + i) (get_or b (p - 1 + i * s) 0 % 256)) in
+         let c = copied z F (λ i. p - s + i) (λ i. p - 1 + i * s) (λ i j li lj e. omega (e)) (λ i j li lj e. omega (e, lj, narrow, far)) (λ i li. omega (li, room)) in
+         subst (Lifted 0 z s p x mode F) (sym (above_copied F p z s x mode yes_)) (record {
+           len = filled_length 4 (p - s + z) 127 a ∙ c.len;
+           on = λ _ plain. absurd (dc.1 (plain dc.0));
+           copy = λ _ _ _ j lj. filled_out 4 (p - s + z) 127 (p - s + j) a (inl (omega (lj))) ∙ c.at_ j lj;
+           out = λ k away.
+             let o : (k < p - s - 1) ⊎ (p - s + z + 4 ≤ k) = elim away [ inl ne ↦ absurd (ne refl) | inr w ↦ w ] in
+             filled_out 4 (p - s + z) 127 k a (omega (o)) ∙ c.out k (λ j lj e. omega (o, e, lj));
+         }))
+    | inr plain ↦
+        (let no : (eqb mode 0 && not (eqb x 0)) ≡ false =
+             (let ways : (mode ≡ 0) ⊎ (mode ≢ 0) = omega in
+              elim ways [ inl e ↦ (let z0 = plain e in grind (e, z0)) | inr ne ↦ grind (ne) ]) in
+         let a : List ℕ = filled (z + 1) (p - s - 1) 127 F in
+         let la : length a ≡ length F = filled_length (z + 1) (p - s - 1) 127 F in
+         subst (Lifted 0 z s p x mode F) (sym (above_filled F p z s x mode no)) (record {
+           len = filled_length 4 (p - s + z) 127 a ∙ la;
+           on = λ _ _ k lo hi.
+             let ways : (k < p - s + z) ⊎ (p - s + z ≤ k) = omega in
+             elim ways [
+               inl lt ↦ filled_out 4 (p - s + z) 127 k a (inl lt) ∙ filled_in (z + 1) (p - s - 1) 127 k F lo (omega (lt, far)) (omega (hi, room))
+             | inr ge ↦ filled_in 4 (p - s + z) 127 k a ge (omega (hi)) (omega (hi, room, la))
+             ];
+           copy = λ _ m0 x1. absurd (x1 (plain m0));
+           out = λ k away.
+             let o : (k < p - s - 1) ⊎ (p - s + z + 4 ≤ k) = elim away [ inl ne ↦ absurd (ne refl) | inr w ↦ w ] in
+             filled_out 4 (p - s + z) 127 k a (omega (o)) ∙ filled_out (z + 1) (p - s - 1) 127 k F (omega (o, far));
+         }))
+    ]
+lifted_is (suc q) z s p x mode F narrow far room =
+    let low : eqb (suc q) 0 ≡ false = grind in
+    let go : F ≡ lifted (suc q) z s p x mode F = simp (low) refl in
+    subst (Lifted (suc q) z s p x mode F) go
+      (record { len = refl; on = λ e. absurd (omega only e); copy = λ e. absurd (omega only e); out = λ k away. refl })
+
+left_loop : (b : List ℕ) (p z s row mode : ℕ) → (eqb mode 0 && not (eqb row 0)) ≡ false
+    → fixup_left b p z s row mode ≡ for_count z 0 (set b (p - 1 - s) 129) (λ i b. set b (p - 1 + i * s) 129)
+unfolding fixup_left
+left_loop b p z s row mode plain =
+    let count : z - 0 ≡ z = omega in
+    simp (plain) refl ∙ ap (λ n. for_count n 0 (set b (p - 1 - s) 129) (λ i b. set b (p - 1 + i * s) 129)) count
+
+row_more : (r s : ℕ) → suc r * s ≡ r * s + s
+row_more r s = grind
+
+row_less : (r s : ℕ) → 1 ≤ r → r * s ≡ (r - 1) * s + s
+row_less zero s some = absurd (omega only some)
+row_less (suc r) s some =
+    let e : suc r - 1 ≡ r = omega in
+    row_more r s ∙ ap (λ q. q * s + s) (sym e)
+
+-- 129 down the column to the left, the corner included; the row above stays.
+left_plain : (b : List ℕ) (p z s row mode : ℕ) → (mode ≡ 0 → row ≡ 0) → s + 1 ≤ p → 1 ≤ s
+    → ((r : ℕ) → r ≤ z → p - s - 1 + r * s < length b)
+    → (length (fixup_left b p z s row mode) ≡ length b)
+      × ((r : ℕ) → r ≤ z → get_or (fixup_left b p z s row mode) (p - s - 1 + r * s) 0 ≡ 129)
+      × ((k : ℕ) → (k < p - s - 1) ⊎ ((p - s ≤ k) × (k < p - 1)) → get_or (fixup_left b p z s row mode) k 0 ≡ get_or b k 0)
+left_plain b p z s row mode plain far some room =
+    subst (λ l. (length l ≡ length b) × ((r : ℕ) → r ≤ z → get_or l (p - s - 1 + r * s) 0 ≡ 129)
+                × ((k : ℕ) → (k < p - s - 1) ⊎ ((p - s ≤ k) × (k < p - 1)) → get_or l k 0 ≡ get_or b k 0))
+      (sym (left_loop b p z s row mode no))
+      ( len
+      , (λ r le.
+          let ways : (r ≡ 0) ⊎ (1 ≤ r) = omega in
+          elim ways [
+            inl e ↦
+              (let k_is : p - 1 - s ≡ p - s - 1 + r * s = sym spot0 ∙ ap (λ r. p - s - 1 + r * s) (sym e) in
+               corner (p - s - 1 + r * s) (k_is) (omega (room r le)))
+          | inr pos_ ↦
+              (let k_is : p - 1 + (r - 1) * s ≡ p - s - 1 + r * s = row_up r pos_ in
+               loop_hit z (p - s - 1 + r * s) 129 (r - 1) c f (λ j b. length-set b (p - 1 + j * s) 129)
+                 (λ j b there is. set_stays b (p - 1 + j * s) (p - s - 1 + r * s) 129 there is)
+                 (λ b there. set_in b (p - 1 + (r - 1) * s) (p - s - 1 + r * s) 129 k_is there) (omega (le, pos_))
+                 (omega (room r le, length-set b (p - 1 - s) 129)))
+          ])
+      , (λ k away.
+          loop_miss z k c f (λ j b lt. set_out b (p - 1 + j * s) k 129 (λ e. omega (away, e)))
+          ∙ set_out b (p - 1 - s) k 129 (λ e. omega (away, e, far))) )
+  where
+    no : (eqb mode 0 && not (eqb row 0)) ≡ false
+    no = let ways : (mode ≡ 0) ⊎ (mode ≢ 0) = omega in
+         elim ways [ inl e ↦ (let z0 = plain e in grind (e, z0)) | inr ne ↦ grind (ne) ]
+    c : List ℕ
+    c = set b (p - 1 - s) 129
+    f : ℕ → List ℕ → List ℕ
+    f = λ i b. set b (p - 1 + i * s) 129
+    len : length (for_count z 0 c f) ≡ length b
+    len = loop_length z c f (λ j b. length-set b (p - 1 + j * s) 129) ∙ length-set b (p - 1 - s) 129
+    spot0 : p - s - 1 + 0 * s ≡ p - 1 - s
+    spot0 = omega
+    corner : (k : ℕ) → p - 1 - s ≡ k → k < length b → get_or (for_count z 0 c f) k 0 ≡ 129
+    corner k is there =
+        loop_miss z k c f (λ j b lt. set_out b (p - 1 + j * s) k 129 (λ e. omega (e, is, some, far))) ∙ set_in b (p - 1 - s) k 129 is there
+    row_up : (r : ℕ) → 1 ≤ r → p - 1 + (r - 1) * s ≡ p - s - 1 + r * s
+    row_up r le = omega (le, far, row_less r s le)
+
+left_copied : (b : List ℕ) (p z s row mode : ℕ) → (eqb mode 0 && not (eqb row 0)) ≡ true
+    → fixup_left b p z s row mode ≡ for_count z 0 b (λ i b. set b (p - 1 + i * s) (get_or b (p - s + i) 0 % 256))
+unfolding fixup_left
+left_copied b p z s row mode dc =
+    let count : z - 0 ≡ z = omega in
+    simp (dc) refl ∙ ap (λ n. for_count n 0 b (λ i b. set b (p - 1 + i * s) (get_or b (p - s + i) 0 % 256))) count
+
+-- `fixup_left`: the column to the left is 129 with the corner, or for a DC prediction below the
+-- first row a copy of the row above. The row above stays.
+pub left_is : (b : List ℕ) (p z s row mode : ℕ) → z + 1 ≤ s → s + 1 ≤ p → 1 ≤ s
+    → ((r : ℕ) → r ≤ z → p - s - 1 + r * s < length b)
+    → (length (fixup_left b p z s row mode) ≡ length b)
+      × ((mode ≡ 0 → row ≡ 0) → (r : ℕ) → r ≤ z → get_or (fixup_left b p z s row mode) (p - s - 1 + r * s) 0 ≡ 129)
+      × ((k : ℕ) → (k < p - s - 1) ⊎ ((p - s ≤ k) × (k < p - 1)) → get_or (fixup_left b p z s row mode) k 0 ≡ get_or b k 0)
+      × (mode ≡ 0 → row ≢ 0 → (j : ℕ) → j < z → get_or (fixup_left b p z s row mode) (p - 1 + j * s) 0 ≡ get_or b (p - s + j) 0 % 256)
+left_is b p z s row mode narrow far some room =
+    let ways : ((mode ≡ 0) × (row ≢ 0)) ⊎ (mode ≡ 0 → row ≡ 0) =
+        (let w : ((mode ≡ 0) × (row ≢ 0)) ⊎ (mode ≢ 0) ⊎ (row ≡ 0) = omega in
+         elim w [ inl a ↦ inl a | inr w ↦ elim w [ inl ne ↦ inr (λ e. absurd (ne e)) | inr r0 ↦ inr (λ _. r0) ] ]) in
+    elim ways [
+      inl dc ↦
+        (let yes_ : (eqb mode 0 && not (eqb row 0)) ≡ true = grind (dc.0, dc.1) in
+         let apart : (i j : ℕ) → i < z → j < z → p - 1 + i * s ≡ p - 1 + j * s → i ≡ j =
+             λ i j li lj e. (cell_inj (p - 1) s 1 i 0 j 0 some omega omega (omega (e))).0 in
+         let inside : (i : ℕ) → i < z → p - 1 + i * s < length b = λ i li. omega (room (suc i) li, row_more i s, far) in
+         let c = copied z b (λ i. p - 1 + i * s) (λ i. p - s + i) apart (λ i j li lj e. omega (e, li, narrow, far)) inside in
+         subst (λ l. (length l ≡ length b)
+                     × ((mode ≡ 0 → row ≡ 0) → (r : ℕ) → r ≤ z → get_or l (p - s - 1 + r * s) 0 ≡ 129)
+                     × ((k : ℕ) → (k < p - s - 1) ⊎ ((p - s ≤ k) × (k < p - 1)) → get_or l k 0 ≡ get_or b k 0)
+                     × (mode ≡ 0 → row ≢ 0 → (j : ℕ) → j < z → get_or l (p - 1 + j * s) 0 ≡ get_or b (p - s + j) 0 % 256))
+           (sym (left_copied b p z s row mode yes_))
+           ( c.len, (λ plain. absurd (dc.1 (plain dc.0))), (λ k away. c.out k (λ j lj e. omega (away, e))), (λ _ _. c.at_) ))
+    | inr plain ↦
+        (let o = left_plain b p z s row mode plain far some room in
+         (o.0, (λ _. o.1), o.2, (λ m0 low. absurd (low (plain m0)))))
+    ]
+
+-- ---- One plane's row
+
+-- `o`, `z`: where the block's window starts in the work buffer, and the block's size; `w`: the
+-- columns a macroblock may write, its left border not counted; `wf`: the samples above that the
+-- first row keeps; `s`, `p0`: the plane's stride and the row's first pixel; `F0` the plane before;
+-- `m0`: the mode of the row's first macroblock.
+pub record Before (o z wf s p0 row x m0 : ℕ) (F0 W F : List ℕ) : Type 0 where
+  pub len : length F ≡ length F0
+  pub left : (r : ℕ) → r ≤ z → (row ≢ 0) ⊎ (1 ≤ r) → (x ≡ 0 → m0 ≡ 0 → row ≡ 0) → get_or W (o + r * 32 + side x z) 0 ≡ get_or F (p0 + z * x - s - 1 + r * s) 0
+  pub first : row ≡ 0 → (c : ℕ) → c ≤ wf → get_or W (o + c) 0 ≡ 127
+  pub ahead : row ≢ 0 → (k : ℕ) → k < p0 → get_or F k 0 ≡ get_or F0 k 0
+  pub copy : x ≡ 0 → m0 ≡ 0 → row ≢ 0 → (j : ℕ) → j < z → get_or F (p0 - 1 + j * s) 0 ≡ get_or F (p0 - s + j) 0
+
+-- The buffer `C` in which the macroblock is predicted, from the one before, `W`; `t`: the saved
+-- samples of the row above.
+pub record Brought (o z row x : ℕ) (t W C : List ℕ) : Type 0 where
+  pub left : (r : ℕ) → r ≤ z → get_or C (o + r * 32) 0 ≡ get_or W (o + r * 32 + side x z) 0
+  pub top : row ≢ 0 → (j : ℕ) → j < z → get_or C (o + 1 + j) 0 ≡ get_or t j 0
+  pub first : row ≡ 0 → (j : ℕ) → j < z → get_or C (o + 1 + j) 0 ≡ get_or W (o + 1 + j) 0
+
+side_le : (x z : ℕ) → side x z ≤ z
+side_le zero z = omega
+side_le (suc x) z = omega
+
+mod _ (o z wf s p0 row x m0 : ℕ) (big : z ≤ wf) (some : 1 ≤ z) (wide : z + 5 ≤ s) (far : s + 1 ≤ p0) where
+
+  p : ℕ
+  p = p0 + z * x
+
+  -- The borders are the same.
+  pub borders_same : (M : ℕ) (F0 W F G t C : List ℕ) → (x ≡ 0 → m0 ≡ M) → NoEdge x row M
+      → Before o z wf s p0 row x m0 F0 W F → Lifted row z s (p0 + z * x) x M F G
+      → Brought o z row x t W C → (row ≢ 0 → (j : ℕ) → j < z → get_or t j 0 ≡ get_or F0 (p0 + z * x - s + j) 0)
+      → z * x + z ≤ s → (r c : ℕ) → r ≤ z → c ≤ z → (r ≡ 0) ⊎ (c ≡ 0)
+      → get_or C (o + r * 32 + c) 0 ≡ get_or G (p0 + z * x - s - 1 + r * s + c) 0
+  borders_same M F0 W F G t C start plain b l br tops inside r c lr lc edge =
+      let pl : x ≡ 0 → m0 ≡ 0 → row ≡ 0 = λ x0 e. (plain (sym (start x0) ∙ e)).0 x0 in
+      let q : ℕ = p0 + z * x - s - 1 in
+      let at_left : (r : ℕ) → r ≤ z → get_or C (o + r * 32 + 0) 0 ≡ get_or G (q + r * s + 0) 0 =
+          λ r lr.
+            let e1 : o + r * 32 + 0 ≡ o + r * 32 = omega in
+            let e2 : q + r * s ≡ q + r * s + 0 = omega in
+            ap (λ k. get_or C k 0) e1 ∙ br.left r lr
+            ∙ (let ways : (row ≢ 0) ⊎ ((row ≡ 0) × (1 ≤ r)) ⊎ ((row ≡ 0) × (r ≡ 0)) = omega in
+               elim ways [
+                 inl low ↦ b.left r lr (inl low) pl ∙ sym (l.out (q + r * s) (inl low))
+               | inr w ↦ elim w [
+                   inl u ↦
+                     (let down : s ≤ r * s = le_times r s u.1 in
+                      b.left r lr (inr u.1) pl ∙ sym (l.out (q + r * s) (inr (inr (omega (down, wide, far))))))
+                 | inr u ↦
+                     (let e3 : o + r * 32 + side x z ≡ o + side x z = omega (u.1) in
+                      let e4 : q + r * s ≡ q = ap (λ r. q + r * s) u.1 ∙ omega in
+                      ap (λ k. get_or W k 0) e3 ∙ b.first u.0 (side x z) (omega (side_le x z, big))
+                      ∙ sym (l.on u.0 (λ e. (plain e).1 u.0) (q + r * s) (omega (e4)) (omega (e4, far))))
+                 ]
+               ])
+            ∙ ap (λ k. get_or G k 0) e2 in
+      let ways : (c ≡ 0) ⊎ ((r ≡ 0) × (1 ≤ c)) = omega (edge) in
+      elim ways [
+        inl e ↦ ap (λ c. get_or C (o + r * 32 + c) 0) e ∙ at_left r lr ∙ ap (λ c. get_or G (q + r * s + c) 0) (sym e)
+      | inr u ↦
+          (let j : ℕ = c - 1 in
+           let lj : j < z = omega (u.1, lc) in
+           let e1 : o + r * 32 + c ≡ o + 1 + j = omega (u.0, u.1) in
+           let zero_row : r * s ≡ 0 = ap (λ r. r * s) u.0 ∙ omega in
+           let e2 : q + r * s + c ≡ p0 + z * x - s + j = omega (zero_row, u.1, far) in
+           ap (λ k. get_or C k 0) e1
+           ∙ (let ways : (row ≡ 0) ⊎ (row ≢ 0) = omega in
+              elim ways [
+                inl top ↦
+                  (let e3 : o + 1 + j ≡ o + c = omega (u.1) in
+                   br.first top j lj ∙ ap (λ k. get_or W k 0) e3 ∙ b.first top c (omega (lc, big))
+                   ∙ sym (l.on top (λ e. (plain e).1 top) (p0 + z * x - s + j) (omega (far)) (omega (lj))))
+              | inr low ↦
+                  (let k_in : p0 + z * x - s + j < p0 = omega (lj, inside, far) in
+                   br.top low j lj ∙ tops low j lj ∙ sym (b.ahead low (p0 + z * x - s + j) k_in)
+                   ∙ sym (l.out (p0 + z * x - s + j) (inl low)))
+              ])
+           ∙ ap (λ k. get_or G k 0) (sym e2))
+      ]
+    where
+      le_times : (r s : ℕ) → 1 ≤ r → s ≤ r * s
+      le_times zero s some = absurd (omega only some)
+      le_times (suc r) s some = omega (row_more r s)
+
+  -- The same for the predictor, whose mode is `m` in libwebp's numbers and `M` in the specification's.
+  pub edge_same : (m M : ℕ) (F0 W F G t C : List ℕ) → (x ≡ 0 → m0 ≡ M) → (m ≡ 0 → M ≡ 0)
+      → Before o z wf s p0 row x m0 F0 W F → Lifted row z s (p0 + z * x) x M F G
+      → Brought o z row x t W C → (row ≢ 0 → (j : ℕ) → j < z → get_or t j 0 ≡ get_or F0 (p0 + z * x - s + j) 0)
+      → z * x + z ≤ s → Bytes W → (M ≡ 0 → m ≡ 0) → EdgeSame x row m z s o (p0 + z * x) C G
+  edge_same m M F0 W F G t C start to b l br tops inside bytes back =
+      let q : ℕ = p0 + z * x in
+      let plain : NoEdge x row m → EdgeSame x row m z s o q C G =
+          λ h. inl (no_edge x row m h, borders_same M F0 W F G t C start (λ e. h (back e)) b l br tops inside) in
+      let ways : (m ≢ 0) ⊎ ((x ≡ 0) × (row ≢ 0) × (m ≡ 0)) ⊎ ((x ≢ 0) × (row ≡ 0) × (m ≡ 0)) ⊎ ((x ≡ 0) × (row ≡ 0)) ⊎ ((x ≢ 0) × (row ≢ 0)) = omega in
+      elim ways [
+        inl ne ↦ plain (λ e. absurd (ne e))
+      | inr w ↦ elim w [
+          inl a ↦
+            (let z0 : z * x ≡ 0 = ap (λ x. z * x) a.0 ∙ omega in
+             inr (inl (a.0, a.1, a.2
+                      , (λ j lj. br.top a.1 j lj ∙ tops a.1 j lj ∙ sym (b.ahead a.1 (q - s + j) (omega (lj, wide, far, z0))) ∙ sym (l.out (q - s + j) (inl a.1)))
+                      , (λ j lj.
+                          let e1 : q - 1 + j * s ≡ p0 - 1 + j * s = omega (z0) in
+                          let e2 : p0 - s + j ≡ q - s + j = omega (z0) in
+                          l.out (q - 1 + j * s) (inl a.1) ∙ ap (λ k. get_or F k 0) e1 ∙ b.copy a.0 (start a.0 ∙ to a.2) a.1 j lj
+                          ∙ ap (λ k. get_or F k 0) e2 ∙ sym (l.out (q - s + j) (inl a.1))))))
+        | inr w ↦ elim w [
+            inl a ↦
+              (let there : (j : ℕ) → j < z → get_or W (o + (1 + j) * 32 + side x z) 0 ≡ get_or F (q - 1 + j * s) 0 =
+                   λ j lj.
+                     let e : q - s - 1 + (1 + j) * s ≡ q - 1 + j * s = omega (row_more j s, far) in
+                     b.left (1 + j) (omega (lj)) (inr omega) (λ x0. absurd (a.0 x0)) ∙ ap (λ k. get_or F k 0) e in
+               let same : (j : ℕ) → j < z → get_or G (q - 1 + j * s) 0 ≡ get_or F (q - 1 + j * s) 0 =
+                   λ j lj. l.out (q - 1 + j * s) (inr (inr (omega (wide, far)))) in
+               inr (inr (a.0, a.1, a.2
+                        , (λ j lj.
+                            let e : o + 32 + j * 32 ≡ o + (1 + j) * 32 = omega in
+                            ap (λ k. get_or C k 0) e ∙ br.left (1 + j) (omega (lj)) ∙ there j lj ∙ sym (same j lj))
+                        , (λ j lj.
+                            let low : get_or F (q - 1 + j * s) 0 < 256 = omega (there j lj, bytes (o + (1 + j) * 32 + side x z)) in
+                            let cut : get_or F (q - 1 + j * s) 0 % 256 ≡ get_or F (q - 1 + j * s) 0 = omega (low) in
+                            l.copy a.1 (to a.2) a.0 j lj ∙ cut ∙ sym (same j lj)))))
+          | inr w ↦ elim w [
+              inl a ↦ plain (λ _. ((λ _. a.1), (λ _. a.0)))
+            | inr a ↦ plain (λ _. ((λ e. absurd (a.0 e)), (λ e. absurd (a.1 e))))
+            ]
+          ]
+        ]
+      ]
+
+  -- After the macroblock.
+  pub before_next : (w M : ℕ) (F0 W F G W' F' : List ℕ) → Before o z wf s p0 row x m0 F0 W F → Lifted row z s (p0 + z * x) x M F G
+      → Step row o z w s (p0 + z * x) W' G F'
+      → (row ≡ 0 → (c : ℕ) → c ≤ wf → get_or W' (o + c) 0 ≡ 127) → Before o z wf s p0 row (suc x) m0 F0 W' F'
+  before_next w M F0 W F G W' F' b l st top =
+      record {
+        len = st.len ∙ l.len ∙ b.len;
+        left = λ r lr away _.
+          let e : p0 + z * x - s - 1 + r * s + z ≡ p0 + z * suc x - s - 1 + r * s = omega (far, times_suc z x) in
+          st.same r z lr some omega away ∙ ap (λ k. get_or F' k 0) e;
+        first = top;
+        ahead = λ low k lt.
+          st.kept k (λ r c r1 _ c1 _ e. omega (e, lt, far, c1, down r r1))
+          ∙ l.out k (inl low) ∙ b.ahead low k lt;
+        copy = λ e. absurd (omega only e);
+      }
+    where
+      times_suc : (z x : ℕ) → z * suc x ≡ z * x + z
+      times_suc z x = grind
+      down : (r : ℕ) → 1 ≤ r → s ≤ r * s
+      down zero some = absurd (omega only some)
+      down (suc r) some = omega (row_more r s)
+
+-- ---- The pixels done
+
+-- The first `x` macroblocks of the plane are those that the work buffer held.
+abbrev pub Given : (o z s p0 x : ℕ) (V : ℕ → List ℕ) (F : List ℕ) → Type 0
+Given o z s p0 x V F =
+    (x' r c : ℕ) → x' < x → r < z → c < z → get_or F (p0 + z * x' + r * s + c) 0 ≡ get_or (V x') (o + 33 + r * 32 + c) 0
+
+pub given_next : (o z w s p0 row x M : ℕ) (V : ℕ → List ℕ) (F G W' F' : List ℕ) → w ≤ z + 5 → z * x + z + 5 ≤ s → s + 1 ≤ p0
+    → Given o z s p0 x V F → Lifted row z s (p0 + z * x) x M F G → Step row o z w s (p0 + z * x) W' G F' → W' ≡ V x
+    → Given o z s p0 (suc x) V F'
+given_next o z w s p0 row x M V F G W' F' narrow inside far old l st here x' r c lx lr lc =
+    let ways : (x' < x) ⊎ (x' ≡ x) = omega (lx) in
+    elim ways [
+      inl lt ↦
+        (let left_of : z * x' + z ≤ z * x = times_lt z x' x lt in
+         let k : ℕ = p0 + z * x' + r * s + c in
+         st.kept k
+           (λ r' c' r1 _ c1 lw e.
+             let same : p0 + r * s + (z * x' + c) ≡ p0 + (r' - 1) * s + (z * x + (c' - 1)) = omega (e, r1, c1, far, up r' r1) in
+             let i = cell_inj p0 s s r (z * x' + c) (r' - 1) (z * x + (c' - 1)) omega (omega (left_of, lc, inside)) (omega (lw, narrow, inside)) same in
+             omega (i.1, left_of, lc))
+         ∙ l.out k (inr (inr (omega (inside)))) ∙ old x' r c lt lr lc)
+    | inr e ↦
+        (let e1 : p0 + z * x' + r * s + c ≡ p0 + z * x - s - 1 + suc r * s + suc c = omega (far, ap (λ q. z * q) e) in
+         let e2 : o + suc r * 32 + suc c ≡ o + 33 + r * 32 + c = omega in
+         ap (λ k. get_or F' k 0) e1 ∙ sym (st.same (suc r) (suc c) lr omega lc (inr omega)) ∙ ap (λ k. get_or W' k 0) e2
+         ∙ ap (λ l. get_or l (o + 33 + r * 32 + c) 0) (here ∙ ap V (sym e)))
+    ]
+  where
+    times_lt : (z a b : ℕ) → a < b → z * a + z ≤ z * b
+    times_lt z a b lt =
+        let d : ℕ = b - suc a in
+        let is : b ≡ suc a + d = omega (lt) in
+        let e : z * b ≡ z * a + z + z * d = ap (λ b. z * b) is ∙ grind in
+        omega (e)
+    up : (r : ℕ) → 1 ≤ r → r * s ≡ (r - 1) * s + s
+    up r some = row_less r s some

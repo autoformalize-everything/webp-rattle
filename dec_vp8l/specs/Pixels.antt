@@ -1,0 +1,1188 @@
+-- The specification's `decode_pixels` (spec/specs/Lossless.antt) one symbol at a time, and the
+-- port's lazily filled color cache against the specification's.
+
+from Rattle.dec_vp8l.specs.Shift use far_plane, far_value, near_value, reach
+from Rattle.dec_vp8l.specs.Block use
+    Copied, copied_spec_at, copy_pixels_cache, copy_pixels_length, copy_pixels_other, inserted
+from Rattle.dec_vp8l.specs.Copy use PlaneDistance, PrefixRead, plane_large, prefix_read
+from Rattle.dec_vp8l.specs.Reader use InPlace, read_at, room_less
+from Rattle.dec_vp8l.specs.Symbol use SymbolReadAt, decode_span, symbol_fits
+from Rattle.dec_vp8l.specs.Tables use GroupHeld, HeldAt, code_of, held_refers
+from Rattle.utils_vp8l.specs.BitReader use Filled, loaded_not_eos, is_end_of_stream
+from Rattle.utils_vp8l.types use huffman_utils-HTreeGroup as HTreeGroup
+from Rattle.utils_vp8l.types use huffman_utils-HTreeRef as HTreeRef
+from Rattle.utils_vp8l.types use huffman_utils-HuffmanCode as HuffmanCode
+from Rattle.utils_vp8l.types use huffman_utils-HuffmanTables as HuffmanTables
+from Rattle.webp_lemmas.specs.PrefixBuild use build_cases, build_sound, coded_lt, coded_single
+from Rattle.webp_lemmas.specs.PrefixLaws use matches_iff, pos_of_ne
+from Rattle.webp_spec.specs.Prefix use Code, build
+from native.Bits use bit_and-two-pow-sub-one, bit_or-div-two-pow, bit_or-zero, two-pow-pos
+from native.Nat use le-div_iff_mul-le, mul_comm
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other, at_set_same
+from native.Nat use add-mul-div_left, add-mul-mod_self_left, div-eq_of_lt, mod-add-div, mod-eq_of_lt
+from Rattle.utils_vp8l.specs.BitReader use Loaded, Reads, Room, position, ready_room
+from Rattle.utils_vp8l.types use bit_reader_utils-VP8LBitReader as BitReader
+from Rattle.dec_vp8l.specs.Monad use bind_some, guard_bind, if_some, pure_some
+from Rattle.utils_vp8l.specs.ColorCache use Caches, Inserts, Looked
+from Rattle.utils_vp8l.types use color_cache_utils-VP8LColorCache as ColorCache
+from Rattle.webp_spec.specs.Core use if◌then◌else◌
+from Rattle.webp_spec.specs.Lossless use
+    Group, M, MetaInfo, and_then, argb, cache_insert, copy_pixels, decode_pixels, decode_pixels_fuel, distance_map,
+    group_index, or_throw, plane_code_to_distance, prefix_value_minus_one, spec_prims
+from RattleIntegers.Integer use ltb_ℤ, positive_part
+from RattleIntegers.Proofs.Integer use integers
+from native.List use get_or-set-ne, get_or-set_same, length-set
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use get_elem?, get_or, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- The remaining computation
+
+-- What is left of `decode_pixels` at pixel `i`, with the pixels `px`, the color cache `cache`
+-- and the bit position `at`, gives `R` (the image and the final position). The fuel is the
+-- specification's termination measure or more.
+abbrev pub Pending : List ℕ → (w h cb : ℕ) → List Group → Option MetaInfo → ℕ → List ℕ → List ℕ → ℕ → List ℕ × ℕ
+    → Type 0
+Pending d w h cb groups mi i px cache at R =
+    (fuel : ℕ) × (w * h - i ≤ fuel)
+    × (decode_pixels_fuel fuel spec_prims d w h cb groups mi i px cache at ≡ Some R)
+
+-- A literal whose green symbol `s` ended at `q1`: red, blue, alpha, and the rest.
+abbrev pub LiteralStep : List ℕ → (w h cb : ℕ) → List Group → Option MetaInfo → ℕ → List ℕ → List ℕ → Group
+    → ℕ → ℕ → List ℕ × ℕ → Type 0
+LiteralStep d w h cb groups mi i px cache g s q1 R =
+    (r : ℕ) × (b : ℕ) × (a : ℕ) × (q2 : ℕ) × (q3 : ℕ) × (q4 : ℕ)
+    × (g.red.decode q1 ≡ Some (r, q2)) × (g.blue.decode q2 ≡ Some (b, q3)) × (g.alpha.decode q3 ≡ Some (a, q4))
+    × Pending d w h cb groups mi (suc i) (set px i (argb a r s b)) (cache_insert cb cache (argb a r s b)) q4 R
+
+-- A backward reference whose length symbol `s` ended at `q1`: the length's extra bits, the
+-- distance symbol and its extra bits, the two checks, and the rest.
+abbrev pub CopyStep : List ℕ → (w h cb : ℕ) → List Group → Option MetaInfo → ℕ → List ℕ → List ℕ → Group
+    → ℕ → ℕ → List ℕ × ℕ → Type 0
+CopyStep d w h cb groups mi i px cache g s q1 R =
+    (lm : ℕ) × (q2 : ℕ) × (ds : ℕ) × (q3 : ℕ) × (dm : ℕ) × (q4 : ℕ)
+    × (prefix_value_minus_one spec_prims d (s - 256) q1 ≡ Some (lm, q2))
+    × (g.dist.decode q2 ≡ Some (ds, q3))
+    × (prefix_value_minus_one spec_prims d ds q3 ≡ Some (dm, q4))
+    × (plane_code_to_distance w (dm + 1) ≤ i)
+    × (i + (lm + 1) ≤ w * h)
+    × Pending d w h cb groups mi (i + lm + 1)
+        (copy_pixels cb (plane_code_to_distance w (dm + 1)) (lm + 1) i px cache).0
+        (copy_pixels cb (plane_code_to_distance w (dm + 1)) (lm + 1) i px cache).1 q4 R
+
+-- A color cache code `s` that ended at `q1`.
+abbrev pub CacheStep : List ℕ → (w h cb : ℕ) → List Group → Option MetaInfo → ℕ → List ℕ → List ℕ → ℕ → ℕ
+    → List ℕ × ℕ → Type 0
+CacheStep d w h cb groups mi i px cache s q1 R =
+    Pending d w h cb groups mi (suc i) (set px i (get_or cache (s - (256 + 24)) 0))
+      (cache_insert cb cache (get_or cache (s - (256 + 24)) 0)) q1 R
+
+-- One symbol of `decode_pixels`: the pixel's group, its green symbol, and one of the three kinds.
+abbrev pub PixelStep : List ℕ → (w h cb : ℕ) → List Group → Option MetaInfo → ℕ → List ℕ → List ℕ → ℕ
+    → List ℕ × ℕ → Type 0
+PixelStep d w h cb groups mi i px cache at R =
+    (g : Group) × (get_elem? groups (group_index mi (i % w) (i / w)) ≡ Some g)
+    × (s : ℕ) × (q1 : ℕ) × (g.green.decode at ≡ Some (s, q1))
+    × (((s < 256) × LiteralStep d w h cb groups mi i px cache g s q1 R)
+       ⊎ (((256 ≤ s) × (s < 280) × CopyStep d w h cb groups mi i px cache g s q1 R)
+          ⊎ ((280 ≤ s) × CacheStep d w h cb groups mi i px cache s q1 R)))
+
+-- A line `x ← or_throw o` that was passed.
+or_bind : {A B : Type 0} → (o : Option A) (at : ℕ) (f : A → M B) (r : B × ℕ)
+    → and_then (or_throw o at) f ≡ Some r → (x : A) × (o ≡ Some x) × (f x at ≡ Some r)
+or_bind None at f r h = absurd (cc h)
+or_bind (Some a) at f r h = (a, refl, h)
+
+step_fuel : (fuel : ℕ) (d : List ℕ) (w h cb : ℕ) (groups : List Group) (mi : Option MetaInfo) (i : ℕ)
+    (px cache : List ℕ) (at : ℕ) (R : List ℕ × ℕ) → w * h - i ≤ fuel
+    → decode_pixels_fuel fuel spec_prims d w h cb groups mi i px cache at ≡ Some R → i < w * h
+    → PixelStep d w h cb groups mi i px cache at R
+unfolding decode_pixels_fuel
+step_fuel zero d w h cb groups mi i px cache at R le given lt = absurd (omega (le, lt))
+step_fuel (suc fuel) d w h cb groups mi i px cache at R le given lt =
+    elim (if_some (ltb i (w * h)) _ _ at R given) [
+      inr out ↦ absurd (grind only (out.0, lt))
+    | inl in_ ↦
+        let b1 = or_bind (get_elem? groups (group_index mi (i % w) (i / w))) at _ R in_.1 in
+        let g = b1.0 in
+        let b2 = bind_some (g.green.decode at) _ R b1.2 in
+        let s = b2.0 in
+        let q1 = b2.1 in
+        elim (if_some (ltb s 256) _ _ q1 R b2.3) [
+          inl lit ↦
+            let c1 = bind_some (g.red.decode q1) _ R lit.1 in
+            let c2 = bind_some (g.blue.decode c1.1) _ R c1.3 in
+            let c3 = bind_some (g.alpha.decode c2.1) _ R c2.3 in
+            ( g, b1.1, s, q1, b2.2
+            , inl ( grind only (lit.0)
+                  , (c1.0, c2.0, c3.0, c1.1, c2.1, c3.1, c1.2, c2.2, c3.2, (fuel, omega (le, lt), c3.3)) ) )
+        | inr far ↦
+            elim (if_some (ltb s (256 + 24)) _ _ q1 R far.1) [
+              inl ref ↦
+                let c1 = bind_some (prefix_value_minus_one spec_prims d (s - 256) q1) _ R ref.1 in
+                let c2 = bind_some (g.dist.decode c1.1) _ R c1.3 in
+                let c3 = bind_some (prefix_value_minus_one spec_prims d c2.0 c2.1) _ R c2.3 in
+                let dist = plane_code_to_distance w (c3.0 + 1) in
+                let c4 = guard_bind (ltb i dist) c3.1 _ R c3.3 in
+                let c5 = guard_bind (ltb (w * h) (i + (c1.0 + 1))) c3.1 _ R c4.1 in
+                ( g, b1.1, s, q1, b2.2
+                , inr (inl ( grind only (far.0)
+                           , grind only (ref.0)
+                           , ( c1.0, c1.1, c2.0, c2.1, c3.0, c3.1, c1.2, c2.2, c3.2
+                             , grind only (c4.0)
+                             , grind only (c5.0)
+                             , (fuel, omega (le, lt), c5.1) ) )) )
+            | inr key ↦
+                ( g, b1.1, s, q1, b2.2
+                , inr (inr ( grind only (key.0), (fuel, omega (le, lt), key.1) )) )
+            ]
+        ]
+    ]
+
+pub pixels_step : (d : List ℕ) (w h cb : ℕ) (groups : List Group) (mi : Option MetaInfo) (i : ℕ)
+    (px cache : List ℕ) (at : ℕ) (R : List ℕ × ℕ) → Pending d w h cb groups mi i px cache at R → i < w * h
+    → PixelStep d w h cb groups mi i px cache at R
+pixels_step d w h cb groups mi i px cache at R rest lt =
+    step_fuel rest.0 d w h cb groups mi i px cache at R rest.1 rest.2 lt
+
+end_fuel : (fuel : ℕ) (d : List ℕ) (w h cb : ℕ) (groups : List Group) (mi : Option MetaInfo) (i : ℕ)
+    (px cache : List ℕ) (at : ℕ) (R : List ℕ × ℕ)
+    → decode_pixels_fuel fuel spec_prims d w h cb groups mi i px cache at ≡ Some R → w * h ≤ i
+    → (R.0 ≡ px) × (R.1 ≡ at)
+unfolding decode_pixels_fuel
+end_fuel zero d w h cb groups mi i px cache at R given ge = pure_some px at R given
+end_fuel (suc fuel) d w h cb groups mi i px cache at R given ge =
+    elim (if_some (ltb i (w * h)) _ _ at R given) [
+      inl in_ ↦ absurd (grind only (in_.0, ge))
+    | inr out ↦ pure_some px at R out.1
+    ]
+
+-- Past the last pixel, the image is `px` and no bit is read.
+pub pixels_end : (d : List ℕ) (w h cb : ℕ) (groups : List Group) (mi : Option MetaInfo) (i : ℕ)
+    (px cache : List ℕ) (at : ℕ) (R : List ℕ × ℕ) → Pending d w h cb groups mi i px cache at R → w * h ≤ i
+    → (R.0 ≡ px) × (R.1 ≡ at)
+pixels_end d w h cb groups mi i px cache at R rest ge =
+    end_fuel rest.0 d w h cb groups mi i px cache at R rest.2 ge
+
+settled_by : (n : ℕ) (d : List ℕ) (w h cb : ℕ) (groups : List Group) (mi : Option MetaInfo) (i : ℕ)
+    (px cache : List ℕ) (at : ℕ) (R : List ℕ × ℕ) → w * h - i ≤ n → Pending d w h cb groups mi i px cache at R
+    → (k : ℕ) → k < i → get_or R.0 k 0 ≡ get_or px k 0
+settled_by zero d w h cb groups mi i px cache at R le rest k lt =
+    ap (λ l. get_or l k 0) (pixels_end d w h cb groups mi i px cache at R rest (omega (le))).0
+settled_by (suc n) d w h cb groups mi i px cache at R le rest k lt =
+    let cases : (w * h ≤ i) ⊎ (i < w * h) = omega in
+    elim cases [
+      inl past ↦ ap (λ l. get_or l k 0) (pixels_end d w h cb groups mi i px cache at R rest past).0
+    | inr more ↦
+        let step = pixels_step d w h cb groups mi i px cache at R rest more in
+        let s = step.2 in
+        elim step.5 [
+          inl way ↦
+            let l = way.1 in
+            let p = argb l.2 l.0 s l.1 in
+            settled_by n d w h cb groups mi (suc i) (set px i p) (cache_insert cb cache p) l.5 R (omega (le, more)) l.9 k
+              (omega (lt))
+            ∙ get_or-set-ne px i k p 0 (omega (lt))
+        | inr other ↦
+            elim other [
+              inl way ↦
+                let c = way.2 in
+                let dist = plane_code_to_distance w (c.4 + 1) in
+                let got = copy_pixels cb dist (c.0 + 1) i px cache in
+                settled_by n d w h cb groups mi (i + c.0 + 1) got.0 got.1 c.5 R (omega (le, more)) c.11 k (omega (lt))
+                ∙ copy_pixels_other cb dist (c.0 + 1) i px cache k (inl lt)
+            | inr way ↦
+                let p = get_or cache (s - (256 + 24)) 0 in
+                settled_by n d w h cb groups mi (suc i) (set px i p) (cache_insert cb cache p) step.3 R (omega (le, more))
+                  way.1 k (omega (lt))
+                ∙ get_or-set-ne px i k p 0 (omega (lt))
+            ]
+        ]
+    ]
+
+-- A decoded pixel stays: the result has the pixels below `i` that `px` has (P18).
+pub pixels_settled : (d : List ℕ) (w h cb : ℕ) (groups : List Group) (mi : Option MetaInfo) (i : ℕ)
+    (px cache : List ℕ) (at : ℕ) (R : List ℕ × ℕ) → Pending d w h cb groups mi i px cache at R
+    → (k : ℕ) → k < i → get_or R.0 k 0 ≡ get_or px k 0
+pixels_settled d w h cb groups mi i px cache at R rest =
+    settled_by (w * h - i) d w h cb groups mi i px cache at R omega rest
+
+length_by : (n : ℕ) (d : List ℕ) (w h cb : ℕ) (groups : List Group) (mi : Option MetaInfo) (i : ℕ)
+    (px cache : List ℕ) (at : ℕ) (R : List ℕ × ℕ) → w * h - i ≤ n → Pending d w h cb groups mi i px cache at R
+    → length R.0 ≡ length px
+length_by zero d w h cb groups mi i px cache at R le rest =
+    ap (λ l. length l) (pixels_end d w h cb groups mi i px cache at R rest (omega (le))).0
+length_by (suc n) d w h cb groups mi i px cache at R le rest =
+    let cases : (w * h ≤ i) ⊎ (i < w * h) = omega in
+    elim cases [
+      inl past ↦ ap (λ l. length l) (pixels_end d w h cb groups mi i px cache at R rest past).0
+    | inr more ↦
+        let step = pixels_step d w h cb groups mi i px cache at R rest more in
+        let s = step.2 in
+        elim step.5 [
+          inl way ↦
+            let l = way.1 in
+            let p = argb l.2 l.0 s l.1 in
+            length_by n d w h cb groups mi (suc i) (set px i p) (cache_insert cb cache p) l.5 R (omega (le, more)) l.9
+            ∙ length-set px i p
+        | inr other ↦
+            elim other [
+              inl way ↦
+                let c = way.2 in
+                let dist = plane_code_to_distance w (c.4 + 1) in
+                let got = copy_pixels cb dist (c.0 + 1) i px cache in
+                length_by n d w h cb groups mi (i + c.0 + 1) got.0 got.1 c.5 R (omega (le, more)) c.11
+                ∙ copy_pixels_length cb dist (c.0 + 1) i px cache
+            | inr way ↦
+                let p = get_or cache (s - (256 + 24)) 0 in
+                length_by n d w h cb groups mi (suc i) (set px i p) (cache_insert cb cache p) step.3 R (omega (le, more))
+                  way.1
+                ∙ length-set px i p
+            ]
+        ]
+    ]
+
+pub pixels_length : (d : List ℕ) (w h cb : ℕ) (groups : List Group) (mi : Option MetaInfo) (i : ℕ)
+    (px cache : List ℕ) (at : ℕ) (R : List ℕ × ℕ) → Pending d w h cb groups mi i px cache at R → length R.0 ≡ length px
+pixels_length d w h cb groups mi i px cache at R rest = length_by (w * h - i) d w h cb groups mi i px cache at R omega rest
+
+-- `decode_pixels` as `decode_data` calls it (and from any pixel).
+pub pixels_start : (d : List ℕ) (w h cb : ℕ) (groups : List Group) (mi : Option MetaInfo) (i : ℕ)
+    (px cache : List ℕ) (at : ℕ) (R : List ℕ × ℕ)
+    → decode_pixels spec_prims d w h cb groups mi i px cache at ≡ Some R
+    → Pending d w h cb groups mi i px cache at R
+pixels_start d w h cb groups mi i px cache at R given = (w * h - i, omega, given)
+
+-- ---- The distance
+
+clamp_positive : (t : Bool) (dist : ℤ) → t ≡ ltb_ℤ dist (pos 1) → 1 ≤ (if t then 1 else positive_part dist)
+clamp_positive true dist is = omega
+clamp_positive false dist is = grind integers
+
+-- The specification's distance is at least one, for every distance code.
+pub plane_positive : (w code : ℕ) → 1 ≤ plane_code_to_distance w code
+unfolding plane_code_to_distance
+plane_positive w code =
+    let cases : (120 < code) ⊎ (code ≤ 120) = omega in
+    elim cases [
+      inl large ↦ omega (plane_large w code large)
+    | inr small ↦
+        let test : ltb 120 code ≡ false = grind in
+        let offset = get_or distance_map (code - 1) (pos 0, pos 0) in
+        let dist = offset.0 +ℤ offset.1 *ℤ pos w in
+        let same : plane_code_to_distance w code ≡ (if ltb_ℤ dist (pos 1) then 1 else positive_part dist) =
+            ap (λ t. if t then code - 120 else (if ltb_ℤ dist (pos 1) then 1 else positive_part dist)) test in
+        omega (same, clamp_positive (ltb_ℤ dist (pos 1)) dist refl)
+    ]
+
+-- ---- The color cache, filled late
+
+-- `inserted` over two stretches.
+inserted_join : (cb : ℕ) (px : List ℕ) (a n b i j : ℕ) (cache : List ℕ) → n ≡ a + b → j ≡ i + a
+    → inserted cb px i n cache ≡ inserted cb px j b (inserted cb px i a cache)
+unfolding inserted
+inserted_join cb px zero n b i j cache n_is j_is =
+    let n_b : n ≡ b = omega in
+    let j_i : i ≡ j = omega in
+    ap (λ x. inserted cb px i x cache) n_b ∙ ap (λ x. inserted cb px x b cache) j_i
+inserted_join cb px (suc a) zero b i j cache n_is j_is = absurd omega
+inserted_join cb px (suc a) (suc n) b i j cache n_is j_is =
+    inserted_join cb px a n b (suc i) j (cache_insert cb cache (get_or px i 0)) omega omega
+
+-- `inserted` reads the pixels of its stretch only.
+inserted_same : (cb : ℕ) (px px' : List ℕ) (n i : ℕ) (cache : List ℕ)
+    → ((k : ℕ) → i ≤ k → k < i + n → get_or px' k 0 ≡ get_or px k 0)
+    → inserted cb px' i n cache ≡ inserted cb px i n cache
+unfolding inserted
+inserted_same cb px px' zero i cache same = refl
+inserted_same cb px px' (suc n) i cache same =
+    ap (λ p. inserted cb px' (suc i) n (cache_insert cb cache p)) (same i omega omega)
+    ∙ inserted_same cb px px' n (suc i) (cache_insert cb cache (get_or px i 0)) (λ k lo hi. same k omega omega)
+
+-- One pixel inserted.
+pub inserted_one : (cb : ℕ) (px : List ℕ) (i : ℕ) (cache : List ℕ)
+    → inserted cb px i 1 cache ≡ cache_insert cb cache (get_or px i 0)
+unfolding inserted
+inserted_one cb px i cache = refl
+
+-- The port's color cache `cc` is behind the specification's `cache`: it holds the cache as it
+-- was at pixel `lc` (the port's `last_cached`, as a pixel of the image), and the pixels
+-- `px[lc .. i)` are still to be inserted, in order. Without a color cache (`cb ≡ 0`) the
+-- specification never reads its cache and the port has none.
+abbrev pub Behind : ℕ → ColorCache → List ℕ → ℕ → ℕ → List ℕ → Type 0
+Behind cb cc px lc i cache =
+    (lc ≤ i)
+    × ((cb ≡ 0) ⊎ ((base : List ℕ) × Caches cc cb base × (cache ≡ inserted cb px lc (i - lc) base)))
+
+-- A cache that is up to date is not behind.
+pub behind_start : (cb : ℕ) (cc : ColorCache) (px : List ℕ) (i : ℕ) (cache : List ℕ)
+    → (cb ≡ 0) ⊎ Caches cc cb cache → Behind cb cc px i i cache
+unfolding inserted
+behind_start cb cc px i cache given =
+    let none : 0 ≡ i - i = omega in
+    ( omega
+    , elim given [
+        inl nc ↦ inl nc
+      | inr caches ↦ inr (cache, caches, ap (λ n. inserted cb px i n cache) none)
+      ] )
+
+-- One turn of `while (last_cached < src) VP8LColorCacheInsert(color_cache, *last_cached++)`.
+pub behind_insert : (cb : ℕ) (cc cc' : ColorCache) (px : List ℕ) (lc i : ℕ) (cache : List ℕ)
+    → Behind cb cc px lc i cache → lc < i → Inserts cc (get_or px lc 0) cc'
+    → Behind cb cc' px (suc lc) i cache
+unfolding inserted
+behind_insert cb cc cc' px lc i cache behind lt ins =
+    let more : i - lc ≡ suc (i - suc lc) = omega in
+    ( omega
+    , elim behind.1 [
+        inl nc ↦ inl nc
+      | inr some ↦
+          inr ( cache_insert cb some.0 (get_or px lc 0)
+              , ins cb some.0 some.1
+              , some.2 ∙ ap (λ n. inserted cb px lc n some.0) more )
+      ] )
+
+-- Caught up (`last_cached ≡ src`): the port's cache is the specification's.
+pub behind_caught : (cb : ℕ) (cc : ColorCache) (px : List ℕ) (i : ℕ) (cache : List ℕ)
+    → Behind cb cc px i i cache → 1 ≤ cb → Caches cc cb cache
+unfolding inserted
+behind_caught cb cc px i cache behind has =
+    elim behind.1 [
+      inl nc ↦ absurd (omega (nc, has))
+    | inr some ↦
+        let none : i - i ≡ 0 = omega in
+        let same : cache ≡ some.0 = some.2 ∙ ap (λ n. inserted cb px i n some.0) none in
+        subst (λ c. Caches cc cb c) (sym same) some.1
+    ]
+
+-- The specification went on by `n` pixels from `i`, inserting each (literals, a run of
+-- literals, a backward reference), and the port wrote the pixels without touching its cache.
+pub behind_more : (cb : ℕ) (cc : ColorCache) (px px' : List ℕ) (lc i n : ℕ) (cache cache' : List ℕ)
+    → Behind cb cc px lc i cache → ((k : ℕ) → k < i → get_or px' k 0 ≡ get_or px k 0)
+    → cache' ≡ inserted cb px' i n cache → Behind cb cc px' lc (i + n) cache'
+behind_more cb cc px px' lc i n cache cache' behind same grown =
+    ( omega (behind.0)
+    , elim behind.1 [
+        inl nc ↦ inl nc
+      | inr some ↦
+          let base = some.0 in
+          let old : inserted cb px lc (i - lc) base ≡ inserted cb px' lc (i - lc) base =
+              sym (inserted_same cb px px' (i - lc) lc base (λ k lo hi. same k (omega (hi, behind.0)))) in
+          let join : inserted cb px' lc (i + n - lc) base ≡ inserted cb px' i n (inserted cb px' lc (i - lc) base) =
+              inserted_join cb px' (i - lc) (i + n - lc) n lc i base (omega (behind.0)) (omega (behind.0)) in
+          inr ( base, some.1
+              , grown ∙ ap (λ c. inserted cb px' i n c) (some.2 ∙ old) ∙ sym join )
+      ] )
+
+-- A literal pixel (or a color cache code's pixel) `p` at `i`.
+pub behind_literal : (cb : ℕ) (cc : ColorCache) (px : List ℕ) (lc i p : ℕ) (cache : List ℕ)
+    → Behind cb cc px lc i cache → i < length px
+    → Behind cb cc (set px i p) lc (suc i) (cache_insert cb cache p)
+behind_literal cb cc px lc i p cache behind inside =
+    let next : i + 1 ≡ suc i = omega in
+    let here : cache_insert cb cache p ≡ inserted cb (set px i p) i 1 cache =
+        ap (λ c. cache_insert cb cache c) (sym (get_or-set_same px i p 0 inside))
+        ∙ sym (inserted_one cb (set px i p) i cache) in
+    subst (λ j. Behind cb cc (set px i p) lc j (cache_insert cb cache p)) next
+      (behind_more cb cc px (set px i p) lc i 1 cache (cache_insert cb cache p) behind
+         (λ k lt. get_or-set-ne px i k p 0 (omega (lt))) here)
+
+-- A backward reference of `n` pixels at `i`.
+pub behind_copy : (cb : ℕ) (cc : ColorCache) (px : List ℕ) (lc i dist n : ℕ) (cache : List ℕ)
+    → Behind cb cc px lc i cache → i + n ≤ length px
+    → Behind cb cc (copy_pixels cb dist n i px cache).0 lc (i + n) (copy_pixels cb dist n i px cache).1
+behind_copy cb cc px lc i dist n cache behind fits =
+    behind_more cb cc px (copy_pixels cb dist n i px cache).0 lc i n cache (copy_pixels cb dist n i px cache).1
+      behind (λ k lt. copy_pixels_other cb dist n i px cache k (inl lt))
+      (copy_pixels_cache cb dist n i px cache fits)
+
+-- ---- Room in the window after `GetCopyDistance` / `GetCopyLength`
+
+-- A prefix symbol with extra bits is read by `VP8LReadBits`, which refills the window: there
+-- is room for 56 bits after it. (Below 4 no bit is read, and `PrefixRead` keeps the room.)
+abbrev pub PrefixRoom : ℕ → BitReader → BitReader → Type 0
+PrefixRoom ps old new =
+    Loaded old → (n : ℕ) → Room old n → (ps - 2) / 2 ≤ n → n ≤ 56 → ps ≤ 51
+    → (v q : ℕ) → prefix_value_minus_one spec_prims old.buf.now ps (position old) ≡ Some (v, q)
+    → 4 ≤ ps → Room new 56
+
+pub prefix_room : (old new : BitReader) (ps e rd : ℕ) → e ≡ (ps - 2) / 2 ^ 1 → Reads old (e % 2 ^ 32) new rd
+    → PrefixRoom ps old new
+prefix_room old new ps e rd e_is reads loaded n room le n56 fits v q given large =
+    let d = old.buf.now in
+    let at = position old in
+    elim (prefix_read d ps at (v, q) given) [
+      inl none ↦ absurd (omega (none.0, large))
+    | inr extra ↦
+        let cast : e ≡ e % 2 ^ 32 = omega (e_is, fits) in
+        let got = read_at d old new e n rd at (subst (λ k. Reads old k new rd) (sym cast) reads) loaded room
+            (omega (e_is, le)) (omega (e_is, fits)) refl refl (omega (extra.1, e_is)) in
+        ready_room new got.1
+    ]
+
+-- ---- `ReadSymbol` moves the bit position only
+
+abbrev pub SameWindow : BitReader → BitReader → Type 0
+SameWindow old new =
+    (new.eos ≡ old.eos) × (new.val ≡ old.val) × (new.pos ≡ old.pos) × (new.buf.now ≡ old.buf.now)
+
+-- ---- Decoded symbols
+
+-- A decoded symbol is inside the alphabet.
+pub decoded_below : (d lens : List ℕ) (code : Code) → build d lens ≡ Some code → (at s q : ℕ)
+    → code.decode at ≡ Some (s, q) → s < length lens
+decoded_below d lens code built at s q decoded =
+    let cases = build_cases d lens code built in
+    elim cases.1 [
+      inl one ↦
+        let same : Some (s, q) ≡ Some (one.0, at) = sym decoded ∙ one.2 at in
+        let s_is : s ≡ one.0 = cc same in
+        omega (s_is, (coded_single lens one.0 one.1).1)
+    | inr many ↦
+        let sound = build_sound d lens code built many.0 at s q decoded in
+        let parts = (matches_iff d lens at s).0 sound.0 in
+        coded_lt lens s (pos_of_ne (get_or lens s 0) parts.0)
+    ]
+
+-- The red, blue and alpha codes of a group decode bytes (their alphabet has 256 symbols).
+abbrev pub ByteCodes : Group → Type 0
+ByteCodes g =
+    ((at s q : ℕ) → g.red.decode at ≡ Some (s, q) → s < 256)
+    × ((at s q : ℕ) → g.blue.decode at ≡ Some (s, q) → s < 256)
+    × ((at s q : ℕ) → g.alpha.decode at ≡ Some (s, q) → s < 256)
+
+-- `ReadSymbol` on the `k`-th tree of a held group, with room for a codeword.
+pub tree_read : (d : List ℕ) (tables : HuffmanTables) (hg : HTreeGroup) (g : Group) (k : ℕ) → k < 5
+    → GroupHeld d tables hg g → (ref : HTreeRef) → get_elem? hg.htrees k ≡ Some ref
+    → (old new : BitReader) (result : ℕ) → SymbolReadAt tables ref old new result → old.buf.now ≡ d
+    → Loaded old → (n : ℕ) → Room old n → 15 ≤ n
+    → (s q : ℕ) → (code_of g k).decode (position old) ≡ Some (s, q)
+    → (result ≡ s) × (position new ≡ q) × Loaded new × (new.buf.now ≡ d) × Room new (n - 15)
+tree_read d tables hg g k small held ref at old new result read buf loaded n room wide s q decoded =
+    let tree = held.2 k small in
+    let same : tree.0 ≡ ref = cc (tree.1, at) in
+    let part = subst (λ x. HeldAt tables x (held.0 k) (held.1 k)) same tree.2 in
+    let built : build old.buf.now (held.0 k) ≡ Some (code_of g k) = ap (λ x. build x (held.0 k)) buf ∙ tree.3 in
+    let fits = symbol_fits old n loaded room wide (held.0 k) (code_of g k) built s q decoded in
+    let span = decode_span old.buf.now (held.0 k) (code_of g k) built (position old) s q decoded in
+    let got = read loaded (held.0 k) (code_of g k) (held_refers tables ref (held.0 k) (held.1 k) part) built
+        s q decoded fits in
+    ( got.0, got.1, got.2.0, got.2.2 ∙ buf
+    , room_less new (n - (q - position old)) (n - 15) (got.2.3 n room (omega (span.1, wide))) (omega (span.1)) )
+
+-- ---- `DecodeLiterals`: a run of literals of one group
+
+-- The pixel as the port packs it.
+abbrev pub port_pixel : (alpha red green blue : ℕ) → ℕ
+port_pixel alpha red green blue =
+    bit_or (bit_or (bit_or (((alpha % (2 ^ 32)) * (2 ^ 24)) % (2 ^ 32)) (((red % (2 ^ 32)) * (2 ^ 16)) % (2 ^ 32)))
+                   (((green % (2 ^ 32)) * (2 ^ 8)) % (2 ^ 32)))
+           (blue % (2 ^ 32))
+
+pub literal_pixel : (a r s b : ℕ) → a < 256 → r < 256 → s < 256 → b < 256 → port_pixel a r s b ≡ argb a r s b
+literal_pixel a r s b la lr ls lb =
+    let ma : bit_and a 255 ≡ a = bit_and-two-pow-sub-one 8 a ∙ mod-eq_of_lt la in
+    let mr : bit_and r 255 ≡ r = bit_and-two-pow-sub-one 8 r ∙ mod-eq_of_lt lr in
+    let ms : bit_and s 255 ≡ s = bit_and-two-pow-sub-one 8 s ∙ mod-eq_of_lt ls in
+    let mb : bit_and b 255 ≡ b = bit_and-two-pow-sub-one 8 b ∙ mod-eq_of_lt lb in
+    let ea : ((a % (2 ^ 32)) * (2 ^ 24)) % (2 ^ 32) ≡ bit_and a 255 * 2 ^ 24 = omega (ma, la) in
+    let er : ((r % (2 ^ 32)) * (2 ^ 16)) % (2 ^ 32) ≡ bit_and r 255 * 2 ^ 16 = omega (mr, lr) in
+    let es : ((s % (2 ^ 32)) * (2 ^ 8)) % (2 ^ 32) ≡ bit_and s 255 * 2 ^ 8 = omega (ms, ls) in
+    let eb : b % (2 ^ 32) ≡ bit_and b 255 = omega (mb, lb) in
+    ap (λ x. bit_or (bit_or (bit_or x (((r % (2 ^ 32)) * (2 ^ 16)) % (2 ^ 32))) (((s % (2 ^ 32)) * (2 ^ 8)) % (2 ^ 32))) (b % (2 ^ 32))) ea
+    ∙ ap (λ x. bit_or (bit_or (bit_or (bit_and a 255 * 2 ^ 24) x) (((s % (2 ^ 32)) * (2 ^ 8)) % (2 ^ 32))) (b % (2 ^ 32))) er
+    ∙ ap (λ x. bit_or (bit_or (bit_or (bit_and a 255 * 2 ^ 24) (bit_and r 255 * 2 ^ 16)) x) (b % (2 ^ 32))) es
+    ∙ ap (λ x. bit_or (bit_or (bit_or (bit_and a 255 * 2 ^ 24) (bit_and r 255 * 2 ^ 16)) (bit_and s 255 * 2 ^ 8)) x) eb
+
+-- The row of a pixel of the image.
+pub row_below : (i w h : ℕ) → i < w * h → i / w < h
+row_below i w h lt =
+    let cases : (w ≡ 0) ⊎ (0 < w) = omega in
+    elim cases [
+      inl none ↦ absurd (omega (lt, ap (λ x. x * h) none))
+    | inr some ↦
+        let order : (i / w < h) ⊎ (h ≤ i / w) = omega in
+        elim order [
+          inl below ↦ below
+        | inr above ↦ absurd (omega ((le-div_iff_mul-le some).0 above, mul_comm h w, lt))
+        ]
+    ]
+
+-- Pixels of one row: `t` more columns.
+pub row_same : (i w t : ℕ) → i % w + t < w → ((i + t) % w ≡ i % w + t) × ((i + t) / w ≡ i / w)
+row_same i w t lt =
+    let x = i % w + t in
+    let split : i + t ≡ x + w * (i / w) = omega (mod-add-div i w) in
+    let pos_w : 0 < w = omega in
+    let none : x / w ≡ 0 = div-eq_of_lt lt in
+    ( ap (λ v. v % w) split ∙ add-mul-mod_self_left x w (i / w) ∙ mod-eq_of_lt lt
+    , ap (λ v. v / w) split ∙ add-mul-div_left x (i / w) pos_w ∙ ap (λ z. z + i / w) none ∙ omega )
+
+-- The pixels of a row up to the column `x | mask` have the group of `x`: `mask` is
+-- `hdr.huffman_mask`, all ones without an entropy image and `(1 << bits) - 1` with one.
+-- (Only pixels of the `w × h` image count: the entropy image has no entry for others.)
+abbrev pub Tile : Option MetaInfo → (mask w h : ℕ) → Type 0
+Tile mi mask w h =
+    (x x' y : ℕ) → x' < w → y < h → x ≤ x' → x' ≤ bit_or x mask → group_index mi x' y ≡ group_index mi x y
+
+pub tile_none : (mask w h : ℕ) → Tile None mask w h
+unfolding group_index
+tile_none mask w h x x' y in_w in_h le inside = refl
+
+div_mono : (a b k : ℕ) → 0 < k → a ≤ b → a / k ≤ b / k
+div_mono a b k some le =
+    let self : a / k ≤ a / k = omega in
+    let under : a / k * k ≤ a = (le-div_iff_mul-le some).0 self in
+    (le-div_iff_mul-le some).1 (omega (under, le))
+
+-- The columns from `x` to `x | mask` are in the tile of `x`.
+pub tile_top : (k mask x x' : ℕ) → mask ≡ 2 ^ k - 1 → x ≤ x' → x' ≤ bit_or x mask → x' / 2 ^ k ≡ x / 2 ^ k
+tile_top k mask x x' mask_is le inside =
+    let some : 0 < 2 ^ k = two-pow-pos k in
+    let none : (2 ^ k - 1) / 2 ^ k ≡ 0 = div-eq_of_lt (omega (some)) in
+    let top : bit_or x mask / 2 ^ k ≡ x / 2 ^ k =
+        ap (λ v. bit_or x v / 2 ^ k) mask_is ∙ bit_or-div-two-pow k x (2 ^ k - 1)
+        ∙ ap (λ v. bit_or (x / 2 ^ k) v) none ∙ bit_or-zero (x / 2 ^ k) in
+    let lo : x / 2 ^ k ≤ x' / 2 ^ k = div_mono x x' (2 ^ k) some le in
+    let hi : x' / 2 ^ k ≤ bit_or x mask / 2 ^ k = div_mono x' (bit_or x mask) (2 ^ k) some inside in
+    omega (lo, hi, top)
+
+pub tile_some : (m : MetaInfo) (mask w h : ℕ) → mask ≡ 2 ^ m.bits - 1 → Tile (Some m) mask w h
+unfolding group_index
+tile_some m mask w h mask_is x x' y in_w in_h le inside =
+    ap (λ v. get_or m.image (y / 2 ^ m.bits * m.width + v) 0 / 2 ^ 8 % 65536)
+      (tile_top m.bits mask x x' mask_is le inside)
+
+-- `n` pixels written from `src0`, the specification's from `i`: the port's buffer `data0`
+-- became `buf1`, the specification's `px`, `cache` became `px'`, `cache'`.
+abbrev pub RunPixels : (cb i : ℕ) (px cache : List ℕ) (src0 : ℕ) (data0 : List ℕ) (n : ℕ) (px' cache' buf1 : List ℕ)
+    → Type 0
+RunPixels cb i px cache src0 data0 n px' cache' buf1 =
+    (length px' ≡ length px) × ((k : ℕ) → k < i → get_or px' k 0 ≡ get_or px k 0)
+    × (cache' ≡ inserted cb px' i n cache)
+    × (length buf1 ≡ length data0)
+    × ((k : ℕ) → (k < src0) ⊎ (src0 + n ≤ k) → get_elem? buf1 k ≡ get_elem? data0 k)
+    × ((k : ℕ) → k < n → get_elem? buf1 (src0 + k) ≡ Some (get_or px' (i + k) 0))
+
+pub run_none : (cb i : ℕ) (px cache : List ℕ) (src0 : ℕ) (data0 : List ℕ)
+    → RunPixels cb i px cache src0 data0 0 px cache data0
+unfolding inserted
+run_none cb i px cache src0 data0 = (refl, λ k lt. refl, refl, refl, λ k out. refl, λ k lt. absurd (omega (lt)))
+
+pub run_put : (cb i : ℕ) (px cache : List ℕ) (src0 : ℕ) (data0 : List ℕ) (n : ℕ) (px' cache' buf1 : List ℕ) (p : ℕ)
+    → RunPixels cb i px cache src0 data0 n px' cache' buf1 → src0 + n < length buf1 → i + n < length px'
+    → RunPixels cb i px cache src0 data0 (n + 1) (set px' (i + n) p) (cache_insert cb cache' p) (set buf1 (src0 + n) p)
+run_put cb i px cache src0 data0 n px' cache' buf1 p run in_data in_px =
+    let px2 = set px' (i + n) p in
+    let here : get_or px2 (i + n) 0 ≡ p = get_or-set_same px' (i + n) p 0 in_px in
+    let old : inserted cb px2 i n cache ≡ inserted cb px' i n cache =
+        inserted_same cb px' px2 n i cache (λ k lo hi. get_or-set-ne px' (i + n) k p 0 (omega (hi))) in
+    let grown : cache_insert cb cache' p ≡ inserted cb px2 i (n + 1) cache =
+        ap (λ c. cache_insert cb c p) (run.2 ∙ sym old)
+        ∙ ap (λ v. cache_insert cb (inserted cb px2 i n cache) v) (sym here)
+        ∙ sym (inserted_one cb px2 (i + n) (inserted cb px2 i n cache))
+        ∙ sym (inserted_join cb px2 n (n + 1) 1 i (i + n) cache refl refl) in
+    ( length-set px' (i + n) p ∙ run.0
+    , λ k lt. get_or-set-ne px' (i + n) k p 0 (omega (lt)) ∙ run.1 k lt
+    , grown
+    , length-set buf1 (src0 + n) p ∙ run.3
+    , λ k out.
+        let other : k ≢ src0 + n = elim out [ inl below ↦ omega (below) | inr above ↦ omega (above) ] in
+        at_set_other buf1 (src0 + n) k p other
+        ∙ run.4 k (elim out [ inl below ↦ inl below | inr above ↦ inr (omega (above)) ])
+    , λ k lt.
+        let cases : (k < n) ⊎ (k ≡ n) = omega (lt) in
+        elim cases [
+          inl before ↦
+            at_set_other buf1 (src0 + n) (src0 + k) p (omega (before))
+            ∙ run.5 k before
+            ∙ ap (λ v. Some v) (sym (get_or-set-ne px' (i + n) (i + k) p 0 (omega (before))))
+        | inr last ↦
+            ap (λ j. get_elem? (set buf1 (src0 + n) p) (src0 + j)) last
+            ∙ at_set_same buf1 (src0 + n) p in_data
+            ∙ ap (λ v. Some v) (sym here)
+            ∙ ap (λ j. Some (get_or px2 (i + j) 0)) (sym last)
+        ] )
+
+-- What `DecodeLiterals` is called with, against the specification at pixel `i`: the group's
+-- tables, the green symbol `code` already read (the reader is past it), room for a codeword,
+-- and the place in the image.
+abbrev pub RunGiven : (d : List ℕ) (w h cb : ℕ) (groups : List Group) (mi : Option MetaInfo) (R : List ℕ × ℕ)
+    (i : ℕ) (px cache : List ℕ) (g : Group)
+    → HuffmanTables → HTreeGroup → (code width mask src_last : ℕ) → BitReader → (src col : ℕ) → Type 0
+RunGiven d w h cb groups mi R i px cache g tables hg code width mask src_last br src col =
+    GroupHeld d tables hg g × ByteCodes g × Tile mi mask w h
+    × (br.buf.now ≡ d) × Loaded br × Room br 17
+    × (width ≡ w) × (col ≡ i % w) × (i + (src_last - src) ≤ w * h) × (src < src_last)
+    × (length px ≡ w * h)
+    × (get_elem? groups (group_index mi (i % w) (i / w)) ≡ Some g)
+    × (code < 256) × LiteralStep d w h cb groups mi i px cache g code (position br) R
+
+-- `fast_end`: the last pixel of the run at most, in the tile and the row of the first, and
+-- before `src_last`. `mc` is the port's `max_col`.
+abbrev pub FastEnd : (src0 col0 width mask src_last fast_end : ℕ) → Type 0
+FastEnd src0 col0 width mask src_last fast_end =
+    (mc : ℕ) × (col0 ≤ mc) × (mc ≤ bit_or col0 mask) × (mc < width) × (fast_end < src_last)
+    × (fast_end ≤ src0 + (mc - col0)) × (src0 < src_last → src0 ≤ fast_end)
+
+pub fast_end_of : (src0 col0 width mask src_last tec mc fe fast_end : ℕ) → tec ≡ bit_or col0 mask → 1 ≤ width
+    → ((tec < width - 1) × (mc ≡ tec)) ⊎ ((width - 1 ≤ tec) × (mc ≡ width - 1))
+    → col0 ≤ mc → fe ≡ src0 + (mc - col0)
+    → ((src_last ≤ fe) × (1 ≤ src_last) × (fast_end ≡ src_last - 1)) ⊎ ((fe < src_last) × (fast_end ≡ fe))
+    → FastEnd src0 col0 width mask src_last fast_end
+fast_end_of src0 col0 width mask src_last tec mc fe fast_end tec_is wide max_col le fe_is clip =
+    ( mc, le
+    , elim max_col [ inl t ↦ omega (t.0, t.1, tec_is) | inr t ↦ omega (t.0, t.1, tec_is) ]
+    , elim max_col [ inl t ↦ omega (t.0, t.1, wide) | inr t ↦ omega (t.0, t.1, wide) ]
+    , elim clip [ inl t ↦ omega (t.0, t.1, t.2) | inr t ↦ omega (t.0, t.1) ]
+    , elim clip [ inl t ↦ omega (t.0, t.1, t.2, fe_is) | inr t ↦ omega (t.0, t.1, fe_is) ]
+    , λ lt. elim clip [ inl t ↦ omega (t.0, t.1, t.2, lt) | inr t ↦ omega (t.0, t.1, fe_is) ] )
+
+-- The head of the loop: `m` pixels written, and the green symbol `code` of the next is read.
+abbrev pub RunAt : (d : List ℕ) (w h cb : ℕ) (groups : List Group) (mi : Option MetaInfo) (R : List ℕ × ℕ)
+    (i : ℕ) (px cache : List ℕ) (g : Group)
+    → (src0 : ℕ) (data0 : List ℕ) (fast_end code src : ℕ) → BitReader → List ℕ → Type 0
+RunAt d w h cb groups mi R i px cache g src0 data0 fast_end code src lbr buf1 =
+    (m : ℕ) × (px' : List ℕ) × (cache' : List ℕ) × (src ≡ src0 + m) × (src ≤ fast_end)
+    × RunPixels cb i px cache src0 data0 m px' cache' buf1
+    × (lbr.buf.now ≡ d) × Loaded lbr × Room lbr 17 × (code < 256)
+    × LiteralStep d w h cb groups mi (i + m) px' cache' g code (position lbr) R
+
+-- The pixel at `src` is read and written: `m + 1` pixels, and the reader is at the next symbol.
+abbrev pub RunRead : (d : List ℕ) (w h cb : ℕ) (groups : List Group) (mi : Option MetaInfo) (R : List ℕ × ℕ)
+    (i : ℕ) (px cache : List ℕ)
+    → (src0 : ℕ) (data0 : List ℕ) (fast_end src : ℕ) → BitReader → List ℕ → Type 0
+RunRead d w h cb groups mi R i px cache src0 data0 fast_end src lbr buf1 =
+    (m : ℕ) × (px' : List ℕ) × (cache' : List ℕ) × (src ≡ src0 + m) × (src ≤ fast_end)
+    × RunPixels cb i px cache src0 data0 (m + 1) px' cache' buf1
+    × (lbr.buf.now ≡ d) × InPlace lbr
+    × Pending d w h cb groups mi (i + m + 1) px' cache' (position lbr) R
+    × (i + m < w * h)
+
+-- What `DecodeLiterals` leaves: `*src_ptr` and `*col_ptr` at the last pixel written (the
+-- caller advances by one), `m + 1` pixels written, the specification's; the color cache of the
+-- specification has them inserted; the reader is at the next symbol, in place.
+abbrev pub RunDone : (d : List ℕ) (w h cb : ℕ) (groups : List Group) (mi : Option MetaInfo) (R : List ℕ × ℕ)
+    (i : ℕ) (px cache : List ℕ)
+    → (src0 col0 mask : ℕ) (data0 : List ℕ) (src col : ℕ) → BitReader → List ℕ → Type 0
+RunDone d w h cb groups mi R i px cache src0 col0 mask data0 src col br buf1 =
+    (m : ℕ) × (px' : List ℕ) × (cache' : List ℕ) × (src ≡ src0 + m) × (col ≡ col0 + m) × (col0 + m < w)
+    × RunPixels cb i px cache src0 data0 (m + 1) px' cache' buf1
+    × (br.buf.now ≡ d) × InPlace br
+    × Pending d w h cb groups mi (i + m + 1) px' cache' (position br) R
+    × (i + m < w * h) × (col0 + m ≤ bit_or col0 mask)
+
+-- `DecodeLiterals`, against the specification.
+abbrev pub LiteralsRun : HuffmanTables → HTreeGroup → (code width mask src_last : ℕ) → BitReader → List ℕ
+    → (src0 col0 : ℕ) → BitReader → List ℕ → (src col : ℕ) → Type 0
+LiteralsRun tables hg code width mask src_last br0 data0 src0 col0 br buf1 src col =
+    (d : List ℕ) (w h cb : ℕ) (groups : List Group) (mi : Option MetaInfo) (R : List ℕ × ℕ)
+    (i : ℕ) (px cache : List ℕ) (g : Group)
+    → RunGiven d w h cb groups mi R i px cache g tables hg code width mask src_last br0 src0 col0
+    → RunDone d w h cb groups mi R i px cache src0 col0 mask data0 src col br buf1
+
+-- The invariant of the loop of `DecodeLiterals`.
+abbrev pub RunLoop : HuffmanTables → HTreeGroup → (code0 width mask src_last : ℕ) → BitReader → List ℕ
+    → (src0 col0 fast_end code src : ℕ) → BitReader → List ℕ → Type 0
+RunLoop tables hg code0 width mask src_last br0 data0 src0 col0 fast_end code src lbr buf1 =
+    FastEnd src0 col0 width mask src_last fast_end
+    × ((d : List ℕ) (w h cb : ℕ) (groups : List Group) (mi : Option MetaInfo) (R : List ℕ × ℕ)
+       (i : ℕ) (px cache : List ℕ) (g : Group)
+       → RunGiven d w h cb groups mi R i px cache g tables hg code0 width mask src_last br0 src0 col0
+       → RunAt d w h cb groups mi R i px cache g src0 data0 fast_end code src lbr buf1)
+
+pub run_start : (d : List ℕ) (w h cb : ℕ) (groups : List Group) (mi : Option MetaInfo) (R : List ℕ × ℕ)
+    (i : ℕ) (px cache : List ℕ) (g : Group) (tables : HuffmanTables) (hg : HTreeGroup)
+    (code width mask src_last : ℕ) (br : BitReader) (data0 : List ℕ) (src0 col0 fast_end : ℕ)
+    → FastEnd src0 col0 width mask src_last fast_end
+    → RunGiven d w h cb groups mi R i px cache g tables hg code width mask src_last br src0 col0
+    → RunAt d w h cb groups mi R i px cache g src0 data0 fast_end code src0 br data0
+run_start d w h cb groups mi R i px cache g tables hg code width mask src_last br data0 src0 col0 fast_end fe given =
+    let at : i ≡ i + 0 = omega in
+    ( 0, px, cache, omega, fe.6 given.9
+    , run_none cb i px cache src0 data0
+    , given.3, given.4, given.5, given.12
+    , subst (λ j. LiteralStep d w h cb groups mi j px cache g code (position br) R) at given.13 )
+
+-- Red, blue and alpha of the pixel at `src`: the reader stays in place (so the end-of-stream
+-- test fails), and with the pixel stored the run has one more.
+pub run_read : (d : List ℕ) (w h cb : ℕ) (groups : List Group) (mi : Option MetaInfo) (R : List ℕ × ℕ)
+    (i : ℕ) (px cache : List ℕ) (g : Group) (tables : HuffmanTables) (hg : HTreeGroup)
+    (code0 width mask src_last : ℕ) (br0 : BitReader) (data0 : List ℕ) (src0 col0 fast_end code src : ℕ)
+    (lbr b1 b2 b3 b4 : BitReader) (buf1 : List ℕ) (r1 r2 r3 : HTreeRef) (red blue alpha : ℕ)
+    → FastEnd src0 col0 width mask src_last fast_end
+    → RunGiven d w h cb groups mi R i px cache g tables hg code0 width mask src_last br0 src0 col0
+    → RunAt d w h cb groups mi R i px cache g src0 data0 fast_end code src lbr buf1
+    → get_elem? hg.htrees 1 ≡ Some r1 → SymbolReadAt tables r1 lbr b1 red
+    → (Loaded b1 → Filled b1 b2)
+    → get_elem? hg.htrees 2 ≡ Some r2 → SymbolReadAt tables r2 b2 b3 blue
+    → get_elem? hg.htrees 3 ≡ Some r3 → SymbolReadAt tables r3 b3 b4 alpha
+    → (is_end_of_stream b4 ≡ false)
+      × (src < length buf1
+         → RunRead d w h cb groups mi R i px cache src0 data0 fast_end src b4
+             (set buf1 src (port_pixel alpha red code blue)))
+run_read d w h cb groups mi R i px cache g tables hg code0 width mask src_last br0 data0 src0 col0 fast_end code src
+    lbr b1 b2 b3 b4 buf1 r1 r2 r3 red blue alpha fe given at at1 read1 fill at2 read2 at3 read3 =
+    let m = at.0 in
+    let px' = at.1 in
+    let cache' = at.2 in
+    let lit = at.10 in
+    let held = given.0 in
+    let got1 = tree_read d tables hg g 1 omega held r1 at1 lbr b1 red read1 at.6 at.7 17 at.8 omega
+        lit.0 lit.3 lit.6 in
+    let filled = fill got1.2 in
+    let buf2 : b2.buf.now ≡ d = filled.2 ∙ got1.3 in
+    let here2 : position b2 ≡ lit.3 = filled.1 ∙ got1.1 in
+    let got2 = tree_read d tables hg g 2 omega held r2 at2 b2 b3 blue read2 buf2 filled.0 32 filled.3 omega
+        lit.1 lit.4 (ap (λ q. g.blue.decode q) here2 ∙ lit.7) in
+    let got3 = tree_read d tables hg g 3 omega held r3 at3 b3 b4 alpha read3 got2.3 got2.2 17 got2.4 omega
+        lit.2 lit.5 (ap (λ q. g.alpha.decode q) got2.1 ∙ lit.8) in
+    let bytes = given.1 in
+    let small_r : lit.0 < 256 = bytes.0 (position lbr) lit.0 lit.3 lit.6 in
+    let small_b : lit.1 < 256 = bytes.1 lit.3 lit.1 lit.4 lit.7 in
+    let small_a : lit.2 < 256 = bytes.2 lit.4 lit.2 lit.5 lit.8 in
+    let pixel : port_pixel alpha red code blue ≡ argb lit.2 lit.0 code lit.1 =
+        ap (λ x. port_pixel x red code blue) got3.0 ∙ ap (λ x. port_pixel lit.2 x code blue) got1.0
+        ∙ ap (λ x. port_pixel lit.2 lit.0 code x) got2.0
+        ∙ literal_pixel lit.2 lit.0 code lit.1 small_a small_r at.9 small_b in
+    let p = argb lit.2 lit.0 code lit.1 in
+    ( (loaded_not_eos b4 got3.2).1
+    , λ inside.
+        let fe_lt : fast_end < src_last = fe.4 in
+        let in_image : i + m < w * h = omega (at.3, at.4, fe_lt, given.8) in
+        let in_px : i + m < length px' = omega (in_image, at.5.0, given.10) in
+        let run = run_put cb i px cache src0 data0 m px' cache' buf1 p at.5
+            (omega (inside, at.3)) in_px in
+        let next : suc (i + m) ≡ i + m + 1 = omega in
+        let data_is : set buf1 (src0 + m) p ≡ set buf1 src (port_pixel alpha red code blue) =
+            ap (λ j. set buf1 j p) (sym at.3) ∙ ap (λ v. set buf1 src v) (sym pixel) in
+        ( m, set px' (i + m) p, cache_insert cb cache' p, at.3, at.4
+        , subst (λ x. RunPixels cb i px cache src0 data0 (m + 1) (set px' (i + m) p) (cache_insert cb cache' p) x)
+            data_is run
+        , got3.3, (got3.2, room_less b4 (17 - 15) 1 got3.4 omega)
+        , subst (λ j. Pending d w h cb groups mi j (set px' (i + m) p) (cache_insert cb cache' p) (position b4) R)
+            next
+            (subst (λ q. Pending d w h cb groups mi (suc (i + m)) (set px' (i + m) p) (cache_insert cb cache' p) q R)
+               (sym got3.1) lit.9)
+        , in_image ) )
+
+-- The run ends at `fast_end`.
+pub run_last : (d : List ℕ) (w h cb : ℕ) (groups : List Group) (mi : Option MetaInfo) (R : List ℕ × ℕ)
+    (i : ℕ) (px cache : List ℕ) (g : Group) (tables : HuffmanTables) (hg : HTreeGroup)
+    (code0 width mask src_last : ℕ) (br0 : BitReader) (data0 : List ℕ) (src0 col0 fast_end src col : ℕ)
+    (b4 : BitReader) (buf1 : List ℕ)
+    → FastEnd src0 col0 width mask src_last fast_end
+    → RunGiven d w h cb groups mi R i px cache g tables hg code0 width mask src_last br0 src0 col0
+    → RunRead d w h cb groups mi R i px cache src0 data0 fast_end src b4 buf1
+    → col ≡ col0 + (src - src0)
+    → RunDone d w h cb groups mi R i px cache src0 col0 mask data0 src col b4 buf1
+run_last d w h cb groups mi R i px cache g tables hg code0 width mask src_last br0 data0 src0 col0 fast_end src col
+    b4 buf1 fe given read col_is =
+    ( read.0, read.1, read.2, read.3, omega (col_is, read.3)
+    , omega (read.3, read.4, fe.5, fe.3, fe.1, given.6)
+    , read.5, read.6, read.7, read.8, read.9
+    , omega (read.3, read.4, fe.5, fe.2, fe.1) )
+
+-- The reader with its bit position put back.
+pub rewound : (a c : BitReader) → c.eos ≡ a.eos → c.val ≡ a.val → c.pos ≡ a.pos → c.buf.now ≡ a.buf.now
+    → c.bit_pos ≡ a.bit_pos → Loaded a → Loaded c × (position c ≡ position a)
+rewound a c e_eos e_val e_pos e_buf e_bit loaded = (grind, grind)
+
+-- The peek at the next green symbol, below `fast_end`: a literal goes on with the loop, and
+-- anything else is left to the caller, the reader put back.
+pub run_peek : (d : List ℕ) (w h cb : ℕ) (groups : List Group) (mi : Option MetaInfo) (R : List ℕ × ℕ)
+    (i : ℕ) (px cache : List ℕ) (g : Group) (tables : HuffmanTables) (hg : HTreeGroup)
+    (code0 width mask src_last : ℕ) (br0 : BitReader) (data0 : List ℕ) (src0 col0 fast_end src : ℕ)
+    (b4 b5 b6 : BitReader) (buf1 : List ℕ) (r0 : HTreeRef) (code : ℕ)
+    → FastEnd src0 col0 width mask src_last fast_end
+    → RunGiven d w h cb groups mi R i px cache g tables hg code0 width mask src_last br0 src0 col0
+    → RunRead d w h cb groups mi R i px cache src0 data0 fast_end src b4 buf1
+    → src < fast_end → (Loaded b4 → Filled b4 b5)
+    → get_elem? hg.htrees 0 ≡ Some r0 → SymbolReadAt tables r0 b5 b6 code → SameWindow b5 b6
+    → (code < 256 → RunAt d w h cb groups mi R i px cache g src0 data0 fast_end code (src + 1) b6 buf1)
+      × (256 ≤ code → (b7 : BitReader) (col : ℕ) → b7.eos ≡ b6.eos → b7.val ≡ b6.val → b7.pos ≡ b6.pos
+         → b7.buf.now ≡ b6.buf.now → b7.bit_pos ≡ b5.bit_pos → col ≡ col0 + (src - src0)
+         → RunDone d w h cb groups mi R i px cache src0 col0 mask data0 src col b7 buf1)
+run_peek d w h cb groups mi R i px cache g tables hg code0 width mask src_last br0 data0 src0 col0 fast_end src
+    b4 b5 b6 buf1 r0 code fe given read below fill at0 read0 frame =
+    let m = read.0 in
+    let px' = read.1 in
+    let cache' = read.2 in
+    let j = i + m + 1 in
+    let filled = fill read.7.0 in
+    let buf5 : b5.buf.now ≡ d = filled.2 ∙ read.6 in
+    let in_image : j < w * h = omega (read.3, below, fe.4, given.8) in
+    let rest5 = subst (λ q. Pending d w h cb groups mi j px' cache' q R) (sym filled.1) read.8 in
+    let step = pixels_step d w h cb groups mi j px' cache' (position b5) R rest5 in_image in
+    let cols : i % w + (m + 1) < w = omega (read.3, below, fe.5, fe.3, fe.1, given.6, given.7) in
+    let row = row_same i w (m + 1) cols in
+    let j_is : j ≡ i + (m + 1) = omega in
+    let tile : group_index mi (i % w + (m + 1)) (i / w) ≡ group_index mi (i % w) (i / w) =
+        let t0 : col0 + (m + 1) ≤ bit_or col0 mask = omega (read.3, below, fe.5, fe.2, fe.1) in
+        given.2 (i % w) (i % w + (m + 1)) (i / w) cols (row_below i w h (omega (in_image))) omega
+          (subst (λ c. c + (m + 1) ≤ bit_or c mask) given.7 t0) in
+    let index : group_index mi (j % w) (j / w) ≡ group_index mi (i % w) (i / w) =
+        ap (λ x. group_index mi (x % w) (x / w)) j_is
+        ∙ ap (λ x. group_index mi x ((i + (m + 1)) / w)) row.0
+        ∙ ap (λ y. group_index mi (i % w + (m + 1)) y) row.1 ∙ tile in
+    let same : step.0 ≡ g = cc (step.1, ap (λ x. get_elem? groups x) index, given.11) in
+    let green : g.green.decode (position b5) ≡ Some (step.2, step.3) = ap (λ x. x.green.decode (position b5)) (sym same) ∙ step.4 in
+    let got = tree_read d tables hg g 0 omega given.0 r0 at0 b5 b6 code read0 buf5 filled.0 32 filled.3 omega
+        step.2 step.3 green in
+    ( λ lit.
+        elim step.5 [
+          inl way ↦
+            ( m + 1, px', cache', omega (read.3), omega (below)
+            , read.5, got.3, got.2, room_less b6 (32 - 15) 17 got.4 omega, lit
+            , subst (λ t. LiteralStep d w h cb groups mi t px' cache' g code (position b6) R) j_is
+                (subst (λ q. LiteralStep d w h cb groups mi j px' cache' g code q R) (sym got.1)
+                   (subst (λ c. LiteralStep d w h cb groups mi j px' cache' g c step.3 R) (sym got.0)
+                      (subst (λ x. LiteralStep d w h cb groups mi j px' cache' x step.2 step.3 R) same way.1))) )
+        | inr other ↦
+            elim other [
+              inl way ↦ absurd (omega (way.0, lit, got.0))
+            | inr way ↦ absurd (omega (way.0, lit, got.0))
+            ]
+        ]
+    , λ far b7 col eos val pos buf bit col_is.
+        let back = rewound b5 b7 (eos ∙ frame.0) (val ∙ frame.1) (pos ∙ frame.2) (buf ∙ frame.3) bit filled.0 in
+        ( m, px', cache', read.3, omega (col_is, read.3)
+        , omega (read.3, below, fe.5, fe.3, fe.1, given.6)
+        , read.5, buf ∙ frame.3 ∙ buf5
+        , ( back.0
+          , elim filled.3 [
+              inl fits ↦ inl (omega (fits, bit))
+            | inr at_end ↦ inr (pos ∙ frame.2 ∙ at_end ∙ ap length (sym (buf ∙ frame.3)))
+            ] )
+        , subst (λ q. Pending d w h cb groups mi j px' cache' q R) (sym (back.1 ∙ filled.1)) read.8
+        , read.9, omega (read.3, below, fe.5, fe.2, fe.1) ) )
+
+-- ---- The main loop of `DecodeImageData`
+
+-- The named hypothesis under which the port's window offset `src` is the pixel index: the
+-- window does not shift (`s` is the pixel index of the window's first pixel,
+-- `window_start_row * width`).
+abbrev pub StartsAtZero : ℕ → Type 0
+StartsAtZero s = s ≡ 0
+
+-- The port between two symbols, at pixel `i` of the specification with its pixels `px` and
+-- color cache `cache`: the window `buf1` holds the pixels before `src`, the color cache is
+-- behind from `last_cached`, the reader is in place, and what is left of `decode_pixels`
+-- from here gives `R`.
+abbrev pub PixelsAt : (d : List ℕ) (w h cb : ℕ) (groups : List Group) (mi : Option MetaInfo) (R : List ℕ × ℕ)
+    (s i : ℕ) (px cache : List ℕ) → BitReader → ColorCache → List ℕ → (src last_cached : ℕ) → Type 0
+PixelsAt d w h cb groups mi R s i px cache br cc buf1 src lc =
+    (i ≡ s + src) × (i ≤ w * h) × (length px ≡ w * h) × (src ≤ length buf1)
+    × ((k : ℕ) → k < src → get_elem? buf1 k ≡ Some (get_or px (s + k) 0))
+    × Behind cb cc px (s + lc) i cache
+    × (br.buf.now ≡ d) × InPlace br
+    × Pending d w h cb groups mi i px cache (position br) R
+
+-- The invariant of the main loop of `DecodeImageData` (without the literal shortcuts of a
+-- group, which are the caller's to add).
+abbrev pub PixelLoop : (d : List ℕ) (w h cb : ℕ) (groups : List Group) (mi : Option MetaInfo) (R : List ℕ × ℕ)
+    (s : ℕ) → BitReader → ColorCache → List ℕ → (src last_cached row col : ℕ) → Type 0
+PixelLoop d w h cb groups mi R s br cc buf1 src lc row col =
+    (i : ℕ) × (px : List ℕ) × (cache : List ℕ)
+    × PixelsAt d w h cb groups mi R s i px cache br cc buf1 src lc
+    × (i ≡ row * w + col) × (col < w)
+
+-- The pixel's column and row.
+pub row_col : (i w row col : ℕ) → i ≡ row * w + col → col < w → (i % w ≡ col) × (i / w ≡ row)
+row_col i w row col i_is lt =
+    let split : i ≡ col + w * row = i_is ∙ ap (λ x. x + col) (mul_comm row w) ∙ omega in
+    let pos_w : 0 < w = omega in
+    let none : col / w ≡ 0 = div-eq_of_lt lt in
+    ( ap (λ v. v % w) split ∙ add-mul-mod_self_left col w row ∙ mod-eq_of_lt lt
+    , ap (λ v. v / w) split ∙ add-mul-div_left col row pos_w ∙ ap (λ z. z + row) none ∙ omega )
+
+-- Before the first symbol.
+pub pixels_begin : (d : List ℕ) (w h cb : ℕ) (groups : List Group) (mi : Option MetaInfo) (R : List ℕ × ℕ)
+    (px cache : List ℕ) (br : BitReader) (cc : ColorCache) (buf1 : List ℕ)
+    → decode_pixels spec_prims d w h cb groups mi 0 px cache (position br) ≡ Some R
+    → length px ≡ w * h → (cb ≡ 0) ⊎ Caches cc cb cache → br.buf.now ≡ d → InPlace br
+    → PixelsAt d w h cb groups mi R 0 0 px cache br cc buf1 0 0
+pixels_begin d w h cb groups mi R px cache br cc buf1 given len_px caches buf loaded =
+    ( refl, omega, len_px, omega
+    , λ k lt. absurd (omega (lt))
+    , behind_start cb cc px 0 cache caches
+    , buf, loaded
+    , pixels_start d w h cb groups mi 0 px cache (position br) R given )
+
+-- After the last pixel: the image is the specification's, and the window holds it.
+pub pixels_done : (d : List ℕ) (w h cb : ℕ) (groups : List Group) (mi : Option MetaInfo) (R : List ℕ × ℕ)
+    (s i : ℕ) (px cache : List ℕ) (br : BitReader) (cc : ColorCache) (buf1 : List ℕ) (src lc : ℕ)
+    → PixelsAt d w h cb groups mi R s i px cache br cc buf1 src lc → w * h ≤ i
+    → (R.1 ≡ position br) × ((k : ℕ) → k < src → get_elem? buf1 k ≡ Some (get_or R.0 (s + k) 0))
+pixels_done d w h cb groups mi R s i px cache br cc buf1 src lc at ge =
+    let fin = pixels_end d w h cb groups mi i px cache (position br) R at.8 ge in
+    (fin.1, λ k lt. at.4 k lt ∙ ap (λ x. Some (get_or x (s + k) 0)) (sym fin.0))
+
+-- One pixel `p` written at `src`, where the specification goes on from `set px i p` with `p`
+-- inserted (a literal by any of its paths, or a color cache code).
+pub pixels_put : (d : List ℕ) (w h cb : ℕ) (groups : List Group) (mi : Option MetaInfo) (R : List ℕ × ℕ)
+    (s i : ℕ) (px cache : List ℕ) (br br' : BitReader) (cc : ColorCache) (buf1 : List ℕ) (src lc p : ℕ)
+    → PixelsAt d w h cb groups mi R s i px cache br cc buf1 src lc → i < w * h → src < length buf1
+    → br'.buf.now ≡ d → InPlace br'
+    → Pending d w h cb groups mi (suc i) (set px i p) (cache_insert cb cache p) (position br') R
+    → PixelsAt d w h cb groups mi R s (suc i) (set px i p) (cache_insert cb cache p) br' cc (set buf1 src p)
+        (src + 1) lc
+pixels_put d w h cb groups mi R s i px cache br br' cc buf1 src lc p at lt inside buf loaded rest =
+    let in_px : i < length px = omega (lt, at.2) in
+    ( omega (at.0), omega (lt), length-set px i p ∙ at.2, omega (inside, length-set buf1 src p)
+    , λ k below.
+        let cases : (k < src) ⊎ (k ≡ src) = omega (below) in
+        elim cases [
+          inl before ↦
+            at_set_other buf1 src k p (omega (before)) ∙ at.4 k before
+            ∙ ap (λ v. Some v) (sym (get_or-set-ne px i (s + k) p 0 (omega (before, at.0))))
+        | inr here ↦
+            let k_is : i ≡ s + k = omega (here, at.0) in
+            ap (λ j. get_elem? (set buf1 src p) j) here ∙ at_set_same buf1 src p inside
+            ∙ ap (λ v. Some v) (sym (get_or-set_same px i p 0 in_px))
+            ∙ ap (λ j. Some (get_or (set px i p) j 0)) k_is
+        ]
+    , behind_literal cb cc px (s + lc) i p cache at.5 in_px
+    , buf, loaded, rest )
+
+-- An element that is there.
+elem_below : (a : List ℕ) (k v : ℕ) → get_elem? a k ≡ Some v → k < length a
+elem_below [] k v at = absurd (cc (at))
+elem_below (x ∷ a) zero v at = omega
+elem_below (x ∷ a) (suc k) v at = omega (elem_below a k v at)
+
+-- After `DecodeLiterals` and the caller's `++src`.
+pub pixels_run : (d : List ℕ) (w h cb : ℕ) (groups : List Group) (mi : Option MetaInfo) (R : List ℕ × ℕ)
+    (s i : ℕ) (px cache : List ℕ) (br br' : BitReader) (cc : ColorCache) (buf1 buf2 : List ℕ) (src lc col mask src' col' : ℕ)
+    → PixelsAt d w h cb groups mi R s i px cache br cc buf1 src lc
+    → RunDone d w h cb groups mi R i px cache src col mask buf1 src' col' br' buf2
+    → (m : ℕ) × (px' : List ℕ) × (cache' : List ℕ) × (src' ≡ src + m) × (col' ≡ col + m) × (col + m < w)
+      × PixelsAt d w h cb groups mi R s (i + m + 1) px' cache' br' cc buf2 (src' + 1) lc
+pixels_run d w h cb groups mi R s i px cache br br' cc buf1 buf2 src lc col mask src' col' at done =
+    let m = done.0 in
+    let px' = done.1 in
+    let cache' = done.2 in
+    let run = done.6 in
+    let next : i + (m + 1) ≡ i + m + 1 = omega in
+    ( m, px', cache', done.3, done.4, done.5
+    , ( omega (at.0, done.3), omega (done.10), run.0 ∙ at.2
+      , (let last = run.5 m omega in
+         let there : src + m < length buf2 = elem_below buf2 (src + m) (get_or px' (i + m) 0) last in
+         omega (there, done.3))
+      , λ k below.
+          let cases : (k < src) ⊎ (src ≤ k) = omega in
+          elim cases [
+            inl before ↦
+              run.4 k (inl before) ∙ at.4 k before
+              ∙ ap (λ v. Some v) (sym (run.1 (s + k) (omega (before, at.0))))
+          | inr after ↦
+              let t = k - src in
+              let k_is : src + t ≡ k = omega (after) in
+              let at_is : i + t ≡ s + k = omega (after, at.0) in
+              ap (λ j. get_elem? buf2 j) (sym k_is) ∙ run.5 t (omega (below, after, done.3))
+              ∙ ap (λ j. Some (get_or px' j 0)) at_is
+          ]
+      , subst (λ j. Behind cb cc px' (s + lc) j cache') next
+          (behind_more cb cc px px' (s + lc) i (m + 1) cache cache' at.5 run.1 run.2)
+      , done.7, done.8, done.9 ) )
+
+-- After `CopyBlock32b` and `src += length`.
+pub pixels_copied : (d : List ℕ) (w h cb : ℕ) (groups : List Group) (mi : Option MetaInfo) (R : List ℕ × ℕ)
+    (s i : ℕ) (px cache : List ℕ) (br br' : BitReader) (cc : ColorCache) (buf1 buf2 : List ℕ) (src lc dist n : ℕ)
+    → PixelsAt d w h cb groups mi R s i px cache br cc buf1 src lc
+    → 1 ≤ dist → dist ≤ src → i + n ≤ w * h → src + n ≤ length buf1 → Copied dist n src buf1 buf2
+    → br'.buf.now ≡ d → InPlace br'
+    → Pending d w h cb groups mi (i + n) (copy_pixels cb dist n i px cache).0 (copy_pixels cb dist n i px cache).1
+        (position br') R
+    → PixelsAt d w h cb groups mi R s (i + n) (copy_pixels cb dist n i px cache).0
+        (copy_pixels cb dist n i px cache).1 br' cc buf2 (src + n) lc
+pixels_copied d w h cb groups mi R s i px cache br br' cc buf1 buf2 src lc dist n at one back fits room copied buf loaded rest =
+    ( omega (at.0), fits, copy_pixels_length cb dist n i px cache ∙ at.2, omega (room, copied.0)
+    , copied_spec_at (λ v. v) cb dist s buf2 n src i buf1 px cache copied at.0 one back (omega (room))
+        (omega (fits, at.2)) at.4
+    , behind_copy cb cc px (s + lc) i dist n cache at.5 (omega (fits, at.2))
+    , buf, loaded, rest )
+
+-- One turn of `while (last_cached < src) VP8LColorCacheInsert(color_cache, *last_cached++)`.
+pub pixels_cached : (d : List ℕ) (w h cb : ℕ) (groups : List Group) (mi : Option MetaInfo) (R : List ℕ × ℕ)
+    (s i : ℕ) (px cache : List ℕ) (br : BitReader) (pc pc' : ColorCache) (buf1 : List ℕ) (src lc v : ℕ)
+    → PixelsAt d w h cb groups mi R s i px cache br pc buf1 src lc → lc < src
+    → get_elem? buf1 lc ≡ Some v → Inserts pc v pc'
+    → PixelsAt d w h cb groups mi R s i px cache br pc' buf1 src (lc + 1)
+pixels_cached d w h cb groups mi R s i px cache br pc pc' buf1 src lc v at lt read ins =
+    let v_is : v ≡ get_or px (s + lc) 0 = cc (at.4 lc lt, read) in
+    let next : suc (s + lc) ≡ s + (lc + 1) = omega in
+    ( at.0, at.1, at.2, at.3, at.4
+    , subst (λ j. Behind cb pc' px j i cache) next
+        (behind_insert cb pc pc' px (s + lc) i cache at.5 (omega (lt, at.0)) (subst (λ x. Inserts pc x pc') v_is ins))
+    , at.6, at.7, at.8 )
+
+-- With the cache caught up, `VP8LColorCacheLookup` gives the specification's color.
+pub pixels_lookup : (d : List ℕ) (w h cb : ℕ) (groups : List Group) (mi : Option MetaInfo) (R : List ℕ × ℕ)
+    (s i : ℕ) (px cache : List ℕ) (br : BitReader) (cc : ColorCache) (buf1 : List ℕ) (src lc key result : ℕ)
+    → PixelsAt d w h cb groups mi R s i px cache br cc buf1 src lc → lc ≡ src → 1 ≤ cb
+    → Looked cc key result → result ≡ get_or cache key 0
+pixels_lookup d w h cb groups mi R s i px cache br cc buf1 src lc key result at caught has look =
+    let here : s + lc ≡ i = omega (caught, at.0) in
+    look cb cache (behind_caught cb cc px i cache (subst (λ j. Behind cb cc px j i cache) here at.5) has)
+
+-- ---- The readers of a backward reference
+
+-- The distance code of a group decodes distance symbols (its alphabet has 40 symbols).
+abbrev pub DistCodes : Group → Type 0
+DistCodes g = (at s q : ℕ) → g.dist.decode at ≡ Some (s, q) → s < 40
+
+-- `GetCopyLength`, `ReadSymbol` of the distance, `VP8LFillBitWindow`, `GetCopyDistance` and
+-- `PlaneCodeToDistance` after the length symbol `code`: the specification's length and
+-- distance, with its two checks, and the reader in place after them.
+pub copy_reads : (d : List ℕ) (w h cb : ℕ) (groups : List Group) (mi : Option MetaInfo) (R : List ℕ × ℕ)
+    (i : ℕ) (px cache : List ℕ) (g : Group) (tables : HuffmanTables) (hg : HTreeGroup) (code : ℕ)
+    (b2 b3 b4 b5 b6 : BitReader) (r4 : HTreeRef) (len ds dc dist : ℕ)
+    → GroupHeld d tables hg g → DistCodes g → w < 2 ^ 31
+    → b2.buf.now ≡ d → Loaded b2 → Room b2 17
+    → 256 ≤ code → code < 280 → CopyStep d w h cb groups mi i px cache g code (position b2) R
+    → PrefixRead (code - 256) b2 b3 len → PrefixRoom (code - 256) b2 b3
+    → get_elem? hg.htrees 4 ≡ Some r4 → SymbolReadAt tables r4 b3 b4 ds
+    → (Loaded b4 → Filled b4 b5)
+    → PrefixRead ds b5 b6 dc → PlaneDistance w dc dist
+    → (n : ℕ) × (len ≡ n) × (1 ≤ n) × (1 ≤ dist) × (dist ≤ i) × (i + n ≤ w * h)
+      × (b6.buf.now ≡ d) × InPlace b6
+      × Pending d w h cb groups mi (i + n) (copy_pixels cb dist n i px cache).0
+          (copy_pixels cb dist n i px cache).1 (position b6) R
+      × (dist ≤ reach w) × (n ≤ 4096)
+copy_reads d w h cb groups mi R i px cache g tables hg code b2 b3 b4 b5 b6 r4 len ds dc dist
+    held distc fits buf2 loaded2 room2 lo hi st read1 roomc at4 read4 fill read5 plane =
+    let ps = code - 256 in
+    let lm = st.0 in
+    let dm = st.4 in
+    let e1 : prefix_value_minus_one spec_prims b2.buf.now ps (position b2) ≡ Some (lm, st.1) =
+        ap (λ x. prefix_value_minus_one spec_prims x ps (position b2)) buf2 ∙ st.6 in
+    let got1 = read1 loaded2 17 room2 (omega (hi)) omega (omega (hi)) lm st.1 e1 in
+    let cases : (ps < 4) ⊎ (4 ≤ ps) = omega in
+    let room3 : Room b3 15 =
+        elim cases [
+          inl small ↦ room_less b3 (17 - (ps - 2) / 2) 15 got1.4 (omega (small))
+        | inr large ↦
+            room_less b3 56 15 (roomc loaded2 17 room2 (omega (hi)) omega (omega (hi)) lm st.1 e1 large) omega
+        ] in
+    let buf3 : b3.buf.now ≡ d = got1.3 ∙ buf2 in
+    let got2 = tree_read d tables hg g 4 omega held r4 at4 b3 b4 ds read4 buf3 got1.2 15 room3 omega
+        st.2 st.3 (ap (λ q. g.dist.decode q) got1.1 ∙ st.7) in
+    let filled = fill got2.2 in
+    let buf5 : b5.buf.now ≡ d = filled.2 ∙ got2.3 in
+    let small_ds : st.2 < 40 = distc st.1 st.2 st.3 st.7 in
+    let ds_lt : ds < 40 = omega (small_ds, got2.0) in
+    let e3 : prefix_value_minus_one spec_prims b5.buf.now ds (position b5) ≡ Some (dm, st.5) =
+        ap (λ x. prefix_value_minus_one spec_prims x ds (position b5)) buf5
+        ∙ ap (λ x. prefix_value_minus_one spec_prims d x (position b5)) got2.0
+        ∙ ap (λ q. prefix_value_minus_one spec_prims d st.2 q) (filled.1 ∙ got2.1)
+        ∙ st.8 in
+    let got3 = read5 filled.0 32 filled.3 (omega (ds_lt)) omega (omega (ds_lt)) dm st.5 e3 in
+    let dist_is : dist ≡ plane_code_to_distance w (dm + 1) =
+        plane fits ∙ ap (λ c. plane_code_to_distance w c) got3.0 in
+    let n = lm + 1 in
+    let next : i + lm + 1 ≡ i + n = omega in
+    ( n, got1.0, omega
+    , omega (dist_is, plane_positive w (dm + 1))
+    , omega (dist_is, st.9)
+    , st.10
+    , got3.3 ∙ buf5, (got3.2, room_less b6 (32 - (ds - 2) / 2) 1 got3.4 (omega (ds_lt)))
+    , subst (λ x. Pending d w h cb groups mi (i + n) (copy_pixels cb x n i px cache).0
+                    (copy_pixels cb x n i px cache).1 (position b6) R) (sym dist_is)
+        (subst (λ q. Pending d w h cb groups mi (i + n)
+                       (copy_pixels cb (plane_code_to_distance w (dm + 1)) n i px cache).0
+                       (copy_pixels cb (plane_code_to_distance w (dm + 1)) n i px cache).1 q R) (sym got3.1)
+           (subst (λ j. Pending d w h cb groups mi j
+                          (copy_pixels cb (plane_code_to_distance w (dm + 1)) n i px cache).0
+                          (copy_pixels cb (plane_code_to_distance w (dm + 1)) n i px cache).1 st.5 R) next
+              st.11))
+    , omega (dist_is, far_plane w (dm + 1) omega (omega (far_value d st.2 st.3 dm st.5 small_ds st.8)))
+    , omega (near_value d ps (position b2) lm st.1 (omega (hi)) st.6) )
+
+-- ---- The first symbol of a pixel, read by `ReadSymbol` after `VP8LFillBitWindow`
+
+-- What the specification does at pixel `i` after the green symbol `code`, by its kind; the
+-- reader `b2` is past the symbol, with room for 17 bits.
+abbrev pub GreenRead : (d : List ℕ) (w h cb : ℕ) (groups : List Group) (mi : Option MetaInfo) (R : List ℕ × ℕ)
+    (i : ℕ) (px cache : List ℕ) (g : Group) (code : ℕ) → BitReader → Type 0
+GreenRead d w h cb groups mi R i px cache g code b2 =
+    (b2.buf.now ≡ d) × Loaded b2 × Room b2 17
+    × (((code < 256) × LiteralStep d w h cb groups mi i px cache g code (position b2) R)
+       ⊎ (((256 ≤ code) × (code < 280) × CopyStep d w h cb groups mi i px cache g code (position b2) R)
+          ⊎ ((280 ≤ code) × CacheStep d w h cb groups mi i px cache code (position b2) R)))
+
+pub green_read : (d : List ℕ) (w h cb : ℕ) (groups : List Group) (mi : Option MetaInfo) (R : List ℕ × ℕ)
+    (s i : ℕ) (px cache : List ℕ) (br b1 b2 : BitReader) (pc : ColorCache) (buf1 : List ℕ) (src lc : ℕ)
+    (g : Group) (tables : HuffmanTables) (hg : HTreeGroup) (r0 : HTreeRef) (code : ℕ)
+    → PixelsAt d w h cb groups mi R s i px cache br pc buf1 src lc → i < w * h
+    → get_elem? groups (group_index mi (i % w) (i / w)) ≡ Some g → GroupHeld d tables hg g
+    → (Loaded br → Filled br b1)
+    → get_elem? hg.htrees 0 ≡ Some r0 → SymbolReadAt tables r0 b1 b2 code
+    → GreenRead d w h cb groups mi R i px cache g code b2
+green_read d w h cb groups mi R s i px cache br b1 b2 pc buf1 src lc g tables hg r0 code at lt group held fill at0 read0 =
+    let filled = fill at.7.0 in
+    let buf1_is : b1.buf.now ≡ d = filled.2 ∙ at.6 in
+    let rest1 = subst (λ q. Pending d w h cb groups mi i px cache q R) (sym filled.1) at.8 in
+    let step = pixels_step d w h cb groups mi i px cache (position b1) R rest1 lt in
+    let same : step.0 ≡ g = cc (step.1, group) in
+    let green : g.green.decode (position b1) ≡ Some (step.2, step.3) =
+        ap (λ x. x.green.decode (position b1)) (sym same) ∙ step.4 in
+    let got = tree_read d tables hg g 0 omega held r0 at0 b1 b2 code read0 buf1_is filled.0 32 filled.3 omega
+        step.2 step.3 green in
+    ( got.3, got.2, room_less b2 (32 - 15) 17 got.4 omega
+    , elim step.5 [
+        inl way ↦
+          inl ( omega (way.0, got.0)
+              , subst (λ q. LiteralStep d w h cb groups mi i px cache g code q R) (sym got.1)
+                  (subst (λ c. LiteralStep d w h cb groups mi i px cache g c step.3 R) (sym got.0)
+                     (subst (λ x. LiteralStep d w h cb groups mi i px cache x step.2 step.3 R) same way.1)) )
+      | inr other ↦
+          elim other [
+            inl way ↦
+              inr (inl ( omega (way.0, got.0), omega (way.1, got.0)
+                       , subst (λ q. CopyStep d w h cb groups mi i px cache g code q R) (sym got.1)
+                           (subst (λ c. CopyStep d w h cb groups mi i px cache g c step.3 R) (sym got.0)
+                              (subst (λ x. CopyStep d w h cb groups mi i px cache x step.2 step.3 R) same way.2)) ))
+          | inr way ↦
+              inr (inr ( omega (way.0, got.0)
+                       , subst (λ q. CacheStep d w h cb groups mi i px cache code q R) (sym got.1)
+                           (subst (λ c. CacheStep d w h cb groups mi i px cache c step.3 R) (sym got.0) way.1) ))
+          ]
+      ] )
+
+-- ---- Where `ByteCodes` and `DistCodes` come from: the lengths' lists are no longer than the alphabets
+
+pub code_below : (d lens : List ℕ) (code : Code) (n : ℕ) → build d lens ≡ Some code → length lens ≤ n
+    → (at s q : ℕ) → code.decode at ≡ Some (s, q) → s < n
+code_below d lens code n built short at s q decoded = omega (decoded_below d lens code built at s q decoded, short)
+
+pub byte_codes : (d : List ℕ) (g : Group) (lr lb la : List ℕ) → build d lr ≡ Some g.red → build d lb ≡ Some g.blue
+    → build d la ≡ Some g.alpha → length lr ≤ 256 → length lb ≤ 256 → length la ≤ 256 → ByteCodes g
+byte_codes d g lr lb la br bb ba sr sb sa =
+    ( code_below d lr g.red 256 br sr, code_below d lb g.blue 256 bb sb, code_below d la g.alpha 256 ba sa )
+
+pub dist_codes : (d : List ℕ) (g : Group) (ld : List ℕ) → build d ld ≡ Some g.dist → length ld ≤ 40 → DistCodes g
+dist_codes d g ld built short = code_below d ld g.dist 40 built short
+
+-- ---- Rows and columns of the main loop
+
+-- `col -= width; ++row` (the loop after a backward reference, and the row end of `AdvanceByOne`).
+pub row_wrap : (i w row col : ℕ) → i ≡ row * w + col → w ≤ col → i ≡ (row + 1) * w + (col - w)
+row_wrap i w row col i_is ge =
+    let next : (row + 1) * w ≡ row * w + w = grind in
+    omega (i_is, ge, next)
+
+-- `++col` inside a row, `col = 0; ++row` at its end.
+pub row_next : (i w row col : ℕ) → i ≡ row * w + col → col < w
+    → ((col + 1 < w) × (i + 1 ≡ row * w + (col + 1))) ⊎ ((col + 1 ≡ w) × (i + 1 ≡ (row + 1) * w + 0))
+row_next i w row col i_is lt =
+    let next : (row + 1) * w ≡ row * w + w = grind in
+    let cases : (col + 1 < w) ⊎ (col + 1 ≡ w) = omega (lt) in
+    elim cases [
+      inl inside ↦ inl (inside, omega (i_is))
+    | inr last ↦ inr (last, omega (i_is, last, next))
+    ]

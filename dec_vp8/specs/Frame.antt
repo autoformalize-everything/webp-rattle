@@ -1,0 +1,788 @@
+-- The frame: the pixels that each row of the port hands to the output stage are the pixels of the
+-- specification's frame (`libwebp_quirks`).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from native.List use get_or-eq_default
+from std.Path use ap, subst, sym, transport, ◌∙◌
+from Rattle.dec_vp8.specs.Blocks use copied_from
+from Rattle.dec_vp8.specs.FrameStep use
+    FilterKind, Holds, Layout, Rebuilt, cache_filter, filter_step, first_row_agrees, lines_above, row_step_agrees, spec_filter, turned, turned_length
+from Rattle.dec_vp8.specs.LoopFrame use Stands, inner_at, lib_row_length, params_at
+from Rattle.dec_vp8.specs.LoopRow use FinishesRow, KeptFinish, RowHolds, extra_rows, row_chroma, row_luma
+from Rattle.dec_vp8.specs.MbPlanes use Matches
+from Rattle.dec_vp8.specs.RowAgrees use CacheRoom, RowAgrees, cache_above, cache_length, reconstruct_row_agrees, tops_length
+from Rattle.dec_vp8.specs.Later use Kept, predicted_keeps
+from Rattle.dec_vp8.specs.RowFiltered use Agree, Lines, Outside
+from Rattle.dec_vp8.specs.RowPlanes use Row, times_up
+from Rattle.dec_vp8.specs.SpecFrames use
+    alloc_sizes, coeffs_at_row, frame_at, frame_first, frame_last, frame_next, frame_zero, geom_facts, mbi_at, predicted, seen_at
+from Rattle.dec_vp8.specs.TokenLaws use bool_cases
+from Rattle.dec_vp8.specs.WorkBuffer use Holding, KeptRow, MbOk, Reconstructs, RowDone, RowReads, TypedRow, row_begun, work_at
+from Rattle.dec_vp8.types use vp8i_dec-VP8Decoder as VP8Decoder, vp8i_dec-VP8MBData as VP8MBData, vp8i_dec-VP8TopSamples as VP8TopSamples
+from Rattle.dsp_dec.specs.Idct use Bytes
+from Rattle.webp_spec_vp8.specs.Basics use if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.BoolDecoder use Prims
+from Rattle.webp_spec_vp8.specs.Dixie use Headers
+from Rattle.webp_spec_vp8.specs.Header use LoopFilterHdr, SegmentHdr
+from Rattle.webp_spec_vp8.specs.LoopFilter use FilterParams
+from Rattle.webp_spec_vp8.specs.ModeMV use MbInfo, mb_info_zero
+from Rattle.webp_spec_vp8.specs.Predict use Geom, Img, geom_of_mbs, predict_process_row
+from Rattle.webp_spec_vp8.specs.Quirks use decode_rows_with, libwebp_quirks
+
+-- ---- Lines that stay
+
+-- Line `L`, column `c` of a plane whose first pixel is `o`.
+abbrev pub line : (o s L c : ℕ) → ℕ
+line o s L c = o + L * s + c
+
+row_lines : (o s row z : ℕ) → o + s * row * z ≡ o + z * row * s
+row_lines o s row z = grind
+
+more : (r s : ℕ) → suc r * s ≡ r * s + s
+more r s = grind
+
+-- Line `i` of the window, as a line of the plane.
+window_line : (a z row o s i c : ℕ) → a ≤ z * row → o + s * row * z - a * s + i * s + c ≡ line o s (z * row - a + i) c
+window_line a z row o s i c le =
+    let d : ℕ = z * row - a in
+    let is : z * row ≡ d + a = omega (le) in
+    let e : z * row * s ≡ d * s + a * s = ap (λ k. k * s) is ∙ split d a s in
+    omega (e, split d i s, row_lines o s row z)
+  where
+    split : (a b s : ℕ) → (a + b) * s ≡ a * s + b * s
+    split a b s = grind
+
+-- The prediction of row `row` leaves the lines above it, but for the column left of the frame.
+stay_predicted : (z row o s w L c : ℕ) (A P : List ℕ) → w + 2 ≤ s → c < w → L < z * row
+    → ((k : ℕ) → (k < o + s * row * z - s - 1) ⊎ ((o + s * row * z - s ≤ k) × (k < o + s * row * z - 1)) → get_or P k 0 ≡ get_or A k 0)
+    → get_or P (line o s L c) 0 ≡ get_or A (line o s L c) 0
+stay_predicted z row o s w L c A P narrow lc lL kept =
+    let e : o + s * row * z ≡ o + z * row * s = row_lines o s row z in
+    let ways : (suc L ≡ z * row) ⊎ (suc (suc L) ≤ z * row) = omega (lL) in
+    elim ways [
+      inl last ↦
+        (let all : L * s + s ≡ z * row * s = sym (more L s) ∙ ap (λ k. k * s) last in
+         kept (line o s L c) (inr (omega (e, all), omega (e, all, lc, narrow))))
+    | inr lt ↦ kept (line o s L c) (inl (omega (e, times_up (suc (suc L)) (z * row) s lt, more (suc L) s, more L s, lc, narrow)))
+    ]
+
+-- The filter of row `row` leaves the lines above its window.
+stay_filtered : (z row o s w a L c : ℕ) (F F' : List ℕ) → w ≤ s → c < w → a ≤ z * row → L < z * row - a
+    → ((k : ℕ) → (k < o + s * row * z - a * s) ⊎ (o + s * row * z + z * s ≤ k) → get_or F' k 0 ≡ get_or F k 0)
+    → get_or F' (line o s L c) 0 ≡ get_or F (line o s L c) 0
+stay_filtered z row o s w a L c F F' narrow lc le lL kept =
+    kept (line o s L c)
+      (inl (let e = window_line a z row o s 0 0 le in
+            omega (e, times_up (suc L) (z * row - a + 0) s (omega (lL)), more L s, lc, narrow)))
+
+-- ---- The decoder's constants
+
+-- What the row functions read of the decoder and never change.
+pub record Shape : Type 0 where
+  pub n : ℕ
+  pub h : ℕ
+  pub id : ℕ
+  pub s : ℕ
+  pub us : ℕ
+  pub oy : ℕ
+  pub ou : ℕ
+  pub ov : ℕ
+  pub filter_type : ℕ
+
+abbrev pub shape_of : (d : VP8Decoder) → Shape
+shape_of d =
+    record {
+      n = d.mb_w; h = d.mb_h; id = d.thread_ctx.id; s = d.cache_y_stride; us = d.cache_uv_stride;
+      oy = d.cache_y_off; ou = d.cache_u_off; ov = d.cache_v_off; filter_type = d.filter_type;
+    }
+
+abbrev pub caches : (d : VP8Decoder) → Img
+caches d = record { y = d.cache_y; u = d.cache_u; v = d.cache_v }
+
+-- No cropping, one cache slot, no alpha plane: the decoder as `VP8InitIo`, `VP8EnterCritical` and
+-- `VP8InitFrame` leave it for a whole frame.
+pub record WholeFrame (d : VP8Decoder) : Type 0 where
+  pub left : d.tl_mb_x ≡ 0
+  pub top : d.tl_mb_y ≡ 0
+  pub right : d.br_mb_x ≡ d.mb_w
+  pub bottom : d.br_mb_y ≡ d.mb_h
+  pub slots : d.num_caches ≡ 1
+
+abbrev pub no_tops : VP8TopSamples
+no_tops = record { y = []; u = []; v = [] }
+
+-- Sizes that `AllocateMemory` gives, and ranges that the types of the fields give.
+pub record Buffers (d : VP8Decoder) : Type 0 where
+  pub work : 832 ≤ length d.yuv_b
+  pub bytes : Bytes d.yuv_b
+  pub tops : d.mb_w ≤ length d.yuv_t
+  pub top_sizes : (x : ℕ) → x < d.mb_w → let t = get_or d.yuv_t x no_tops in (length t.y ≡ 16) × (length t.u ≡ 8) × (length t.v ≡ 8)
+  pub top_bytes : (x : ℕ) → let t = get_or d.yuv_t x no_tops in Bytes t.y × Bytes t.u × Bytes t.v
+
+-- The lengths among them, which a row leaves as they are.
+abbrev pub Long : (d : VP8Decoder) → Type 0
+Long d = (832 ≤ length d.yuv_b) × (d.mb_w ≤ length d.yuv_t)
+
+pub buffers_of : (d : VP8Decoder) → TypedRow d → Long d → Buffers d
+buffers_of d typed long =
+    record {
+      work = long.0; bytes = typed.0; tops = long.1;
+      top_sizes = λ x lt.
+        (let t = typed.1 x (get_or d.yuv_t x no_tops) (get_elem?-eq-get_or d.yuv_t no_tops (omega (lt, long.1))) in (t.0, t.1, t.2));
+      top_bytes = λ x.
+        (let ways : (x < length d.yuv_t) ⊎ (length d.yuv_t ≤ x) = omega in
+         elim ways [
+           inl lt ↦
+             (let t = typed.1 x (get_or d.yuv_t x no_tops) (get_elem?-eq-get_or d.yuv_t no_tops lt) in (t.3, t.4, t.5))
+         | inr out ↦
+             subst (λ t. Bytes t.y × Bytes t.u × Bytes t.v) (sym (get_or-eq_default d.yuv_t no_tops out))
+               ((λ k. zero_in), (λ k. zero_in), (λ k. zero_in))
+         ]);
+    }
+  where
+    zero_in : 0 < 256
+    zero_in = omega
+
+-- What the parser has left for row `row`, against what the specification read for it.
+pub record RowParsed (seg : SegmentHdr) (lf : LoopFilterHdr) (d : VP8Decoder) (row : ℕ) (mbi : List MbInfo) (coeffs : List (List ℤ))
+    (seen : List MbInfo) : Type 0 where
+  pub blk : ℕ → VP8MBData
+  pub count : length mbi ≡ d.mb_w
+  pub blocks : (x : ℕ) → x < d.mb_w
+      → Holding d.mb_data x (blk x) × MbOk (blk x) × Matches (blk x) (get_or mbi x mb_info_zero) (get_or coeffs x [])
+  pub filters : 0 < d.filter_type → RowHolds d.f_info 0 (0 + d.mb_w) (params_at seg lf seen) (inner_at seen)
+
+-- What row `row` finds above it: the saved top samples, and the four pixels after the row above.
+pub record Above (g : Geom) (row n : ℕ) (tops : List VP8TopSamples) (A : Img) : Type 0 where
+  pub y : (x j : ℕ) → x < n → j < 16
+      → get_or (get_or tops x no_tops).y j 0 ≡ get_or A.y (g.y_origin + g.stride * row * 16 + 16 * x - g.stride + j) 0
+  pub u : (x j : ℕ) → x < n → j < 8
+      → get_or (get_or tops x no_tops).u j 0 ≡ get_or A.u (g.uv_origin + g.uv_stride * row * 8 + 8 * x - g.uv_stride + j) 0
+  pub v : (x j : ℕ) → x < n → j < 8
+      → get_or (get_or tops x no_tops).v j 0 ≡ get_or A.v (g.uv_origin + g.uv_stride * row * 8 + 8 * x - g.uv_stride + j) 0
+  pub after : (j : ℕ) → j < 4
+      → get_or A.y (g.y_origin + g.stride * row * 16 + 16 * n - g.stride + j) 0
+        ≡ get_or A.y (g.y_origin + g.stride * row * 16 + 16 * n - g.stride - 1) 0
+
+abbrev img_of : (y u v : List ℕ) → Img
+img_of y u v = record { y = y; u = u; v = v }
+
+same_img : {y y' u u' v v' : List ℕ} → y ≡ y' → u ≡ u' → v ≡ v'
+    → img_of y u v ≡ img_of y' u' v'
+same_img a b c i = record { y = a i; u = b i; v = c i }
+
+and_true : (b : Bool) → (b && true) ≡ b
+and_true true = refl
+and_true false = refl
+
+-- ---- One row of the port
+
+-- `VP8ProcessRow` on row `row`: `d` before it, `m` after `ReconstructRow`, `e` after it.
+abbrev pub RowRun : (d m e : VP8Decoder) → Type 0
+RowRun d m e = Reconstructs (row_begun d) m × KeptRow (row_begun d) m × FinishesRow m e true × KeptFinish m e true
+
+-- Its two halves: `ReconstructRow`, and a `FinishRow` that gave true.
+abbrev pub RowBuilt : (d m : VP8Decoder) → Type 0
+RowBuilt d m = Reconstructs (row_begun d) m × KeptRow (row_begun d) m
+abbrev pub RowClosed : (m e : VP8Decoder) → Type 0
+RowClosed m e = FinishesRow m e true × KeptFinish m e true
+
+mod _ (g : Geom) (seg : SegmentHdr) (lf : LoopFilterHdr) (row : ℕ) (d m : VP8Decoder) (run : RowBuilt d m) (is_row : d.mb_y ≡ row)
+      (whole : WholeFrame d) (buf : Buffers d) (mbi : List MbInfo) (coeffs : List (List ℤ)) (seen : List MbInfo)
+      (parsed : RowParsed seg lf d row mbi coeffs seen) (A : Img)
+      (lay : Layout g d.mb_w d.thread_ctx.id d.cache_y_stride d.cache_uv_stride d.cache_y_off d.cache_u_off d.cache_v_off (extra_rows d.filter_type))
+      (room : Holds g row d.thread_ctx.id d.cache_y_stride d.cache_uv_stride d.cache_y_off d.cache_u_off d.cache_v_off (caches d) A)
+      (above : row ≢ 0 → Above g row d.mb_w d.yuv_t A) (last : row < d.mb_h) where
+
+  abbrev P : Img
+  P = predict_process_row g A.y A.u A.v row mbi coeffs
+
+  abbrev tp : ℕ → VP8TopSamples
+  tp x = get_or d.yuv_t x no_tops
+
+  far_y : g.stride + 1 ≤ g.y_origin + g.stride * row * 16
+  far_y = omega (lay.gy)
+  far_u : g.uv_stride + 1 ≤ g.uv_origin + g.uv_stride * row * 8
+  far_u = omega (lay.gu)
+
+  given : Row d.mb_w row g.stride g.uv_stride (g.y_origin + g.stride * row * 16) (g.uv_origin + g.uv_stride * row * 8) parsed.blk tp
+            (λ x. get_or mbi x mb_info_zero) (λ x. get_or coeffs x []) A.y A.u A.v
+  given =
+      record {
+        some = lay.some; wide = lay.wy2; uv_wide = lay.wu2; far = far_y; uv_far = far_u;
+        room_y = room.y2; room_u = room.u2; room_v = room.v2;
+        ok = λ x lt. (parsed.blocks x lt).1; is = λ x lt. (parsed.blocks x lt).2; bytes = buf.top_bytes;
+        tops_y = λ ne. (above ne).y; tops_u = λ ne. (above ne).u; tops_v = λ ne. (above ne).v; after = λ ne. (above ne).after;
+      }
+
+  reads : RowReads d.mb_w row d.mb_data d.yuv_t parsed.blk tp
+  reads x lt = ((parsed.blocks x lt).0, get_elem?-eq-get_or d.yuv_t no_tops (omega (lt, buf.tops)), (parsed.blocks x lt).1)
+
+  cache_room : CacheRoom (row_begun d)
+  cache_room =
+      record {
+        wide = omega (lay.wy1); uv_wide = omega (lay.wu1); y = room.y1; u = room.u1; v = room.v1; tops = buf.tops;
+      }
+
+  -- The row's number stands in two places: `dec->mb_y`, and the specification's counter.
+  agrees : RowAgrees (row_begun d) m row g.stride g.uv_stride (g.y_origin + g.stride * row * 16) (g.uv_origin + g.uv_stride * row * 8)
+             A.y A.u A.v P
+  agrees =
+      (subst
+        (λ k. RowReads d.mb_w k d.mb_data d.yuv_t parsed.blk tp
+            → Row d.mb_w k g.stride g.uv_stride (g.y_origin + g.stride * k * 16) (g.uv_origin + g.uv_stride * k * 8) parsed.blk tp
+                (λ x. get_or mbi x mb_info_zero) (λ x. get_or coeffs x []) A.y A.u A.v
+            → RowAgrees (row_begun d) m k g.stride g.uv_stride (g.y_origin + g.stride * k * 16) (g.uv_origin + g.uv_stride * k * 8)
+                A.y A.u A.v (predict_process_row g A.y A.u A.v k mbi coeffs)) is_row
+        (λ reads given.
+          reconstruct_row_agrees (row_begun d) m g A.y A.u A.v mbi coeffs parsed.blk tp run.0 reads buf.work buf.bytes cache_room buf.top_sizes
+            parsed.count given))
+      reads given
+
+  done : RowDone d.mb_w d.mb_w d.mb_y d.mb_h d.thread_ctx.id d.cache_y_stride d.cache_uv_stride d.cache_y_off d.cache_u_off d.cache_v_off
+           parsed.blk tp (row_begun d) m
+  done = run.0 parsed.blk tp (subst (λ k. RowReads d.mb_w k d.mb_data d.yuv_t parsed.blk tp) (sym is_row) reads) buf.work
+
+  abbrev W : ℕ → List ℕ
+  W = work_at d.mb_w d.mb_y parsed.blk tp d.yuv_b
+
+  pub long : Long m
+  long = (agrees.work, omega (buf.tops, ap length done.1, tops_length d.mb_w d.mb_y d.mb_h W tp d.yuv_t, ap (λ d. d.mb_w) run.1))
+
+  pub rebuilt : Rebuilt g row d.mb_w d.thread_ctx.id d.cache_y_stride d.cache_uv_stride d.cache_y_off d.cache_u_off d.cache_v_off
+      (caches d) (caches m) A P
+  rebuilt =
+      record {
+        pix_y = agrees.pix_y; pix_u = agrees.pix_u; pix_v = agrees.pix_v;
+        held_y = λ k lt.
+          ap (λ l. get_or l k 0) done.2
+          ∙ cache_above 16 d.mb_w d.cache_y_stride d.cache_y_off (d.thread_ctx.id * 16 * d.cache_y_stride) 40 k W d.cache_y lt;
+        held_u = λ k lt.
+          ap (λ l. get_or l k 0) done.3
+          ∙ cache_above 8 d.mb_w d.cache_uv_stride d.cache_u_off (d.thread_ctx.id * 8 * d.cache_uv_stride) 584 k W d.cache_u lt;
+        held_v = λ k lt.
+          ap (λ l. get_or l k 0) done.4
+          ∙ cache_above 8 d.mb_w d.cache_uv_stride d.cache_v_off (d.thread_ctx.id * 8 * d.cache_uv_stride) 600 k W d.cache_v lt;
+        len1 =
+          ( ap length done.2 ∙ cache_length 16 d.mb_w d.cache_y_stride d.cache_y_off (d.thread_ctx.id * 16 * d.cache_y_stride) 40 W d.cache_y
+          , ap length done.3 ∙ cache_length 8 d.mb_w d.cache_uv_stride d.cache_u_off (d.thread_ctx.id * 8 * d.cache_uv_stride) 584 W d.cache_u
+          , ap length done.4 ∙ cache_length 8 d.mb_w d.cache_uv_stride d.cache_v_off (d.thread_ctx.id * 8 * d.cache_uv_stride) 600 W d.cache_v );
+        len2 = agrees.len;
+        above_y = agrees.above_y; above_u = agrees.above_u; above_v = agrees.above_v;
+      }
+
+  -- `FinishRow`: the caches are filtered as the specification's filter parameters say, and turned
+  -- unless the frame ends here.
+  pub finished : (e : VP8Decoder) → FinishesRow m e true → caches e
+      ≡ turned (ltb row (d.mb_h - 1)) (extra_rows d.filter_type) d.thread_ctx.id d.cache_y_stride d.cache_uv_stride d.cache_y_off d.cache_u_off d.cache_v_off
+          (cache_filter seg lf seen d.filter_type row d.mb_w d.thread_ctx.id d.cache_y_stride d.cache_uv_stride d.cache_y_off d.cache_u_off d.cache_v_off
+            (caches m))
+  finished e closed =
+      let M : VP8Decoder = record (row_begun d) { yuv_b = m.yuv_b; yuv_t = m.yuv_t; cache_y = m.cache_y; cache_u = m.cache_u; cache_v = m.cache_v } in
+      let fin : FinishesRow M e true = subst (λ z. FinishesRow z e true) run.1 closed in
+      let PA : ℕ → FilterParams = params_at seg lf seen in
+      let IN : ℕ → Bool = inner_at seen in
+      let flag : Bool = ltb 0 d.filter_type && leb d.tl_mb_y d.mb_y && leb d.mb_y d.br_mb_y in
+      let flag_is : flag ≡ ltb 0 d.filter_type =
+          (let a : leb d.tl_mb_y d.mb_y ≡ true = grind (whole.top) in
+           let b : leb d.mb_y d.br_mb_y ≡ true = grind (whole.bottom, is_row, last) in
+           simp (a, b) (and_true (ltb 0 d.filter_type && true) ∙ and_true (ltb 0 d.filter_type))) in
+      let n_is : d.br_mb_x - d.tl_mb_x ≡ d.mb_w = omega (whole.left, whole.right) in
+      let go_is : eqb (d.thread_ctx.id + 1) d.num_caches && ltb d.mb_y (d.br_mb_y - 1) ≡ ltb row (d.mb_h - 1) =
+          (let a : eqb (d.thread_ctx.id + 1) d.num_caches ≡ true = grind (lay.slot, whole.slots) in
+           simp (a) (λ i. ltb (is_row i) (whole.bottom i - 1))) in
+      let holds : flag ≡ true → RowHolds d.f_info d.tl_mb_x (d.tl_mb_x + (d.br_mb_x - d.tl_mb_x)) PA IN =
+          λ on. (let some : 0 < d.filter_type = grind (sym flag_is ∙ on) in
+                 transport (λ i. RowHolds d.f_info (sym whole.left i) (sym whole.left i + sym n_is i) PA IN) (parsed.filters some)) in
+      let f = fin (inr refl) PA IN holds in
+      let ft : ℕ = d.filter_type in
+      let s : ℕ = d.cache_y_stride in
+      let us : ℕ = d.cache_uv_stride in
+      let id : ℕ = d.thread_ctx.id in
+      let all : (lo n row : ℕ) (go flt : Bool) → Img =
+          λ lo n row go flt.
+            turned go (extra_rows ft) id s us d.cache_y_off d.cache_u_off d.cache_v_off (record {
+              y = if flt then row_luma PA IN ft lo n row (d.cache_y_off + id * 16 * s) s m.cache_y else m.cache_y;
+              u = if flt then row_chroma PA IN ft lo n row (d.cache_u_off + id * 8 * us) us m.cache_u else m.cache_u;
+              v = if flt then row_chroma PA IN ft lo n row (d.cache_v_off + id * 8 * us) us m.cache_v else m.cache_v;
+            }) in
+      same_img f.0 f.1 f.2
+      ∙ (λ i. all (whole.left i) (n_is i) (is_row i) (go_is i) (flag_is i))
+      ∙ elim (bool_cases (ltb 0 ft)) [ inl on ↦ simp (on) refl | inr off ↦ simp (off) refl ]
+
+  -- The top samples that the row leaves for the next one, and the four pixels after the row.
+  pub saved : row < d.mb_h - 1
+      → let p : ℕ = g.y_origin + g.stride * row * 16 in
+        let q : ℕ = g.uv_origin + g.uv_stride * row * 8 in
+        ((x j : ℕ) → x < d.mb_w → j < 16 → get_or (get_or m.yuv_t x no_tops).y j 0 ≡ get_or P.y (p + 16 * g.stride + 16 * x - g.stride + j) 0)
+        × ((x j : ℕ) → x < d.mb_w → j < 8 → get_or (get_or m.yuv_t x no_tops).u j 0 ≡ get_or P.u (q + 8 * g.uv_stride + 8 * x - g.uv_stride + j) 0)
+        × ((x j : ℕ) → x < d.mb_w → j < 8 → get_or (get_or m.yuv_t x no_tops).v j 0 ≡ get_or P.v (q + 8 * g.uv_stride + 8 * x - g.uv_stride + j) 0)
+        × ((j : ℕ) → j < 4
+            → get_or P.y (p + 16 * g.stride + 16 * d.mb_w - g.stride + j) 0 ≡ get_or P.y (p + 16 * g.stride + 16 * d.mb_w - g.stride - 1) 0)
+  saved go =
+      let len : length m.yuv_t ≡ length d.yuv_t = ap length done.1 ∙ tops_length d.mb_w d.mb_y d.mb_h W tp d.yuv_t in
+      let at : (x : ℕ) → x < d.mb_w → get_elem? m.yuv_t x ≡ Some (get_or m.yuv_t x no_tops) =
+          λ x lt. get_elem?-eq-get_or m.yuv_t no_tops (omega (lt, buf.tops, len)) in
+      ( (λ x j lx lj. (agrees.tops go x (get_or m.yuv_t x no_tops) lx (at x lx)).0 j lj)
+      , (λ x j lx lj. (agrees.tops go x (get_or m.yuv_t x no_tops) lx (at x lx)).1 j lj)
+      , (λ x j lx lj. (agrees.tops go x (get_or m.yuv_t x no_tops) lx (at x lx)).2 j lj)
+      , agrees.after )
+
+-- ---- All rows
+
+-- A run of the port over the first `got` rows of a frame of `h` rows, and what the parser gave it: `D r` is the
+-- decoder before `VP8ProcessRow` of row `r`, `M r` after its `ReconstructRow`, `E r` after the row. Of the last of
+-- these rows only `ReconstructRow` is asked: its `FinishRow` may have given false.
+pub record FrameRun (Q : Prims) (bytes : List ℕ) (H : Headers) (n h got id s us oy ou ov filter_type : ℕ) (D M E : ℕ → VP8Decoder) : Type 0 where
+  pub some : 0 < got
+  pub le : got ≤ h
+  -- the specification reads `n` macroblocks in every row
+  pub counts : (r : ℕ) → r < h → length (mbi_at Q bytes H n h r) ≡ n
+  pub shape : (r : ℕ) → r < got
+      → shape_of (D r) ≡ record { n = n; h = h; id = id; s = s; us = us; oy = oy; ou = ou; ov = ov; filter_type = filter_type }
+  pub run : (r : ℕ) → r < got → RowBuilt (D r) (M r)
+  pub ends : (r : ℕ) → suc r < got → RowClosed (M r) (E r)
+  pub at_row : (r : ℕ) → r < got → (D r).mb_y ≡ r
+  pub whole : (r : ℕ) → r < got → WholeFrame (D r)
+  pub typed : (r : ℕ) → r < got → TypedRow (D r)
+  pub long : Long (D 0)
+  pub parsed : (r : ℕ) → r < got
+      → RowParsed H.seg H.lf (D r) r (mbi_at Q bytes H n h r) (coeffs_at_row Q bytes H n h r) (seen_at Q bytes H n h r)
+  -- parsing the next row changes neither the caches nor the saved top samples nor the work buffer
+  pub between : (r : ℕ) → suc r < got
+      → (caches (D (suc r)) ≡ caches (E r)) × ((D (suc r)).yuv_t ≡ (E r).yuv_t) × ((D (suc r)).yuv_b ≡ (E r).yuv_b)
+  pub layout : Layout (geom_of_mbs n) n id s us oy ou ov (extra_rows filter_type)
+  pub kind : FilterKind H.lf filter_type
+  pub cache_y : oy + id * 16 * s + 16 * s ≤ length (D 0).cache_y
+  pub cache_u : ou + id * 8 * us + 8 * us ≤ length (D 0).cache_u
+  pub cache_v : ov + id * 8 * us + 8 * us ≤ length (D 0).cache_v
+
+mod _ (Q : Prims) (bytes : List ℕ) (H : Headers) (n h got id s us oy ou ov filter_type : ℕ) (D M E : ℕ → VP8Decoder)
+      (F : FrameRun Q bytes H n h got id s us oy ou ov filter_type D M E) where
+
+  abbrev pub g : Geom
+  g = geom_of_mbs n
+  abbrev pub t : ℕ
+  t = extra_rows filter_type
+  abbrev A : ℕ → Img
+  A = frame_at Q bytes H n h
+  abbrev Pr : ℕ → Img
+  Pr = predicted Q bytes H n h
+  abbrev S : ℕ → List MbInfo
+  S = seen_at Q bytes H n h
+  -- The caches of row `r` as the output stage gets them.
+  abbrev pub shown : ℕ → Img
+  shown r = cache_filter H.seg H.lf (S r) filter_type r n id s us oy ou ov (caches (M r))
+
+  -- What one row does, in the frame's constants.
+  record RowFacts (r : ℕ) (X : Img) : Type 0 where
+    re : Rebuilt g r n id s us oy ou ov (caches (D r)) (caches (M r)) X (Pr r)
+    fin : suc r < got → caches (E r) ≡ turned (ltb r (h - 1)) t id s us oy ou ov (shown r)
+    tops : r < h - 1 → (p q : ℕ) → p ≡ g.y_origin + g.stride * r * 16 + 16 * g.stride → q ≡ g.uv_origin + g.uv_stride * r * 8 + 8 * g.uv_stride
+        → ((x j : ℕ) → x < n → j < 16 → get_or (get_or (M r).yuv_t x no_tops).y j 0 ≡ get_or (Pr r).y (p + 16 * x - g.stride + j) 0)
+          × ((x j : ℕ) → x < n → j < 8 → get_or (get_or (M r).yuv_t x no_tops).u j 0 ≡ get_or (Pr r).u (q + 8 * x - g.uv_stride + j) 0)
+          × ((x j : ℕ) → x < n → j < 8 → get_or (get_or (M r).yuv_t x no_tops).v j 0 ≡ get_or (Pr r).v (q + 8 * x - g.uv_stride + j) 0)
+          × ((j : ℕ) → j < 4 → get_or (Pr r).y (p + 16 * n - g.stride + j) 0 ≡ get_or (Pr r).y (p + 16 * n - g.stride - 1) 0)
+    kept : suc r < got → (E r).yuv_t ≡ (M r).yuv_t
+    kept_work : suc r < got → (E r).yuv_b ≡ (M r).yuv_b
+    long' : Long (M r)
+
+  row_facts : (r : ℕ) (lt : r < got) → Long (D r) → Holds g r id s us oy ou ov (caches (D r)) (A r) → (r ≢ 0 → Above g r n (D r).yuv_t (A r)) → RowFacts r (A r)
+  row_facts r lt wide_enough =
+      subst
+        (λ z. Layout g z.n z.id z.s z.us z.oy z.ou z.ov (extra_rows z.filter_type) → r < z.h
+            → Holds g r z.id z.s z.us z.oy z.ou z.ov (caches (D r)) (A r) → (r ≢ 0 → Above g r z.n (D r).yuv_t (A r)) → RowFacts r (A r))
+        (F.shape r lt)
+        (λ lay last room above. of_shape r lt wide_enough lay last room above) F.layout (omega (lt, F.le))
+    where
+      of_shape : (r : ℕ) (lt : r < got) → Long (D r) → let z : Shape = shape_of (D r) in
+          Layout g z.n z.id z.s z.us z.oy z.ou z.ov (extra_rows z.filter_type) → r < z.h
+          → Holds g r z.id z.s z.us z.oy z.ou z.ov (caches (D r)) (A r) → (r ≢ 0 → Above g r z.n (D r).yuv_t (A r)) → RowFacts r (A r)
+      of_shape r lt wide_enough lay last room above =
+          let d : VP8Decoder = D r in
+          let mb : List MbInfo = mbi_at Q bytes H n h r in
+          let co : List (List ℤ) = coeffs_at_row Q bytes H n h r in
+          let bufs : Buffers (D r) = buffers_of (D r) (F.typed r lt) wide_enough in
+          let a = rebuilt g H.seg H.lf r d (M r) (F.run r lt) (F.at_row r lt) (F.whole r lt) bufs mb co (S r) (F.parsed r lt) (A r) lay room above last in
+          let b = finished g H.seg H.lf r d (M r) (F.run r lt) (F.at_row r lt) (F.whole r lt) bufs mb co (S r) (F.parsed r lt) (A r) lay room above last in
+          let c = saved g H.seg H.lf r d (M r) (F.run r lt) (F.at_row r lt) (F.whole r lt) bufs mb co (S r) (F.parsed r lt) (A r) lay room above last in
+          record {
+            re = subst (λ z. Rebuilt g r z.n z.id z.s z.us z.oy z.ou z.ov (caches (D r)) (caches (M r)) (A r) (Pr r)) (F.shape r lt) a;
+            fin = λ more. subst (λ z. caches (E r) ≡ turned (ltb r (z.h - 1)) (extra_rows z.filter_type) z.id z.s z.us z.oy z.ou z.ov
+                                (cache_filter H.seg H.lf (S r) z.filter_type r z.n z.id z.s z.us z.oy z.ou z.ov (caches (M r)))) (F.shape r lt) (b (E r) (F.ends r more).0);
+            tops = λ go p q ep eq.
+              subst (λ z. r < z.h - 1
+                  → ((x j : ℕ) → x < z.n → j < 16 → get_or (get_or (M r).yuv_t x no_tops).y j 0 ≡ get_or (Pr r).y (p + 16 * x - g.stride + j) 0)
+                    × ((x j : ℕ) → x < z.n → j < 8 → get_or (get_or (M r).yuv_t x no_tops).u j 0 ≡ get_or (Pr r).u (q + 8 * x - g.uv_stride + j) 0)
+                    × ((x j : ℕ) → x < z.n → j < 8 → get_or (get_or (M r).yuv_t x no_tops).v j 0 ≡ get_or (Pr r).v (q + 8 * x - g.uv_stride + j) 0)
+                    × ((j : ℕ) → j < 4 → get_or (Pr r).y (p + 16 * z.n - g.stride + j) 0 ≡ get_or (Pr r).y (p + 16 * z.n - g.stride - 1) 0))
+                (F.shape r lt)
+                (λ go. (let w = c go in
+                  ( (λ x j lx lj. w.0 x j lx lj ∙ ap (λ p. get_or (Pr r).y (p + 16 * x - g.stride + j) 0) (sym ep))
+                  , (λ x j lx lj. w.1 x j lx lj ∙ ap (λ q. get_or (Pr r).u (q + 8 * x - g.uv_stride + j) 0) (sym eq))
+                  , (λ x j lx lj. w.2 x j lx lj ∙ ap (λ q. get_or (Pr r).v (q + 8 * x - g.uv_stride + j) 0) (sym eq))
+                  , (λ j lj. ap (λ p. get_or (Pr r).y (p + 16 * (D r).mb_w - g.stride + j) 0) ep ∙ w.3 j lj
+                             ∙ ap (λ p. get_or (Pr r).y (p + 16 * (D r).mb_w - g.stride - 1) 0) (sym ep)) ))) go;
+            kept = λ more. ap (λ d. d.yuv_t) ((F.ends r more).1 (inr refl));
+            kept_work = λ more. ap (λ d. d.yuv_b) ((F.ends r more).1 (inr refl));
+            long' = long g H.seg H.lf r d (M r) (F.run r lt) (F.at_row r lt) (F.whole r lt) bufs mb co (S r) (F.parsed r lt) (A r) lay room above last;
+          }
+
+  -- The frame buffer's sizes never change.
+  abbrev pub Sized : Img → Type 0
+  Sized X = (length X.y ≡ (h * 16 + 32) * g.stride) × (length X.u ≡ (h * 8 + 16) * g.uv_stride) × (length X.v ≡ (h * 8 + 16) * g.uv_stride)
+  abbrev Roomy : Img → Type 0
+  Roomy C = (oy + id * 16 * s + 16 * s ≤ length C.y) × (ou + id * 8 * us + 8 * us ≤ length C.u) × (ov + id * 8 * us + 8 * us ≤ length C.v)
+
+  fits : (r z b h' s o len : ℕ) → r < h → h' ≡ h * z + 2 * b → o ≡ b + b * s → z ≤ 2 * b → b ≤ s → len ≡ h' * s → z ≡ 2 * b ⊎ z ≡ b
+      → o + s * r * z + z * s ≤ len
+  fits r z b h' s o len lt hh oo zb bs ll kind =
+      let a : suc r * z ≤ h * z = times_up (suc r) h z lt in
+      let m : (suc r * z) * s ≤ (h * z) * s = times_up (suc r * z) (h * z) s a in
+      let e1 : (suc r * z) * s ≡ s * r * z + z * s = grind in
+      let e2 : (h * z + 2 * b) * s ≡ (h * z) * s + b * s + b * s = grind in
+      let e3 : h' * s ≡ (h * z + 2 * b) * s = ap (λ k. k * s) hh in
+      let self : b ≤ b * s ⊎ b ≡ 0 = some b s bs in
+      elim self [
+        inl up ↦ omega (m, e1, e2, e3, oo, ll, up)
+      | inr none ↦ omega (m, e1, e2, e3, oo, ll, none)
+      ]
+    where
+      some : (b s : ℕ) → b ≤ s → b ≤ b * s ⊎ b ≡ 0
+      some zero s le = inr refl
+      some (suc b) (suc s) le = inl (let e : suc b * suc s ≡ suc b + (s + b * s) = grind in omega (e))
+      some (suc b) zero le = absurd (omega (le))
+
+  holds_row : (r : ℕ) (C X : Img) → r < h → Roomy C → Sized X → Holds g r id s us oy ou ov C X
+  holds_row r C X lt room size =
+      let f = geom_facts n in
+      record {
+        y1 = room.0; u1 = room.1; v1 = room.2;
+        y2 = fits r 16 16 (h * 16 + 32) g.stride g.y_origin (length X.y) lt refl f.2 omega (omega (f.0)) size.0 (inr refl);
+        u2 = fits r 8 8 (h * 8 + 16) g.uv_stride g.uv_origin (length X.u) lt refl f.3 omega (omega (f.1)) size.1 (inr refl);
+        v2 = fits r 8 8 (h * 8 + 16) g.uv_stride g.uv_origin (length X.v) lt refl f.3 omega (omega (f.1)) size.2 (inr refl);
+      }
+
+  abbrev Meets : (r : ℕ) (C X : Img) → Type 0
+  Meets r C X = Agree g r n id s us oy ou ov (lines_above t r) (lines_above (t / 2) r) C X
+
+  -- After row `r` of the port and turn `r` of the specification.
+  record After (r : ℕ) : Type 0 where
+    size : Sized (A (suc r))
+    room : Roomy (caches (M r))
+    meets : Meets r (caches (M r)) (A (suc r))
+    next : suc r < got → Above g (suc r) n (D (suc r)).yuv_t (A (suc r))
+    facts : RowFacts r (A r)
+
+  seen_count : (r : ℕ) → r < h → length (S r) ≡ n
+  seen_count r lt = lib_row_length (mbi_at Q bytes H n h r) (coeffs_at_row Q bytes H n h r) ∙ F.counts r lt
+
+  -- ---- The specification alone, in every row of the frame
+
+  up_y : (r : ℕ) → lines_above t r ≤ 16 * r
+  up_y r =
+      let lay = F.layout in
+      elim (bool_cases (eqb r 0)) [ inl on ↦ simp (on) omega | inr off ↦ (let ne : r ≢ 0 = grind (off) in simp (off) (omega (ne, lay.t_is))) ]
+  up_c : (r : ℕ) → lines_above (t / 2) r ≤ 8 * r
+  up_c r =
+      let lay = F.layout in
+      elim (bool_cases (eqb r 0)) [ inl on ↦ simp (on) omega | inr off ↦ (let ne : r ≢ 0 = grind (off) in simp (off) (omega (ne, lay.t_is))) ]
+
+  -- Two states of the frame have the same lines above line `16 * r - a` (`8 * r - b` in chroma).
+  abbrev Same : (a b r : ℕ) (X Y : Img) → Type 0
+  Same a b r X Y =
+      ((L c : ℕ) → L < 16 * r - a → c < 16 * n → get_or Y.y (line g.y_origin g.stride L c) 0 ≡ get_or X.y (line g.y_origin g.stride L c) 0)
+      × ((L c : ℕ) → L < 8 * r - b → c < 8 * n → get_or Y.u (line g.uv_origin g.uv_stride L c) 0 ≡ get_or X.u (line g.uv_origin g.uv_stride L c) 0)
+      × ((L c : ℕ) → L < 8 * r - b → c < 8 * n → get_or Y.v (line g.uv_origin g.uv_stride L c) 0 ≡ get_or X.v (line g.uv_origin g.uv_stride L c) 0)
+
+  -- The filter of a row: `filter_step` with the frame itself in the place of the caches.
+  filter_alone : (r : ℕ) → r < h → (X : Img) → Sized X
+      → let X' : Img = spec_filter g H.seg H.lf r (S r) X in Sized X' × Same (lines_above t r) (lines_above (t / 2) r) r X X'
+  filter_alone r lt X size =
+      let lay = F.layout in
+      let gf = geom_facts n in
+      let s' : ℕ = g.stride in
+      let us' : ℕ = g.uv_stride in
+      let o : ℕ = g.y_origin + s' * r * 16 in
+      let oc : ℕ = g.uv_origin + us' * r * 8 in
+      let roomy : Roomy (caches (D 0)) = (F.cache_y, F.cache_u, F.cache_v) in
+      let there = holds_row r (caches (D 0)) X lt roomy size in
+      let t_le : t * s' ≤ 16 * s' = times_up t 16 s' (omega (lay.t_is)) in
+      let c_le : (t / 2) * us' ≤ 8 * us' = times_up (t / 2) 8 us' (omega (lay.t_is)) in
+      let lay' : Layout g n 0 s' us' o oc oc t =
+          record {
+            slot = refl; t_is = lay.t_is; some = lay.some; wy1 = omega (lay.wy2); wu1 = omega (lay.wu2); wy2 = lay.wy2; wu2 = lay.wu2;
+            ly = omega (t_le, gf.2); lu = omega (c_le, gf.3); lv = omega (c_le, gf.3); gy = lay.gy; gu = lay.gu;
+          } in
+      let hold : Holds g r 0 s' us' o oc oc X X =
+          record { y1 = omega (there.y2); u1 = omega (there.u2); v1 = omega (there.v2); y2 = there.y2; u2 = there.u2; v2 = there.v2 } in
+      let ey : o ≡ o + 0 * 16 * s' = omega in
+      let ec : oc ≡ oc + 0 * 8 * us' = omega in
+      let self : Agree g r n 0 s' us' o oc oc (lines_above t r) (lines_above (t / 2) r) X X =
+          ( subst (λ q. Lines (lines_above t r) 16 (16 * n) q s' o s' X.y X.y) ey (λ r c lr lc. refl)
+          , subst (λ q. Lines (lines_above (t / 2) r) 8 (8 * n) q us' oc us' X.u X.u) ec (λ r c lr lc. refl)
+          , subst (λ q. Lines (lines_above (t / 2) r) 8 (8 * n) q us' oc us' X.v X.v) ec (λ r c lr lc. refl) ) in
+      let out = (filter_step g n 0 s' us' o oc oc t lay' r X X H.seg H.lf (S r) filter_type F.kind refl (seen_count r lt) hold self).1 in
+      let X' : Img = spec_filter g H.seg H.lf r (S r) X in
+      ( (out.sizes.0 ∙ size.0, out.sizes.1 ∙ size.1, out.sizes.2 ∙ size.2)
+      , ( (λ L c lL lc. stay_filtered 16 r g.y_origin g.stride (16 * n) (lines_above t r) L c X.y X'.y (omega (lay.wy2)) lc (up_y r) lL out.y)
+        , (λ L c lL lc. stay_filtered 8 r g.uv_origin g.uv_stride (8 * n) (lines_above (t / 2) r) L c X.u X'.u (omega (lay.wu2)) lc (up_c r) lL out.u)
+        , (λ L c lL lc. stay_filtered 8 r g.uv_origin g.uv_stride (8 * n) (lines_above (t / 2) r) L c X.v X'.v (omega (lay.wu2)) lc (up_c r) lL out.v) ) )
+
+  -- The prediction of the row after `r`.
+  predicted_alone : (r : ℕ) → Sized (A (suc r)) → Sized (Pr (suc r)) × Same 0 0 (suc r) (A (suc r)) (Pr (suc r))
+  predicted_alone r size =
+      let lay = F.layout in
+      let X : Img = A (suc r) in
+      let k = predicted_keeps g X.y X.u X.v r (mbi_at Q bytes H n h (suc r)) (coeffs_at_row Q bytes H n h (suc r)) lay.gy lay.gu
+                (omega (lay.wy2)) (omega (lay.wu2)) in
+      ( (k.0.0 ∙ size.0, k.1.0 ∙ size.1, k.2.0 ∙ size.2)
+      , ( (λ L c lL lc. stay_predicted 16 (suc r) g.y_origin g.stride (16 * n) L c X.y (Pr (suc r)).y (omega (lay.wy2)) lc (omega (lL)) k.0.1)
+        , (λ L c lL lc. stay_predicted 8 (suc r) g.uv_origin g.uv_stride (8 * n) L c X.u (Pr (suc r)).u (omega (lay.wu2)) lc (omega (lL)) k.1.1)
+        , (λ L c lL lc. stay_predicted 8 (suc r) g.uv_origin g.uv_stride (8 * n) L c X.v (Pr (suc r)).v (omega (lay.wu2)) lc (omega (lL)) k.2.1) ) )
+
+  -- The row above, for the row after: `X'` is `Pr r` or that with the row before filtered.
+  above_next : (r : ℕ) (X' : Img) → suc r < got → RowFacts r (A r)
+      → ((k : ℕ) → g.y_origin + g.stride * r * 16 ≤ k → get_or X'.y k 0 ≡ get_or (Pr r).y k 0)
+      → ((k : ℕ) → g.uv_origin + g.uv_stride * r * 8 ≤ k → get_or X'.u k 0 ≡ get_or (Pr r).u k 0)
+      → ((k : ℕ) → g.uv_origin + g.uv_stride * r * 8 ≤ k → get_or X'.v k 0 ≡ get_or (Pr r).v k 0)
+      → Above g (suc r) n (D (suc r)).yuv_t X'
+  above_next r X' lt f keep_y keep_u keep_v =
+      let p : ℕ = g.y_origin + g.stride * suc r * 16 in
+      let q : ℕ = g.uv_origin + g.uv_stride * suc r * 8 in
+      let ep : p ≡ g.y_origin + g.stride * r * 16 + 16 * g.stride = row_next g.y_origin g.stride r 16 in
+      let eq : q ≡ g.uv_origin + g.uv_stride * r * 8 + 8 * g.uv_stride = row_next g.uv_origin g.uv_stride r 8 in
+      let w = f.tops (omega (lt, F.le)) p q ep eq in
+      let same : (D (suc r)).yuv_t ≡ (M r).yuv_t = (F.between r lt).1 ∙ f.kept lt in
+      record {
+        y = λ x j lx lj. ap (λ l. get_or (get_or l x no_tops).y j 0) same ∙ w.0 x j lx lj ∙ sym (keep_y (p + 16 * x - g.stride + j) (omega (ep)));
+        u = λ x j lx lj. ap (λ l. get_or (get_or l x no_tops).u j 0) same ∙ w.1 x j lx lj ∙ sym (keep_u (q + 8 * x - g.uv_stride + j) (omega (eq)));
+        v = λ x j lx lj. ap (λ l. get_or (get_or l x no_tops).v j 0) same ∙ w.2 x j lx lj ∙ sym (keep_v (q + 8 * x - g.uv_stride + j) (omega (eq)));
+        after = λ j lj.
+          keep_y (p + 16 * n - g.stride + j) (omega (ep)) ∙ w.3 j lj
+          ∙ sym (keep_y (p + 16 * n - g.stride - 1) (omega (ep, F.layout.some)));
+      }
+    where
+      row_next : (o s row z : ℕ) → o + s * suc row * z ≡ o + s * row * z + z * s
+      row_next o s row z = grind
+
+  -- Row 0.
+  first : After 0
+  first =
+      let lt : 0 < got = F.some in
+      let z : Sized (A 0) = subst Sized (sym (frame_zero Q bytes H n h)) (alloc_sizes n h) in
+      let h0 : Holds g 0 id s us oy ou ov (caches (D 0)) (A 0) = holds_row 0 (caches (D 0)) (A 0) (omega (lt, F.le)) (F.cache_y, F.cache_u, F.cache_v) z in
+      let f : RowFacts 0 (A 0) = row_facts 0 lt F.long h0 (λ ne. absurd (ne refl)) in
+      let is : A 1 ≡ Pr 0 = frame_first Q bytes H n h in
+      record {
+        size = subst Sized (sym is) (f.re.len2.0 ∙ z.0, f.re.len2.1 ∙ z.1, f.re.len2.2 ∙ z.2);
+        room = (omega (F.cache_y, f.re.len1), omega (F.cache_u, f.re.len1), omega (F.cache_v, f.re.len1));
+        meets = subst (Meets 0 (caches (M 0))) (sym is) (first_row_agrees g n id s us oy ou ov t F.layout (caches (D 0)) (caches (M 0)) (A 0) (Pr 0) f.re);
+        next = λ lt. subst (Above g 1 n (D 1).yuv_t) (sym is) (above_next 0 (Pr 0) lt f (λ k ge. refl) (λ k ge. refl) (λ k ge. refl));
+        facts = f;
+      }
+
+  all_above : (r : ℕ) (C X : Img) → Agree g (suc r) n id s us oy ou ov t (t / 2) C X → Meets (suc r) C X
+  all_above r C X same =
+      let off : eqb (suc r) 0 ≡ false = grind in
+      simp (off) same
+
+  -- From row `r` to row `r + 1`.
+  one_more : (r : ℕ) → suc r < got → After r → After (suc r)
+  one_more r lt a =
+      let X : Img = A (suc r) in
+      let X' : Img = spec_filter g H.seg H.lf r (S r) (Pr (suc r)) in
+      let is : A (suc (suc r)) ≡ X' = frame_next Q bytes H n h r in
+      let count : length (S r) ≡ n = seen_count r (omega (lt, F.le)) in
+      let hr : Holds g r id s us oy ou ov (caches (M r)) X = holds_row r (caches (M r)) X (omega (lt, F.le)) a.room a.size in
+      -- the caches after the filter are as long as before
+      let len = (filter_step g n id s us oy ou ov t F.layout r (caches (M r)) X H.seg H.lf (S r) filter_type F.kind refl count hr a.meets).1.caches in
+      let fr : RowFacts r (A r) = a.facts in
+      let go : ltb r (h - 1) ≡ true = (let up : r < h - 1 = omega (lt, F.le) in grind (up)) in
+      let D_is : caches (D (suc r)) ≡ turned true t id s us oy ou ov (shown r) =
+          (F.between r lt).0 ∙ fr.fin lt ∙ ap (λ b. turned b t id s us oy ou ov (shown r)) go in
+      let roomD : Roomy (caches (D (suc r))) =
+          ( omega (ap (λ C. length C.y) D_is, turned_length true t 16 oy id s (shown r).y, len.0, a.room.0)
+          , omega (ap (λ C. length C.u) D_is, turned_length true (t / 2) 8 ou id us (shown r).u, len.1, a.room.1)
+          , omega (ap (λ C. length C.v) D_is, turned_length true (t / 2) 8 ov id us (shown r).v, len.2, a.room.2) ) in
+      let b = F.between r lt in
+      let w0 : (M r).mb_w ≡ n = ap (λ d. d.mb_w) (F.run r (omega (lt))).1 ∙ ap (λ z. z.n) (F.shape r (omega (lt))) in
+      let w1 : (D (suc r)).mb_w ≡ n = ap (λ z. z.n) (F.shape (suc r) lt) in
+      let longD : Long (D (suc r)) =
+          ( omega (fr.long'.0, ap length (b.2 ∙ fr.kept_work lt))
+          , omega (fr.long'.1, ap length (b.1 ∙ fr.kept lt), w0, w1) ) in
+      let f : RowFacts (suc r) X =
+          row_facts (suc r) lt longD (holds_row (suc r) (caches (D (suc r))) X (omega (lt, F.le)) roomD a.size) (λ ne. a.next lt) in
+      let re : Rebuilt g (suc r) n id s us oy ou ov (turned true t id s us oy ou ov (shown r)) (caches (M (suc r))) X (Pr (suc r)) =
+          subst (λ C. Rebuilt g (suc r) n id s us oy ou ov C (caches (M (suc r))) X (Pr (suc r))) D_is f.re in
+      let st = row_step_agrees g n id s us oy ou ov t F.layout r (caches (M r)) (caches (M (suc r))) X (Pr (suc r)) H.seg H.lf (S r) filter_type
+                 F.kind refl count hr a.meets re in
+      let out : Outside g r (lines_above t r) (lines_above (t / 2) r) (caches (M r)) (shown r) (Pr (suc r)) X' = st.2 in
+      let ey : g.y_origin + g.stride * suc r * 16 ≡ g.y_origin + g.stride * r * 16 + 16 * g.stride = grind in
+      let ec : g.uv_origin + g.uv_stride * suc r * 8 ≡ g.uv_origin + g.uv_stride * r * 8 + 8 * g.uv_stride = grind in
+      let lay = F.layout in
+      let small : t ≤ 16 = omega (lay.t_is) in
+      let small_c : t / 2 ≤ 8 = omega (lay.t_is) in
+      record {
+          size = subst Sized (sym is) (out.sizes.0 ∙ re.len2.0 ∙ a.size.0, out.sizes.1 ∙ re.len2.1 ∙ a.size.1, out.sizes.2 ∙ re.len2.2 ∙ a.size.2);
+          room = (omega (roomD.0, f.re.len1), omega (roomD.1, f.re.len1), omega (roomD.2, f.re.len1));
+          meets = subst (Meets (suc r) (caches (M (suc r)))) (sym is) (all_above r (caches (M (suc r))) X' st.1);
+          next = λ lt'.
+            subst (Above g (suc (suc r)) n (D (suc (suc r))).yuv_t) (sym is)
+              (above_next (suc r) X' lt' f (λ k ge. out.y k (inr (omega (ge, ey)))) (λ k ge. out.u k (inr (omega (ge, ec))))
+                (λ k ge. out.v k (inr (omega (ge, ec)))));
+          facts = f;
+      }
+
+  after_row : (r : ℕ) → r < got → After r
+  after_row zero lt = first
+  after_row (suc r) lt = one_more r lt (after_row r (omega (lt)))
+
+  -- ---- The theorem
+
+  -- The frame of the specification, under `libwebp_quirks`.
+  abbrev pub Final : Img
+  Final = decode_rows_with libwebp_quirks Q bytes H n h
+
+  -- The frame buffer after each row has the sizes of `img_alloc`.
+  size_at : (r : ℕ) → r < h → Sized (A (suc r))
+  size_at zero lt = first.size
+  size_at (suc r) lt =
+      subst Sized (sym (frame_next Q bytes H n h r))
+        (filter_alone r (omega (lt)) (Pr (suc r)) (predicted_alone r (size_at r (omega (lt)))).0).0
+
+  -- The turn after row `r` predicts row `r + 1` and filters row `r`: the port's caches after the filter of row `r`
+  -- hold the lines that it leaves, whether or not the port comes to row `r + 1`.
+  turned_row : (r : ℕ) → r < got → suc r < h → Meets r (shown r) (A (suc (suc r)))
+  turned_row r lt lt' =
+      let a : After r = after_row r lt in
+      let lay = F.layout in
+      let P : Img = Pr (suc r) in
+      let C : Img = caches (M r) in
+      let p = predicted_alone r a.size in
+      let same : Meets r C P =
+          ( (λ i c li lc.
+              a.meets.0 i c li lc
+              ∙ ap (λ k. get_or (A (suc r)).y k 0) (window_line (lines_above t r) 16 r g.y_origin g.stride i c (up_y r))
+              ∙ sym (p.1.0 (16 * r - lines_above t r + i) c (omega (li, up_y r)) lc)
+              ∙ sym (ap (λ k. get_or P.y k 0) (window_line (lines_above t r) 16 r g.y_origin g.stride i c (up_y r))))
+          , (λ i c li lc.
+              a.meets.1 i c li lc
+              ∙ ap (λ k. get_or (A (suc r)).u k 0) (window_line (lines_above (t / 2) r) 8 r g.uv_origin g.uv_stride i c (up_c r))
+              ∙ sym (p.1.1 (8 * r - lines_above (t / 2) r + i) c (omega (li, up_c r)) lc)
+              ∙ sym (ap (λ k. get_or P.u k 0) (window_line (lines_above (t / 2) r) 8 r g.uv_origin g.uv_stride i c (up_c r))))
+          , (λ i c li lc.
+              a.meets.2 i c li lc
+              ∙ ap (λ k. get_or (A (suc r)).v k 0) (window_line (lines_above (t / 2) r) 8 r g.uv_origin g.uv_stride i c (up_c r))
+              ∙ sym (p.1.2 (8 * r - lines_above (t / 2) r + i) c (omega (li, up_c r)) lc)
+              ∙ sym (ap (λ k. get_or P.v k 0) (window_line (lines_above (t / 2) r) 8 r g.uv_origin g.uv_stride i c (up_c r)))) ) in
+      let f = filter_step g n id s us oy ou ov t lay r C P H.seg H.lf (S r) filter_type F.kind refl (seen_count r (omega (lt')))
+                (holds_row r C P (omega (lt')) a.room p.0) same in
+      subst (Meets r (shown r)) (sym (frame_next Q bytes H n h r)) f.0
+
+  -- The filter after the last row.
+  last_is : (l : ℕ) → h ≡ suc l → Final ≡ spec_filter g H.seg H.lf l (S l) (A (suc l))
+  last_is l e = frame_last Q bytes H n h l e ∙ ap (λ k. spec_filter g H.seg H.lf l (S l) (A k)) e
+
+  ending : (l : ℕ) → h ≡ suc l → l < got → Meets l (shown l) Final
+  ending l e lt =
+      let a : After l = after_row l lt in
+      subst (Meets l (shown l)) (sym (last_is l e))
+        (filter_step g n id s us oy ou ov t F.layout l (caches (M l)) (A (suc l)) H.seg H.lf (S l) filter_type F.kind refl (seen_count l (omega (e)))
+          (holds_row l (caches (M l)) (A (suc l)) (omega (e)) a.room a.size) a.meets).0
+
+  -- The frame's planes have the sizes of `img_alloc`.
+  pub final_size : 0 < h
+      → (length Final.y ≡ (h * 16 + 32) * g.stride) × (length Final.u ≡ (h * 8 + 16) * g.uv_stride) × (length Final.v ≡ (h * 8 + 16) * g.uv_stride)
+  final_size some =
+      let l : ℕ = h - 1 in
+      let e : h ≡ suc l = omega (some) in
+      subst Sized (sym (last_is l e)) (filter_alone l (omega (some)) (A (suc l)) (size_at l (omega (some)))).0
+
+  -- A line above the window of row `r` is final once row `r` is predicted.
+  abbrev Settled : (r : ℕ) → Type 0
+  Settled r = Same t (t / 2) r (A (suc r)) Final
+
+  same_then : (a b r : ℕ) (X Y Z : Img) → Same a b r X Y → Same a b r Y Z → Same a b r X Z
+  same_then a b r X Y Z x y =
+      ( (λ L c lL lc. y.0 L c lL lc ∙ x.0 L c lL lc), (λ L c lL lc. y.1 L c lL lc ∙ x.1 L c lL lc), (λ L c lL lc. y.2 L c lL lc ∙ x.2 L c lL lc) )
+
+  -- Fewer lines.
+  fewer : (a b r a' b' r' : ℕ) (X Y : Img) → 16 * r' - a' ≤ 16 * r - a → 8 * r' - b' ≤ 8 * r - b → Same a b r X Y → Same a' b' r' X Y
+  fewer a b r a' b' r' X Y le le_c x =
+      ( (λ L c lL lc. x.0 L c (omega (lL, le)) lc), (λ L c lL lc. x.1 L c (omega (lL, le_c)) lc), (λ L c lL lc. x.2 L c (omega (lL, le_c)) lc) )
+
+  -- The filter of row `r`, above its window.
+  filtered_above : (r : ℕ) → r < h → r ≢ 0 → (X : Img) → Sized X → Same t (t / 2) r X (spec_filter g H.seg H.lf r (S r) X)
+  filtered_above r lt ne X size =
+      let off : eqb r 0 ≡ false = grind (ne) in
+      let a_is : lines_above t r ≡ t = simp (off) refl in
+      let b_is : lines_above (t / 2) r ≡ t / 2 = simp (off) refl in
+      fewer (lines_above t r) (lines_above (t / 2) r) r t (t / 2) r X _ (omega (a_is)) (omega (b_is)) (filter_alone r lt X size).1
+
+  settled : (left r : ℕ) → r ≢ 0 → suc (r + left) ≡ h → Settled r
+  settled zero r ne e =
+      subst (Same t (t / 2) r (A (suc r))) (sym (last_is r (omega (e)))) (filtered_above r (omega (e)) ne (A (suc r)) (size_at r (omega (e))))
+  settled (suc left) r ne e =
+      let up : Settled (suc r) = settled left (suc r) omega (omega (e)) in
+      let p = predicted_alone r (size_at r (omega (e))) in
+      let one : Same t (t / 2) r (A (suc r)) (A (suc (suc r))) =
+          subst (Same t (t / 2) r (A (suc r))) (sym (frame_next Q bytes H n h r))
+            (same_then t (t / 2) r (A (suc r)) (Pr (suc r)) _
+              (fewer 0 0 (suc r) t (t / 2) r (A (suc r)) (Pr (suc r)) omega omega p.1) (filtered_above r (omega (e)) ne (Pr (suc r)) p.0)) in
+      same_then t (t / 2) r (A (suc r)) (A (suc (suc r))) Final one
+        (fewer t (t / 2) (suc r) t (t / 2) r (A (suc (suc r))) Final omega omega up)
+
+  -- The lines that are left for the next row: none after the last row.
+  abbrev pub lines_kept : (t r : ℕ) → ℕ
+  lines_kept t r = if eqb (suc r) h then 0 else t
+
+  -- What `FinishRow` hands to `io->put` for row `r` (`shown`: the caches after the loop filter, from
+  -- the lines held back on, without those that it holds back itself) is the specification's frame:
+  -- line `i` of it is line `16 * r - t + i` of the picture (`8 * r - t / 2 + i` in chroma).
+  abbrev pub RowShown : (r : ℕ) → Type 0
+  RowShown r =
+      ((i c : ℕ) → i < lines_above t r + 16 - lines_kept t r → c < 16 * n
+          → get_or (shown r).y (oy + id * 16 * s - lines_above t r * s + i * s + c) 0
+            ≡ get_or Final.y (line g.y_origin g.stride (16 * r - lines_above t r + i) c) 0)
+        × ((i c : ℕ) → i < lines_above (t / 2) r + 8 - lines_kept (t / 2) r → c < 8 * n
+          → get_or (shown r).u (ou + id * 8 * us - lines_above (t / 2) r * us + i * us + c) 0
+            ≡ get_or Final.u (line g.uv_origin g.uv_stride (8 * r - lines_above (t / 2) r + i) c) 0)
+        × ((i c : ℕ) → i < lines_above (t / 2) r + 8 - lines_kept (t / 2) r → c < 8 * n
+          → get_or (shown r).v (ov + id * 8 * us - lines_above (t / 2) r * us + i * us + c) 0
+            ≡ get_or Final.v (line g.uv_origin g.uv_stride (8 * r - lines_above (t / 2) r + i) c) 0)
+
+  pub frame_agrees : (r : ℕ) → r < got → RowShown r
+  frame_agrees r lt =
+      let le = up_y r in
+      let le_c = up_c r in
+      elim (bool_cases (eqb (suc r) h)) [
+        inl on ↦
+          (let e : h ≡ suc r = grind (on) in
+           let m : Meets r (shown r) Final = ending r e lt in
+           simp (on)
+             ( (λ i c li lc. m.0 i c (omega (li)) lc ∙ ap (λ k. get_or Final.y k 0) (window_line (lines_above t r) 16 r g.y_origin g.stride i c le))
+             , (λ i c li lc. m.1 i c (omega (li)) lc ∙ ap (λ k. get_or Final.u k 0) (window_line (lines_above (t / 2) r) 8 r g.uv_origin g.uv_stride i c le_c))
+             , (λ i c li lc. m.2 i c (omega (li)) lc ∙ ap (λ k. get_or Final.v k 0) (window_line (lines_above (t / 2) r) 8 r g.uv_origin g.uv_stride i c le_c)) ))
+      | inr off ↦
+          (let ne : suc r ≢ h = grind (off) in
+           let lt' : suc r < h = omega (ne, lt, F.le) in
+           let m : Meets r (shown r) (A (suc (suc r))) = turned_row r lt lt' in
+           let z : Settled (suc r) = settled (h - suc (suc r)) (suc r) omega (omega (lt')) in
+           simp (off)
+             ( (λ i c li lc.
+                 m.0 i c (omega (li)) lc ∙ ap (λ k. get_or (A (suc (suc r))).y k 0) (window_line (lines_above t r) 16 r g.y_origin g.stride i c le)
+                 ∙ sym (z.0 (16 * r - lines_above t r + i) c (omega (li, le)) lc))
+             , (λ i c li lc.
+                 m.1 i c (omega (li)) lc ∙ ap (λ k. get_or (A (suc (suc r))).u k 0) (window_line (lines_above (t / 2) r) 8 r g.uv_origin g.uv_stride i c le_c)
+                 ∙ sym (z.1 (8 * r - lines_above (t / 2) r + i) c (omega (li, le_c)) lc))
+             , (λ i c li lc.
+                 m.2 i c (omega (li)) lc ∙ ap (λ k. get_or (A (suc (suc r))).v k 0) (window_line (lines_above (t / 2) r) 8 r g.uv_origin g.uv_stride i c le_c)
+                 ∙ sym (z.2 (8 * r - lines_above (t / 2) r + i) c (omega (li, le_c)) lc)) ))
+      ]

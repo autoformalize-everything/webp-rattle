@@ -1,0 +1,2035 @@
+-- `ParseResiduals` against the specification's `decode_mb_tokens`: the contexts as libwebp packs
+-- them (`VP8MB.nz`, `nz_dc`), the loop over the blocks, the coefficients.
+
+from Rattle.dec_vp8.types use vp8i_dec-VP8BandProbas as VP8BandProbas
+from Rattle.dec_vp8.types use vp8i_dec-VP8MB as VP8MB
+from Rattle.dec_vp8.types use vp8i_dec-VP8MBData as VP8MBData
+from Rattle.dec_vp8.types use vp8i_dec-VP8QuantMatrix as VP8QuantMatrix
+from Rattle.utils_vp8.types use bit_reader_utils-VP8BitReader as VP8BitReader
+from Rattle.dec_vp8.specs.Room use Keeps, Rel, Spent, open_or_shut
+from Rattle.dec_vp8.specs.Keeps use keeps_block
+from Rattle.dec_vp8.specs.TokenLaws use bool_cases
+from Rattle.webp_spec_vp8.specs.Basics use bool_to_nat, for_count, for_range, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.BoolDecoder use BoolDecoder, BoolM, bool_get, pure, spec_prims, ◌>>=◌
+from Rattle.webp_spec_vp8.specs.ModeMV use B_PRED
+from Rattle.webp_spec_vp8.specs.Tables use above_context_index, bands_x, left_context_index, zigzag
+from Rattle.webp_spec_vp8.specs.Tokens use ENTROPY_NODES, TokenCtx, block_tokens, decode_mb_tokens
+from Rattle.dec_vp8.specs.MbLaws use
+    Comm, St, Under, blk_ai, blk_c0, blk_dqf, blk_eob, blk_li, blk_nz, bt_embed, bt_same, bt_tail, bt_under,
+    get_shift, mb_block, mb_i16, mb_i4, mb_next, mb_start, mb_step, put_dcs_set, run, set_left, set_shift,
+    zigzag_lt, zigzag_pos
+from Rattle.dec_vp8.specs.DcOnly use bt_dc_only
+from Rattle.dec_vp8.specs.Wrote use Wrote, wrote_of
+from Rattle.dec_vp8.specs.Codes use
+    RCh, RCx, RLx, RLy, Summary, Tr, Trk, code3, code3_is, code_bits, eob_bit, eob_flag, four_pow, none_packed, pk,
+    pk_keep, pk_push, pk_row, rcx_cast, rly_zero, summary_of, tr_block, tr_zero, trk_cast, upd, uv_push
+from RattleIntegers.Integer use eqb_ℤ
+from Rattle.dec_vp8.specs.Tokens use GetsCoeffs, SameProbs, block_start, dqf_of, open_before
+from Rattle.dsp_dec.specs.Wht use
+    as_i16, at, at_of, grid, put_dcs, transform_wht, turns, wht_col, wht_row, wht_stored
+from Rattle.dsp_dec.specs.Wht use WalshFits, each_short, walsh_columns, walsh_passes, walsh_rows, wht_is_walsh
+from Rattle.dsp_dec.specs.Ints use I16
+from Rattle.webp_spec_vp8.specs.IdctAdd use walsh
+from Rattle.webp_spec_vp8.specs.Predict use fixup_dc_coeffs
+from native.List use get_or-drop
+from RattleIntegers.Integer use floor_div
+from std.Path use Path, fun_ext
+from Rattle.webp_spec_vp8.specs.Basics use asr
+from native.Bits use bit_and-two-pow-sub-one, bit_or_comm, mul-two-pow-bit_or
+from native.Bool use eq_of_all_below
+from native.List use
+    drop_left, get_or-append, get_or-replicate, get_or-set-ne, get_or-set_same, length-append, length-drop, length-replicate,
+    length-set, length-take_of_le, replicate-append-replicate, take-append-drop, take-replicate, take-set,
+    take_left
+from RattleIntegers.Integer use modulo
+from RattleIntegers.Proofs.Integer use integers
+from native.Bits use test_bit, zero-test_bit
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- The contexts: nine flags (4 Y, 2 U, 2 V, Y2), of which libwebp packs eight in `nz`
+
+abbrev pub pack8 : List ℕ → ℕ
+pack8 C =
+    get_or C 0 0 + 2 * get_or C 1 0 + 4 * get_or C 2 0 + 8 * get_or C 3 0 + 16 * get_or C 4 0
+    + 32 * get_or C 5 0 + 64 * get_or C 6 0 + 128 * get_or C 7 0
+
+abbrev pub Bits : List ℕ → Type 0
+Bits C = (k : ℕ) → k < 9 → get_or C k 0 ≤ 1
+
+-- libwebp's `VP8MB` holds the specification's nine flags `C`.
+abbrev pub SameCtx : (m : VP8MB) (C : List ℕ) → Type 0
+SameCtx m C = (length C ≡ 9) × Bits C × (m.nz ≡ pack8 C) × (m.nz_dc ≡ get_or C 8 0)
+
+nine : (C : List ℕ) → length C ≡ 9
+    → C ≡ [ get_or C 0 0, get_or C 1 0, get_or C 2 0, get_or C 3 0, get_or C 4 0, get_or C 5 0, get_or C 6 0,
+            get_or C 7 0, get_or C 8 0 ]
+nine ([]) len = absurd (omega (len))
+nine (c0 ∷ []) len = absurd (omega (len))
+nine (c0 ∷ c1 ∷ []) len = absurd (omega (len))
+nine (c0 ∷ c1 ∷ c2 ∷ []) len = absurd (omega (len))
+nine (c0 ∷ c1 ∷ c2 ∷ c3 ∷ []) len = absurd (omega (len))
+nine (c0 ∷ c1 ∷ c2 ∷ c3 ∷ c4 ∷ []) len = absurd (omega (len))
+nine (c0 ∷ c1 ∷ c2 ∷ c3 ∷ c4 ∷ c5 ∷ []) len = absurd (omega (len))
+nine (c0 ∷ c1 ∷ c2 ∷ c3 ∷ c4 ∷ c5 ∷ c6 ∷ []) len = absurd (omega (len))
+nine (c0 ∷ c1 ∷ c2 ∷ c3 ∷ c4 ∷ c5 ∷ c6 ∷ c7 ∷ []) len = absurd (omega (len))
+nine (c0 ∷ c1 ∷ c2 ∷ c3 ∷ c4 ∷ c5 ∷ c6 ∷ c7 ∷ c8 ∷ []) len = refl
+nine (c0 ∷ c1 ∷ c2 ∷ c3 ∷ c4 ∷ c5 ∷ c6 ∷ c7 ∷ c8 ∷ c9 ∷ rest) len = absurd (omega (len))
+
+-- Flag `k < 8` set to `v`: what the packed byte becomes, and what the flag was.
+abbrev pub PackSet : (C : List ℕ) (k v : ℕ) → Type 0
+PackSet C k v =
+    (pack8 (set C k v) + 2 ^ k * get_or C k 0 ≡ pack8 C + 2 ^ k * v)
+    × (get_or C k 0 ≡ pack8 C / 2 ^ k % 2)
+    × (get_or (set C k v) 8 0 ≡ get_or C 8 0)
+    × (pack8 (set C k v) < 256)
+    × (pack8 C < 256)
+
+pack_lit : (c0 c1 c2 c3 c4 c5 c6 c7 c8 k v : ℕ) → k < 8
+    → c0 ≤ 1 → c1 ≤ 1 → c2 ≤ 1 → c3 ≤ 1 → c4 ≤ 1 → c5 ≤ 1 → c6 ≤ 1 → c7 ≤ 1 → v ≤ 1
+    → PackSet [ c0, c1, c2, c3, c4, c5, c6, c7, c8 ] k v
+pack_lit c0 c1 c2 c3 c4 c5 c6 c7 c8 zero v lt b0 b1 b2 b3 b4 b5 b6 b7 sv =
+    (omega (b0, b1, b2, b3, b4, b5, b6, b7, sv), omega (b0, b1, b2, b3, b4, b5, b6, b7, sv), refl, omega (b0, b1, b2, b3, b4, b5, b6, b7, sv), omega (b0, b1, b2, b3, b4, b5, b6, b7, sv))
+pack_lit c0 c1 c2 c3 c4 c5 c6 c7 c8 (suc zero) v lt b0 b1 b2 b3 b4 b5 b6 b7 sv =
+    (omega (b0, b1, b2, b3, b4, b5, b6, b7, sv), omega (b0, b1, b2, b3, b4, b5, b6, b7, sv), refl, omega (b0, b1, b2, b3, b4, b5, b6, b7, sv), omega (b0, b1, b2, b3, b4, b5, b6, b7, sv))
+pack_lit c0 c1 c2 c3 c4 c5 c6 c7 c8 (suc (suc zero)) v lt b0 b1 b2 b3 b4 b5 b6 b7 sv =
+    (omega (b0, b1, b2, b3, b4, b5, b6, b7, sv), omega (b0, b1, b2, b3, b4, b5, b6, b7, sv), refl, omega (b0, b1, b2, b3, b4, b5, b6, b7, sv), omega (b0, b1, b2, b3, b4, b5, b6, b7, sv))
+pack_lit c0 c1 c2 c3 c4 c5 c6 c7 c8 (suc (suc (suc zero))) v lt b0 b1 b2 b3 b4 b5 b6 b7 sv =
+    (omega (b0, b1, b2, b3, b4, b5, b6, b7, sv), omega (b0, b1, b2, b3, b4, b5, b6, b7, sv), refl, omega (b0, b1, b2, b3, b4, b5, b6, b7, sv), omega (b0, b1, b2, b3, b4, b5, b6, b7, sv))
+pack_lit c0 c1 c2 c3 c4 c5 c6 c7 c8 (suc (suc (suc (suc zero)))) v lt b0 b1 b2 b3 b4 b5 b6 b7 sv =
+    (omega (b0, b1, b2, b3, b4, b5, b6, b7, sv), omega (b0, b1, b2, b3, b4, b5, b6, b7, sv), refl, omega (b0, b1, b2, b3, b4, b5, b6, b7, sv), omega (b0, b1, b2, b3, b4, b5, b6, b7, sv))
+pack_lit c0 c1 c2 c3 c4 c5 c6 c7 c8 (suc (suc (suc (suc (suc zero))))) v lt b0 b1 b2 b3 b4 b5 b6 b7 sv =
+    (omega (b0, b1, b2, b3, b4, b5, b6, b7, sv), omega (b0, b1, b2, b3, b4, b5, b6, b7, sv), refl, omega (b0, b1, b2, b3, b4, b5, b6, b7, sv), omega (b0, b1, b2, b3, b4, b5, b6, b7, sv))
+pack_lit c0 c1 c2 c3 c4 c5 c6 c7 c8 (suc (suc (suc (suc (suc (suc zero)))))) v lt b0 b1 b2 b3 b4 b5 b6 b7 sv =
+    (omega (b0, b1, b2, b3, b4, b5, b6, b7, sv), omega (b0, b1, b2, b3, b4, b5, b6, b7, sv), refl, omega (b0, b1, b2, b3, b4, b5, b6, b7, sv), omega (b0, b1, b2, b3, b4, b5, b6, b7, sv))
+pack_lit c0 c1 c2 c3 c4 c5 c6 c7 c8 (suc (suc (suc (suc (suc (suc (suc zero))))))) v lt b0 b1 b2 b3 b4 b5 b6 b7 sv =
+    (omega (b0, b1, b2, b3, b4, b5, b6, b7, sv), omega (b0, b1, b2, b3, b4, b5, b6, b7, sv), refl, omega (b0, b1, b2, b3, b4, b5, b6, b7, sv), omega (b0, b1, b2, b3, b4, b5, b6, b7, sv))
+pack_lit c0 c1 c2 c3 c4 c5 c6 c7 c8 (suc (suc (suc (suc (suc (suc (suc (suc k)))))))) v lt b0 b1 b2 b3 b4 b5 b6 b7 sv = absurd (omega (lt))
+
+pub pack_set : (C : List ℕ) (k v : ℕ) → k < 8 → length C ≡ 9 → Bits C → v ≤ 1 → PackSet C k v
+pack_set C k v lt len b sv =
+    subst (λ l. PackSet l k v) (sym (nine C len))
+      (pack_lit (get_or C 0 0) (get_or C 1 0) (get_or C 2 0) (get_or C 3 0) (get_or C 4 0) (get_or C 5 0)
+        (get_or C 6 0) (get_or C 7 0) (get_or C 8 0) k v lt
+        (b 0 omega) (b 1 omega) (b 2 omega) (b 3 omega) (b 4 omega) (b 5 omega) (b 6 omega) (b 7 omega) sv)
+
+-- The ninth flag (Y2, libwebp's `nz_dc`) set to `v`.
+abbrev pub DcSet : (C : List ℕ) (v : ℕ) → Type 0
+DcSet C v = (pack8 (set C 8 v) ≡ pack8 C) × (get_or (set C 8 v) 8 0 ≡ v)
+
+pub dc_set : (C : List ℕ) (v : ℕ) → length C ≡ 9 → DcSet C v
+dc_set C v len =
+    subst (λ l. DcSet l v) (sym (nine C len)) (refl, refl)
+
+pub pack_lt : (C : List ℕ) → Bits C → pack8 C < 256
+pack_lt C b = omega (b 0 omega, b 1 omega, b 2 omega, b 3 omega, b 4 omega, b 5 omega, b 6 omega, b 7 omega)
+
+pub bits_set : (C : List ℕ) (k v : ℕ) → length C ≡ 9 → k < 9 → Bits C → v ≤ 1 → Bits (set C k v)
+bits_set C k v len lt b sv j jlt =
+    let cases : (j ≡ k) ⊎ ((j < k) ⊎ (k < j)) = omega in
+    elim cases [
+      inl same ↦
+        subst (λ t. get_or (set C k v) t 0 ≤ 1) (sym same)
+          (omega (get_or-set_same C k v 0 (omega (len, lt)), sv))
+    | inr other ↦
+        let ne : k ≢ j = elim other [ inl less ↦ omega (less) | inr more ↦ omega (more) ] in
+        omega (get_or-set-ne C k j v 0 ne, b j jlt)
+    ]
+
+-- The above context is a part of the frame's array: `pre ++ (C ++ post)` with `pre` of length `a_off`.
+pub above_get : (pre C post : List ℕ) (a_off k : ℕ) → length pre ≡ a_off → k < length C
+    → get_or (pre ++ (C ++ post)) (a_off + k) 0 ≡ get_or C k 0
+above_get pre C post a_off k len lt =
+    ap (λ b. get_or (pre ++ (C ++ post)) (b + k) 0) (sym len)
+    ∙ get_shift pre (C ++ post) k 0
+    ∙ get_or-append C post 0 k lt
+
+pub above_set : (pre C post : List ℕ) (a_off k v : ℕ) → length pre ≡ a_off → k < length C
+    → set (pre ++ (C ++ post)) (a_off + k) v ≡ pre ++ (set C k v ++ post)
+above_set pre C post a_off k v len lt =
+    ap (λ b. set (pre ++ (C ++ post)) (b + k) v) (sym len)
+    ∙ set_shift pre (C ++ post) k v
+    ∙ ap (λ l. pre ++ l) (set_left C post k v lt)
+
+-- `left_context_index` and `above_context_index`.
+pub li_luma : (i : ℕ) → i < 16 → get_or left_context_index i 0 ≡ i / 4
+unfolding left_context_index
+li_luma i h = eq_of_all_below 16 (λ k. get_or left_context_index k 0) (λ k. k / 4) refl i h
+
+pub ai_luma : (i : ℕ) → i < 16 → get_or above_context_index i 0 ≡ i % 4
+unfolding above_context_index
+ai_luma i h = eq_of_all_below 16 (λ k. get_or above_context_index k 0) (λ k. k % 4) refl i h
+
+pub li_chroma : (j : ℕ) → j < 8 → get_or left_context_index (16 + j) 0 ≡ 4 + j / 2
+unfolding left_context_index
+li_chroma j h = eq_of_all_below 8 (λ k. get_or left_context_index (16 + k) 0) (λ k. 4 + k / 2) refl j h
+
+pub ai_chroma : (j : ℕ) → j < 8 → get_or above_context_index (16 + j) 0 ≡ 4 + 2 * (j / 4) + j % 2
+unfolding above_context_index
+ai_chroma j h =
+    eq_of_all_below 8 (λ k. get_or above_context_index (16 + k) 0) (λ k. 4 + 2 * (k / 4) + k % 2) refl j h
+
+-- ---- libwebp's bit operations on the packed flags
+
+pub and1 : (x : ℕ) → bit_and x 1 ≡ x % 2
+and1 x = bit_and-two-pow-sub-one 1 x
+
+pub and15 : (x : ℕ) → bit_and x 15 ≡ x % 16
+and15 x = bit_and-two-pow-sub-one 4 x
+
+pub and240 : (x : ℕ) → x < 256 → bit_and x 240 ≡ x / 16 * 16
+and240 x h = eq_of_all_below 256 (λ k. bit_and k 240) (λ k. k / 16 * 16) refl x h
+
+pub or7 : (t l : ℕ) → t < 128 → l ≤ 1 → bit_or t (l * 128 % 256) ≡ t + 128 * l
+or7 t l small bit =
+    let whole : l * 128 % 256 ≡ l * 2 ^ 7 = omega (bit) in
+    let sum : l * 2 ^ 7 + t ≡ t + 128 * l = omega in
+    ap (λ x. bit_or t x) whole ∙ bit_or_comm t (l * 2 ^ 7) ∙ mul-two-pow-bit_or 7 l t small ∙ sum
+
+pub or5 : (t l : ℕ) → t < 32 → l ≤ 1 → bit_or t (l * 32 % 256) ≡ t + 32 * l
+or5 t l small bit =
+    let whole : l * 32 % 256 ≡ l * 2 ^ 5 = omega (bit) in
+    let sum : l * 2 ^ 5 + t ≡ t + 32 * l = omega in
+    ap (λ x. bit_or t x) whole ∙ bit_or_comm t (l * 2 ^ 5) ∙ mul-two-pow-bit_or 5 l t small ∙ sum
+
+pub or3 : (t l : ℕ) → t < 8 → l ≤ 1 → bit_or t (l * 8 % 256) ≡ t + 8 * l
+or3 t l small bit =
+    let whole : l * 8 % 256 ≡ l * 2 ^ 3 = omega (bit) in
+    let sum : l * 2 ^ 3 + t ≡ t + 8 * l = omega in
+    ap (λ x. bit_or t x) whole ∙ bit_or_comm t (l * 2 ^ 3) ∙ mul-two-pow-bit_or 3 l t small ∙ sum
+
+-- ---- The packed flags through the loops: arithmetic, by cases of the small numbers
+
+-- Luma. `VL`, `VA` are the packed left and above flags of the specification (`pack8`).
+pub ly_bit : (yn lnz VL : ℕ) → yn < 4 → lnz ≡ VL % 16 * 257 / 2 ^ yn % 256 → VL < 256
+    → lnz % 2 ≡ VL / 2 ^ yn % 2
+ly_bit zero lnz VL h0 h1 h2 = omega (h0, h1, h2)
+ly_bit (suc zero) lnz VL h0 h1 h2 = omega (h0, h1, h2)
+ly_bit (suc (suc zero)) lnz VL h0 h1 h2 = omega (h0, h1, h2)
+ly_bit (suc (suc (suc zero))) lnz VL h0 h1 h2 = omega (h0, h1, h2)
+ly_bit (suc (suc (suc (suc k0_)))) lnz VL h0 h1 h2 = absurd (omega (h0))
+
+pub lx_ctx : (xn tnz VA : ℕ) → xn < 4 → tnz ≡ VA % 16 * 257 / 2 ^ xn % 256 → VA < 256
+    → tnz % 2 ≡ VA / 2 ^ xn % 2
+lx_ctx zero tnz VA h0 h1 h2 = omega (h0, h1, h2)
+lx_ctx (suc zero) tnz VA h0 h1 h2 = omega (h0, h1, h2)
+lx_ctx (suc (suc zero)) tnz VA h0 h1 h2 = omega (h0, h1, h2)
+lx_ctx (suc (suc (suc zero))) tnz VA h0 h1 h2 = omega (h0, h1, h2)
+lx_ctx (suc (suc (suc (suc k0_)))) tnz VA h0 h1 h2 = absurd (omega (h0))
+
+pub lx_top : (xn tnz VA VA' nz : ℕ) → xn < 4 → tnz ≡ VA % 16 * 257 / 2 ^ xn % 256
+    → VA' + 2 ^ xn * (VA / 2 ^ xn % 2) ≡ VA + 2 ^ xn * nz → nz ≤ 1 → VA < 256 → VA' < 256
+    → (tnz / 2 + 128 * nz ≡ VA' % 16 * 257 / 2 ^ (xn + 1) % 256) × (VA' / 16 ≡ VA / 16) × (tnz / 2 < 128)
+lx_top zero tnz VA VA' nz h0 h1 h2 h3 h4 h5 =
+    (omega (h0, h1, h2, h3, h4, h5), omega (h0, h1, h2, h3, h4, h5), omega (h0, h1, h2, h3, h4, h5))
+lx_top (suc zero) tnz VA VA' nz h0 h1 h2 h3 h4 h5 =
+    (omega (h0, h1, h2, h3, h4, h5), omega (h0, h1, h2, h3, h4, h5), omega (h0, h1, h2, h3, h4, h5))
+lx_top (suc (suc zero)) tnz VA VA' nz h0 h1 h2 h3 h4 h5 =
+    (omega (h0, h1, h2, h3, h4, h5), omega (h0, h1, h2, h3, h4, h5), omega (h0, h1, h2, h3, h4, h5))
+lx_top (suc (suc (suc zero))) tnz VA VA' nz h0 h1 h2 h3 h4 h5 =
+    (omega (h0, h1, h2, h3, h4, h5), omega (h0, h1, h2, h3, h4, h5), omega (h0, h1, h2, h3, h4, h5))
+lx_top (suc (suc (suc (suc k0_)))) tnz VA VA' nz h0 h1 h2 h3 h4 h5 = absurd (omega (h0))
+
+pub lx_left : (yn lnz VL VL' nz : ℕ) → yn < 4 → lnz / 2 ≡ VL % 16 * 257 / 2 ^ yn % 256 / 2
+    → VL' + 2 ^ yn * (VL / 2 ^ yn % 2) ≡ VL + 2 ^ yn * nz → nz ≤ 1 → VL < 256 → VL' < 256
+    → (nz ≡ VL' / 2 ^ yn % 2) × (lnz / 2 ≡ VL' % 16 * 257 / 2 ^ yn % 256 / 2) × (VL' / 16 ≡ VL / 16)
+lx_left zero lnz VL VL' nz h0 h1 h2 h3 h4 h5 =
+    (omega (h0, h1, h2, h3, h4, h5), omega (h0, h1, h2, h3, h4, h5), omega (h0, h1, h2, h3, h4, h5))
+lx_left (suc zero) lnz VL VL' nz h0 h1 h2 h3 h4 h5 =
+    (omega (h0, h1, h2, h3, h4, h5), omega (h0, h1, h2, h3, h4, h5), omega (h0, h1, h2, h3, h4, h5))
+lx_left (suc (suc zero)) lnz VL VL' nz h0 h1 h2 h3 h4 h5 =
+    (omega (h0, h1, h2, h3, h4, h5), omega (h0, h1, h2, h3, h4, h5), omega (h0, h1, h2, h3, h4, h5))
+lx_left (suc (suc (suc zero))) lnz VL VL' nz h0 h1 h2 h3 h4 h5 =
+    (omega (h0, h1, h2, h3, h4, h5), omega (h0, h1, h2, h3, h4, h5), omega (h0, h1, h2, h3, h4, h5))
+lx_left (suc (suc (suc (suc k0_)))) lnz VL VL' nz h0 h1 h2 h3 h4 h5 = absurd (omega (h0))
+
+pub ly_next : (yn tnz l lnz VL VA : ℕ) → yn < 4 → tnz ≡ VA % 16 * 257 / 2 ^ 4 % 256 → l ≡ VL / 2 ^ yn % 2
+    → lnz / 2 ≡ VL % 16 * 257 / 2 ^ yn % 256 / 2 → VL < 256 → VA < 256
+    → (tnz / 16 ≡ VA % 16) × (lnz / 2 + 128 * l ≡ VL % 16 * 257 / 2 ^ (yn + 1) % 256) × (lnz / 2 < 128)
+      × (l ≤ 1)
+ly_next zero tnz l lnz VL VA h0 h1 h2 h3 h4 h5 =
+    (omega (h0, h1, h2, h3, h4, h5), omega (h0, h1, h2, h3, h4, h5), omega (h0, h1, h2, h3, h4, h5), omega (h0, h1, h2, h3, h4, h5))
+ly_next (suc zero) tnz l lnz VL VA h0 h1 h2 h3 h4 h5 =
+    (omega (h0, h1, h2, h3, h4, h5), omega (h0, h1, h2, h3, h4, h5), omega (h0, h1, h2, h3, h4, h5), omega (h0, h1, h2, h3, h4, h5))
+ly_next (suc (suc zero)) tnz l lnz VL VA h0 h1 h2 h3 h4 h5 =
+    (omega (h0, h1, h2, h3, h4, h5), omega (h0, h1, h2, h3, h4, h5), omega (h0, h1, h2, h3, h4, h5), omega (h0, h1, h2, h3, h4, h5))
+ly_next (suc (suc (suc zero))) tnz l lnz VL VA h0 h1 h2 h3 h4 h5 =
+    (omega (h0, h1, h2, h3, h4, h5), omega (h0, h1, h2, h3, h4, h5), omega (h0, h1, h2, h3, h4, h5), omega (h0, h1, h2, h3, h4, h5))
+ly_next (suc (suc (suc (suc k0_)))) tnz l lnz VL VA h0 h1 h2 h3 h4 h5 = absurd (omega (h0))
+
+pub ly_done : (yn lnz VL : ℕ) → yn ≤ 4 → 4 ≤ yn → lnz ≡ VL % 16 * 257 / 2 ^ yn % 256 → VL < 256
+    → lnz / 16 ≡ VL % 16
+ly_done zero lnz VL h0 h1 h2 h3 = absurd (omega (h1))
+ly_done (suc zero) lnz VL h0 h1 h2 h3 = absurd (omega (h1))
+ly_done (suc (suc zero)) lnz VL h0 h1 h2 h3 = absurd (omega (h1))
+ly_done (suc (suc (suc zero))) lnz VL h0 h1 h2 h3 = absurd (omega (h1))
+ly_done (suc (suc (suc (suc zero)))) lnz VL h0 h1 h2 h3 = omega (h0, h1, h2, h3)
+ly_done (suc (suc (suc (suc (suc k0_))))) lnz VL h0 h1 h2 h3 = absurd (omega (h0))
+
+-- Chroma: `chn` is 0 (U) or 2 (V); the two flags of the plane are the bits `4 + chn` and `5 + chn`.
+-- The top flags in `tnz` after `xn` blocks of a row; `W` is `VA / 2 ^ (4 + chn)`.
+abbrev pub CxT : (xn tnz W : ℕ) → Type 0
+CxT zero tnz W = tnz % 4 ≡ W % 4
+CxT (suc zero) tnz W = (tnz % 2 ≡ W / 2 % 2) × (tnz / 8 ≡ W % 2)
+CxT (suc (suc n)) tnz W = tnz / 4 ≡ W % 4
+
+-- The left flags in `lnz` after `yn` rows.
+abbrev pub CyL : (chn yn VL : ℕ) → ℕ
+CyL chn yn VL = (VL / 2 ^ (4 + chn) + 64 * (VL / 2 ^ (4 + chn) % 4)) / 2 ^ yn % 64
+
+pub cy_init : (chn tnz lnz aN lN VL VA : ℕ) → chn % 2 ≡ 0 → chn ≤ 2
+    → tnz ≡ aN / 2 ^ (4 + chn) → lnz ≡ lN / 2 ^ (4 + chn)
+    → VA / 2 ^ (4 + chn) ≡ aN / 2 ^ (4 + chn) → VL / 2 ^ (4 + chn) ≡ lN / 2 ^ (4 + chn)
+    → aN < 256 → lN < 256 → VL < 256 → VA < 256
+    → (VA / 2 ^ (6 + chn) ≡ aN / 2 ^ (6 + chn)) × (VL / 2 ^ (6 + chn) ≡ lN / 2 ^ (6 + chn))
+      × (tnz % 4 ≡ VA / 2 ^ (4 + chn) % 4) × (tnz < 16) × (lnz ≡ CyL chn 0 VL)
+cy_init zero tnz lnz aN lN VL VA h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 =
+    (omega (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9), omega (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9), omega (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9), omega (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9), omega (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9))
+cy_init (suc zero) tnz lnz aN lN VL VA h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 = absurd (omega (h0))
+cy_init (suc (suc zero)) tnz lnz aN lN VL VA h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 =
+    (omega (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9), omega (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9), omega (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9), omega (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9), omega (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9))
+cy_init (suc (suc (suc k0_))) tnz lnz aN lN VL VA h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 = absurd (omega (h1))
+
+pub cy_bit : (chn yn lnz VL : ℕ) → chn % 2 ≡ 0 → chn ≤ 2 → yn < 2 → lnz ≡ CyL chn yn VL → VL < 256
+    → lnz % 2 ≡ VL / 2 ^ (4 + chn + yn) % 2
+cy_bit zero zero lnz VL h0 h1 h2 h3 h4 = omega (h0, h1, h2, h3, h4)
+cy_bit zero (suc zero) lnz VL h0 h1 h2 h3 h4 = omega (h0, h1, h2, h3, h4)
+cy_bit zero (suc (suc k1_)) lnz VL h0 h1 h2 h3 h4 = absurd (omega (h2))
+cy_bit (suc zero) zero lnz VL h0 h1 h2 h3 h4 = absurd (omega (h0))
+cy_bit (suc zero) (suc zero) lnz VL h0 h1 h2 h3 h4 = absurd (omega (h0))
+cy_bit (suc zero) (suc (suc k1_)) lnz VL h0 h1 h2 h3 h4 = absurd (omega (h0))
+cy_bit (suc (suc zero)) zero lnz VL h0 h1 h2 h3 h4 = omega (h0, h1, h2, h3, h4)
+cy_bit (suc (suc zero)) (suc zero) lnz VL h0 h1 h2 h3 h4 = omega (h0, h1, h2, h3, h4)
+cy_bit (suc (suc zero)) (suc (suc k1_)) lnz VL h0 h1 h2 h3 h4 = absurd (omega (h2))
+cy_bit (suc (suc (suc k0_))) zero lnz VL h0 h1 h2 h3 h4 = absurd (omega (h1))
+cy_bit (suc (suc (suc k0_))) (suc zero) lnz VL h0 h1 h2 h3 h4 = absurd (omega (h1))
+cy_bit (suc (suc (suc k0_))) (suc (suc k1_)) lnz VL h0 h1 h2 h3 h4 = absurd (omega (h1))
+
+pub cx_ctx : (chn xn tnz VA : ℕ) → chn % 2 ≡ 0 → chn ≤ 2 → xn < 2 → CxT xn tnz (VA / 2 ^ (4 + chn)) → VA < 256
+    → tnz % 2 ≡ VA / 2 ^ (4 + chn + xn) % 2
+cx_ctx zero zero tnz VA h0 h1 h2 h3 h4 =
+    omega (h0, h1, h2, h4, h3)
+cx_ctx zero (suc zero) tnz VA h0 h1 h2 h3 h4 =
+    omega (h0, h1, h2, h4, h3.0, h3.1)
+cx_ctx zero (suc (suc j_)) tnz VA h0 h1 h2 h3 h4 = absurd (omega (h2))
+cx_ctx (suc zero) zero tnz VA h0 h1 h2 h3 h4 = absurd (omega (h0))
+cx_ctx (suc zero) (suc zero) tnz VA h0 h1 h2 h3 h4 = absurd (omega (h0))
+cx_ctx (suc zero) (suc (suc j_)) tnz VA h0 h1 h2 h3 h4 = absurd (omega (h0))
+cx_ctx (suc (suc zero)) zero tnz VA h0 h1 h2 h3 h4 =
+    omega (h0, h1, h2, h4, h3)
+cx_ctx (suc (suc zero)) (suc zero) tnz VA h0 h1 h2 h3 h4 =
+    omega (h0, h1, h2, h4, h3.0, h3.1)
+cx_ctx (suc (suc zero)) (suc (suc j_)) tnz VA h0 h1 h2 h3 h4 = absurd (omega (h2))
+cx_ctx (suc (suc (suc k_))) zero tnz VA h0 h1 h2 h3 h4 = absurd (omega (h1))
+cx_ctx (suc (suc (suc k_))) (suc zero) tnz VA h0 h1 h2 h3 h4 = absurd (omega (h1))
+cx_ctx (suc (suc (suc k_))) (suc (suc j_)) tnz VA h0 h1 h2 h3 h4 = absurd (omega (h1))
+
+pub cx_top : (chn xn tnz VA VA' nz out_t aN : ℕ) → chn % 2 ≡ 0 → chn ≤ 2 → xn < 2
+    → CxT xn tnz (VA / 2 ^ (4 + chn)) → tnz < 16
+    → VA' + 2 ^ (4 + chn + xn) * (VA / 2 ^ (4 + chn + xn) % 2) ≡ VA + 2 ^ (4 + chn + xn) * nz → nz ≤ 1
+    → VA < 256 → VA' < 256 → out_t ≡ VA % 2 ^ (4 + chn) → VA / 2 ^ (6 + chn) ≡ aN / 2 ^ (6 + chn)
+    → CxT (xn + 1) (tnz / 2 + 8 * nz) (VA' / 2 ^ (4 + chn)) × (tnz / 2 + 8 * nz < 16)
+      × (out_t ≡ VA' % 2 ^ (4 + chn)) × (VA' / 2 ^ (6 + chn) ≡ aN / 2 ^ (6 + chn)) × (tnz / 2 < 8)
+cx_top zero zero tnz VA VA' nz out_t aN h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 =
+    ((omega (h0, h1, h2, h4, h5, h6, h7, h8, h9, h10, h3), omega (h0, h1, h2, h4, h5, h6, h7, h8, h9, h10, h3)), omega (h0, h1, h2, h4, h5, h6, h7, h8, h9, h10, h3), omega (h0, h1, h2, h4, h5, h6, h7, h8, h9, h10, h3), omega (h0, h1, h2, h4, h5, h6, h7, h8, h9, h10, h3), omega (h0, h1, h2, h4, h5, h6, h7, h8, h9, h10, h3))
+cx_top zero (suc zero) tnz VA VA' nz out_t aN h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 =
+    (omega (h0, h1, h2, h4, h5, h6, h7, h8, h9, h10, h3.0, h3.1), omega (h0, h1, h2, h4, h5, h6, h7, h8, h9, h10, h3.0, h3.1), omega (h0, h1, h2, h4, h5, h6, h7, h8, h9, h10, h3.0, h3.1), omega (h0, h1, h2, h4, h5, h6, h7, h8, h9, h10, h3.0, h3.1), omega (h0, h1, h2, h4, h5, h6, h7, h8, h9, h10, h3.0, h3.1))
+cx_top zero (suc (suc j_)) tnz VA VA' nz out_t aN h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 = absurd (omega (h2))
+cx_top (suc zero) zero tnz VA VA' nz out_t aN h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 = absurd (omega (h0))
+cx_top (suc zero) (suc zero) tnz VA VA' nz out_t aN h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 = absurd (omega (h0))
+cx_top (suc zero) (suc (suc j_)) tnz VA VA' nz out_t aN h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 = absurd (omega (h0))
+cx_top (suc (suc zero)) zero tnz VA VA' nz out_t aN h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 =
+    ((omega (h0, h1, h2, h4, h5, h6, h7, h8, h9, h10, h3), omega (h0, h1, h2, h4, h5, h6, h7, h8, h9, h10, h3)), omega (h0, h1, h2, h4, h5, h6, h7, h8, h9, h10, h3), omega (h0, h1, h2, h4, h5, h6, h7, h8, h9, h10, h3), omega (h0, h1, h2, h4, h5, h6, h7, h8, h9, h10, h3), omega (h0, h1, h2, h4, h5, h6, h7, h8, h9, h10, h3))
+cx_top (suc (suc zero)) (suc zero) tnz VA VA' nz out_t aN h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 =
+    (omega (h0, h1, h2, h4, h5, h6, h7, h8, h9, h10, h3.0, h3.1), omega (h0, h1, h2, h4, h5, h6, h7, h8, h9, h10, h3.0, h3.1), omega (h0, h1, h2, h4, h5, h6, h7, h8, h9, h10, h3.0, h3.1), omega (h0, h1, h2, h4, h5, h6, h7, h8, h9, h10, h3.0, h3.1), omega (h0, h1, h2, h4, h5, h6, h7, h8, h9, h10, h3.0, h3.1))
+cx_top (suc (suc zero)) (suc (suc j_)) tnz VA VA' nz out_t aN h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 = absurd (omega (h2))
+cx_top (suc (suc (suc k_))) zero tnz VA VA' nz out_t aN h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 = absurd (omega (h1))
+cx_top (suc (suc (suc k_))) (suc zero) tnz VA VA' nz out_t aN h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 = absurd (omega (h1))
+cx_top (suc (suc (suc k_))) (suc (suc j_)) tnz VA VA' nz out_t aN h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 = absurd (omega (h1))
+
+pub cx_left : (chn yn lnz VL VL' nz out_l lN : ℕ) → chn % 2 ≡ 0 → chn ≤ 2 → yn < 2
+    → lnz / 2 ≡ CyL chn yn VL / 2
+    → VL' + 2 ^ (4 + chn + yn) * (VL / 2 ^ (4 + chn + yn) % 2) ≡ VL + 2 ^ (4 + chn + yn) * nz → nz ≤ 1
+    → VL < 256 → VL' < 256 → out_l ≡ VL % 2 ^ (4 + chn) → VL / 2 ^ (6 + chn) ≡ lN / 2 ^ (6 + chn)
+    → (nz ≡ VL' / 2 ^ (4 + chn + yn) % 2) × (lnz / 2 ≡ CyL chn yn VL' / 2) × (out_l ≡ VL' % 2 ^ (4 + chn))
+      × (VL' / 2 ^ (6 + chn) ≡ lN / 2 ^ (6 + chn))
+cx_left zero zero lnz VL VL' nz out_l lN h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 =
+    (omega (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9), omega (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9), omega (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9), omega (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9))
+cx_left zero (suc zero) lnz VL VL' nz out_l lN h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 =
+    (omega (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9), omega (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9), omega (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9), omega (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9))
+cx_left zero (suc (suc k1_)) lnz VL VL' nz out_l lN h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 = absurd (omega (h2))
+cx_left (suc zero) zero lnz VL VL' nz out_l lN h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 = absurd (omega (h0))
+cx_left (suc zero) (suc zero) lnz VL VL' nz out_l lN h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 = absurd (omega (h0))
+cx_left (suc zero) (suc (suc k1_)) lnz VL VL' nz out_l lN h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 = absurd (omega (h0))
+cx_left (suc (suc zero)) zero lnz VL VL' nz out_l lN h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 =
+    (omega (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9), omega (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9), omega (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9), omega (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9))
+cx_left (suc (suc zero)) (suc zero) lnz VL VL' nz out_l lN h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 =
+    (omega (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9), omega (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9), omega (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9), omega (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9))
+cx_left (suc (suc zero)) (suc (suc k1_)) lnz VL VL' nz out_l lN h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 = absurd (omega (h2))
+cx_left (suc (suc (suc k0_))) zero lnz VL VL' nz out_l lN h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 = absurd (omega (h1))
+cx_left (suc (suc (suc k0_))) (suc zero) lnz VL VL' nz out_l lN h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 = absurd (omega (h1))
+cx_left (suc (suc (suc k0_))) (suc (suc k1_)) lnz VL VL' nz out_l lN h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 = absurd (omega (h1))
+
+pub cy_next : (chn yn tnz l lnz VL VA : ℕ) → chn % 2 ≡ 0 → chn ≤ 2 → yn < 2
+    → tnz / 4 ≡ VA / 2 ^ (4 + chn) % 4 → tnz < 16 → l ≡ VL / 2 ^ (4 + chn + yn) % 2
+    → lnz / 2 ≡ CyL chn yn VL / 2 → VL < 256
+    → (tnz / 4 % 4 ≡ VA / 2 ^ (4 + chn) % 4) × (tnz / 4 < 4) × (lnz / 2 + 32 * l ≡ CyL chn (yn + 1) VL)
+      × (lnz / 2 < 32) × (l ≤ 1)
+cy_next zero zero tnz l lnz VL VA h0 h1 h2 h3 h4 h5 h6 h7 =
+    (omega (h0, h1, h2, h3, h4, h5, h6, h7), omega (h0, h1, h2, h3, h4, h5, h6, h7), omega (h0, h1, h2, h3, h4, h5, h6, h7), omega (h0, h1, h2, h3, h4, h5, h6, h7), omega (h0, h1, h2, h3, h4, h5, h6, h7))
+cy_next zero (suc zero) tnz l lnz VL VA h0 h1 h2 h3 h4 h5 h6 h7 =
+    (omega (h0, h1, h2, h3, h4, h5, h6, h7), omega (h0, h1, h2, h3, h4, h5, h6, h7), omega (h0, h1, h2, h3, h4, h5, h6, h7), omega (h0, h1, h2, h3, h4, h5, h6, h7), omega (h0, h1, h2, h3, h4, h5, h6, h7))
+cy_next zero (suc (suc k1_)) tnz l lnz VL VA h0 h1 h2 h3 h4 h5 h6 h7 = absurd (omega (h2))
+cy_next (suc zero) zero tnz l lnz VL VA h0 h1 h2 h3 h4 h5 h6 h7 = absurd (omega (h0))
+cy_next (suc zero) (suc zero) tnz l lnz VL VA h0 h1 h2 h3 h4 h5 h6 h7 = absurd (omega (h0))
+cy_next (suc zero) (suc (suc k1_)) tnz l lnz VL VA h0 h1 h2 h3 h4 h5 h6 h7 = absurd (omega (h0))
+cy_next (suc (suc zero)) zero tnz l lnz VL VA h0 h1 h2 h3 h4 h5 h6 h7 =
+    (omega (h0, h1, h2, h3, h4, h5, h6, h7), omega (h0, h1, h2, h3, h4, h5, h6, h7), omega (h0, h1, h2, h3, h4, h5, h6, h7), omega (h0, h1, h2, h3, h4, h5, h6, h7), omega (h0, h1, h2, h3, h4, h5, h6, h7))
+cy_next (suc (suc zero)) (suc zero) tnz l lnz VL VA h0 h1 h2 h3 h4 h5 h6 h7 =
+    (omega (h0, h1, h2, h3, h4, h5, h6, h7), omega (h0, h1, h2, h3, h4, h5, h6, h7), omega (h0, h1, h2, h3, h4, h5, h6, h7), omega (h0, h1, h2, h3, h4, h5, h6, h7), omega (h0, h1, h2, h3, h4, h5, h6, h7))
+cy_next (suc (suc zero)) (suc (suc k1_)) tnz l lnz VL VA h0 h1 h2 h3 h4 h5 h6 h7 = absurd (omega (h2))
+cy_next (suc (suc (suc k0_))) zero tnz l lnz VL VA h0 h1 h2 h3 h4 h5 h6 h7 = absurd (omega (h1))
+cy_next (suc (suc (suc k0_))) (suc zero) tnz l lnz VL VA h0 h1 h2 h3 h4 h5 h6 h7 = absurd (omega (h1))
+cy_next (suc (suc (suc k0_))) (suc (suc k1_)) tnz l lnz VL VA h0 h1 h2 h3 h4 h5 h6 h7 = absurd (omega (h1))
+
+pub ch_next : (chn tnz lnz out_t out_l VL VA aN lN : ℕ) → chn % 2 ≡ 0 → chn ≤ 2
+    → out_t ≡ VA % 2 ^ (4 + chn) → out_l ≡ VL % 2 ^ (4 + chn) → tnz % 4 ≡ VA / 2 ^ (4 + chn) % 4 → tnz < 4
+    → lnz ≡ CyL chn 2 VL → VA / 2 ^ (6 + chn) ≡ aN / 2 ^ (6 + chn) → VL / 2 ^ (6 + chn) ≡ lN / 2 ^ (6 + chn)
+    → VL < 256 → VA < 256
+    → (out_t + tnz * 2 ^ (4 + chn) ≡ VA % 2 ^ (4 + (chn + 2)))
+      × (out_l + lnz / 16 * 2 ^ (4 + chn) ≡ VL % 2 ^ (4 + (chn + 2)))
+      × (VA / 2 ^ (4 + (chn + 2)) ≡ aN / 2 ^ (4 + (chn + 2)))
+      × (VL / 2 ^ (4 + (chn + 2)) ≡ lN / 2 ^ (4 + (chn + 2)))
+      × (out_t < 2 ^ (4 + chn)) × (out_l < 2 ^ (4 + chn)) × (lnz < 256)
+ch_next zero tnz lnz out_t out_l VL VA aN lN h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 =
+    (omega (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10), omega (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10), omega (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10), omega (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10), omega (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10), omega (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10), omega (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10))
+ch_next (suc zero) tnz lnz out_t out_l VL VA aN lN h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 = absurd (omega (h0))
+ch_next (suc (suc zero)) tnz lnz out_t out_l VL VA aN lN h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 =
+    (omega (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10), omega (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10), omega (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10), omega (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10), omega (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10), omega (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10), omega (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10))
+ch_next (suc (suc (suc k0_))) tnz lnz out_t out_l VL VA aN lN h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 = absurd (omega (h1))
+
+pub ch_done : (chn out VV : ℕ) → chn ≤ 4 → 4 ≤ chn → out ≡ VV % 2 ^ (4 + chn) → VV < 256 → out ≡ VV
+ch_done zero out VV h0 h1 h2 h3 = absurd (omega (h1))
+ch_done (suc zero) out VV h0 h1 h2 h3 = absurd (omega (h1))
+ch_done (suc (suc zero)) out VV h0 h1 h2 h3 = absurd (omega (h1))
+ch_done (suc (suc (suc zero))) out VV h0 h1 h2 h3 = absurd (omega (h1))
+ch_done (suc (suc (suc (suc zero)))) out VV h0 h1 h2 h3 = omega (h0, h1, h2, h3)
+ch_done (suc (suc (suc (suc (suc k0_))))) out VV h0 h1 h2 h3 = absurd (omega (h0))
+
+-- `out_t_nz |= (tnz << 4) << ch` and `out_l_nz |= (lnz & 0xf0) << ch`.
+pub or_t : (chn out_t tnz : ℕ) → chn % 2 ≡ 0 → chn ≤ 2 → out_t < 2 ^ (4 + chn) → tnz < 4
+    → bit_or out_t (tnz * 2 ^ 4 % 2 ^ 32 * 2 ^ chn % 2 ^ 32) ≡ out_t + tnz * 2 ^ (4 + chn)
+or_t zero out_t tnz h0 h1 h2 h3 =
+    let whole : tnz * 2 ^ 4 % 2 ^ 32 * 2 ^ 0 % 2 ^ 32 ≡ tnz * 2 ^ 4 = omega (h3) in
+    let sum : tnz * 2 ^ 4 + out_t ≡ out_t + tnz * 2 ^ 4 = omega in
+    ap (λ x. bit_or out_t x) whole ∙ bit_or_comm out_t (tnz * 2 ^ 4) ∙ mul-two-pow-bit_or 4 tnz out_t h2 ∙ sum
+or_t (suc zero) out_t tnz h0 h1 h2 h3 = absurd (omega (h0))
+or_t (suc (suc zero)) out_t tnz h0 h1 h2 h3 =
+    let whole : tnz * 2 ^ 4 % 2 ^ 32 * 2 ^ 2 % 2 ^ 32 ≡ tnz * 2 ^ 6 = omega (h3) in
+    let sum : tnz * 2 ^ 6 + out_t ≡ out_t + tnz * 2 ^ 6 = omega in
+    ap (λ x. bit_or out_t x) whole ∙ bit_or_comm out_t (tnz * 2 ^ 6) ∙ mul-two-pow-bit_or 6 tnz out_t h2 ∙ sum
+or_t (suc (suc (suc k_))) out_t tnz h0 h1 h2 h3 = absurd (omega (h1))
+
+pub or_l : (chn out_l lnz : ℕ) → chn % 2 ≡ 0 → chn ≤ 2 → out_l < 2 ^ (4 + chn) → lnz < 256
+    → bit_or out_l (bit_and lnz 240 * 2 ^ chn % 2 ^ 32) ≡ out_l + lnz / 16 * 2 ^ (4 + chn)
+or_l zero out_l lnz h0 h1 h2 h3 =
+    let whole : lnz / 16 * 16 * 2 ^ 0 % 2 ^ 32 ≡ lnz / 16 * 2 ^ 4 = omega (h3) in
+    let sum : lnz / 16 * 2 ^ 4 + out_l ≡ out_l + lnz / 16 * 2 ^ 4 = omega in
+    ap (λ x. bit_or out_l (x * 2 ^ 0 % 2 ^ 32)) (and240 lnz h3) ∙ ap (λ x. bit_or out_l x) whole
+    ∙ bit_or_comm out_l (lnz / 16 * 2 ^ 4) ∙ mul-two-pow-bit_or 4 (lnz / 16) out_l h2 ∙ sum
+or_l (suc zero) out_l lnz h0 h1 h2 h3 = absurd (omega (h0))
+or_l (suc (suc zero)) out_l lnz h0 h1 h2 h3 =
+    let whole : lnz / 16 * 16 * 2 ^ 2 % 2 ^ 32 ≡ lnz / 16 * 2 ^ 6 = omega (h3) in
+    let sum : lnz / 16 * 2 ^ 6 + out_l ≡ out_l + lnz / 16 * 2 ^ 6 = omega in
+    ap (λ x. bit_or out_l (x * 2 ^ 2 % 2 ^ 32)) (and240 lnz h3) ∙ ap (λ x. bit_or out_l x) whole
+    ∙ bit_or_comm out_l (lnz / 16 * 2 ^ 6) ∙ mul-two-pow-bit_or 6 (lnz / 16) out_l h2 ∙ sum
+or_l (suc (suc (suc k_))) out_l lnz h0 h1 h2 h3 = absurd (omega (h1))
+
+
+-- ---- The loop over the blocks, on the port's side
+
+-- What is fixed in a call: the reader at entry, the probabilities (`bands`, `bands_ptr`), the
+-- quantizer matrix of the macroblock's segment, `is_i4x4`, the left and the above `VP8MB` at entry.
+abbrev pub Call : Type 0
+Call = VP8BitReader × List (List VP8BandProbas) × List (List ℕ) × VP8QuantMatrix × Bool × VP8MB × VP8MB
+
+-- libwebp's `bands[t]`, `bands_ptr[t]` hold the specification's coefficient probabilities of type `t`.
+abbrev pub AllProbs : (probs : List ℕ) (bands : List (List VP8BandProbas)) (bands_ptr : List (List ℕ)) → Type 0
+AllProbs probs bands bands_ptr =
+    (t : ℕ) (b : List VP8BandProbas) (bp : List ℕ) → t < 4 → get_elem? bands t ≡ Some b
+    → get_elem? bands_ptr t ≡ Some bp → SameProbs probs (t * (8 * 3 * ENTROPY_NODES)) b bp
+
+-- libwebp's `y1_mat`, `uv_mat`, `y2_mat` are the specification's six dequantization factors.
+abbrev pub SameFactors : (factor : List ℤ) (q : VP8QuantMatrix) → Type 0
+SameFactors factor q =
+    (dqf_of q.y1_mat ≡ (get_or factor 0 (pos 0), get_or factor 1 (pos 0)))
+    × (dqf_of q.uv_mat ≡ (get_or factor 2 (pos 0), get_or factor 3 (pos 0)))
+    × (dqf_of q.y2_mat ≡ (get_or factor 4 (pos 0), get_or factor 5 (pos 0)))
+
+-- The hypotheses of the theorem: the specification's decoder `d`, probabilities, factors, left
+-- context, above context (`Ac`, at `a_off` in `pre ++ (Ac ++ post)`) and mode are the port's.
+abbrev pub Hyps : (e : Call) (d : BoolDecoder) (probs : List ℕ) (factor : List ℤ) (left pre Ac post : List ℕ)
+    (a_off mode : ℕ) → Type 0
+Hyps e d probs factor left pre Ac post a_off mode =
+    Rel e.0 d × AllProbs probs e.1 e.2 × SameFactors factor e.3 × SameCtx e.5 left × SameCtx e.6 Ac
+    × (length pre ≡ a_off) × (eqb mode B_PRED ≡ e.4)
+
+-- The specification's run for the macroblock.
+abbrev pub Whole : (d : BoolDecoder) (probs : List ℕ) (factor : List ℤ) (left pre Ac post : List ℕ)
+    (a_off mode : ℕ) → St × BoolDecoder
+Whole d probs factor left pre Ac post a_off mode =
+    decode_mb_tokens spec_prims left (pre ++ (Ac ++ post)) a_off mode probs factor d
+
+-- At a point of the code with the reader `cur`: the specification's run is `X` from a state that
+-- `Φ` relates to the port's variables, and from a decoder related to `cur`.
+abbrev pub MidM : (e : Call) (cur : VP8BitReader)
+    (X : (a_off : ℕ) (probs : List ℕ) (factor : List ℤ) → St → BoolM St)
+    (Φ : (pre post : List ℕ) → St → Type 0) → Type 0
+MidM e cur X Φ =
+    (e.0.eof ≡ true → cur.eof ≡ true)
+    × ((d : BoolDecoder) (probs : List ℕ) (factor : List ℤ) (left pre Ac post : List ℕ) (a_off mode : ℕ)
+        → Hyps e d probs factor left pre Ac post a_off mode → cur.eof ≡ false
+        → (dc : BoolDecoder) × (st : St) × Rel cur dc × Φ pre post st
+          × (Whole d probs factor left pre Ac post a_off mode ≡ X a_off probs factor st dc))
+    × ((d : BoolDecoder) (probs : List ℕ) (factor : List ℤ) (left pre Ac post : List ℕ) (a_off mode : ℕ)
+        → Hyps e d probs factor left pre Ac post a_off mode → e.0.eof ≡ false → cur.eof ≡ true
+        → Spent (Whole d probs factor left pre Ac post a_off mode).1)
+
+-- What the port's coefficients are of the specification's: all of them for a `B_PRED` macroblock;
+-- otherwise the DCs of the luma blocks hold `Y` (the inverse WHT of the Y2 block) already.
+abbrev pub gf : (i4 : Bool) (Y : List ℤ) → List ℤ → List ℤ
+gf i4 Y T = cond i4 T (put_dcs T Y)
+
+-- What libwebp stores as the DCs of the luma blocks, from the Y2 block `D` that ended at `c`: the
+-- inverse WHT (`TransformWHT`), or, where nothing but the first coefficient can be non-zero
+-- (`nz <= 1`), sixteen times `(dc[0] + 3) >> 3`.
+abbrev pub port_y2 : (c : ℕ) (D : List ℤ) → List ℤ
+port_y2 c D =
+    cond (ltb 1 c) (grid wht_col wht_row (at D)) (replicate 16 (as_i16 (asr (at D 0 +ℤ pos 3) 3)))
+
+-- libwebp's `TransformWHT` of the Y2 block `D`, as dsp_dec proves it: sixteen DCs.
+abbrev pub wht_dcs : (D : List ℤ) → List ℤ
+wht_dcs D = grid wht_col wht_row (at D)
+
+-- The specification's left and above flags, the DCs `Y`, the Y2 coefficients `D`.
+abbrev pub Ghost : Type 0
+Ghost = List ℕ × List ℕ × List ℤ × List ℤ
+
+abbrev pub MbSt : (i4 : Bool) (C : List ℤ) (g : Ghost) (pre post : List ℕ) (st : St) → Type 0
+MbSt i4 C g pre post st =
+    (st.2 ≡ g.0) × (st.3 ≡ pre ++ (g.1 ++ post)) × (C ≡ take 384 (gf i4 g.2 st.0)) × (drop 384 st.0 ≡ g.3)
+    × (length g.0 ≡ 9) × (length g.1 ≡ 9) × Bits g.0 × Bits g.1 × (length C ≡ 384)
+    × (g.2 ≡ cond i4 g.2 (wht_dcs g.3))
+
+-- `P` relates the packed flags (and the two Y2 flags) and the `eob_mask` to the port's variables.
+abbrev pub Phi : (i4 : Bool) (C : List ℤ) (P : (VL VA dL dA M : ℕ) → Type 0) → (pre post : List ℕ)
+    → St → Type 0
+Phi i4 C P pre post st =
+    (g : Ghost) × P (pack8 g.0) (pack8 g.1) (get_or g.0 8 0) (get_or g.1 8 0) st.1 × MbSt i4 C g pre post st
+
+-- The flag of a block, as the port computes it: `nz > first`.
+pub nz_flag : (type c first result : ℕ) → first ≡ blk_c0 type → first ≤ 1 → min result 15 ≡ c → first ≤ c
+    → (blk_nz type c ≤ 1) × (blk_nz type c ≡ cond (ltb first result) 1 0)
+nz_flag type c first result first_is small res mono =
+    let cases : (first < result) ⊎ (result ≤ first) = omega in
+    elim cases [
+      inl more ↦
+        let differ : eqb c (blk_c0 type) ≡ false = grind (more, small, res, first_is) in
+        let port : ltb first result ≡ true = grind (more) in
+        let is_one : blk_nz type c ≡ 1 = ap (λ t. if not t then 1 else 0) differ in
+        (omega (is_one), is_one ∙ sym (ap (λ t. cond t 1 0) port))
+    | inr less ↦
+        let same : eqb c (blk_c0 type) ≡ true = grind (less, small, res, first_is, mono) in
+        let port : ltb first result ≡ false = grind (less) in
+        let is_zero : blk_nz type c ≡ 0 = ap (λ t. if not t then 1 else 0) same in
+        (omega (is_zero), is_zero ∙ sym (ap (λ t. cond t 1 0) port))
+    ]
+
+-- What is left of a macroblock never takes back what is used up.
+keeps_mb : (a_off : ℕ) (probs : List ℕ) (factor : List ℤ) (i type : ℕ) (st : St) → Keeps (mb_block a_off probs factor i type st)
+keeps_mb a_off probs factor i type st =
+    keeps_block probs (type * (8 * 3 * ENTROPY_NODES)) (blk_dqf factor type) (16 * i) 17 (blk_c0 type)
+      (type * (8 * 3 * ENTROPY_NODES) + (get_or st.2 (blk_li i) 0 + get_or st.3 (blk_ai a_off i) 0) * ENTROPY_NODES
+        + get_or bands_x (blk_c0 type) 0) false st.0
+
+abbrev pub KeepsAll : ((a_off : ℕ) (probs : List ℕ) (factor : List ℤ) → St → BoolM St) → Type 0
+KeepsAll K = (a_off : ℕ) (probs : List ℕ) (factor : List ℤ) (st : St) → Keeps (K a_off probs factor st)
+
+pub keeps_run : (K : (a_off : ℕ) (probs : List ℕ) (factor : List ℤ) → St → BoolM St) → KeepsAll K → (type n i : ℕ)
+    → KeepsAll (λ a p f. run a p f type n i (K a p f))
+unfolding run
+keeps_run K keeps type zero i a p f st = keeps a p f st
+keeps_run K keeps type (suc n) i a p f st =
+    λ d s.
+      (let r = mb_block a p f i type st d in
+       keeps_run K keeps type n (suc i) a p f (mb_next a i type st r.0) r.1 (keeps_mb a p f i type st d s))
+
+-- One block: `GetCoeffs` on the rest of the coefficients from `16 * i` on, with the context `ctx`.
+pub mid_block : (e : Call) (cur new : VP8BitReader) (type n i : ℕ)
+    (K : (a_off : ℕ) (probs : List ℕ) (factor : List ℤ) → St → BoolM St)
+    (C C' : List ℤ) (P P' : (VL VA dL dA M : ℕ) → Type 0)
+    (bandsT : List VP8BandProbas) (bptrT : List ℕ) (ctx : ℕ) (dq : List ℤ) (first : ℕ)
+    (out_old out_new : List ℤ) (result li ai : ℕ)
+    → MidM e cur (λ a p f. run a p f type (suc n) i (K a p f)) (Phi e.4 C P)
+    → GetsCoeffs cur bandsT bptrT ctx dq first out_old new out_new result
+    → type < 4 → get_elem? e.1 type ≡ Some bandsT → get_elem? e.2 type ≡ Some bptrT
+    → ((factor : List ℤ) → SameFactors factor e.3 → dqf_of dq ≡ blk_dqf factor type)
+    → first ≡ blk_c0 type → first ≤ 1
+    → i < 24 → out_old ≡ drop (16 * i) C → C' ≡ take (16 * i) C ++ out_new
+    → ((Y : List ℤ) → Comm (gf e.4 Y) (16 * i) (blk_c0 type))
+    → blk_li i ≡ li → get_or above_context_index i 0 ≡ ai → li < 8 → ai < 8
+    → ((VL VA dL dA M : ℕ) → P VL VA dL dA M → VL < 256 → VA < 256 → ctx ≡ VL / 2 ^ li % 2 + VA / 2 ^ ai % 2)
+    → ((VL VA dL dA VL' VA' nz M M' : ℕ) → P VL VA dL dA M → VL < 256 → VA < 256 → VL' < 256 → VA' < 256 → nz ≤ 1
+        → VL' + 2 ^ li * (VL / 2 ^ li % 2) ≡ VL + 2 ^ li * nz
+        → VA' + 2 ^ ai * (VA / 2 ^ ai % 2) ≡ VA + 2 ^ ai * nz
+        → nz ≡ cond (ltb first result) 1 0
+        → M' ≡ blk_eob i type (min result 15) M → Wrote first (min result 15) out_old out_new
+        → P' VL' VA' dL dA M')
+    → KeepsAll K
+    → MidM e new (λ a p f. run a p f type n (suc i) (K a p f)) (Phi e.4 C' P')
+unfolding run
+mid_block e cur new type n i K C C' P P' bandsT bptrT ctx dq first out_old out_new result li ai
+    m gets small at_b at_p dq_is first_is first_small room old_is new_is comm li_is ai_is li_lt ai_lt
+    ctx_is step keeps =
+    ( (λ shut. gets.1 (m.0 shut))
+    , (λ d probs factor left pre Ac post a_off mode hyps open_.
+        let before : cur.eof ≡ false = open_before cur new gets.1 open_ in
+        let h = m.1 d probs factor left pre Ac post a_off mode hyps before in
+        let dc = h.0 in
+        let st = h.1 in
+        let phi = h.3 in
+        let g = phi.0 in
+        let ms = phi.2 in
+        let VL = pack8 g.0 in
+        let VA = pack8 g.1 in
+        let tp : ℕ = type * (8 * 3 * ENTROPY_NODES) in
+        let c0 : ℕ = blk_c0 type in
+        let c0_lt : c0 < 16 = omega (first_is, first_small) in
+        let same = hyps.1 type bandsT bptrT small at_b at_p in
+        let got = gets.4 dc probs tp h.2 same (omega (first_small)) open_ in
+        -- the context
+        let bitL = pack_set g.0 li 0 li_lt ms.4 ms.6 omega in
+        let bitA = pack_set g.1 ai 0 ai_lt ms.5 ms.7 omega in
+        let sl : get_or st.2 (blk_li i) 0 ≡ get_or g.0 li 0 =
+            ap (λ l. get_or l (blk_li i) 0) ms.0 ∙ ap (λ k. get_or g.0 k 0) li_is in
+        let sa : get_or st.3 (blk_ai a_off i) 0 ≡ get_or g.1 ai 0 =
+            ap (λ l. get_or l (blk_ai a_off i) 0) ms.1
+            ∙ ap (λ k. get_or (pre ++ (g.1 ++ post)) (a_off + k) 0) ai_is
+            ∙ above_get pre g.1 post a_off ai hyps.5 (omega (ms.5, ai_lt)) in
+        let cs : ℕ = get_or st.2 (blk_li i) 0 + get_or st.3 (blk_ai a_off i) 0 in
+        let ctx_eq : ctx ≡ cs =
+            omega (ctx_is VL VA (get_or g.0 8 0) (get_or g.1 8 0) st.1 phi.1 bitL.4 bitA.4, bitL.1, bitA.1, sl, sa) in
+        -- the port's run, with the specification's arguments
+        let run4 : (ℤ × ℤ) → ℕ → ℕ → List ℤ → (ℕ × List ℤ) × BoolDecoder =
+            λ dqf c cx o. block_tokens spec_prims probs tp dqf 0 17 c (tp + cx * 11 + get_or bands_x c 0) false o dc in
+        let D = blk_dqf factor type in
+        let S = drop (16 * i) C in
+        let e_pr : run4 (dqf_of dq) first ctx out_old ≡ run4 D c0 cs S =
+            ap (λ x. run4 x first ctx out_old) (dq_is factor hyps.2)
+            ∙ ap (λ x. run4 D x ctx out_old) first_is
+            ∙ ap (λ x. run4 D c0 x out_old) ctx_eq
+            ∙ ap (λ x. run4 D c0 cs x) old_is in
+        let pr = run4 D c0 cs S in
+        let r = mb_block a_off probs factor i type st dc in
+        -- the two runs
+        let Pfx = take (16 * i) C in
+        let lenP : length Pfx ≡ 16 * i = length-take_of_le (16 * i) C (omega (ms.8, room)) in
+        let under0 : Under (gf e.4 g.2) Pfx st.0 S =
+            (take-append-drop (16 * i) C ∙ ms.2, omega (length-drop (16 * i) C, ms.8, room)) in
+        let u = bt_under probs tp D (gf e.4 g.2) Pfx (16 * i) c0 17 c0 (tp + cs * 11 + get_or bands_x c0 0) false
+                  st.0 S dc lenP (comm g.2) omega c0_lt under0 in
+        let s = bt_same probs tp D (16 * i) 0 17 c0 (tp + cs * 11 + get_or bands_x c0 0) false st.0 S dc c0_lt in
+        let t = bt_tail probs tp D (16 * i) 17 c0 (tp + cs * 11 + get_or bands_x c0 0) false st.0 dc
+                  (omega (room)) c0_lt in
+        -- the flag
+        let res : min result 15 ≡ r.0.0 = got.1 ∙ ap (λ x. x.0.0) e_pr ∙ sym s.0 in
+        let flag = nz_flag type r.0.0 first result first_is first_small res (omega (s.2, first_is)) in
+        let nz : ℕ = blk_nz type r.0.0 in
+        let setL = pack_set g.0 li nz li_lt ms.4 ms.6 flag.0 in
+        let setA = pack_set g.1 ai nz ai_lt ms.5 ms.7 flag.0 in
+        let eqL : pack8 (set g.0 li nz) + 2 ^ li * (VL / 2 ^ li % 2) ≡ VL + 2 ^ li * nz =
+            ap (λ b. pack8 (set g.0 li nz) + 2 ^ li * b) (sym setL.1) ∙ setL.0 in
+        let eqA : pack8 (set g.1 ai nz) + 2 ^ ai * (VA / 2 ^ ai % 2) ≡ VA + 2 ^ ai * nz =
+            ap (λ b. pack8 (set g.1 ai nz) + 2 ^ ai * b) (sym setA.1) ∙ setA.0 in
+        let M' : ℕ = blk_eob i type r.0.0 st.1 in
+        let w0 = wrote_of probs tp (dqf_of dq) 17 first (tp + ctx * 11 + get_or bands_x first 0) false out_old dc
+                   (omega (first_small)) in
+        let wr : Wrote first (min result 15) out_old out_new =
+            subst (λ x. Wrote first x out_old out_new) (sym got.1)
+              (subst (λ o. Wrote first (run4 (dqf_of dq) first ctx out_old).0.0 out_old o) (sym got.0) w0) in
+        let p' = step VL VA (get_or g.0 8 0) (get_or g.1 8 0) (pack8 (set g.0 li nz)) (pack8 (set g.1 ai nz)) nz
+                   st.1 M' phi.1 setL.4 setA.4 setL.3 setA.3 flag.0 eqL eqA flag.1
+                   (ap (λ c. blk_eob i type c st.1) (sym res)) wr in
+        let p'' : P' (pack8 (set g.0 li nz)) (pack8 (set g.1 ai nz)) (get_or (set g.0 li nz) 8 0)
+                    (get_or (set g.1 ai nz) 8 0) M' =
+            subst (λ x. P' (pack8 (set g.0 li nz)) (pack8 (set g.1 ai nz)) x (get_or (set g.1 ai nz) 8 0) M')
+              (sym setL.2)
+              (subst (λ x. P' (pack8 (set g.0 li nz)) (pack8 (set g.1 ai nz)) (get_or g.0 8 0) x M') (sym setA.2) p') in
+        ( r.1
+        , mb_next a_off i type st r.0
+        , subst (λ x. Rel new x) (ap (λ x. x.1) e_pr ∙ sym s.1) got.2
+        , ( (set g.0 li nz, set g.1 ai nz, g.2, g.3)
+          , p''
+          , ( ap (λ l. set l (blk_li i) nz) ms.0 ∙ ap (λ k. set g.0 k nz) li_is
+          , ap (λ l. set l (blk_ai a_off i) nz) ms.1
+            ∙ ap (λ k. set (pre ++ (g.1 ++ post)) (a_off + k) nz) ai_is
+            ∙ above_set pre g.1 post a_off ai nz hyps.5 (omega (ms.5, ai_lt))
+          , new_is ∙ ap (λ o. Pfx ++ o) (got.0 ∙ ap (λ x. x.0.1) e_pr) ∙ u.0
+          , t ∙ ms.3
+          , length-set g.0 li nz ∙ ms.4
+          , length-set g.1 ai nz ∙ ms.5
+          , bits_set g.0 li nz ms.4 (omega (li_lt)) ms.6 flag.0
+          , bits_set g.1 ai nz ms.5 (omega (ai_lt)) ms.7 flag.0
+          , omega (ap length new_is, length-append Pfx out_new, lenP, gets.2, ap length old_is,
+                   length-drop (16 * i) C, ms.8, room)
+            , ms.9 ) )
+        , h.4 ))
+    , (λ d probs factor left pre Ac post a_off mode hyps start_ shut.
+        elim (open_or_shut cur.eof) [
+          inl gone ↦ m.2 d probs factor left pre Ac post a_off mode hyps start_ gone
+        | inr still ↦
+            (let h = m.1 d probs factor left pre Ac post a_off mode hyps still in
+             let dc = h.0 in
+             let st = h.1 in
+             let phi = h.3 in
+             let g = phi.0 in
+             let ms = phi.2 in
+             let VL = pack8 g.0 in
+             let VA = pack8 g.1 in
+             let tp : ℕ = type * (8 * 3 * ENTROPY_NODES) in
+             let c0 : ℕ = blk_c0 type in
+             let c0_lt : c0 < 16 = omega (first_is, first_small) in
+             let same = hyps.1 type bandsT bptrT small at_b at_p in
+             let used = gets.5 dc probs tp h.2 same (omega (first_small)) still shut in
+             let bitL = pack_set g.0 li 0 li_lt ms.4 ms.6 omega in
+             let bitA = pack_set g.1 ai 0 ai_lt ms.5 ms.7 omega in
+             let sl : get_or st.2 (blk_li i) 0 ≡ get_or g.0 li 0 =
+                 ap (λ l. get_or l (blk_li i) 0) ms.0 ∙ ap (λ k. get_or g.0 k 0) li_is in
+             let sa : get_or st.3 (blk_ai a_off i) 0 ≡ get_or g.1 ai 0 =
+                 ap (λ l. get_or l (blk_ai a_off i) 0) ms.1
+                 ∙ ap (λ k. get_or (pre ++ (g.1 ++ post)) (a_off + k) 0) ai_is
+                 ∙ above_get pre g.1 post a_off ai hyps.5 (omega (ms.5, ai_lt)) in
+             let cs : ℕ = get_or st.2 (blk_li i) 0 + get_or st.3 (blk_ai a_off i) 0 in
+             let ctx_eq : ctx ≡ cs =
+                 omega (ctx_is VL VA (get_or g.0 8 0) (get_or g.1 8 0) st.1 phi.1 bitL.4 bitA.4, bitL.1, bitA.1, sl, sa) in
+             let run4 : (ℤ × ℤ) → ℕ → ℕ → List ℤ → (ℕ × List ℤ) × BoolDecoder =
+                 λ dqf c cx o. block_tokens spec_prims probs tp dqf 0 17 c (tp + cx * 11 + get_or bands_x c 0) false o dc in
+             let D = blk_dqf factor type in
+             let S = drop (16 * i) C in
+             let e_pr : run4 (dqf_of dq) first ctx out_old ≡ run4 D c0 cs S =
+                 ap (λ x. run4 x first ctx out_old) (dq_is factor hyps.2)
+                 ∙ ap (λ x. run4 D x ctx out_old) first_is
+                 ∙ ap (λ x. run4 D c0 x out_old) ctx_eq
+                 ∙ ap (λ x. run4 D c0 cs x) old_is in
+             let r = mb_block a_off probs factor i type st dc in
+             let s = bt_same probs tp D (16 * i) 0 17 c0 (tp + cs * 11 + get_or bands_x c0 0) false st.0 S dc c0_lt in
+             let gone : Spent r.1 = subst Spent (ap (λ x. x.1) e_pr ∙ sym s.1) used in
+             subst (λ (t : St × BoolDecoder). Spent t.1) (sym h.4)
+               (keeps_run K keeps type n (suc i) a_off probs factor (mb_next a_off i type st r.0) r.1 gone))
+        ])
+    )
+
+-- ---- Moving between the loops
+
+-- The same point, with other names for the reader and the coefficients.
+pub mid_same : (e : Call) (cur cur' : VP8BitReader)
+    (X : (a_off : ℕ) (probs : List ℕ) (factor : List ℤ) → St → BoolM St)
+    (i4 : Bool) (C C' : List ℤ) (P : (VL VA dL dA M : ℕ) → Type 0)
+    → MidM e cur X (Phi i4 C P) → cur ≡ cur' → C ≡ C' → MidM e cur' X (Phi i4 C' P)
+mid_same e cur cur' X i4 C C' P m same_r same_c =
+    subst (λ c. MidM e cur' X (Phi i4 c P)) same_c (subst (λ r. MidM e r X (Phi i4 C P)) same_r m)
+
+-- The same point, counted otherwise.
+pub mid_cast : (e : Call) (cur : VP8BitReader) (type n n' i i' : ℕ)
+    (K : (a_off : ℕ) (probs : List ℕ) (factor : List ℤ) → St → BoolM St)
+    (Φ : (pre post : List ℕ) → St → Type 0)
+    → MidM e cur (λ a p f. run a p f type n i (K a p f)) Φ → n ≡ n' → i ≡ i'
+    → MidM e cur (λ a p f. run a p f type n' i' (K a p f)) Φ
+mid_cast e cur type n n' i i' K Φ m same_n same_i =
+    subst (λ x. MidM e cur (λ a p f. run a p f type n' x (K a p f)) Φ) same_i
+      (subst (λ x. MidM e cur (λ a p f. run a p f type x i (K a p f)) Φ) same_n m)
+
+-- No block left: what follows.
+pub mid_done : (e : Call) (cur : VP8BitReader) (type i : ℕ)
+    (K : (a_off : ℕ) (probs : List ℕ) (factor : List ℤ) → St → BoolM St)
+    (Φ : (pre post : List ℕ) → St → Type 0)
+    → MidM e cur (λ a p f. run a p f type 0 i (K a p f)) Φ → MidM e cur K Φ
+unfolding run
+mid_done e cur type i K Φ m = m
+
+-- Another relation of the flags to the port's variables that follows from the one known.
+pub mid_weaken : (e : Call) (cur : VP8BitReader)
+    (X : (a_off : ℕ) (probs : List ℕ) (factor : List ℤ) → St → BoolM St)
+    (i4 : Bool) (C : List ℤ) (P P' : (VL VA dL dA M : ℕ) → Type 0)
+    → MidM e cur X (Phi i4 C P)
+    → ((VL VA dL dA M : ℕ) → P VL VA dL dA M → VL < 256 → VA < 256 → P' VL VA dL dA M)
+    → MidM e cur X (Phi i4 C P')
+mid_weaken e cur X i4 C P P' m weaken =
+    ( m.0
+    , (λ d probs factor left pre Ac post a_off mode hyps open_.
+        let h = m.1 d probs factor left pre Ac post a_off mode hyps open_ in
+        let g = h.3.0 in
+        let ms = h.3.2 in
+        ( h.0, h.1, h.2
+        , ( g
+          , weaken (pack8 g.0) (pack8 g.1) (get_or g.0 8 0) (get_or g.1 8 0) h.1.1 h.3.1 (pack_lt g.0 ms.6)
+              (pack_lt g.1 ms.7)
+          , ms )
+        , h.4 ))
+    , m.2
+    )
+
+-- ---- The luma blocks: type 3 from coefficient 0 (`B_PRED`), or type 0 from coefficient 1
+
+abbrev pub Luma : (i4 : Bool) (type first : ℕ) → Type 0
+Luma i4 type first = ((type ≡ 3) × (i4 ≡ true) × (first ≡ 0)) ⊎ ((type ≡ 0) × (i4 ≡ false) × (first ≡ 1))
+
+pub luma_first : (i4 : Bool) (type first : ℕ) → Luma i4 type first
+    → (first ≡ blk_c0 type) × (first ≤ 1) × (type < 4)
+luma_first i4 type first luma =
+    elim luma [
+      inl b ↦ (b.2 ∙ ap blk_c0 (sym b.0), omega (b.2), omega (b.0))
+    | inr o ↦ (o.2 ∙ ap blk_c0 (sym o.0), omega (o.2), omega (o.0))
+    ]
+
+pub luma_dq : (i4 : Bool) (type first : ℕ) (q : VP8QuantMatrix) (dq : List ℤ) → Luma i4 type first
+    → dq ≡ q.y1_mat → (factor : List ℤ) → SameFactors factor q → dqf_of dq ≡ blk_dqf factor type
+luma_dq i4 type first q dq luma dq_is factor same =
+    elim luma [
+      inl b ↦ ap dqf_of dq_is ∙ same.0 ∙ ap (blk_dqf factor) (sym b.0)
+    | inr o ↦ ap dqf_of dq_is ∙ same.0 ∙ ap (blk_dqf factor) (sym o.0)
+    ]
+
+gf_set : (i4 : Bool) (Y T : List ℤ) (p : ℕ) (v : ℤ) → (p % 16 ≢ 0) ⊎ (256 ≤ p)
+    → gf i4 Y (set T p v) ≡ set (gf i4 Y T) p v
+gf_set true Y T p v ok = refl
+gf_set false Y T p v ok = put_dcs_set T Y p v ok
+
+pub luma_comm : (i4 : Bool) (type first i : ℕ) (Y : List ℤ) → Luma i4 type first
+    → Comm (gf i4 Y) (16 * i) (blk_c0 type)
+luma_comm i4 type first i Y luma =
+    elim luma [
+      inl b ↦ (λ T k v lo hi.
+        subst (λ t. gf t Y (set T (16 * i + get_or zigzag k 0) v) ≡ set (gf t Y T) (16 * i + get_or zigzag k 0) v)
+          (sym b.1) refl)
+    | inr o ↦ (λ T k v lo hi.
+        let from_one : blk_c0 0 ≤ k = subst (λ t. blk_c0 t ≤ k) o.0 lo in
+        gf_set i4 Y T (16 * i + get_or zigzag k 0) v
+          (inl (omega (zigzag_pos k (omega (from_one)) hi, zigzag_lt k hi))))
+    ]
+
+pub chroma_comm : (i4 : Bool) (i : ℕ) (Y : List ℤ) → 16 ≤ i → Comm (gf i4 Y) (16 * i) (blk_c0 2)
+chroma_comm i4 i Y far = λ T k v lo hi. gf_set i4 Y T (16 * i + get_or zigzag k 0) v (inr (omega (far)))
+
+pub chroma_dq : (q : VP8QuantMatrix) (dq : List ℤ) → dq ≡ q.uv_mat → (factor : List ℤ) → SameFactors factor q
+    → dqf_of dq ≡ blk_dqf factor 2
+chroma_dq q dq dq_is factor same = ap dqf_of dq_is ∙ same.1
+
+keeps_done : KeepsAll (λ a p f. pure)
+keeps_done a p f st d s = s
+
+-- All tokens of a macroblock.
+pub keeps_tokens : (left above : List ℕ) (a_off mode : ℕ) (probs : List ℕ) (factor : List ℤ)
+    → Keeps (decode_mb_tokens spec_prims left above a_off mode probs factor)
+keeps_tokens left above a_off mode probs factor =
+    let chroma : KeepsAll (λ a p f. run a p f 2 8 16 pure) = keeps_run (λ a p f. pure) keeps_done 2 8 16 in
+    elim (bool_cases (eqb mode B_PRED)) [
+      inl i4 ↦
+        subst Keeps (sym (mb_i4 left above a_off mode probs factor i4))
+          (keeps_run (λ a p f. run a p f 2 8 16 pure) chroma 3 16 0 a_off probs factor (mb_start left above))
+    | inr i16 ↦
+        subst Keeps (sym (mb_i16 left above a_off mode probs factor i16))
+          (keeps_run (λ a p f. run a p f 0 16 0 (run a p f 2 8 16 pure))
+            (keeps_run (λ a p f. run a p f 2 8 16 pure) chroma 0 16 0) 1 1 24 a_off probs factor (mb_start left above))
+    ]
+
+-- What follows the luma blocks, and the chroma blocks.
+abbrev pub KLuma : (a_off : ℕ) (probs : List ℕ) (factor : List ℤ) → St → BoolM St
+KLuma a p f = run a p f 2 8 16 pure
+
+abbrev pub KEnd : (a_off : ℕ) (probs : List ℕ) (factor : List ℤ) → St → BoolM St
+KEnd a p f = pure
+
+keeps_end : KeepsAll KEnd
+keeps_end a p f st d s = s
+
+keeps_luma : KeepsAll KLuma
+keeps_luma = keeps_run KEnd keeps_end 2 8 16
+
+-- ---- The start, and the Y2 block
+
+-- A commuting function goes through a counted loop.
+count_map : (n i : ℕ) (f : ℕ → List ℤ → List ℤ) (g : List ℤ → List ℤ) (s : List ℤ)
+    → ((j : ℕ) (t : List ℤ) → g (f j t) ≡ f j (g t))
+    → g (for_count n i s f) ≡ for_count n i (g s) f
+unfolding for_count
+count_map zero i f g s h = refl
+count_map (suc n) i f g s h = count_map n (suc i) f g (f i s) h ∙ ap (λ t. for_count n (suc i) t f) (h i s)
+
+count_len : (n i : ℕ) (f : ℕ → List ℤ → List ℤ) (s : List ℤ)
+    → ((j : ℕ) (t : List ℤ) → length (f j t) ≡ length t) → length (for_count n i s f) ≡ length s
+unfolding for_count
+count_len zero i f s h = refl
+count_len (suc n) i f s h = count_len n (suc i) f (f i s) h ∙ h i s
+
+pub put_dcs_take : (n : ℕ) (T Y : List ℤ) → take n (put_dcs T Y) ≡ put_dcs (take n T) Y
+put_dcs_take n T Y =
+    count_map 16 0 (λ i c. set c (i * 16) (get_or Y i (pos 0))) (take n) T
+      (λ j t. take-set n t (j * 16) (get_or Y j (pos 0)))
+
+pub put_dcs_length : (T Y : List ℤ) → length (put_dcs T Y) ≡ length T
+put_dcs_length T Y =
+    count_len 16 0 (λ i c. set c (i * 16) (get_or Y i (pos 0))) T
+      (λ j t. length-set t (j * 16) (get_or Y j (pos 0)))
+
+-- ---- The transform of a Y2 block with nothing but its first coefficient is libwebp's shortcut
+
+four : (a b c d a' b' c' d' : ℤ) → a ≡ a' → b ≡ b' → c ≡ c' → d ≡ d'
+    → Path (List ℤ) [ a, b, c, d ] [ a', b', c', d' ]
+four a b c d a' b' c' d' ea eb ec ed =
+    ap (λ x. [ x, b, c, d ]) ea ∙ ap (λ x. [ a', x, c, d ]) eb ∙ ap (λ x. [ a', b', x, d ]) ec
+    ∙ ap (λ x. [ a', b', c', x ]) ed
+
+col_dc : (a b c d : ℤ) → b ≡ pos 0 → c ≡ pos 0 → d ≡ pos 0 → wht_col a b c d ≡ [ a, a, a, a ]
+col_dc a b c d zb zc zd =
+    four ((a +ℤ d) +ℤ (b +ℤ c)) ((a -ℤ d) +ℤ (b -ℤ c)) ((a +ℤ d) -ℤ (b +ℤ c)) ((a -ℤ d) -ℤ (b -ℤ c)) a a a a
+      (grind integers) (grind integers) (grind integers) (grind integers)
+
+row_dc : (t0 t1 t2 t3 : ℤ) → t1 ≡ pos 0 → t2 ≡ pos 0 → t3 ≡ pos 0
+    → wht_row t0 t1 t2 t3
+      ≡ [ as_i16 (asr (t0 +ℤ pos 3) 3), as_i16 (asr (t0 +ℤ pos 3) 3), as_i16 (asr (t0 +ℤ pos 3) 3),
+          as_i16 (asr (t0 +ℤ pos 3) 3) ]
+row_dc t0 t1 t2 t3 z1 z2 z3 =
+    let e0 : (t0 +ℤ pos 3 +ℤ t3) +ℤ (t1 +ℤ t2) ≡ t0 +ℤ pos 3 = grind integers in
+    let e1 : (t0 +ℤ pos 3 -ℤ t3) +ℤ (t1 -ℤ t2) ≡ t0 +ℤ pos 3 = grind integers in
+    let e2 : (t0 +ℤ pos 3 +ℤ t3) -ℤ (t1 +ℤ t2) ≡ t0 +ℤ pos 3 = grind integers in
+    let e3 : (t0 +ℤ pos 3 -ℤ t3) -ℤ (t1 -ℤ t2) ≡ t0 +ℤ pos 3 = grind integers in
+    four _ _ _ _ _ _ _ _ (ap (λ x. as_i16 (asr x 3)) e0) (ap (λ x. as_i16 (asr x 3)) e1)
+      (ap (λ x. as_i16 (asr x 3)) e2) (ap (λ x. as_i16 (asr x 3)) e3)
+
+-- The four rows of the grid, from its four columns.
+rows4 : (c0 c1 c2 c3 : List ℤ) → List ℤ
+rows4 c0 c1 c2 c3 =
+    wht_row (at c0 0) (at c1 0) (at c2 0) (at c3 0) ++ wht_row (at c0 1) (at c1 1) (at c2 1) (at c3 1)
+    ++ wht_row (at c0 2) (at c1 2) (at c2 2) (at c3 2) ++ wht_row (at c0 3) (at c1 3) (at c2 3) (at c3 3)
+
+rows_same : (c0 c1 c2 c3 c0' c1' c2' c3' : List ℤ) → c0 ≡ c0' → c1 ≡ c1' → c2 ≡ c2' → c3 ≡ c3'
+    → rows4 c0 c1 c2 c3 ≡ rows4 c0' c1' c2' c3'
+rows_same c0 c1 c2 c3 c0' c1' c2' c3' e0 e1 e2 e3 =
+    ap (λ x. rows4 x c1 c2 c3) e0 ∙ ap (λ x. rows4 c0' x c2 c3) e1 ∙ ap (λ x. rows4 c0' c1' x c3) e2
+    ∙ ap (λ x. rows4 c0' c1' c2' x) e3
+
+quad : (r r' : List ℤ) → r ≡ r' → r ++ r ++ r ++ r ≡ r' ++ r' ++ r' ++ r'
+quad r r' e = ap (λ x. x ++ x ++ x ++ x) e
+
+pub wht_dc : (D : List ℤ) → ((j : ℕ) → 1 ≤ j → j < 16 → at D j ≡ pos 0)
+    → wht_dcs D ≡ replicate 16 (as_i16 (asr (at D 0 +ℤ pos 3) 3))
+unfolding rows4 replicate
+wht_dc D zeros =
+    let x = at D in
+    let z : (j : ℕ) → 1 ≤ j → j < 16 → x j ≡ pos 0 = zeros in
+    rows_same (wht_col (x 0) (x 4) (x 8) (x 12)) (wht_col (x 1) (x 5) (x 9) (x 13))
+      (wht_col (x 2) (x 6) (x 10) (x 14)) (wht_col (x 3) (x 7) (x 11) (x 15))
+      [ x 0, x 0, x 0, x 0 ] [ x 1, x 1, x 1, x 1 ] [ x 2, x 2, x 2, x 2 ] [ x 3, x 3, x 3, x 3 ]
+      (col_dc (x 0) (x 4) (x 8) (x 12) (z 4 omega omega) (z 8 omega omega) (z 12 omega omega))
+      (col_dc (x 1) (x 5) (x 9) (x 13) (z 5 omega omega) (z 9 omega omega) (z 13 omega omega))
+      (col_dc (x 2) (x 6) (x 10) (x 14) (z 6 omega omega) (z 10 omega omega) (z 14 omega omega))
+      (col_dc (x 3) (x 7) (x 11) (x 15) (z 7 omega omega) (z 11 omega omega) (z 15 omega omega))
+    ∙ quad (wht_row (x 0) (x 1) (x 2) (x 3))
+        [ as_i16 (asr (x 0 +ℤ pos 3) 3), as_i16 (asr (x 0 +ℤ pos 3) 3), as_i16 (asr (x 0 +ℤ pos 3) 3),
+          as_i16 (asr (x 0 +ℤ pos 3) 3) ]
+        (row_dc (x 0) (x 1) (x 2) (x 3) (z 1 omega omega) (z 2 omega omega) (z 3 omega omega))
+
+-- So what libwebp stores is its `TransformWHT` in both branches.
+pub y2_same : (c : ℕ) (D : List ℤ) → (c ≤ 1 → (j : ℕ) → 1 ≤ j → j < 16 → at D j ≡ pos 0)
+    → port_y2 c D ≡ wht_dcs D
+y2_same c D zeros =
+    let cases : (1 < c) ⊎ (c ≤ 1) = omega in
+    elim cases [
+      inl more ↦
+        let test : ltb 1 c ≡ true = grind (more) in
+        ap (λ t. cond t (wht_dcs D) (replicate 16 (as_i16 (asr (at D 0 +ℤ pos 3) 3)))) test
+    | inr small ↦
+        let test : ltb 1 c ≡ false = grind (small) in
+        ap (λ t. cond t (wht_dcs D) (replicate 16 (as_i16 (asr (at D 0 +ℤ pos 3) 3)))) test
+        ∙ sym (wht_dc D (zeros small))
+    ]
+
+-- A `B_PRED` macroblock, at entry (the coefficients are zeroed).
+pub mid_i4 : (e : Call) (P : (VL VA dL dA M : ℕ) → Type 0) → e.4 ≡ true
+    → ((VL VA dL dA M : ℕ) → VL ≡ e.5.nz → VA ≡ e.6.nz → dL ≡ e.5.nz_dc → dA ≡ e.6.nz_dc → M ≡ 0
+        → P VL VA dL dA M)
+    → MidM e e.0 (λ a p f. run a p f 3 16 0 (run a p f 2 8 16 pure)) (Phi e.4 (replicate 384 (pos 0)) P)
+mid_i4 e P i4 start =
+    ( (λ shut. shut)
+    , (λ d probs factor left pre Ac post a_off mode hyps open_.
+        let st0 : St = mb_start left (pre ++ (Ac ++ post)) in
+        let none : List ℤ = [] in
+        let g : Ghost = (left, Ac, none, drop 384 st0.0) in
+        let zeros : replicate 384 (pos 0) ≡ take 384 st0.0 = sym (take-replicate 384 400 (pos 0)) in
+        ( d, st0, hyps.0
+        , ( g
+          , start (pack8 left) (pack8 Ac) (get_or left 8 0) (get_or Ac 8 0) 0 (sym hyps.3.2) (sym hyps.4.2)
+              (sym hyps.3.3) (sym hyps.4.3) refl
+          , ( refl, refl
+            , zeros ∙ ap (λ b. take 384 (gf b none st0.0)) (sym i4)
+            , refl, hyps.3.0, hyps.4.0, hyps.3.1, hyps.4.1, length-replicate 384 (pos 0)
+            , subst (λ b. none ≡ cond b none (wht_dcs g.3))
+                (sym i4) refl ) )
+        , ap (λ m. m d) (mb_i4 left (pre ++ (Ac ++ post)) a_off mode probs factor (hyps.6 ∙ i4)) ))
+    , (λ d probs factor left pre Ac post a_off mode hyps start_ shut. absurd (grind (start_, shut)))
+    )
+
+-- Any other macroblock, after the Y2 block is read into `dc` (`out_new`) and its inverse
+-- transform is stored into the zeroed coefficients (`C'`).
+pub mid_y2 : (e : Call) (new : VP8BitReader) (bandsT : List VP8BandProbas) (bptrT : List ℕ) (ctx : ℕ)
+    (dq out_new : List ℤ) (result : ℕ) (C' : List ℤ) (P' : (VL VA dL dA M : ℕ) → Type 0)
+    → GetsCoeffs e.0 bandsT bptrT ctx dq 0 (replicate 16 (pos 0)) new out_new result
+    → e.4 ≡ false → get_elem? e.1 1 ≡ Some bandsT → get_elem? e.2 1 ≡ Some bptrT
+    → dq ≡ e.3.y2_mat → ctx ≡ e.6.nz_dc + e.5.nz_dc
+    → C' ≡ put_dcs (replicate 384 (pos 0)) (port_y2 (min result 15) out_new)
+    → ((VL VA dL dA M : ℕ) → VL ≡ e.5.nz → VA ≡ e.6.nz → dL ≡ cond (ltb 0 result) 1 0
+        → dA ≡ cond (ltb 0 result) 1 0 → M ≡ blk_eob 24 1 (min result 15) 0
+        → Wrote 0 (min result 15) (replicate 16 (pos 0)) out_new → P' VL VA dL dA M)
+    → MidM e new (λ a p f. run a p f 0 16 0 (run a p f 2 8 16 pure)) (Phi e.4 C' P')
+unfolding run left_context_index above_context_index
+mid_y2 e new bandsT bptrT ctx dq out_new result C' P' gets i16 at_b at_p dq_is ctx_is c_is start =
+    ( gets.1
+    , (λ d probs factor left pre Ac post a_off mode hyps open_.
+        let above : List ℕ = pre ++ (Ac ++ post) in
+        let st0 : St = mb_start left above in
+        let tp : ℕ = 1 * (8 * 3 * ENTROPY_NODES) in
+        let same = hyps.1 1 bandsT bptrT omega at_b at_p in
+        let got = gets.4 d probs tp hyps.0 same omega open_ in
+        let sa : get_or above (a_off + 8) 0 ≡ get_or Ac 8 0 =
+            above_get pre Ac post a_off 8 hyps.5 (omega (hyps.4.0)) in
+        let cs : ℕ = get_or left 8 0 + get_or above (a_off + 8) 0 in
+        let ctx_eq : ctx ≡ cs = omega (ctx_is, hyps.3.3, sa, hyps.4.3) in
+        let D = blk_dqf factor 1 in
+        let Z : List ℤ = replicate 16 (pos 0) in
+        let Z384 : List ℤ = replicate 384 (pos 0) in
+        let run4 : (ℤ × ℤ) → ℕ → (ℕ × List ℤ) × BoolDecoder =
+            λ dqf cx. block_tokens spec_prims probs tp dqf 0 17 0 (tp + cx * 11 + get_or bands_x 0 0) false Z d in
+        let e_pr : run4 (dqf_of dq) ctx ≡ run4 D cs =
+            ap (λ x. run4 x ctx) (ap dqf_of dq_is ∙ hyps.2.2) ∙ ap (λ x. run4 D x) ctx_eq in
+        let sp : List ℤ → (ℕ × List ℤ) × BoolDecoder =
+            λ T. block_tokens spec_prims probs tp D 384 17 0 (tp + cs * 11 + get_or bands_x 0 0) false T d in
+        let r = mb_block a_off probs factor 24 1 st0 d in
+        let split : st0.0 ≡ Z384 ++ Z = sym (replicate-append-replicate 384 16 (pos 0)) in
+        let emb = bt_embed probs tp D Z384 384 17 0 (tp + cs * 11 + get_or bands_x 0 0) false Z d
+                    (length-replicate 384 (pos 0)) (omega (length-replicate 16 (pos 0))) omega in
+        let tokens : r.0.1 ≡ Z384 ++ (run4 D cs).0.1 = ap (λ T. (sp T).0.1) split ∙ emb in
+        let s = bt_same probs tp D 384 0 17 0 (tp + cs * 11 + get_or bands_x 0 0) false st0.0 Z d omega in
+        let out_is : out_new ≡ (run4 D cs).0.1 = got.0 ∙ ap (λ x. x.0.1) e_pr in
+        let res : min result 15 ≡ r.0.0 = got.1 ∙ ap (λ x. x.0.0) e_pr ∙ sym s.0 in
+        let flag = nz_flag 1 r.0.0 0 result refl omega res omega in
+        let nz : ℕ = blk_nz 1 r.0.0 in
+        let toks : r.0.1 ≡ Z384 ++ out_new = tokens ∙ ap (λ o. Z384 ++ o) (sym out_is) in
+        let len : 384 ≡ length Z384 = sym (length-replicate 384 (pos 0)) in
+        let dtail : drop 384 r.0.1 ≡ out_new =
+            ap (drop 384) toks ∙ ap (λ n. drop n (Z384 ++ out_new)) len ∙ drop_left Z384 out_new in
+        let tk : take 384 r.0.1 ≡ Z384 =
+            ap (take 384) toks ∙ ap (λ n. take n (Z384 ++ out_new)) len ∙ take_left Z384 out_new in
+        let Dt : List ℤ = drop 384 r.0.1 in
+        let zeros : r.0.0 ≤ 1 → (j : ℕ) → 1 ≤ j → j < 16 → at Dt j ≡ pos 0 =
+            λ small j lo hi.
+              let up : j ≡ 0 + j = omega in
+              let down : 0 + j ≡ j = omega in
+              ap (λ l. get_or l j (pos 0)) (dtail ∙ out_is)
+              ∙ ap (λ k. get_or (run4 D cs).0.1 k (pos 0)) up
+              ∙ bt_dc_only probs tp D 0 17 0 (tp + cs * 11 + get_or bands_x 0 0) false Z d omega
+                  (omega (small, s.0)) j lo hi
+              ∙ ap (λ k. get_or Z k (pos 0)) down
+              ∙ get_or-replicate (pos 0) (pos 0) 16 hi in
+        let Y : List ℤ = wht_dcs Dt in
+        let g : Ghost = (set left 8 nz, set Ac 8 nz, Y, drop 384 r.0.1) in
+        let w0 = wrote_of probs tp (dqf_of dq) 17 0 (tp + ctx * 11 + get_or bands_x 0 0) false Z d omega in
+        let wr : Wrote 0 (min result 15) Z out_new =
+            subst (λ x. Wrote 0 x Z out_new) (sym got.1)
+              (subst (λ o. Wrote 0 (run4 (dqf_of dq) ctx).0.0 Z o) (sym got.0) w0) in
+        let dcL = dc_set left nz hyps.3.0 in
+        let dcA = dc_set Ac nz hyps.4.0 in
+        let c_fact : C' ≡ take 384 (gf e.4 Y r.0.1) =
+            c_is ∙ ap (λ c. put_dcs Z384 (port_y2 c out_new)) res
+            ∙ ap (λ o. put_dcs Z384 (port_y2 r.0.0 o)) (sym dtail)
+            ∙ ap (λ y. put_dcs Z384 y) (y2_same r.0.0 Dt zeros)
+            ∙ ap (λ p. put_dcs p Y) (sym tk) ∙ sym (put_dcs_take 384 r.0.1 Y)
+            ∙ ap (λ b. take 384 (gf b Y r.0.1)) (sym i16) in
+        ( r.1
+        , mb_next a_off 24 1 st0 r.0
+        , subst (λ x. Rel new x) (ap (λ x. x.1) e_pr ∙ sym s.1) got.2
+        , ( g
+          , start (pack8 (set left 8 nz)) (pack8 (set Ac 8 nz)) (get_or (set left 8 nz) 8 0)
+              (get_or (set Ac 8 nz) 8 0) (blk_eob 24 1 r.0.0 0) (dcL.0 ∙ sym hyps.3.2) (dcA.0 ∙ sym hyps.4.2)
+              (dcL.1 ∙ flag.1) (dcA.1 ∙ flag.1) (ap (λ c. blk_eob 24 1 c 0) (sym res)) wr
+          , ( refl
+            , above_set pre Ac post a_off 8 nz hyps.5 (omega (hyps.4.0))
+            , c_fact
+            , refl
+            , length-set left 8 nz ∙ hyps.3.0
+            , length-set Ac 8 nz ∙ hyps.4.0
+            , bits_set left 8 nz hyps.3.0 omega hyps.3.1 flag.0
+            , bits_set Ac 8 nz hyps.4.0 omega hyps.4.1 flag.0
+            , ap length c_is ∙ put_dcs_length Z384 (port_y2 (min result 15) out_new)
+              ∙ length-replicate 384 (pos 0)
+            , subst (λ b. Y ≡ cond b Y Y) (sym i16) refl ) )
+        , ap (λ m. m d) (mb_i16 left above a_off mode probs factor (hyps.6 ∙ i16)) ))
+    , (λ d probs factor left pre Ac post a_off mode hyps start_ shut.
+        let above : List ℕ = pre ++ (Ac ++ post) in
+        let st0 : St = mb_start left above in
+        let tp : ℕ = 1 * (8 * 3 * ENTROPY_NODES) in
+        let same = hyps.1 1 bandsT bptrT omega at_b at_p in
+        let used = gets.5 d probs tp hyps.0 same omega start_ shut in
+        let sa : get_or above (a_off + 8) 0 ≡ get_or Ac 8 0 =
+            above_get pre Ac post a_off 8 hyps.5 (omega (hyps.4.0)) in
+        let cs : ℕ = get_or left 8 0 + get_or above (a_off + 8) 0 in
+        let ctx_eq : ctx ≡ cs = omega (ctx_is, hyps.3.3, sa, hyps.4.3) in
+        let D = blk_dqf factor 1 in
+        let Z : List ℤ = replicate 16 (pos 0) in
+        let run4 : (ℤ × ℤ) → ℕ → (ℕ × List ℤ) × BoolDecoder =
+            λ dqf cx. block_tokens spec_prims probs tp dqf 0 17 0 (tp + cx * 11 + get_or bands_x 0 0) false Z d in
+        let e_pr : run4 (dqf_of dq) ctx ≡ run4 D cs =
+            ap (λ x. run4 x ctx) (ap dqf_of dq_is ∙ hyps.2.2) ∙ ap (λ x. run4 D x) ctx_eq in
+        let r = mb_block a_off probs factor 24 1 st0 d in
+        let s = bt_same probs tp D 384 0 17 0 (tp + cs * 11 + get_or bands_x 0 0) false st0.0 Z d omega in
+        let gone : Spent r.1 = subst Spent (ap (λ x. x.1) e_pr ∙ sym s.1) used in
+        subst (λ (t : St × BoolDecoder). Spent t.1) (sym (ap (λ m. m d) (mb_i16 left above a_off mode probs factor (hyps.6 ∙ i16))))
+          (keeps_run KLuma keeps_luma 0 16 0 a_off probs factor (mb_next a_off 24 1 st0 r.0) r.1 gone))
+    )
+
+-- ---- The end
+
+final_c : (i4 : Bool) (Y T C D : List ℤ) → C ≡ take 384 (gf i4 Y T)
+    → Y ≡ cond i4 Y (wht_dcs D) → drop 384 T ≡ D
+    → C ≡ take 384 (cond i4 T (put_dcs T (wht_dcs (drop 384 T))))
+final_c true Y T C D h y d = h
+final_c false Y T C D h y d = h ∙ ap (λ x. take 384 (put_dcs T x)) (y ∙ ap wht_dcs (sym d))
+
+-- What the theorem says of the specification's result `r` (its tokens, eob mask, left and above
+-- contexts, and its decoder): the reader, the two `VP8MB`, the coefficients, and `Q` of its eob mask.
+abbrev pub MbPost : (e : Call) (new : VP8BitReader) (C : List ℤ) (lm' am' : VP8MB) (Q : ℕ → Type 0)
+    (pre post : List ℕ) (r : St × BoolDecoder) → Type 0
+MbPost e new C lm' am' Q pre post r =
+    Rel new r.1 × SameCtx lm' r.0.2
+    × ((Ac' : List ℕ) × (r.0.3 ≡ pre ++ (Ac' ++ post)) × SameCtx am' Ac')
+    × (C ≡ take 384 (cond e.4 r.0.0 (put_dcs r.0.0 (wht_dcs (drop 384 r.0.0)))))
+    × Q r.0.1
+
+abbrev pub ReadsMb : (e : Call) (new : VP8BitReader) (C : List ℤ) (lm' am' : VP8MB) (Q : ℕ → Type 0) → Type 0
+ReadsMb e new C lm' am' Q =
+    (e.0.eof ≡ true → new.eof ≡ true)
+    × ((d : BoolDecoder) (probs : List ℕ) (factor : List ℤ) (left pre Ac post : List ℕ) (a_off mode : ℕ)
+        → Hyps e d probs factor left pre Ac post a_off mode → new.eof ≡ false
+        → MbPost e new C lm' am' Q pre post
+            (Whole d probs factor left pre Ac post a_off mode))
+    × ((d : BoolDecoder) (probs : List ℕ) (factor : List ℤ) (left pre Ac post : List ℕ) (a_off mode : ℕ)
+        → Hyps e d probs factor left pre Ac post a_off mode → e.0.eof ≡ false → new.eof ≡ true
+        → Spent (Whole d probs factor left pre Ac post a_off mode).1)
+
+pub mid_end : (e : Call) (new : VP8BitReader) (C : List ℤ) (lm' am' : VP8MB) (Q : ℕ → Type 0)
+    (P : (VL VA dL dA M : ℕ) → Type 0)
+    → MidM e new (λ a p f. pure) (Phi e.4 C P)
+    → ((VL VA dL dA M : ℕ) → P VL VA dL dA M → VL < 256 → VA < 256
+        → (lm'.nz ≡ VL) × (am'.nz ≡ VA) × (lm'.nz_dc ≡ dL) × (am'.nz_dc ≡ dA) × Q M)
+    → ReadsMb e new C lm' am' Q
+mid_end e new C lm' am' Q P m fin =
+    ( m.0
+    , (λ d probs factor left pre Ac post a_off mode hyps open_.
+        let h = m.1 d probs factor left pre Ac post a_off mode hyps open_ in
+        let st = h.1 in
+        let g = h.3.0 in
+        let ms = h.3.2 in
+        let f = fin (pack8 g.0) (pack8 g.1) (get_or g.0 8 0) (get_or g.1 8 0) st.1 h.3.1 (pack_lt g.0 ms.6)
+                  (pack_lt g.1 ms.7) in
+        let here : MbPost e new C lm' am' Q pre post (st, h.0) =
+            ( h.2
+            , subst (λ l. SameCtx lm' l) (sym ms.0) (ms.4, ms.6, f.0, f.2)
+            , (g.1, ms.1, (ms.5, ms.7, f.1, f.3))
+            , final_c e.4 g.2 st.0 C g.3 ms.2 ms.9 ms.3
+            , f.4 ) in
+        subst (λ r. MbPost e new C lm' am' Q pre post r) (sym h.4) here)
+    , m.2
+    )
+
+-- ---- The invariants of the loops of `ParseResiduals`
+
+-- What is fixed during the call: `parts0` and `info0` are `dec->parts` and `dec->mb_info` at
+-- entry, `info` is `dec->mb_info` now, with its elements `lm1` (the left one) and `am1` (at `mb`).
+abbrev pub Frame : (e : Call) (lm1 am1 : VP8MB) (parts0 : List VP8BitReader) (token_br : ℕ)
+    (bands : List (List VP8BandProbas)) (bands_ptr : List (List ℕ)) (q : VP8QuantMatrix) (i4 : Bool)
+    (info0 info : List VP8MB) (mb : ℕ) → Type 0
+Frame e lm1 am1 parts0 token_br bands bands_ptr q i4 info0 info mb =
+    (get_elem? parts0 token_br ≡ Some e.0) × (e.1 ≡ bands) × (e.2 ≡ bands_ptr) × (e.3 ≡ q) × (e.4 ≡ i4)
+    × (get_elem? info0 0 ≡ Some e.5) × (get_elem? info0 mb ≡ Some e.6)
+    × (get_elem? info 0 ≡ Some lm1) × (get_elem? info mb ≡ Some am1)
+    × (lm1.nz ≡ e.5.nz) × (am1.nz ≡ e.6.nz) × (e.5.nz < 256) × (e.6.nz < 256)
+
+-- The `else` branch of the Y2 block: `i / 16` of the sixteen DCs are stored.
+abbrev pub FillInv : (C : List ℤ) (i : ℕ) (dc0 : ℤ) → Type 0
+FillInv C i dc0 =
+    (j : ℕ) × (i ≡ 16 * j) × (j ≤ 16)
+    × (C ≡ turns j (replicate 384 (pos 0)) (λ k c. set c (k * 16) (as_i16 dc0)))
+
+-- The flags and the port's variables, in each loop.
+abbrev pub Ply : (e : Call) (lm1 am1 : VP8MB) (yn tnz lnz : ℕ) → (VL VA dL dA : ℕ) → Type 0
+Ply e lm1 am1 yn tnz lnz VL VA dL dA =
+    (dL ≡ lm1.nz_dc) × (dA ≡ am1.nz_dc) × (VL / 16 ≡ e.5.nz / 16) × (VA / 16 ≡ e.6.nz / 16)
+    × (tnz ≡ VA % 16) × (lnz ≡ VL % 16 * 257 / 2 ^ yn % 256)
+
+abbrev pub Plx : (e : Call) (lm1 am1 : VP8MB) (yn xn tnz l lnz : ℕ) → (VL VA dL dA : ℕ) → Type 0
+Plx e lm1 am1 yn xn tnz l lnz VL VA dL dA =
+    (dL ≡ lm1.nz_dc) × (dA ≡ am1.nz_dc) × (VL / 16 ≡ e.5.nz / 16) × (VA / 16 ≡ e.6.nz / 16)
+    × (tnz ≡ VA % 16 * 257 / 2 ^ xn % 256) × (l ≡ VL / 2 ^ yn % 2)
+    × (lnz / 2 ≡ VL % 16 * 257 / 2 ^ yn % 256 / 2)
+
+abbrev pub Pch : (e : Call) (lm1 am1 : VP8MB) (chn out_t out_l : ℕ) → (VL VA dL dA : ℕ) → Type 0
+Pch e lm1 am1 chn out_t out_l VL VA dL dA =
+    (dL ≡ lm1.nz_dc) × (dA ≡ am1.nz_dc) × (out_t ≡ VA % 2 ^ (4 + chn)) × (out_l ≡ VL % 2 ^ (4 + chn))
+    × (VA / 2 ^ (4 + chn) ≡ e.6.nz / 2 ^ (4 + chn)) × (VL / 2 ^ (4 + chn) ≡ e.5.nz / 2 ^ (4 + chn))
+
+abbrev pub Pcy : (e : Call) (lm1 am1 : VP8MB) (chn yn out_t out_l tnz lnz : ℕ) → (VL VA dL dA : ℕ) → Type 0
+Pcy e lm1 am1 chn yn out_t out_l tnz lnz VL VA dL dA =
+    (dL ≡ lm1.nz_dc) × (dA ≡ am1.nz_dc) × (out_t ≡ VA % 2 ^ (4 + chn)) × (out_l ≡ VL % 2 ^ (4 + chn))
+    × (VA / 2 ^ (6 + chn) ≡ e.6.nz / 2 ^ (6 + chn)) × (VL / 2 ^ (6 + chn) ≡ e.5.nz / 2 ^ (6 + chn))
+    × (tnz % 4 ≡ VA / 2 ^ (4 + chn) % 4) × (tnz < 16) × (1 ≤ yn → tnz < 4) × (lnz ≡ CyL chn yn VL)
+
+abbrev pub Pcx : (e : Call) (lm1 am1 : VP8MB) (chn yn xn out_t out_l tnz l lnz : ℕ) → (VL VA dL dA : ℕ)
+    → Type 0
+Pcx e lm1 am1 chn yn xn out_t out_l tnz l lnz VL VA dL dA =
+    (dL ≡ lm1.nz_dc) × (dA ≡ am1.nz_dc) × (out_t ≡ VA % 2 ^ (4 + chn)) × (out_l ≡ VL % 2 ^ (4 + chn))
+    × (VA / 2 ^ (6 + chn) ≡ e.6.nz / 2 ^ (6 + chn)) × (VL / 2 ^ (6 + chn) ≡ e.5.nz / 2 ^ (6 + chn))
+    × (tnz < 16) × (l ≡ VL / 2 ^ (4 + chn + yn) % 2) × (lnz / 2 ≡ CyL chn yn VL / 2)
+    × CxT xn tnz (VA / 2 ^ (4 + chn))
+
+-- The same, with the codes of the blocks read so far (`Trk`, in Codes.antt) in the port's
+-- `non_zero_y`, `non_zero_uv`, `nz_coeffs`, the coefficients `C` and the eob mask `M`.
+abbrev pub Qly : (e : Call) (lm1 am1 : VP8MB) (yn tnz lnz : ℕ) (C : List ℤ) (nzy : ℕ) → (VL VA dL dA M : ℕ)
+    → Type 0
+Qly e lm1 am1 yn tnz lnz C nzy VL VA dL dA M =
+    Ply e lm1 am1 yn tnz lnz VL VA dL dA × Trk e.4 C (4 * yn) M (RLy nzy yn)
+
+abbrev pub Qlx : (e : Call) (lm1 am1 : VP8MB) (yn xn tnz l lnz : ℕ) (C : List ℤ) (nzy nzc : ℕ)
+    → (VL VA dL dA M : ℕ) → Type 0
+Qlx e lm1 am1 yn xn tnz l lnz C nzy nzc VL VA dL dA M =
+    Plx e lm1 am1 yn xn tnz l lnz VL VA dL dA × Trk e.4 C (4 * yn + xn) M (RLx nzy nzc yn xn)
+
+abbrev pub Qch : (e : Call) (lm1 am1 : VP8MB) (chn out_t out_l : ℕ) (C : List ℤ) (nzy nzuv : ℕ)
+    → (VL VA dL dA M : ℕ) → Type 0
+Qch e lm1 am1 chn out_t out_l C nzy nzuv VL VA dL dA M =
+    Pch e lm1 am1 chn out_t out_l VL VA dL dA × Trk e.4 C (16 + 2 * chn) M (RCh nzy nzuv chn)
+
+abbrev pub Qcy : (e : Call) (lm1 am1 : VP8MB) (chn yn out_t out_l tnz lnz : ℕ) (C : List ℤ) (nzy nzuv nzc : ℕ)
+    → (VL VA dL dA M : ℕ) → Type 0
+Qcy e lm1 am1 chn yn out_t out_l tnz lnz C nzy nzuv nzc VL VA dL dA M =
+    Pcy e lm1 am1 chn yn out_t out_l tnz lnz VL VA dL dA
+    × Trk e.4 C (16 + 2 * chn + 2 * yn) M (RCx nzy nzuv nzc chn (2 * yn))
+
+abbrev pub Qcx : (e : Call) (lm1 am1 : VP8MB) (chn yn xn out_t out_l tnz l lnz : ℕ) (C : List ℤ)
+    (nzy nzuv nzc : ℕ) → (VL VA dL dA M : ℕ) → Type 0
+Qcx e lm1 am1 chn yn xn out_t out_l tnz l lnz C nzy nzuv nzc VL VA dL dA M =
+    Pcx e lm1 am1 chn yn xn out_t out_l tnz l lnz VL VA dL dA
+    × Trk e.4 C (16 + 2 * chn + 2 * yn + xn) M (RCx nzy nzuv nzc chn (2 * yn + xn))
+
+-- `'ly`: `yn` rows of luma blocks are read.
+abbrev pub LyInv : (e : Call) (lm1 am1 : VP8MB) (cur : VP8BitReader) (C : List ℤ) (type first dst tnz lnz : ℕ)
+    (y : ℤ) (nzy : ℕ) → Type 0
+LyInv e lm1 am1 cur C type first dst tnz lnz y nzy =
+    (yn : ℕ) × (y ≡ pos yn) × (yn ≤ 4) × (dst ≡ 64 * yn) × Luma e.4 type first
+    × MidM e cur (λ a p f. run a p f type (16 - 4 * yn) (4 * yn) (KLuma a p f))
+        (Phi e.4 C (Qly e lm1 am1 yn tnz lnz C nzy))
+
+-- `'lx`: and `xn` blocks of the row `yn`.
+abbrev pub LxInv : (e : Call) (lm1 am1 : VP8MB) (cur : VP8BitReader) (C : List ℤ)
+    (type first dst tnz l lnz : ℕ) (y x : ℤ) (nzy nzc : ℕ) → Type 0
+LxInv e lm1 am1 cur C type first dst tnz l lnz y x nzy nzc =
+    (yn : ℕ) × (xn : ℕ) × (y ≡ pos yn) × (x ≡ pos xn) × (yn < 4) × (xn ≤ 4) × (dst ≡ 64 * yn + 16 * xn)
+    × Luma e.4 type first
+    × MidM e cur (λ a p f. run a p f type (16 - 4 * yn - xn) (4 * yn + xn) (KLuma a p f))
+        (Phi e.4 C (Qlx e lm1 am1 yn xn tnz l lnz C nzy nzc))
+
+-- `'ch`: the planes before `chn / 2` are read (U is 0, V is 2).
+abbrev pub ChInv : (e : Call) (lm1 am1 : VP8MB) (cur : VP8BitReader) (C : List ℤ) (dst out_t out_l : ℕ)
+    (ch : ℤ) (nzy nzuv : ℕ) → Type 0
+ChInv e lm1 am1 cur C dst out_t out_l ch nzy nzuv =
+    (chn : ℕ) × (ch ≡ pos chn) × (chn % 2 ≡ 0) × (chn ≤ 4) × (dst ≡ 256 + 32 * chn)
+    × MidM e cur (λ a p f. run a p f 2 (8 - 2 * chn) (16 + 2 * chn) (KEnd a p f))
+        (Phi e.4 C (Qch e lm1 am1 chn out_t out_l C nzy nzuv))
+
+-- `'cy`: and `yn` rows of the plane.
+abbrev pub CyInv : (e : Call) (lm1 am1 : VP8MB) (cur : VP8BitReader) (C : List ℤ)
+    (dst out_t out_l tnz lnz : ℕ) (ch y : ℤ) (nzy nzuv nzc : ℕ) → Type 0
+CyInv e lm1 am1 cur C dst out_t out_l tnz lnz ch y nzy nzuv nzc =
+    (chn : ℕ) × (yn : ℕ) × (ch ≡ pos chn) × (y ≡ pos yn) × (chn % 2 ≡ 0) × (chn ≤ 2) × (yn ≤ 2)
+    × (dst ≡ 256 + 32 * chn + 32 * yn)
+    × MidM e cur (λ a p f. run a p f 2 (8 - 2 * chn - 2 * yn) (16 + 2 * chn + 2 * yn) (KEnd a p f))
+        (Phi e.4 C (Qcy e lm1 am1 chn yn out_t out_l tnz lnz C nzy nzuv nzc))
+
+-- `'cx`: and `xn` blocks of the row.
+abbrev pub CxInv : (e : Call) (lm1 am1 : VP8MB) (cur : VP8BitReader) (C : List ℤ)
+    (dst out_t out_l tnz l lnz : ℕ) (ch y x : ℤ) (nzy nzuv nzc : ℕ) → Type 0
+CxInv e lm1 am1 cur C dst out_t out_l tnz l lnz ch y x nzy nzuv nzc =
+    (chn : ℕ) × (yn : ℕ) × (xn : ℕ) × (ch ≡ pos chn) × (y ≡ pos yn) × (x ≡ pos xn) × (chn % 2 ≡ 0)
+    × (chn ≤ 2) × (yn < 2) × (xn ≤ 2) × (dst ≡ 256 + 32 * chn + 32 * yn + 16 * xn)
+    × MidM e cur
+        (λ a p f. run a p f 2 (8 - 2 * chn - 2 * yn - xn) (16 + 2 * chn + 2 * yn + xn) (KEnd a p f))
+        (Phi e.4 C (Qcx e lm1 am1 chn yn xn out_t out_l tnz l lnz C nzy nzuv nzc))
+
+-- Each, with what is fixed. `mb` is not 0 (it is `dec->mb_x + 1`): `mb_info[0]` is the left one.
+abbrev pub With : (parts0 : List VP8BitReader) (token_br : ℕ) (bands : List (List VP8BandProbas))
+    (bands_ptr : List (List ℕ)) (q : VP8QuantMatrix) (i4 : Bool) (info0 info : List VP8MB) (mb : ℕ)
+    (I : (e : Call) (lm1 am1 : VP8MB) → Type 0) → Type 0
+With parts0 token_br bands bands_ptr q i4 info0 info mb I =
+    mb ≢ 0
+    → (e : Call) × (lm1 : VP8MB) × (am1 : VP8MB)
+      × Frame e lm1 am1 parts0 token_br bands bands_ptr q i4 info0 info mb × I e lm1 am1
+
+-- ---- Small facts for the goals
+
+pub some_same : {A : Type 0} (o : Option A) (x y : A) → o ≡ Some x → o ≡ Some y → x ≡ y
+some_same o x y hx hy = grind
+
+-- The loop counters are `int`s.
+pub pos_lt : (y : ℤ) (n k : ℕ) → y ≡ pos n → y <ℤ pos k → n < k
+pos_lt y n k is lt = grind integers
+
+pub pos_ge : (y : ℤ) (n k : ℕ) → y ≡ pos n → pos k ≤ℤ y → k ≤ n
+pos_ge y n k is ge = grind integers
+
+pub pos_next : (y y' : ℤ) (n k : ℕ) → y ≡ pos n → y' ≡ y +ℤ pos k → y' ≡ pos (n + k)
+pos_next y y' n k is next = grind integers
+
+-- `4 + ch` as a shift amount.
+pub shift_four : (ch : ℤ) (chn : ℕ) → ch ≡ pos chn → chn ≤ 4
+    → modulo (pos 4 +ℤ ch) 18446744073709551616 ≡ 4 + chn
+shift_four ch chn is small = grind integers
+
+-- `ch` as a shift amount.
+pub shift_ch : (ch : ℤ) (chn : ℕ) → ch ≡ pos chn → chn ≤ 4 → modulo ch 18446744073709551616 ≡ chn
+shift_ch ch chn is small = grind integers
+
+-- `4 * ch` as a shift amount.
+pub shift_times : (ch : ℤ) (chn : ℕ) → ch ≡ pos chn → chn ≤ 2
+    → modulo (pos 4 *ℤ ch) 18446744073709551616 ≡ 4 * chn
+shift_times ch chn is small = grind integers
+
+-- `dec->mb_info` after the two stores of `nz_dc` (the Y2 block).
+pub info_i16 : (info0 info1 info2 : List VP8MB) (mb : ℕ) (lm0 am0 lm4 am5 a b lm1 am1 : VP8MB)
+    → mb ≢ 0 → get_elem? info0 0 ≡ Some lm0 → get_elem? info0 mb ≡ Some am0
+    → get_elem? info0 0 ≡ Some lm4 → info1 ≡ set info0 0 a
+    → get_elem? info1 mb ≡ Some am5 → info2 ≡ set info1 mb b
+    → get_elem? info2 0 ≡ Some lm1 → get_elem? info2 mb ≡ Some am1
+    → (lm1 ≡ a) × (am1 ≡ b) × (lm4 ≡ lm0) × (am5 ≡ am0)
+info_i16 info0 info1 info2 mb lm0 am0 lm4 am5 a b lm1 am1 ne at0 atm at4 is1 at5 is2 at1 atm1 =
+    let zero_ne : 0 ≢ mb = λ same. ne (sym same) in
+    let len0 : 0 < length info0 = at_bound info0 0 at0 in
+    let lenm : mb < length info0 = at_bound info0 mb atm in
+    let len1 : length info1 ≡ length info0 = ap length is1 ∙ length-set info0 0 a in
+    let in1_0 : get_elem? info1 0 ≡ Some a = ap (λ l. get_elem? l 0) is1 ∙ at_set_same info0 0 a len0 in
+    let in1_m : get_elem? info1 mb ≡ Some am0 =
+        ap (λ l. get_elem? l mb) is1 ∙ at_set_other info0 0 mb a ne ∙ atm in
+    let in2_0 : get_elem? info2 0 ≡ Some a =
+        ap (λ l. get_elem? l 0) is2 ∙ at_set_other info1 mb 0 b zero_ne ∙ in1_0 in
+    let in2_m : get_elem? info2 mb ≡ Some b =
+        ap (λ l. get_elem? l mb) is2 ∙ at_set_same info1 mb b (omega (len1, lenm)) in
+    ( some_same (get_elem? info2 0) lm1 a at1 in2_0
+    , some_same (get_elem? info2 mb) am1 b atm1 in2_m
+    , some_same (get_elem? info0 0) lm4 lm0 at4 at0
+    , some_same (get_elem? info1 mb) am5 am0 at5 in1_m )
+
+-- `dec->mb_info` after the two stores of `nz` (the end).
+pub info_end : (info info1 info2 : List VP8MB) (mb : ℕ) (lm1 am1 am5 lm6 a b : VP8MB)
+    → mb ≢ 0 → get_elem? info 0 ≡ Some lm1 → get_elem? info mb ≡ Some am1
+    → get_elem? info mb ≡ Some am5 → info1 ≡ set info mb a
+    → get_elem? info1 0 ≡ Some lm6 → info2 ≡ set info1 0 b
+    → (get_elem? info2 0 ≡ Some b) × (get_elem? info2 mb ≡ Some a) × (am5 ≡ am1) × (lm6 ≡ lm1)
+info_end info info1 info2 mb lm1 am1 am5 lm6 a b ne at0 atm at5 is1 at6 is2 =
+    let zero_ne : 0 ≢ mb = λ same. ne (sym same) in
+    let len0 : 0 < length info = at_bound info 0 at0 in
+    let lenm : mb < length info = at_bound info mb atm in
+    let len1 : length info1 ≡ length info = ap length is1 ∙ length-set info mb a in
+    let in1_m : get_elem? info1 mb ≡ Some a = ap (λ l. get_elem? l mb) is1 ∙ at_set_same info mb a lenm in
+    let in1_0 : get_elem? info1 0 ≡ Some lm1 =
+        ap (λ l. get_elem? l 0) is1 ∙ at_set_other info mb 0 a zero_ne ∙ at0 in
+    ( ap (λ l. get_elem? l 0) is2 ∙ at_set_same info1 0 b (omega (len1, len0))
+    , ap (λ l. get_elem? l mb) is2 ∙ at_set_other info1 0 mb b ne ∙ in1_m
+    , some_same (get_elem? info mb) am5 am1 at5 atm
+    , some_same (get_elem? info1 0) lm6 lm1 at6 in1_0 )
+
+-- The Y2 block's transform, as the two branches store it.
+pub y2_wht : (D : List ℤ) (result : ℕ) (C' : List ℤ) → 1 < result
+    → C' ≡ transform_wht D (replicate 384 (pos 0))
+    → C' ≡ put_dcs (replicate 384 (pos 0)) (port_y2 (min result 15) D)
+y2_wht D result C' more is =
+    let m : ℕ = min result 15 in
+    let big : 1 < m = omega (more) in
+    let test : ltb 1 m ≡ true = grind (big) in
+    is ∙ wht_stored D (replicate 384 (pos 0))
+    ∙ ap (λ t. put_dcs (replicate 384 (pos 0))
+            (cond t (grid wht_col wht_row (at D)) (replicate 16 (as_i16 (asr (at D 0 +ℤ pos 3) 3)))))
+        (sym test)
+
+sixteen : (Z : List ℤ) (v : ℤ)
+    → turns 16 Z (λ k c. set c (k * 16) v) ≡ put_dcs Z (replicate 16 v)
+unfolding for_count replicate
+sixteen Z v = refl
+
+pub y2_fill : (D C' : List ℤ) (i : ℕ) (dc0 v : ℤ) (result : ℕ) → result ≤ 1 → FillInv C' i dc0 → 16 * 16 ≤ i
+    → get_elem? D 0 ≡ Some v → dc0 ≡ floor_div (v +ℤ pos 3) (2 ^ 3)
+    → C' ≡ put_dcs (replicate 384 (pos 0)) (port_y2 (min result 15) D)
+y2_fill D C' i dc0 v result less inv done at0 dc0_is =
+    let m : ℕ = min result 15 in
+    let small : m ≤ 1 = omega (less) in
+    let test : ltb 1 m ≡ false = grind (small) in
+    let all : inv.0 ≡ 16 = omega (inv.1, inv.2, done) in
+    let value : as_i16 dc0 ≡ as_i16 (asr (at D 0 +ℤ pos 3) 3) =
+        ap as_i16 dc0_is ∙ ap (λ x. as_i16 (asr (x +ℤ pos 3) 3)) (at_of D 0 v at0) in
+    inv.3 ∙ ap (λ j. turns j (replicate 384 (pos 0)) (λ k c. set c (k * 16) (as_i16 dc0))) all
+    ∙ sixteen (replicate 384 (pos 0)) (as_i16 dc0)
+    ∙ ap (λ x. put_dcs (replicate 384 (pos 0)) (replicate 16 x)) value
+    ∙ ap (λ t. put_dcs (replicate 384 (pos 0))
+            (cond t (grid wht_col wht_row (at D)) (replicate 16 (as_i16 (asr (at D 0 +ℤ pos 3) 3)))))
+        (sym test)
+
+-- ---- The Y2 block and the codes
+
+count_keeps : (n i : ℕ) (f : ℕ → List ℤ → List ℤ) (p : ℕ) (s : List ℤ)
+    → ((j : ℕ) (t : List ℤ) → i ≤ j → j < i + n → get_or (f j t) p (pos 0) ≡ get_or t p (pos 0))
+    → get_or (for_count n i s f) p (pos 0) ≡ get_or s p (pos 0)
+unfolding for_count
+count_keeps zero i f p s h = refl
+count_keeps (suc n) i f p s h =
+    count_keeps n (suc i) f p (f i s) (λ j t lo hi. h j t (omega (lo)) (omega (hi))) ∙ h i s omega omega
+
+-- `put_dcs` writes the first coefficient of the sixteen luma blocks only.
+pub put_dcs_other : (T Y : List ℤ) (p : ℕ) → (p % 16 ≢ 0) ⊎ (256 ≤ p)
+    → get_or (put_dcs T Y) p (pos 0) ≡ get_or T p (pos 0)
+put_dcs_other T Y p ok =
+    count_keeps 16 0 (λ i c. set c (i * 16) (get_or Y i (pos 0))) p T
+      (λ j t lo hi.
+        get_or-set-ne t (j * 16) p (get_or Y j (pos 0)) (pos 0)
+          (elim ok [ inl nm ↦ omega (nm) | inr big ↦ omega (big, hi) ]))
+
+y2_none : as_i16 (asr (pos 0 +ℤ pos 3) 3) ≡ pos 0
+y2_none = grind integers
+
+zeros_put : put_dcs (replicate 384 (pos 0)) (replicate 16 (pos 0)) ≡ replicate 384 (pos 0)
+unfolding for_count replicate
+zeros_put = refl
+
+-- A Y2 block that ended at position 0 gives sixteen zero DCs.
+y2_silent : (D : List ℤ) → at D 0 ≡ pos 0
+    → put_dcs (replicate 384 (pos 0)) (port_y2 0 D) ≡ replicate 384 (pos 0)
+y2_silent D none =
+    ap (λ x. put_dcs (replicate 384 (pos 0)) (replicate 16 (as_i16 (asr (x +ℤ pos 3) 3)))) none
+    ∙ ap (λ x. put_dcs (replicate 384 (pos 0)) (replicate 16 x)) y2_none ∙ zeros_put
+
+-- After the Y2 block: no block is read, the coefficients are zero but for the DCs, and those
+-- too if the specification's mask is still 0 (the block ended at position 0).
+y2_start : (i4 : Bool) (C' out_new : List ℤ) (result M : ℕ) (K : ℕ → ℕ) (i : ℕ) → i4 ≡ false → i ≡ 0
+    → C' ≡ put_dcs (replicate 384 (pos 0)) (port_y2 (min result 15) out_new)
+    → M ≡ blk_eob 24 1 (min result 15) 0 → Wrote 0 (min result 15) (replicate 16 (pos 0)) out_new
+    → Tr i4 C' i K M
+y2_start i4 C' out_new result M K i i16 none c_is m_is wr =
+    let Z : List ℤ = replicate 384 (pos 0) in
+    let Y : List ℤ = port_y2 (min result 15) out_new in
+    let len : length C' ≡ 384 = ap length c_is ∙ put_dcs_length Z Y ∙ length-replicate 384 (pos 0) in
+    ( (λ j lt. absurd (omega (lt, none)))
+    , (λ j lt. absurd (omega (lt, none)))
+    , (λ p lo hi alt.
+        elim alt [
+          inl b ↦
+            let x : true ≡ false = sym b ∙ i16 in
+            absurd (grind (x))
+        | inr ok ↦
+            ap (λ l. get_or l p (pos 0)) c_is ∙ put_dcs_other Z Y p ok ∙ get_or-replicate (pos 0) (pos 0) 384 hi
+        ])
+    , (λ mz p lo hi.
+        let e : ℕ = min result 15 in
+        let cases : (e ≡ 0) ⊎ (e ≢ 0) = omega in
+        elim cases [
+          inl silent ↦
+            let d0 : at out_new 0 ≡ pos 0 = wr.3 silent ∙ get_or-replicate (pos 0) (pos 0) 16 omega in
+            ap (λ l. get_or l p (pos 0))
+              (c_is ∙ ap (λ c. put_dcs Z (port_y2 c out_new)) silent ∙ y2_silent out_new d0)
+            ∙ get_or-replicate (pos 0) (pos 0) 384 hi
+        | inr loud ↦ absurd (eob_flag 24 1 e 0 loud (sym m_is ∙ mz))
+        ])
+    , len
+    , (λ j lt. absurd (omega (lt, none)))
+    , (λ j past lt.
+        let e : ℕ = min result 15 in
+        let other : eqb j 24 ≡ false = grind (lt) in
+        ap (λ x. test_bit x j) m_is ∙ eob_bit 24 1 e 0 j lt ∙ grind (other, zero-test_bit j)) )
+
+-- ---- One lemma for each goal
+
+-- `'ly` starts, for a `B_PRED` macroblock.
+ly_i4 : (e : Call) (lm1 am1 : VP8MB) (tnz lnz : ℕ) → e.4 ≡ true → lm1 ≡ e.5 → am1 ≡ e.6
+    → tnz ≡ bit_and am1.nz 15 → lnz ≡ bit_and lm1.nz 15
+    → LyInv e lm1 am1 e.0 (replicate 384 (pos 0)) 3 0 0 tnz lnz (pos 0) 0
+ly_i4 e lm1 am1 tnz lnz i4 lm_is am_is tnz_is lnz_is =
+    ( 0, refl, omega, refl, inl (refl, i4, refl)
+    , mid_i4 e (Qly e lm1 am1 0 tnz lnz (replicate 384 (pos 0)) 0) i4
+        (λ VL VA dL dA M vl va dl da mz.
+          ( ( dl ∙ ap (λ m. m.nz_dc) (sym lm_is), da ∙ ap (λ m. m.nz_dc) (sym am_is), ap (λ x. x / 16) vl
+            , ap (λ x. x / 16) va
+            , tnz_is ∙ and15 am1.nz ∙ ap (λ m. m.nz % 16) am_is ∙ ap (λ x. x % 16) (sym va)
+            , omega (lnz_is, and15 lm1.nz, ap (λ m. m.nz) lm_is, vl) )
+          , ((λ j. 0), rly_zero (λ j. 0) 0 refl, tr_zero e.4 (λ j. 0) M (4 * 0) omega mz) )) )
+
+-- The same, with the names that the goal has.
+ly_named : (e : Call) (lm1 am1 : VP8MB) (cur cur' : VP8BitReader) (C C' : List ℤ) (type type' first first' : ℕ)
+    (tnz lnz : ℕ) → cur' ≡ cur → C' ≡ C → type' ≡ type → first' ≡ first
+    → LyInv e lm1 am1 cur C type first 0 tnz lnz (pos 0) 0 → LyInv e lm1 am1 cur' C' type' first' 0 tnz lnz (pos 0) 0
+ly_named e lm1 am1 cur cur' C C' type type' first first' tnz lnz cur_is c_is type_is first_is inv =
+    subst (λ r. LyInv e lm1 am1 r C' type' first' 0 tnz lnz (pos 0) 0) (sym cur_is)
+      (subst (λ c. LyInv e lm1 am1 cur c type' first' 0 tnz lnz (pos 0) 0) (sym c_is)
+        (subst (λ t. LyInv e lm1 am1 cur C t first' 0 tnz lnz (pos 0) 0) (sym type_is)
+          (subst (λ f. LyInv e lm1 am1 cur C type f 0 tnz lnz (pos 0) 0) (sym first_is) inv)))
+
+pub ly_start_i4 : (e : Call) (lm1 am1 : VP8MB) (cur : VP8BitReader) (C : List ℤ) (type first tnz lnz : ℕ)
+    → e.4 ≡ true → lm1 ≡ e.5 → am1 ≡ e.6 → tnz ≡ bit_and am1.nz 15 → lnz ≡ bit_and lm1.nz 15
+    → cur ≡ e.0 → C ≡ replicate 384 (pos 0) → type ≡ 3 → first ≡ 0
+    → LyInv e lm1 am1 cur C type first 0 tnz lnz (pos 0) 0
+ly_start_i4 e lm1 am1 cur C type first tnz lnz i4 lm_is am_is tnz_is lnz_is cur_is c_is type_is first_is =
+    ly_named e lm1 am1 e.0 cur (replicate 384 (pos 0)) C 3 type 0 first tnz lnz cur_is c_is type_is first_is
+      (ly_i4 e lm1 am1 tnz lnz i4 lm_is am_is tnz_is lnz_is)
+
+-- `'ly` starts, for any other macroblock: after the Y2 block.
+ly_i16 : (e : Call) (lm1 am1 : VP8MB) (new : VP8BitReader) (bandsT : List VP8BandProbas)
+    (bptrT : List ℕ) (ctx : ℕ) (dq out_new : List ℤ) (result : ℕ) (C' : List ℤ) (tnz lnz : ℕ)
+    → GetsCoeffs e.0 bandsT bptrT ctx dq 0 (replicate 16 (pos 0)) new out_new result
+    → e.4 ≡ false → get_elem? e.1 1 ≡ Some bandsT → get_elem? e.2 1 ≡ Some bptrT
+    → dq ≡ e.3.y2_mat → ctx ≡ e.6.nz_dc + e.5.nz_dc
+    → C' ≡ put_dcs (replicate 384 (pos 0)) (port_y2 (min result 15) out_new)
+    → lm1.nz ≡ e.5.nz → am1.nz ≡ e.6.nz → lm1.nz_dc ≡ cond (ltb 0 result) 1 0
+    → am1.nz_dc ≡ cond (ltb 0 result) 1 0
+    → tnz ≡ bit_and am1.nz 15 → lnz ≡ bit_and lm1.nz 15
+    → LyInv e lm1 am1 new C' 0 1 0 tnz lnz (pos 0) 0
+ly_i16 e lm1 am1 new bandsT bptrT ctx dq out_new result C' tnz lnz gets i16 at_b at_p dq_is ctx_is c_is
+    lnz_same anz_same ldc adc tnz_is lnz_is =
+    ( 0, refl, omega, refl, inr (refl, i16, refl)
+    , mid_y2 e new bandsT bptrT ctx dq out_new result C' (Qly e lm1 am1 0 tnz lnz C' 0) gets i16 at_b at_p dq_is
+        ctx_is c_is
+        (λ VL VA dL dA M vl va dl da m_is wr.
+          ( ( dl ∙ sym ldc, da ∙ sym adc, ap (λ x. x / 16) vl, ap (λ x. x / 16) va
+            , tnz_is ∙ and15 am1.nz ∙ ap (λ x. x % 16) (anz_same ∙ sym va)
+            , omega (lnz_is, and15 lm1.nz, lnz_same, vl) )
+          , ( (λ j. 0), rly_zero (λ j. 0) 0 refl
+            , y2_start e.4 C' out_new result M (λ j. 0) (4 * 0) i16 omega c_is m_is wr ) )) )
+
+pub ly_start_i16 : (e : Call) (lm1 am1 : VP8MB) (new cur : VP8BitReader) (bandsT : List VP8BandProbas)
+    (bptrT : List ℕ) (ctx : ℕ) (dq out_new : List ℤ) (result : ℕ) (C' C : List ℤ) (type first tnz lnz : ℕ)
+    → GetsCoeffs e.0 bandsT bptrT ctx dq 0 (replicate 16 (pos 0)) new out_new result
+    → e.4 ≡ false → get_elem? e.1 1 ≡ Some bandsT → get_elem? e.2 1 ≡ Some bptrT
+    → dq ≡ e.3.y2_mat → ctx ≡ e.6.nz_dc + e.5.nz_dc
+    → C' ≡ put_dcs (replicate 384 (pos 0)) (port_y2 (min result 15) out_new)
+    → lm1.nz ≡ e.5.nz → am1.nz ≡ e.6.nz → lm1.nz_dc ≡ cond (ltb 0 result) 1 0
+    → am1.nz_dc ≡ cond (ltb 0 result) 1 0
+    → tnz ≡ bit_and am1.nz 15 → lnz ≡ bit_and lm1.nz 15
+    → cur ≡ new → C ≡ C' → type ≡ 0 → first ≡ 1
+    → LyInv e lm1 am1 cur C type first 0 tnz lnz (pos 0) 0
+ly_start_i16 e lm1 am1 new cur bandsT bptrT ctx dq out_new result C' C type first tnz lnz gets i16 at_b at_p
+    dq_is ctx_is c_is lnz_same anz_same ldc adc tnz_is lnz_is cur_is cc_is type_is first_is =
+    ly_named e lm1 am1 new cur C' C 0 type 1 first tnz lnz cur_is cc_is type_is first_is
+      (ly_i16 e lm1 am1 new bandsT bptrT ctx dq out_new result C' tnz lnz gets i16 at_b at_p dq_is ctx_is c_is
+        lnz_same anz_same ldc adc tnz_is lnz_is)
+
+-- `FillInv` of the same coefficients under another name.
+pub fill_named : (C C' : List ℤ) (i : ℕ) (dc0 : ℤ) → C' ≡ C → FillInv C i dc0 → FillInv C' i dc0
+fill_named C C' i dc0 same inv = subst (λ c. FillInv c i dc0) (sym same) inv
+
+-- `'lx` starts.
+pub lx_start : (e : Call) (lm1 am1 : VP8MB) (cur : VP8BitReader) (C : List ℤ) (type first dst tnz lnz l : ℕ)
+    (y : ℤ) (nzy : ℕ) → LyInv e lm1 am1 cur C type first dst tnz lnz y nzy → y <ℤ pos 4 → l ≡ bit_and lnz 1
+    → LxInv e lm1 am1 cur C type first dst tnz l lnz y (pos 0) nzy 0
+lx_start e lm1 am1 cur C type first dst tnz lnz l y nzy inv test l_is =
+    let yn = inv.0 in
+    let lt : yn < 4 = pos_lt y yn 4 inv.1 test in
+    ( yn, 0, inv.1, refl, lt, omega, omega (inv.3), inv.4
+    , mid_weaken e cur (λ a p f. run a p f type (16 - 4 * yn - 0) (4 * yn + 0) (KLuma a p f)) e.4 C
+        (Qly e lm1 am1 yn tnz lnz C nzy) (Qlx e lm1 am1 yn 0 tnz l lnz C nzy 0)
+        (mid_cast e cur type (16 - 4 * yn) (16 - 4 * yn - 0) (4 * yn) (4 * yn + 0) KLuma
+          (Phi e.4 C (Qly e lm1 am1 yn tnz lnz C nzy)) inv.5 omega omega)
+        (λ VL VA dL dA M pq vl va.
+          let p = pq.0 in
+          ( ( p.0, p.1, p.2, p.3, omega (p.4)
+            , l_is ∙ and1 lnz ∙ ly_bit yn lnz VL lt p.5 vl
+            , ap (λ x. x / 2) p.5 )
+          , trk_cast e.4 C (4 * yn) (4 * yn + 0) M (RLy nzy yn) (RLx nzy 0 yn 0) pq.1 omega
+              (λ K r tr. (r.0, r.1, refl, omega)) )) )
+
+-- A luma block.
+pub lx_step : (e : Call) (lm1 am1 : VP8MB) (cur new : VP8BitReader) (C C' : List ℤ)
+    (type first dst dst' tnz tnz' l l' lnz : ℕ) (y x x' : ℤ) (bandsT : List VP8BandProbas) (bptrT : List ℕ)
+    (ctx : ℕ) (dq out_old out_new : List ℤ) (result nzy nzc nzc' : ℕ) (v : ℤ)
+    → LxInv e lm1 am1 cur C type first dst tnz l lnz y x nzy nzc → x <ℤ pos 4
+    → ctx ≡ l + bit_and tnz 1
+    → GetsCoeffs cur bandsT bptrT ctx dq first out_old new out_new result
+    → get_elem? e.1 type ≡ Some bandsT → get_elem? e.2 type ≡ Some bptrT → dq ≡ e.3.y1_mat
+    → out_old ≡ drop dst C → C' ≡ take dst C ++ out_new
+    → tnz' ≡ bit_or (tnz / 2) (cond (ltb first result) 1 0 * 128 % 256) → l' ≡ cond (ltb first result) 1 0
+    → dst' ≡ dst + 16 → x' ≡ x +ℤ pos 1
+    → get_elem? C' dst ≡ Some v → nzc' ≡ code_bits nzc result (not (eqb_ℤ v (pos 0)))
+    → LxInv e lm1 am1 new C' type first dst' tnz' l' lnz y x' nzy nzc'
+lx_step e lm1 am1 cur new C C' type first dst dst' tnz tnz' l l' lnz y x x' bandsT bptrT ctx dq out_old
+    out_new result nzy nzc nzc' v inv test ctx_is gets at_b at_p dq_is old_is new_is tnz_is l_is dst_is x_is
+    v_at nzc_is =
+    let yn = inv.0 in
+    let xn = inv.1 in
+    let xlt : xn < 4 = pos_lt x xn 4 inv.3 test in
+    let ylt : yn < 4 = inv.4 in
+    let i : ℕ = 4 * yn + xn in
+    let n : ℕ = 15 - 4 * yn - xn in
+    let luma = inv.7 in
+    let lf = luma_first e.4 type first luma in
+    let at_i : dst ≡ 16 * i = omega (inv.6) in
+    let P = Qlx e lm1 am1 yn xn tnz l lnz C nzy nzc in
+    let P' = Qlx e lm1 am1 yn (xn + 1) tnz' l' lnz C' nzy nzc' in
+    let b : Bool = not (eqb_ℤ v (pos 0)) in
+    let code : ℕ = code3 result b in
+    let m = mid_cast e cur type (16 - 4 * yn - xn) (suc n) i i KLuma (Phi e.4 C P)
+              inv.8 (omega (ylt, xlt)) refl in
+    let next = mid_block e cur new type n i KLuma C C' P
+          P' bandsT bptrT ctx dq first out_old out_new result yn xn m gets
+          lf.2 at_b at_p (luma_dq e.4 type first e.3 dq luma dq_is) lf.0 lf.1 (omega (ylt, xlt))
+          (old_is ∙ ap (λ k. drop k C) at_i) (new_is ∙ ap (λ k. take k C ++ out_new) at_i)
+          (λ Y. luma_comm e.4 type first i Y luma)
+          (li_luma i (omega (ylt, xlt)) ∙ omega (xlt)) (ai_luma i (omega (ylt, xlt)) ∙ omega (xlt))
+          (omega (ylt)) (omega (xlt))
+          (λ VL VA dL dA M pq vl va.
+            let p = pq.0 in
+            omega (ctx_is, and1 tnz, p.5, lx_ctx xn tnz VA xlt p.4 va))
+          (λ VL VA dL dA VL' VA' nz M M' pq vl va vl' va' nz1 eqL eqA nz_is m_is wr.
+            let p = pq.0 in
+            let t = pq.1 in
+            let top = lx_top xn tnz VA VA' nz xlt p.4 eqA nz1 va va' in
+            let left = lx_left yn lnz VL VL' nz ylt p.6 eqL nz1 vl vl' in
+            let K' = upd t.0 i code in
+            let tr' = tr_block e.4 C C' i type first result out_old out_new M M' t.0 v t.2 (omega (ylt, xlt))
+                        (old_is ∙ ap (λ k. drop k C) at_i) (new_is ∙ ap (λ k. take k C ++ out_new) at_i)
+                        gets.2 wr m_is lf.0
+                        (elim luma [ inl a ↦ inl (a.2, inl a.1) | inr o ↦ inr (o.2, omega (ylt, xlt)) ])
+                        (subst (λ k. get_elem? C' k ≡ Some v) at_i v_at) in
+            let pp = pk_push t.0 (4 * yn) xn (xn + 1) i code nzc nzc' refl refl xlt (code3_is result b).0
+                       t.1.2 t.1.3 nzc_is in
+            let cast : suc i ≡ 4 * yn + (xn + 1) = omega in
+            ( ( p.0, p.1, left.2 ∙ p.2, top.1 ∙ p.3
+              , tnz_is ∙ ap (λ b. bit_or (tnz / 2) (b * 128 % 256)) (sym nz_is) ∙ or7 (tnz / 2) nz top.2 nz1
+                ∙ top.0
+              , l_is ∙ sym nz_is ∙ left.0
+              , left.1 )
+            , ( K'
+              , (t.1.0 ∙ sym (pk_keep t.0 i code 0 (4 * yn) omega), t.1.1, pp.0, pp.1)
+              , subst (λ k. Tr e.4 C' k K' M') cast tr' ) )) keeps_luma in
+    ( yn, xn + 1, inv.2, pos_next x x' xn 1 inv.3 x_is, ylt, omega (xlt), omega (inv.6, dst_is), luma
+    , mid_cast e new type n (16 - 4 * yn - (xn + 1)) (suc i) (4 * yn + (xn + 1)) KLuma
+        (Phi e.4 C' P') next (omega (ylt, xlt)) omega )
+
+-- A row of luma blocks is done.
+pub ly_step : (e : Call) (lm1 am1 : VP8MB) (cur : VP8BitReader) (C : List ℤ)
+    (type first dst tnz tnz' l lnz lnz' : ℕ) (y y' x : ℤ) (nzy nzy' nzc : ℕ)
+    → LxInv e lm1 am1 cur C type first dst tnz l lnz y x nzy nzc → pos 4 ≤ℤ x
+    → tnz' ≡ tnz / 2 ^ 4 → lnz' ≡ bit_or (lnz / 2) (l * 128 % 256) → y' ≡ y +ℤ pos 1
+    → nzy' ≡ bit_or (nzy * 2 ^ 8 % 2 ^ 32) nzc
+    → LyInv e lm1 am1 cur C type first dst tnz' lnz' y' nzy'
+ly_step e lm1 am1 cur C type first dst tnz tnz' l lnz lnz' y y' x nzy nzy' nzc inv test tnz_is lnz_is y_is
+    nzy_is =
+    let yn = inv.0 in
+    let xn = inv.1 in
+    let x4 : xn ≡ 4 = omega (pos_ge x xn 4 inv.3 test, inv.5) in
+    let ylt : yn < 4 = inv.4 in
+    ( yn + 1, pos_next y y' yn 1 inv.2 y_is, omega (ylt), omega (inv.6, x4), inv.7
+    , mid_weaken e cur (λ a p f. run a p f type (16 - 4 * (yn + 1)) (4 * (yn + 1)) (KLuma a p f)) e.4 C
+        (Qlx e lm1 am1 yn xn tnz l lnz C nzy nzc) (Qly e lm1 am1 (yn + 1) tnz' lnz' C nzy')
+        (mid_cast e cur type (16 - 4 * yn - xn) (16 - 4 * (yn + 1)) (4 * yn + xn) (4 * (yn + 1)) KLuma
+          (Phi e.4 C (Qlx e lm1 am1 yn xn tnz l lnz C nzy nzc)) inv.8 (omega (x4)) (omega (x4)))
+        (λ VL VA dL dA M pq vl va.
+          let p = pq.0 in
+          let whole : tnz ≡ VA % 16 * 257 / 2 ^ 4 % 256 = p.4 ∙ ap (λ k. VA % 16 * 257 / 2 ^ k % 256) x4 in
+          let nx = ly_next yn tnz l lnz VL VA ylt whole p.5 p.6 vl va in
+          ( ( p.0, p.1, p.2, p.3, tnz_is ∙ nx.0, lnz_is ∙ or7 (lnz / 2) l nx.2 nx.3 ∙ nx.1 )
+          , trk_cast e.4 C (4 * yn + xn) (4 * (yn + 1)) M (RLx nzy nzc yn xn) (RLy nzy' (yn + 1)) pq.1
+              (omega (x4))
+              (λ K r tr.
+                pk_row K yn nzy nzc nzy' ylt r.0 r.1 (r.2 ∙ ap (λ k. pk K (4 * yn) k) x4)
+                  (four_pow xn nzc (omega (x4)) r.3) nzy_is) )) )
+
+-- The luma blocks are done: `'ch` starts.
+pub ch_start : (e : Call) (lm1 am1 : VP8MB) (cur : VP8BitReader) (C : List ℤ)
+    (type first dst tnz lnz out_t out_l : ℕ) (y : ℤ) (nzy : ℕ)
+    → LyInv e lm1 am1 cur C type first dst tnz lnz y nzy → pos 4 ≤ℤ y → out_t ≡ tnz → out_l ≡ lnz / 2 ^ 4
+    → ChInv e lm1 am1 cur C dst out_t out_l (pos 0) nzy 0
+ch_start e lm1 am1 cur C type first dst tnz lnz out_t out_l y nzy inv test t_is l_is =
+    let yn = inv.0 in
+    let y4 : yn ≡ 4 = omega (pos_ge y yn 4 inv.1 test, inv.2) in
+    ( 0, refl, refl, omega, omega (inv.3, y4)
+    , mid_weaken e cur KLuma e.4 C (Qly e lm1 am1 yn tnz lnz C nzy) (Qch e lm1 am1 0 out_t out_l C nzy 0)
+        (mid_done e cur type 16 KLuma (Phi e.4 C (Qly e lm1 am1 yn tnz lnz C nzy))
+          (mid_cast e cur type (16 - 4 * yn) 0 (4 * yn) 16 KLuma (Phi e.4 C (Qly e lm1 am1 yn tnz lnz C nzy))
+            inv.5 (omega (y4)) (omega (y4))))
+        (λ VL VA dL dA M pq vl va.
+          let p = pq.0 in
+          let rows : 4 * yn ≡ 16 = omega (y4) in
+          ( ( p.0, p.1, t_is ∙ p.4
+            , l_is ∙ ly_done yn lnz VL (omega (y4)) (omega (y4)) p.5 vl
+            , p.3, p.2 )
+          , trk_cast e.4 C (4 * yn) (16 + 2 * 0) M (RLy nzy yn) (RCh nzy 0 0) pq.1 (omega (y4))
+              (λ K r tr.
+                ( r.0 ∙ ap (λ k. pk K 0 k) rows, (λ z. refl), (λ two. absurd (omega (two)))
+                , (λ four. absurd (omega (four))) )) )) )
+
+-- A plane starts: `'cy`.
+pub cy_start : (e : Call) (lm1 am1 : VP8MB) (cur : VP8BitReader) (C : List ℤ)
+    (dst out_t out_l tnz lnz : ℕ) (ch : ℤ) (nzy nzuv : ℕ)
+    → ChInv e lm1 am1 cur C dst out_t out_l ch nzy nzuv → ch <ℤ pos 4
+    → tnz ≡ am1.nz / 2 ^ modulo (pos 4 +ℤ ch) 18446744073709551616
+    → lnz ≡ lm1.nz / 2 ^ modulo (pos 4 +ℤ ch) 18446744073709551616
+    → lm1.nz ≡ e.5.nz → am1.nz ≡ e.6.nz → e.5.nz < 256 → e.6.nz < 256
+    → CyInv e lm1 am1 cur C dst out_t out_l tnz lnz ch (pos 0) nzy nzuv 0
+cy_start e lm1 am1 cur C dst out_t out_l tnz lnz ch nzy nzuv inv test tnz_is lnz_is l_same a_same l_small
+    a_small =
+    let chn = inv.0 in
+    let even = inv.2 in
+    let le2 : chn ≤ 2 = omega (pos_lt ch chn 4 inv.1 test, even) in
+    let sh : modulo (pos 4 +ℤ ch) 18446744073709551616 ≡ 4 + chn = shift_four ch chn inv.1 inv.3 in
+    let t_is : tnz ≡ e.6.nz / 2 ^ (4 + chn) =
+        tnz_is ∙ ap (λ s. am1.nz / 2 ^ s) sh ∙ ap (λ x. x / 2 ^ (4 + chn)) a_same in
+    let l_is : lnz ≡ e.5.nz / 2 ^ (4 + chn) =
+        lnz_is ∙ ap (λ s. lm1.nz / 2 ^ s) sh ∙ ap (λ x. x / 2 ^ (4 + chn)) l_same in
+    ( chn, 0, inv.1, refl, even, le2, omega, omega (inv.4)
+    , mid_weaken e cur (λ a p f. run a p f 2 (8 - 2 * chn - 2 * 0) (16 + 2 * chn + 2 * 0) (KEnd a p f)) e.4 C
+        (Qch e lm1 am1 chn out_t out_l C nzy nzuv) (Qcy e lm1 am1 chn 0 out_t out_l tnz lnz C nzy nzuv 0)
+        (mid_cast e cur 2 (8 - 2 * chn) (8 - 2 * chn - 2 * 0) (16 + 2 * chn) (16 + 2 * chn + 2 * 0) KEnd
+          (Phi e.4 C (Qch e lm1 am1 chn out_t out_l C nzy nzuv)) inv.5 omega omega)
+        (λ VL VA dL dA M pq vl va.
+          let p = pq.0 in
+          let c = cy_init chn tnz lnz e.6.nz e.5.nz VL VA even le2 t_is l_is p.4 p.5 a_small l_small vl va in
+          ( ( p.0, p.1, p.2, p.3, c.0, c.1, c.2, c.3, (λ one. absurd (omega (one))), c.4 )
+          , trk_cast e.4 C (16 + 2 * chn) (16 + 2 * chn + 2 * 0) M (RCh nzy nzuv chn) (RCx nzy nzuv 0 chn (2 * 0))
+              pq.1 omega
+              (λ K r tr.
+                let z = none_packed K (16 + 2 * chn) (2 * 0) omega in
+                (r.0, r.1, r.2, z.0, z.1)) )) )
+
+-- A row of a plane starts: `'cx`.
+pub cx_start : (e : Call) (lm1 am1 : VP8MB) (cur : VP8BitReader) (C : List ℤ)
+    (dst out_t out_l tnz lnz l : ℕ) (ch y : ℤ) (nzy nzuv nzc : ℕ)
+    → CyInv e lm1 am1 cur C dst out_t out_l tnz lnz ch y nzy nzuv nzc → y <ℤ pos 2 → l ≡ bit_and lnz 1
+    → CxInv e lm1 am1 cur C dst out_t out_l tnz l lnz ch y (pos 0) nzy nzuv nzc
+cx_start e lm1 am1 cur C dst out_t out_l tnz lnz l ch y nzy nzuv nzc inv test l_is =
+    let chn = inv.0 in
+    let yn = inv.1 in
+    let even = inv.4 in
+    let le2 = inv.5 in
+    let ylt : yn < 2 = pos_lt y yn 2 inv.3 test in
+    ( chn, yn, 0, inv.2, inv.3, refl, even, le2, ylt, omega, omega (inv.7)
+    , mid_weaken e cur
+        (λ a p f. run a p f 2 (8 - 2 * chn - 2 * yn - 0) (16 + 2 * chn + 2 * yn + 0) (KEnd a p f)) e.4 C
+        (Qcy e lm1 am1 chn yn out_t out_l tnz lnz C nzy nzuv nzc)
+        (Qcx e lm1 am1 chn yn 0 out_t out_l tnz l lnz C nzy nzuv nzc)
+        (mid_cast e cur 2 (8 - 2 * chn - 2 * yn) (8 - 2 * chn - 2 * yn - 0) (16 + 2 * chn + 2 * yn)
+          (16 + 2 * chn + 2 * yn + 0) KEnd (Phi e.4 C (Qcy e lm1 am1 chn yn out_t out_l tnz lnz C nzy nzuv nzc))
+          inv.8 omega omega)
+        (λ VL VA dL dA M pq vl va.
+          let p = pq.0 in
+          ( ( p.0, p.1, p.2, p.3, p.4, p.5, p.7
+            , l_is ∙ and1 lnz ∙ cy_bit chn yn lnz VL even le2 ylt p.9 vl
+            , ap (λ x. x / 2) p.9
+            , p.6 )
+          , trk_cast e.4 C (16 + 2 * chn + 2 * yn) (16 + 2 * chn + 2 * yn + 0) M
+              (RCx nzy nzuv nzc chn (2 * yn)) (RCx nzy nzuv nzc chn (2 * yn + 0)) pq.1 omega
+              (λ K r tr. rcx_cast nzy nzuv nzc chn (2 * yn) (2 * yn + 0) K omega r) )) )
+
+-- A chroma block.
+pub cx_step : (e : Call) (lm1 am1 : VP8MB) (cur new : VP8BitReader) (C C' : List ℤ)
+    (dst dst' out_t out_l tnz tnz' l l' lnz : ℕ) (ch y x x' : ℤ) (bandsT : List VP8BandProbas) (bptrT : List ℕ)
+    (ctx : ℕ) (dq out_old out_new : List ℤ) (result nzy nzuv nzc nzc' : ℕ) (v : ℤ)
+    → CxInv e lm1 am1 cur C dst out_t out_l tnz l lnz ch y x nzy nzuv nzc → x <ℤ pos 2
+    → ctx ≡ l + bit_and tnz 1
+    → GetsCoeffs cur bandsT bptrT ctx dq 0 out_old new out_new result
+    → get_elem? e.1 2 ≡ Some bandsT → get_elem? e.2 2 ≡ Some bptrT → dq ≡ e.3.uv_mat
+    → out_old ≡ drop dst C → C' ≡ take dst C ++ out_new
+    → tnz' ≡ bit_or (tnz / 2) (cond (ltb 0 result) 1 0 * 8 % 256) → l' ≡ cond (ltb 0 result) 1 0
+    → dst' ≡ dst + 16 → x' ≡ x +ℤ pos 1
+    → get_elem? C' dst ≡ Some v → nzc' ≡ code_bits nzc result (not (eqb_ℤ v (pos 0)))
+    → CxInv e lm1 am1 new C' dst' out_t out_l tnz' l' lnz ch y x' nzy nzuv nzc'
+cx_step e lm1 am1 cur new C C' dst dst' out_t out_l tnz tnz' l l' lnz ch y x x' bandsT bptrT ctx dq out_old
+    out_new result nzy nzuv nzc nzc' v inv test ctx_is gets at_b at_p dq_is old_is new_is tnz_is l_is dst_is
+    x_is v_at nzc_is =
+    let chn = inv.0 in
+    let yn = inv.1 in
+    let xn = inv.2 in
+    let even = inv.6 in
+    let le2 = inv.7 in
+    let ylt : yn < 2 = inv.8 in
+    let xlt : xn < 2 = pos_lt x xn 2 inv.5 test in
+    let j : ℕ = 2 * chn + 2 * yn + xn in
+    let i : ℕ = 16 + 2 * chn + 2 * yn + xn in
+    let n : ℕ = 7 - 2 * chn - 2 * yn - xn in
+    let jlt : j < 8 = omega (le2, ylt, xlt) in
+    let i_is : i ≡ 16 + j = omega in
+    let at_i : dst ≡ 16 * i = omega (inv.10) in
+    let P = Qcx e lm1 am1 chn yn xn out_t out_l tnz l lnz C nzy nzuv nzc in
+    let P' = Qcx e lm1 am1 chn yn (xn + 1) out_t out_l tnz' l' lnz C' nzy nzuv nzc' in
+    let b : Bool = not (eqb_ℤ v (pos 0)) in
+    let code : ℕ = code3 result b in
+    let m = mid_cast e cur 2 (8 - 2 * chn - 2 * yn - xn) (suc n) i i KEnd (Phi e.4 C P) inv.11
+              (omega (le2, ylt, xlt)) refl in
+    let next = mid_block e cur new 2 n i KEnd C C' P P' bandsT bptrT ctx dq 0 out_old out_new result
+          (4 + chn + yn) (4 + chn + xn) m gets omega at_b at_p (chroma_dq e.3 dq dq_is) refl omega
+          (omega (le2, ylt, xlt))
+          (old_is ∙ ap (λ k. drop k C) at_i) (new_is ∙ ap (λ k. take k C ++ out_new) at_i)
+          (λ Y. chroma_comm e.4 i Y omega)
+          (ap (λ k. get_or left_context_index k 0) i_is ∙ li_chroma j jlt ∙ omega (even, le2, ylt, xlt))
+          (ap (λ k. get_or above_context_index k 0) i_is ∙ ai_chroma j jlt ∙ omega (even, le2, ylt, xlt))
+          (omega (le2, ylt)) (omega (le2, xlt))
+          (λ VL VA dL dA M pq vl va.
+            let p = pq.0 in
+            omega (ctx_is, and1 tnz, p.7, cx_ctx chn xn tnz VA even le2 xlt p.9 va))
+          (λ VL VA dL dA VL' VA' nz M M' pq vl va vl' va' nz1 eqL eqA nz_is m_is wr.
+            let p = pq.0 in
+            let t = pq.1 in
+            let K' = upd t.0 i code in
+            let tr' = tr_block e.4 C C' i 2 0 result out_old out_new M M' t.0 v t.2 (omega (le2, ylt, xlt))
+                        (old_is ∙ ap (λ k. drop k C) at_i) (new_is ∙ ap (λ k. take k C ++ out_new) at_i)
+                        gets.2 wr m_is refl (inl (refl, inr omega))
+                        (subst (λ k. get_elem? C' k ≡ Some v) at_i v_at) in
+            let pp = pk_push t.0 (16 + 2 * chn) (2 * yn + xn) (2 * yn + (xn + 1)) i code nzc nzc' omega omega
+                       (omega (ylt, xlt)) (code3_is result b).0 t.1.3 t.1.4 nzc_is in
+            let cast : suc i ≡ 16 + 2 * chn + 2 * yn + (xn + 1) = omega in
+            let top = cx_top chn xn tnz VA VA' nz out_t e.6.nz even le2 xlt p.9 p.6 eqA nz1 va va' p.2 p.4 in
+            let left = cx_left chn yn lnz VL VL' nz out_l e.5.nz even le2 ylt p.8 eqL nz1 vl vl' p.3 p.5 in
+            let t_eq : tnz' ≡ tnz / 2 + 8 * nz =
+                tnz_is ∙ ap (λ b. bit_or (tnz / 2) (b * 8 % 256)) (sym nz_is) ∙ or3 (tnz / 2) nz top.4 nz1 in
+            ( ( p.0, p.1, top.2, left.2, top.3, left.3, omega (t_eq, top.1)
+              , l_is ∙ sym nz_is ∙ left.0
+              , left.1
+              , subst (λ t. CxT (xn + 1) t (VA' / 2 ^ (4 + chn))) (sym t_eq) top.0 )
+            , ( K'
+              , ( t.1.0 ∙ sym (pk_keep t.0 i code 0 16 omega), t.1.1
+                , (λ c2.
+                    let u = t.1.2 c2 in
+                    (u.0 ∙ sym (pk_keep t.0 i code 16 4 (omega (c2))), u.1))
+                , pp.0, pp.1 )
+              , subst (λ k. Tr e.4 C' k K' M') cast tr' ) )) keeps_end in
+    ( chn, yn, xn + 1, inv.3, inv.4, pos_next x x' xn 1 inv.5 x_is, even, le2, ylt, omega (xlt)
+    , omega (inv.10, dst_is)
+    , mid_cast e new 2 n (8 - 2 * chn - 2 * yn - (xn + 1)) (suc i) (16 + 2 * chn + 2 * yn + (xn + 1)) KEnd
+        (Phi e.4 C' P') next (omega (le2, ylt, xlt)) omega )
+
+-- A row of a plane is done.
+pub cy_step : (e : Call) (lm1 am1 : VP8MB) (cur : VP8BitReader) (C : List ℤ)
+    (dst out_t out_l tnz tnz' l lnz lnz' : ℕ) (ch y y' x : ℤ) (nzy nzuv nzc : ℕ)
+    → CxInv e lm1 am1 cur C dst out_t out_l tnz l lnz ch y x nzy nzuv nzc → pos 2 ≤ℤ x
+    → tnz' ≡ tnz / 2 ^ 2 → lnz' ≡ bit_or (lnz / 2) (l * 32 % 256) → y' ≡ y +ℤ pos 1
+    → CyInv e lm1 am1 cur C dst out_t out_l tnz' lnz' ch y' nzy nzuv nzc
+cy_step e lm1 am1 cur C dst out_t out_l tnz tnz' l lnz lnz' ch y y' x nzy nzuv nzc inv test tnz_is lnz_is
+    y_is =
+    let chn = inv.0 in
+    let yn = inv.1 in
+    let xn = inv.2 in
+    let even = inv.6 in
+    let le2 = inv.7 in
+    let ylt : yn < 2 = inv.8 in
+    let x2 : xn ≡ 2 = omega (pos_ge x xn 2 inv.5 test, inv.9) in
+    let P = Qcx e lm1 am1 chn yn xn out_t out_l tnz l lnz C nzy nzuv nzc in
+    let P' = Qcy e lm1 am1 chn (yn + 1) out_t out_l tnz' lnz' C nzy nzuv nzc in
+    ( chn, yn + 1, inv.3, pos_next y y' yn 1 inv.4 y_is, even, le2, omega (ylt), omega (inv.10, x2)
+    , mid_weaken e cur
+        (λ a p f. run a p f 2 (8 - 2 * chn - 2 * (yn + 1)) (16 + 2 * chn + 2 * (yn + 1)) (KEnd a p f)) e.4 C
+        P P'
+        (mid_cast e cur 2 (8 - 2 * chn - 2 * yn - xn) (8 - 2 * chn - 2 * (yn + 1))
+          (16 + 2 * chn + 2 * yn + xn) (16 + 2 * chn + 2 * (yn + 1)) KEnd (Phi e.4 C P) inv.11 (omega (x2))
+          (omega (x2)))
+        (λ VL VA dL dA M pq vl va.
+          let p = pq.0 in
+          let both : tnz / 4 ≡ VA / 2 ^ (4 + chn) % 4 = subst (λ k. CxT k tnz (VA / 2 ^ (4 + chn))) x2 p.9 in
+          let nx = cy_next chn yn tnz l lnz VL VA even le2 ylt both p.6 p.7 p.8 vl in
+          ( ( p.0, p.1, p.2, p.3, p.4, p.5, ap (λ t. t % 4) tnz_is ∙ nx.0, omega (tnz_is, nx.1)
+            , (λ one. omega (tnz_is, nx.1))
+            , lnz_is ∙ or5 (lnz / 2) l nx.3 nx.4 ∙ nx.2 )
+          , trk_cast e.4 C (16 + 2 * chn + 2 * yn + xn) (16 + 2 * chn + 2 * (yn + 1)) M
+              (RCx nzy nzuv nzc chn (2 * yn + xn)) (RCx nzy nzuv nzc chn (2 * (yn + 1))) pq.1 (omega (x2))
+              (λ K r tr. rcx_cast nzy nzuv nzc chn (2 * yn + xn) (2 * (yn + 1)) K (omega (x2)) r) )) )
+
+-- A plane is done.
+pub ch_step : (e : Call) (lm1 am1 : VP8MB) (cur : VP8BitReader) (C : List ℤ)
+    (dst out_t out_t' out_l out_l' tnz lnz sh : ℕ) (ch ch' y : ℤ) (nzy nzuv nzuv' nzc sh4 : ℕ)
+    → CyInv e lm1 am1 cur C dst out_t out_l tnz lnz ch y nzy nzuv nzc → pos 2 ≤ℤ y
+    → ((chn : ℕ) → ch ≡ pos chn → chn ≤ 2 → sh ≡ chn)
+    → out_t' ≡ bit_or out_t (tnz * 2 ^ 4 % 2 ^ 32 * 2 ^ sh % 2 ^ 32)
+    → out_l' ≡ bit_or out_l (bit_and lnz 240 * 2 ^ sh % 2 ^ 32) → ch' ≡ ch +ℤ pos 2
+    → ((chn : ℕ) → ch ≡ pos chn → chn ≤ 2 → sh4 ≡ 4 * chn)
+    → nzuv' ≡ bit_or nzuv (nzc * 2 ^ sh4 % 2 ^ 32)
+    → ChInv e lm1 am1 cur C dst out_t' out_l' ch' nzy nzuv'
+ch_step e lm1 am1 cur C dst out_t out_t' out_l out_l' tnz lnz sh ch ch' y nzy nzuv nzuv' nzc sh4 inv test
+    sh_of t_is l_is ch_is sh4_of uv_is =
+    let chn = inv.0 in
+    let yn = inv.1 in
+    let even = inv.4 in
+    let le2 = inv.5 in
+    let y2 : yn ≡ 2 = omega (pos_ge y yn 2 inv.3 test, inv.6) in
+    let sh_is : sh ≡ chn = sh_of chn inv.2 le2 in
+    let P = Qcy e lm1 am1 chn yn out_t out_l tnz lnz C nzy nzuv nzc in
+    let P' = Qch e lm1 am1 (chn + 2) out_t' out_l' C nzy nzuv' in
+    ( chn + 2, pos_next ch ch' chn 2 inv.2 ch_is, omega (even), omega (le2), omega (inv.7, y2)
+    , mid_weaken e cur (λ a p f. run a p f 2 (8 - 2 * (chn + 2)) (16 + 2 * (chn + 2)) (KEnd a p f)) e.4 C P P'
+        (mid_cast e cur 2 (8 - 2 * chn - 2 * yn) (8 - 2 * (chn + 2)) (16 + 2 * chn + 2 * yn)
+          (16 + 2 * (chn + 2)) KEnd (Phi e.4 C P) inv.8 (omega (y2)) (omega (y2)))
+        (λ VL VA dL dA M pq vl va.
+          let p = pq.0 in
+          let small : tnz < 4 = p.8 (omega (y2)) in
+          let whole : lnz ≡ CyL chn 2 VL = p.9 ∙ ap (λ k. CyL chn k VL) y2 in
+          let nx = ch_next chn tnz lnz out_t out_l VL VA e.6.nz e.5.nz even le2 p.2 p.3 p.6 small whole p.4
+                     p.5 vl va in
+          let plane : 2 * yn ≡ 4 = omega (y2) in
+          ( ( p.0, p.1
+            , t_is ∙ ap (λ s. bit_or out_t (tnz * 2 ^ 4 % 2 ^ 32 * 2 ^ s % 2 ^ 32)) sh_is
+              ∙ or_t chn out_t tnz even le2 nx.4 small ∙ nx.0
+            , l_is ∙ ap (λ s. bit_or out_l (bit_and lnz 240 * 2 ^ s % 2 ^ 32)) sh_is
+              ∙ or_l chn out_l lnz even le2 nx.5 nx.6 ∙ nx.1
+            , nx.2, nx.3 )
+          , trk_cast e.4 C (16 + 2 * chn + 2 * yn) (16 + 2 * (chn + 2)) M (RCx nzy nzuv nzc chn (2 * yn))
+              (RCh nzy nzuv' (chn + 2)) pq.1 (omega (y2))
+              (λ K r tr.
+                let up = uv_push K chn nzuv nzc nzuv' sh4 (omega (even, le2)) (sh4_of chn inv.2 le2) r.1 r.2
+                           (r.3 ∙ ap (λ k. pk K (16 + 2 * chn) k) plane)
+                           (four_pow (2 * yn) nzc (omega (y2)) r.4) uv_is in
+                (r.0, (λ z. absurd (omega (z))), up.0, up.1)) )) )
+
+-- The end: the two `VP8MB` get the packed flags.
+pub mb_done : (e : Call) (lm1 am1 : VP8MB) (cur : VP8BitReader) (C : List ℤ) (dst out_t out_l : ℕ) (ch : ℤ)
+    (lm' am' : VP8MB) (nzy nzuv : ℕ)
+    → ChInv e lm1 am1 cur C dst out_t out_l ch nzy nzuv → pos 4 ≤ℤ ch
+    → lm'.nz ≡ out_l % 2 ^ 8 → am'.nz ≡ out_t % 2 ^ 8 → lm'.nz_dc ≡ lm1.nz_dc → am'.nz_dc ≡ am1.nz_dc
+    → ReadsMb e cur C lm' am' (Summary C nzy nzuv)
+mb_done e lm1 am1 cur C dst out_t out_l ch lm' am' nzy nzuv inv test l_nz a_nz l_dc a_dc =
+    let chn = inv.0 in
+    let c4 : chn ≡ 4 = omega (pos_ge ch chn 4 inv.1 test, inv.3) in
+    let P = Qch e lm1 am1 chn out_t out_l C nzy nzuv in
+    mid_end e cur C lm' am' (Summary C nzy nzuv) P
+      (mid_done e cur 2 24 KEnd (Phi e.4 C P)
+        (mid_cast e cur 2 (8 - 2 * chn) 0 (16 + 2 * chn) 24 KEnd (Phi e.4 C P) inv.5 (omega (c4)) (omega (c4))))
+      (λ VL VA dL dA M pq vl va.
+        let p = pq.0 in
+        let t = ch_done chn out_t VA (omega (c4)) (omega (c4)) p.2 va in
+        let l = ch_done chn out_l VL (omega (c4)) (omega (c4)) p.3 vl in
+        ( omega (l_nz, l, vl), omega (a_nz, t, va), l_dc ∙ sym p.0, a_dc ∙ sym p.1
+        , summary_of e.4 C nzy nzuv chn (16 + 2 * chn) M c4 (omega (c4)) pq.1 ))
+
+-- ---- The contract of `ParseResiduals`
+
+-- A call's fixed things are the entry's.
+call_same : (e : Call) (br : VP8BitReader) (bands : List (List VP8BandProbas)) (bands_ptr : List (List ℕ))
+    (q : VP8QuantMatrix) (i4 : Bool) (lm am : VP8MB)
+    → e.0 ≡ br → e.1 ≡ bands → e.2 ≡ bands_ptr → e.3 ≡ q → e.4 ≡ i4 → e.5 ≡ lm → e.6 ≡ am
+    → Path Call e (br, bands, bands_ptr, q, i4, lm, am)
+call_same e br bands bands_ptr q i4 lm am h0 h1 h2 h3 h4 h5 h6 =
+    ap (λ x. (x, e.1, e.2, e.3, e.4, e.5, e.6)) h0
+    ∙ ap (λ x. (br, x, e.2, e.3, e.4, e.5, e.6)) h1
+    ∙ ap (λ x. (br, bands, x, e.3, e.4, e.5, e.6)) h2
+    ∙ ap (λ x. (br, bands, bands_ptr, x, e.4, e.5, e.6)) h3
+    ∙ ap (λ x. (br, bands, bands_ptr, q, x, e.5, e.6)) h4
+    ∙ ap (λ x. (br, bands, bands_ptr, q, i4, x, e.6)) h5
+    ∙ ap (λ x. (br, bands, bands_ptr, q, i4, lm, x)) h6
+
+pub reads_same : (e : Call) (br : VP8BitReader) (bands : List (List VP8BandProbas)) (bands_ptr : List (List ℕ))
+    (q : VP8QuantMatrix) (i4 : Bool) (lm am : VP8MB) (new : VP8BitReader) (C : List ℤ) (lm' am' : VP8MB)
+    (Q : ℕ → Type 0)
+    → e.0 ≡ br → e.1 ≡ bands → e.2 ≡ bands_ptr → e.3 ≡ q → e.4 ≡ i4 → e.5 ≡ lm → e.6 ≡ am
+    → ReadsMb e new C lm' am' Q → ReadsMb (br, bands, bands_ptr, q, i4, lm, am) new C lm' am' Q
+reads_same e br bands bands_ptr q i4 lm am new C lm' am' Q h0 h1 h2 h3 h4 h5 h6 reads =
+    subst (λ c. ReadsMb c new C lm' am' Q) (call_same e br bands bands_ptr q i4 lm am h0 h1 h2 h3 h4 h5 h6) reads
+
+-- `ParseResiduals(dec, mb, token_br)` for `mb` not 0 (`mb_info[0]` is the left macroblock's):
+-- with `br` the reader `dec->parts[token_br]`, `blk` the macroblock's data, `q` the quantizer
+-- matrix of its segment, `lm` and `am` the left and the above `VP8MB`, all at entry, the same
+-- things at exit are as `ReadsMb` says.
+abbrev pub ParsesResiduals : (parts0 : List VP8BitReader) (bands : List (List VP8BandProbas))
+    (bands_ptr : List (List ℕ)) (data0 : List VP8MBData) (mb_x : ℕ) (dqm : List VP8QuantMatrix)
+    (info0 : List VP8MB) (mb token_br : ℕ) (parts' : List VP8BitReader) (data' : List VP8MBData)
+    (info' : List VP8MB) (result : Bool) → Type 0
+ParsesResiduals parts0 bands bands_ptr data0 mb_x dqm info0 mb token_br parts' data' info' result =
+    (br : VP8BitReader) (blk : VP8MBData) (q : VP8QuantMatrix) (lm am : VP8MB)
+    → get_elem? parts0 token_br ≡ Some br → get_elem? data0 mb_x ≡ Some blk
+    → get_elem? dqm blk.segment ≡ Some q → get_elem? info0 0 ≡ Some lm → get_elem? info0 mb ≡ Some am
+    → mb ≢ 0
+    → (br' : VP8BitReader) × (blk' : VP8MBData) × (lm' : VP8MB) × (am' : VP8MB)
+      × (get_elem? parts' token_br ≡ Some br') × (get_elem? data' mb_x ≡ Some blk')
+      × (get_elem? info' 0 ≡ Some lm') × (get_elem? info' mb ≡ Some am')
+      × ReadsMb (br, bands, bands_ptr, q, blk.is_i4x4, lm, am) br' blk'.coeffs lm' am'
+          (Summary blk'.coeffs blk'.non_zero_y blk'.non_zero_uv)
+      × (result ≡ eqb (bit_or blk'.non_zero_y blk'.non_zero_uv) 0)
+      × (bit_and blk'.non_zero_uv 43690 ≢ 0 → blk'.dither ≡ 0)
+      × (bit_and blk'.non_zero_uv 43690 ≡ 0 → blk'.dither ≡ modulo q.dither 256)
+
+-- ---- The coefficients against the specification's `fixup_dc_coeffs`
+
+-- The first pass of `walsh`, as a function of the sixteen inputs.
+cols_of : (ip : ℕ → ℤ) → List ℤ
+cols_of ip =
+    for_range 0 4 (replicate 16 (pos 0)) λ i op.
+      let a1 : ℤ = ip (i + 0) +ℤ ip (i + 12) in
+      let b1 : ℤ = ip (i + 4) +ℤ ip (i + 8) in
+      let c1 : ℤ = ip (i + 4) -ℤ ip (i + 8) in
+      let d1 : ℤ = ip (i + 0) -ℤ ip (i + 12) in
+      let op : List ℤ = set op (i + 0) (a1 +ℤ b1) in
+      let op : List ℤ = set op (i + 4) (c1 +ℤ d1) in
+      let op : List ℤ = set op (i + 8) (a1 -ℤ b1) in
+      set op (i + 12) (d1 -ℤ c1)
+
+cols_is : (coeffs : List ℤ) (off : ℕ)
+    → walsh_columns coeffs off ≡ cols_of (λ k. get_or coeffs (off + k) (pos 0))
+unfolding walsh_columns cols_of
+cols_is coeffs off = refl
+
+-- The Y2 block of the tokens is their last sixteen.
+pub columns_off : (T : List ℤ) → walsh_columns T 384 ≡ walsh_columns (drop 384 T) 0
+columns_off T =
+    cols_is T 384
+    ∙ ap cols_of
+        (fun_ext (λ k.
+          let same : 384 + k ≡ 384 + (0 + k) = omega in
+          ap (λ j. get_or T j (pos 0)) same ∙ sym (get_or-drop 384 T (0 + k) (pos 0))))
+    ∙ sym (cols_is (drop 384 T) 0)
+
+pub walsh_off : (T : List ℤ) → walsh T 384 ≡ walsh (drop 384 T) 0
+walsh_off T =
+    walsh_passes T 384 ∙ ap (λ c. walsh_rows (each_short c)) (columns_off T)
+    ∙ sym (walsh_passes (drop 384 T) 0)
+
+fixup_is : (T : List ℤ) → fixup_dc_coeffs T ≡ put_dcs T (walsh T 384)
+unfolding fixup_dc_coeffs
+fixup_is T = refl
+
+-- Where the first pass of the specification's inverse WHT of the Y2 block fits in `short`s
+-- (dsp_dec's `WalshFits`), libwebp's DCs are the specification's: `fixup_dc_coeffs`.
+pub fixup_same : (T : List ℤ) → WalshFits T 384 → put_dcs T (wht_dcs (drop 384 T)) ≡ fixup_dc_coeffs T
+fixup_same T fits =
+    let D : List ℤ = drop 384 T in
+    let fits0 : WalshFits D 0 = subst (λ c. (k : ℕ) → k < 16 → I16 (at c k)) (columns_off T) fits in
+    sym (wht_stored D T) ∙ wht_is_walsh D T fits0 ∙ ap (put_dcs T) (sym (walsh_off T)) ∙ sym (fixup_is T)
+
+-- `ReadsMb`'s coefficients, with it: for a macroblock with a Y2 block whose transform fits, the
+-- port's 384 coefficients are the specification's after `fixup_dc_coeffs`.
+pub coeffs_fixup : (i4 : Bool) (C T : List ℤ) → i4 ≡ false → WalshFits T 384
+    → C ≡ take 384 (cond i4 T (put_dcs T (wht_dcs (drop 384 T)))) → C ≡ take 384 (fixup_dc_coeffs T)
+coeffs_fixup i4 C T i16 fits is =
+    is ∙ ap (λ b. take 384 (cond b T (put_dcs T (wht_dcs (drop 384 T))))) i16
+    ∙ ap (take 384) (fixup_same T fits)
+
+pub coeffs_plain : (i4 : Bool) (C T : List ℤ) → i4 ≡ true
+    → C ≡ take 384 (cond i4 T (put_dcs T (wht_dcs (drop 384 T)))) → C ≡ take 384 T
+coeffs_plain i4 C T b is = is ∙ ap (λ b. take 384 (cond b T (put_dcs T (wht_dcs (drop 384 T))))) b

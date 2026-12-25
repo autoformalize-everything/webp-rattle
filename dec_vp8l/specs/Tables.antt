@@ -1,0 +1,842 @@
+-- The Huffman tables of the groups, from the moment each is built to the end of
+-- `ReadHuffmanCodesHelper` (P10b; notes/P10b.md, section B).
+
+pub from Rattle.utils_vp8l.specs.Huffman use Allocated, Built, Ensured, Held, HeldNow, Written
+from Rattle.utils_vp8l.specs.Huffman use bits_at, entry_of, held_decodes, held_same, value_at
+from Rattle.dec_vp8l.specs.Shortcut use Scan, Shortcuts, scan_add, scan_none, take_le, top_len
+from Rattle.dec_vp8l.specs.Groups use CodesLoop, GroupsGiven, alphabet, alphabet_small, groups_done, groups_step
+from Rattle.dec_vp8l.specs.Lengths use CodeAsked, CodeRead
+from RattleIntegers.Integer use eqb_ℤ, neg_ℤ
+from RattleIntegers.Proofs.Integer use integers
+from Rattle.dec_vp8l.specs.Monad use bind_some, pure_some
+from Rattle.dec_vp8l.specs.Symbol use CodeAt, Refers
+from Rattle.utils_vp8l.specs.BitReader use Loaded, Room, position
+from Rattle.utils_vp8l.types use bit_reader_utils-VP8LBitReader as BitReader
+from Rattle.utils_vp8l.types use huffman_utils-HTreeGroup as HTreeGroup
+from Rattle.utils_vp8l.types use huffman_utils-HTreeRef as HTreeRef
+from Rattle.utils_vp8l.types use huffman_utils-HuffmanCode as HuffmanCode
+from Rattle.utils_vp8l.types use huffman_utils-HuffmanTables as HuffmanTables
+from Rattle.utils_vp8l.types use huffman_utils-HuffmanTablesSegment as HuffmanTablesSegment
+from Rattle.webp_spec.specs.Core use if◌then◌else◌
+from Rattle.webp_spec.specs.Lossless use
+    Group, M, and_then, cache_size, pure, read_group, read_groups, read_prefix_code, spec_prims, ◌>>=◌, ◌>>◌
+from Rattle.webp_spec.specs.Prefix use Code, build
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_back, at_bound, at_front, at_set_other, at_set_same, has_some
+from native.List use length-append
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use get_elem?, get_or, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- What moves `curr_table`
+
+-- `curr_segment->curr_table += n`.
+abbrev pub Bumped : ℕ → HuffmanTables → HuffmanTables → Type 0
+Bumped n mid new =
+    (new.curr_segment ≡ mid.curr_segment)
+    × (sm : HuffmanTablesSegment) × (get_elem? mid.segments mid.curr_segment ≡ Some sm)
+    × (new.segments ≡ set mid.segments mid.curr_segment
+         (record { start = sm.start; curr_table = sm.curr_table + n; size = sm.size }))
+
+-- `BuildPackedTable` on the tables: room for 128 entries is taken (the port keeps the packed
+-- table in a buffer of its own and leaves those entries unused).
+abbrev pub Packed : HuffmanTables → HuffmanTables → Type 0
+Packed old new = (mid : HuffmanTables) × Ensured 128 old mid × Bumped 128 mid new
+
+-- `BuildPackedTable` on the group: only `packed_table` changes.
+abbrev pub SameTrees : HTreeGroup → HTreeGroup → Type 0
+SameTrees old new =
+    (new.htrees ≡ old.htrees) × (new.is_trivial_literal ≡ old.is_trivial_literal)
+    × (new.literal_arb ≡ old.literal_arb) × (new.is_trivial_code ≡ old.is_trivial_code)
+
+-- ---- A table that later builds leave alone
+
+-- The current segment is there.
+abbrev pub Current : HuffmanTables → Type 0
+Current tables = (seg : HuffmanTablesSegment) × (get_elem? tables.segments tables.curr_segment ≡ Some seg)
+
+-- The table `part` of the lengths `lens` is held where `ref` points, in a segment before the
+-- current one or below `curr_table` in the current one: where no later build writes.
+abbrev pub HeldAt : HuffmanTables → HTreeRef → List ℕ → List HuffmanCode → Type 0
+HeldAt tables ref lens part =
+    (seg : HuffmanTablesSegment) × (get_elem? tables.segments ref.segment ≡ Some seg)
+    × Held 8 lens part seg.start ref.offset
+    × ((ref.segment < tables.curr_segment)
+       ⊎ ((ref.segment ≡ tables.curr_segment) × (ref.offset + length part ≤ seg.curr_table)))
+
+-- `ReadSymbol` on it decodes the code (`SymbolReadAt`'s hypothesis).
+pub held_refers : (tables : HuffmanTables) (ref : HTreeRef) (lens : List ℕ) (part : List HuffmanCode)
+    → HeldAt tables ref lens part → Refers tables ref 8 lens
+held_refers tables ref lens part held =
+    (held.0, held.1, held_decodes 8 lens part held.0.start ref.offset held.2)
+
+pub current_ensured : (n : ℕ) (t0 t1 : HuffmanTables) → Ensured n t0 t1 → Current t0 → Current t1
+current_ensured n t0 t1 ens cur =
+    elim (ens cur.0 cur.1) [
+      inl same ↦ subst (λ t. Current t) (sym same.1) cur
+    | inr grown ↦
+        let inside : t0.curr_segment < length t0.segments = at_bound t0.segments t0.curr_segment cur.1 in
+        let len : length t1.segments ≡ length t0.segments + 1 =
+            ap length grown.3 ∙ length-append t0.segments [ grown.1 ] in
+        has_some t1.segments t1.curr_segment (omega (inside, len, grown.4))
+    ]
+
+pub held_ensured : (n : ℕ) (t0 t1 : HuffmanTables) (ref : HTreeRef) (lens : List ℕ) (part : List HuffmanCode)
+    → Ensured n t0 t1 → Current t0 → HeldAt t0 ref lens part → HeldAt t1 ref lens part
+held_ensured n t0 t1 ref lens part ens cur held =
+    elim (ens cur.0 cur.1) [
+      inl same ↦ subst (λ t. HeldAt t ref lens part) (sym same.1) held
+    | inr grown ↦
+        let inside : ref.segment < length t0.segments = at_bound t0.segments ref.segment held.1 in
+        let at : get_elem? t1.segments ref.segment ≡ Some held.0 =
+            ap (λ l. get_elem? l ref.segment) grown.3 ∙ at_front t0.segments [ grown.1 ] ref.segment inside
+            ∙ held.1 in
+        let before : ref.segment < t1.curr_segment =
+            elim held.3 [
+              inl lt ↦ omega (lt, grown.4)
+            | inr eq ↦ omega (eq.0, grown.4)
+            ] in
+        (held.0, at, held.2, inl before)
+    ]
+
+pub current_written : (total : ℕ) (mid new : HuffmanTables) → Written total mid new → Current mid → Current new
+current_written total mid new wr cur =
+    let w = wr.3 cur.0 cur.1 in
+    (w.0, subst (λ c. get_elem? new.segments c ≡ Some w.0) (sym wr.0) w.1)
+
+pub held_written : (total : ℕ) (mid new : HuffmanTables) (ref : HTreeRef) (lens : List ℕ)
+    (part : List HuffmanCode)
+    → Written total mid new → HeldAt mid ref lens part → HeldAt new ref lens part
+held_written total mid new ref lens part wr held =
+    elim held.3 [
+      inl lt ↦
+        ( held.0
+        , wr.2 ref.segment (λ e. omega (e, lt)) ∙ held.1
+        , held.2
+        , inl (omega (lt, wr.0)) )
+    | inr eq ↦
+        let at_m : get_elem? mid.segments mid.curr_segment ≡ Some held.0 =
+            subst (λ c. get_elem? mid.segments c ≡ Some held.0) eq.0 held.1 in
+        let w = wr.3 held.0 at_m in
+        ( w.0
+        , subst (λ c. get_elem? new.segments c ≡ Some w.0) (sym eq.0) w.1
+        , held_same 8 lens part held.0.start w.0.start ref.offset ref.offset held.2
+            (λ i lt. w.5 (ref.offset + i) (inl (omega (lt, eq.1))))
+        , inr (eq.0 ∙ sym wr.0, omega (eq.1, w.2)) )
+    ]
+
+pub current_built : (total : ℕ) (t0 t1 : HuffmanTables) → Built total t0 t1 → Current t0 → Current t1
+current_built total t0 t1 built cur =
+    elim built [
+      inl same ↦ subst (λ t. Current t) (sym same.1) cur
+    | inr made ↦ current_written total made.1 t1 made.3 (current_ensured total t0 made.1 made.2 cur)
+    ]
+
+-- A build leaves a held table held.
+pub held_built : (total : ℕ) (t0 t1 : HuffmanTables) (ref : HTreeRef) (lens : List ℕ) (part : List HuffmanCode)
+    → Built total t0 t1 → Current t0 → HeldAt t0 ref lens part → HeldAt t1 ref lens part
+held_built total t0 t1 ref lens part built cur held =
+    elim built [
+      inl same ↦ subst (λ t. HeldAt t ref lens part) (sym same.1) held
+    | inr made ↦
+        held_written total made.1 t1 ref lens part made.3 (held_ensured total t0 made.1 ref lens part made.2 cur held)
+    ]
+
+pub current_bumped : (n : ℕ) (mid new : HuffmanTables) → Bumped n mid new → Current new
+current_bumped n mid new b =
+    let inside : mid.curr_segment < length mid.segments = at_bound mid.segments mid.curr_segment b.2 in
+    let seg' : HuffmanTablesSegment = record { start = b.1.start; curr_table = b.1.curr_table + n; size = b.1.size } in
+    ( seg'
+    , subst (λ c. get_elem? new.segments c ≡ Some seg') (sym b.0)
+        (ap (λ l. get_elem? l mid.curr_segment) b.3 ∙ at_set_same mid.segments mid.curr_segment seg' inside) )
+
+pub held_bumped : (n : ℕ) (mid new : HuffmanTables) (ref : HTreeRef) (lens : List ℕ) (part : List HuffmanCode)
+    → Bumped n mid new → HeldAt mid ref lens part → HeldAt new ref lens part
+held_bumped n mid new ref lens part b held =
+    let seg' : HuffmanTablesSegment = record { start = b.1.start; curr_table = b.1.curr_table + n; size = b.1.size } in
+    elim held.3 [
+      inl lt ↦
+        ( held.0
+        , ap (λ l. get_elem? l ref.segment) b.3
+          ∙ at_set_other mid.segments mid.curr_segment ref.segment seg' (λ e. omega (e, lt)) ∙ held.1
+        , held.2
+        , inl (omega (lt, b.0)) )
+    | inr eq ↦
+        let same : held.0 ≡ b.1 =
+            cc (sym (subst (λ c. get_elem? mid.segments c ≡ Some held.0) eq.0 held.1) ∙ b.2) in
+        let inside : mid.curr_segment < length mid.segments = at_bound mid.segments mid.curr_segment b.2 in
+        ( seg'
+        , subst (λ c. get_elem? new.segments c ≡ Some seg') (sym eq.0)
+            (ap (λ l. get_elem? l mid.curr_segment) b.3 ∙ at_set_same mid.segments mid.curr_segment seg' inside)
+        , subst (λ s. Held 8 lens part s.start ref.offset) same held.2
+        , inr (eq.0 ∙ sym b.0, omega (eq.1, ap (λ s. s.curr_table) same)) )
+    ]
+
+-- The table just built, once `curr_table` is past it, is held at the reference taken before.
+pub held_new : (n : ℕ) (mid new : HuffmanTables) (ref : HTreeRef) (lens : List ℕ)
+    → HeldNow 8 lens n mid → Bumped n mid new → ref.segment ≡ mid.curr_segment
+    → (sm : HuffmanTablesSegment) → get_elem? mid.segments mid.curr_segment ≡ Some sm → ref.offset ≡ sm.curr_table
+    → (part : List HuffmanCode) × HeldAt new ref lens part
+held_new n mid new ref lens now b seg_is sm at_sm off_is =
+    let same1 : now.0 ≡ b.1 = cc (sym now.1 ∙ b.2) in
+    let same2 : sm ≡ b.1 = cc (sym at_sm ∙ b.2) in
+    let seg' : HuffmanTablesSegment = record { start = b.1.start; curr_table = b.1.curr_table + n; size = b.1.size } in
+    let inside : mid.curr_segment < length mid.segments = at_bound mid.segments mid.curr_segment b.2 in
+    let off : ref.offset ≡ b.1.curr_table = off_is ∙ ap (λ s. s.curr_table) same2 in
+    let held : Held 8 lens now.2 b.1.start ref.offset =
+        subst (λ o. Held 8 lens now.2 b.1.start o) (sym off)
+          (subst (λ s. Held 8 lens now.2 s.start s.curr_table) same1 now.4) in
+    ( now.2
+    , ( seg'
+      , subst (λ c. get_elem? new.segments c ≡ Some seg') (sym seg_is)
+          (ap (λ l. get_elem? l mid.curr_segment) b.3 ∙ at_set_same mid.segments mid.curr_segment seg' inside)
+      , held
+      , inr (seg_is ∙ sym b.0, omega (off, now.3)) ) )
+
+-- What keeps every held table held.
+abbrev pub Keeps : HuffmanTables → HuffmanTables → Type 0
+Keeps t0 t1 =
+    (ref : HTreeRef) (lens : List ℕ) (part : List HuffmanCode) → HeldAt t0 ref lens part → HeldAt t1 ref lens part
+
+pub keeps_built : (total : ℕ) (t0 t1 : HuffmanTables) → Built total t0 t1 → Current t0 → Keeps t0 t1
+keeps_built total t0 t1 built cur ref lens part held = held_built total t0 t1 ref lens part built cur held
+
+pub keeps_bumped : (n : ℕ) (mid new : HuffmanTables) → Bumped n mid new → Keeps mid new
+keeps_bumped n mid new b ref lens part held = held_bumped n mid new ref lens part b held
+
+pub keeps_packed : (old new : HuffmanTables) → Packed old new → Current old → Keeps old new
+keeps_packed old new packed cur ref lens part held =
+    held_bumped 128 packed.0 new ref lens part packed.2 (held_ensured 128 old packed.0 ref lens part packed.1 cur held)
+
+pub current_packed : (old new : HuffmanTables) → Packed old new → Current new
+current_packed old new packed = current_bumped 128 packed.0 new packed.2
+
+pub keeps_same : (t : HuffmanTables) → Keeps t t
+keeps_same t ref lens part held = held
+
+pub keeps_both : (t0 t1 t2 : HuffmanTables) → Keeps t0 t1 → Keeps t1 t2 → Keeps t0 t2
+keeps_both t0 t1 t2 a b ref lens part held = b ref lens part (a ref lens part held)
+
+-- ---- The specification's group, code by code
+
+-- The `k`-th code of a group, in the order of `HTreeGroup.htrees` (GREEN, RED, BLUE, ALPHA, DIST).
+abbrev pub code_of : Group → ℕ → Code
+code_of g k =
+    if eqb k 0 then g.green else if eqb k 1 then g.red else if eqb k 2 then g.blue else if eqb k 3 then g.alpha
+    else g.dist
+
+-- The specification reads the five codes of `g`, the `k`-th from `posn k`.
+abbrev pub GroupAt : List ℕ → ℕ → Group → (ℕ → ℕ) → Type 0
+GroupAt d cb g posn =
+    (k : ℕ) → k < 5 → read_prefix_code spec_prims d (alphabet cb k) (posn k) ≡ Some (code_of g k, posn (suc k))
+
+five : (Q : ℕ → Type 0) → Q 0 → Q 1 → Q 2 → Q 3 → Q 4 → (k : ℕ) → k < 5 → Q k
+five Q q0 q1 q2 q3 q4 zero lt = q0
+five Q q0 q1 q2 q3 q4 (suc zero) lt = q1
+five Q q0 q1 q2 q3 q4 (suc (suc zero)) lt = q2
+five Q q0 q1 q2 q3 q4 (suc (suc (suc zero))) lt = q3
+five Q q0 q1 q2 q3 q4 (suc (suc (suc (suc zero)))) lt = q4
+five Q q0 q1 q2 q3 q4 (suc (suc (suc (suc (suc k))))) lt = absurd (omega (lt))
+
+pub group_at : (d : List ℕ) (cb at : ℕ) (g : Group) (m : ℕ) → read_group spec_prims d cb at ≡ Some (g, m)
+    → (posn : ℕ → ℕ) × (posn 0 ≡ at) × (posn 5 ≡ m) × GroupAt d cb g posn
+unfolding read_group
+group_at d cb at g m given =
+    let r : Group × ℕ = (g, m) in
+    let s0 = bind_some (read_prefix_code spec_prims d (256 + 24 + cache_size cb) at) _ r given in
+    let s1 = bind_some (read_prefix_code spec_prims d 256 s0.1) _ r s0.3 in
+    let s2 = bind_some (read_prefix_code spec_prims d 256 s1.1) _ r s1.3 in
+    let s3 = bind_some (read_prefix_code spec_prims d 256 s2.1) _ r s2.3 in
+    let s4 = bind_some (read_prefix_code spec_prims d 40 s3.1) _ r s3.3 in
+    let fin = pure_some _ s4.1 r s4.3 in
+    let g_is : g ≡ record { green = s0.0; red = s1.0; blue = s2.0; alpha = s3.0; dist = s4.0 } = fin.0 in
+    let m_is : m ≡ s4.1 = fin.1 in
+    let posn : ℕ → ℕ = λ k. get_or (at ∷ s0.1 ∷ s1.1 ∷ s2.1 ∷ s3.1 ∷ m ∷ []) k 0 in
+    ( posn, refl, refl
+    , five (λ k. read_prefix_code spec_prims d (alphabet cb k) (posn k) ≡ Some (code_of g k, posn (suc k)))
+        (s0.2 ∙ ap (λ x. Some (x.green, s0.1)) (sym g_is))
+        (s1.2 ∙ ap (λ x. Some (x.red, s1.1)) (sym g_is))
+        (s2.2 ∙ ap (λ x. Some (x.blue, s2.1)) (sym g_is))
+        (s3.2 ∙ ap (λ x. Some (x.alpha, s3.1)) (sym g_is))
+        (s4.2 ∙ ap (λ x. Some (x.dist, s4.1)) (sym g_is) ∙ ap (λ x. Some (g.dist, x)) (sym m_is)) )
+
+pub groups_all : (d : List ℕ) (cb : ℕ) (acc : List Group) (at : ℕ) (r : List Group × ℕ)
+    → read_groups spec_prims d cb 0 acc at ≡ Some r → r.0 ≡ acc
+unfolding read_groups
+groups_all d cb acc at r given = (pure_some acc at r given).0
+
+-- Before the `i`-th group: the specification's groups so far are `acc`.
+abbrev pub Between : List ℕ → ℕ → ℕ → List Group × ℕ → BitReader → ℕ → List Group → Type 0
+Between d cb total r br i acc =
+    (length acc ≡ i) × (read_groups spec_prims d cb (total - i) acc (position br) ≡ Some r)
+
+-- Before the `j`-th code of the `i`-th group, which is `g`.
+abbrev pub Reading : List ℕ → ℕ → ℕ → List Group × ℕ → BitReader → ℕ → ℕ → List Group → Group → Type 0
+Reading d cb total r br i j acc g =
+    (length acc ≡ i) × (posn : ℕ → ℕ) × (posn j ≡ position br) × GroupAt d cb g posn
+    × (read_groups spec_prims d cb (total - (i + 1)) (acc ++ [ g ]) (posn 5) ≡ Some r)
+
+pub reading_init : (d : List ℕ) (cb total : ℕ) (r : List Group × ℕ) (br : BitReader) (i : ℕ) (acc : List Group)
+    → Between d cb total r br i acc → i < total → (g : Group) × Reading d cb total r br i 0 acc g
+reading_init d cb total r br i acc between more =
+    let count : total - i ≡ suc (total - (i + 1)) = omega (more) in
+    let st = groups_step d cb (total - (i + 1)) acc (position br) r
+        (subst (λ k. read_groups spec_prims d cb k acc (position br) ≡ Some r) count between.1) in
+    let ga = group_at d cb (position br) st.0 st.1 st.2 in
+    ( st.0
+    , ( between.0, ga.0, ga.1, ga.3
+      , subst (λ x. read_groups spec_prims d cb (total - (i + 1)) (acc ++ [ st.0 ]) x ≡ Some r) (sym ga.2) st.3 ) )
+
+-- The next code: what `ReadHuffmanCode` is asked, and where the reading stands after it.
+pub reading_step : (d : List ℕ) (cb total : ℕ) (r : List Group × ℕ) (br : BitReader) (i j j' : ℕ) (acc : List Group)
+    (g : Group) → Reading d cb total r br i j acc g → j < 5 → j' ≡ j + 1
+    → (q : ℕ) × (read_prefix_code spec_prims d (alphabet cb j) (position br) ≡ Some (code_of g j, q))
+      × ((br' : BitReader) → position br' ≡ q → Reading d cb total r br' i j' acc g)
+reading_step d cb total r br i j j' acc g reading more j_is =
+    let posn = reading.1 in
+    let next : suc j ≡ j' = omega (j_is) in
+    ( posn (suc j)
+    , subst (λ x. read_prefix_code spec_prims d (alphabet cb j) x ≡ Some (code_of g j, posn (suc j))) reading.2
+        (reading.3 j more)
+    , (λ br' at. (reading.0, posn, ap posn (sym next) ∙ sym at, reading.3, reading.4)) )
+
+-- ---- The port's groups
+
+-- Which group of the port the `i`-th group of the stream goes to (`mapping`, or the same index).
+abbrev pub Maps : Option (List ℤ) → ℕ → ℕ → Type 0
+Maps mapping i gi =
+    ((mapping ≡ None) × (gi ≡ i))
+    ⊎ ((m : List ℤ) × (mapping ≡ Some m) × (get_elem? m i ≡ Some (pos gi)))
+
+-- The `mapping` argument as a list (in a contract: `specs.listed (λ m. m.now) mapping`).
+unfoldable pub listed : {R : Type 0} → (R → List ℤ) → Option R → Option (List ℤ)
+listed f None = None
+listed f (Some m) = Some (f m)
+
+-- NAMED HYPOTHESIS: no two groups of the stream go to the same group of the port.
+abbrev pub Injective : Option (List ℤ) → ℕ → Type 0
+Injective mapping total =
+    (i1 i2 gi : ℕ) → i1 < total → i2 < total → Maps mapping i1 gi → Maps mapping i2 gi → i1 ≡ i2
+
+pub maps_one : (mapping : Option (List ℤ)) (i g1 g2 : ℕ) → Maps mapping i g1 → Maps mapping i g2 → g1 ≡ g2
+maps_one mapping i g1 g2 a b =
+    elim a [
+      inl na ↦
+        elim b [
+          inl nb ↦ na.1 ∙ sym nb.1
+        | inr sb ↦ absurd (cc (sym na.0 ∙ sb.1))
+        ]
+    | inr sa ↦
+        elim b [
+          inl nb ↦ absurd (cc (sym nb.0 ∙ sa.1))
+        | inr sb ↦
+            let same : sa.0 ≡ sb.0 = cc (sym sa.1 ∙ sb.1) in
+            cc (sym sa.2 ∙ ap (λ m. get_elem? m i) same ∙ sb.2)
+        ]
+    ]
+
+pub maps_apart : (mapping : Option (List ℤ)) (total i gi : ℕ) → Injective mapping total → i < total
+    → Maps mapping i gi → (i' gi' : ℕ) → i' < i → Maps mapping i' gi' → gi' ≢ gi
+maps_apart mapping total i gi inj more maps i' gi' lt maps' e =
+    omega (inj i' i gi (omega (lt, more)) more (subst (λ x. Maps mapping i' x) e maps') maps, lt)
+
+-- The group `hg` of the port holds the tables of the group `g` of the specification.
+abbrev pub GroupHeld : List ℕ → HuffmanTables → HTreeGroup → Group → Type 0
+GroupHeld d tables hg g =
+    (L : ℕ → List ℕ) × (P : ℕ → List HuffmanCode)
+    × ((k : ℕ) → k < 5 → (ref : HTreeRef) × (get_elem? hg.htrees k ≡ Some ref)
+         × HeldAt tables ref (L k) (P k) × (build d (L k) ≡ Some (code_of g k)))
+    × Shortcuts hg L P
+
+-- The first `n` groups of the specification are held by the port.
+abbrev pub GroupsHeld : List ℕ → HuffmanTables → Option (List ℤ) → List HTreeGroup → List Group → ℕ → Type 0
+GroupsHeld d tables mapping groups acc n =
+    (i : ℕ) → i < n → (g : Group) → get_elem? acc i ≡ Some g → (gi : ℕ) → Maps mapping i gi
+    → (hg : HTreeGroup) × (get_elem? groups gi ≡ Some hg) × GroupHeld d tables hg g
+
+-- The trees of the group being read: the first `j`.
+abbrev pub TreesAt : List ℕ → HuffmanTables → List HTreeRef → HTreeGroup → Group → ℕ → (ℕ → List ℕ)
+    → (ℕ → List HuffmanCode) → Type 0
+TreesAt d tables htrees hg g j L P =
+    (k : ℕ) → k < j → (ref : HTreeRef) × (get_elem? htrees k ≡ Some ref) × (get_elem? hg.htrees k ≡ Some ref)
+         × HeldAt tables ref (L k) (P k) × (build d (L k) ≡ Some (code_of g k))
+
+-- With `is_trivial_literal`, `total_size` and `max_bits` so far (`Scan`).
+abbrev pub Trees : List ℕ → HuffmanTables → List HTreeRef → HTreeGroup → Group → ℕ → Bool → ℕ → ℕ → Type 0
+Trees d tables htrees hg g j triv total maxb =
+    (L : ℕ → List ℕ) × (P : ℕ → List HuffmanCode) × TreesAt d tables htrees hg g j L P
+    × Scan L P j triv total maxb
+
+-- `htree[i]` of a held table.
+pub code_held : (tables : HuffmanTables) (ref : HTreeRef) (i : ℕ) (h : HuffmanCode) (lens : List ℕ)
+    (part : List HuffmanCode) → CodeAt tables ref i h → HeldAt tables ref lens part → i < length part
+    → (bits_at part i ≡ h.bits) × (value_at part i ≡ h.value)
+code_held tables ref i h lens part code held inside =
+    let same : code.0 ≡ held.0 = cc (sym code.1 ∙ held.1) in
+    let at : get_elem? part i ≡ Some h =
+        sym (held.2.2 i inside) ∙ ap (λ s. get_elem? s.start (ref.offset + i)) (sym same) ∙ code.2 in
+    entry_of part i h at
+
+pub code_bumped : (n : ℕ) (mid new : HuffmanTables) (ref : HTreeRef) (i : ℕ) (h : HuffmanCode)
+    → Bumped n mid new → CodeAt mid ref i h → CodeAt new ref i h
+code_bumped n mid new ref i h b code =
+    let seg' : HuffmanTablesSegment = record { start = b.1.start; curr_table = b.1.curr_table + n; size = b.1.size } in
+    let side : (ref.segment ≡ mid.curr_segment)
+        ⊎ ((ref.segment < mid.curr_segment) ⊎ (mid.curr_segment < ref.segment)) = omega in
+    elim side [
+      inl here ↦
+        let same : code.0 ≡ b.1 = cc (sym code.1 ∙ ap (λ c. get_elem? mid.segments c) here ∙ b.2) in
+        ( seg'
+        , ap (λ l. get_elem? l ref.segment) b.3
+          ∙ ap (λ c. get_elem? (set mid.segments mid.curr_segment seg') c) here
+          ∙ at_set_same mid.segments mid.curr_segment seg' (at_bound mid.segments mid.curr_segment b.2)
+        , ap (λ s. get_elem? s.start (ref.offset + i)) (sym same) ∙ code.2 )
+    | inr rest ↦
+        let other : ref.segment ≢ mid.curr_segment =
+            λ e. elim rest [ inl a ↦ omega (e, a) | inr a ↦ omega (e, a) ] in
+        ( code.0
+        , ap (λ l. get_elem? l ref.segment) b.3
+          ∙ at_set_other mid.segments mid.curr_segment ref.segment seg' other ∙ code.1
+        , code.2 )
+    ]
+
+pub group_kept : (d : List ℕ) (t0 t1 : HuffmanTables) (hg : HTreeGroup) (g : Group) → Keeps t0 t1
+    → GroupHeld d t0 hg g → GroupHeld d t1 hg g
+group_kept d t0 t1 hg g keeps held =
+    ( held.0, held.1
+    , (λ k lt.
+        let h = held.2 k lt in
+        (h.0, h.1, keeps h.0 (held.0 k) (held.1 k) h.2, h.3))
+    , held.3 )
+
+pub groups_kept : (d : List ℕ) (t0 t1 : HuffmanTables) (mapping : Option (List ℤ)) (groups : List HTreeGroup)
+    (acc : List Group) (n : ℕ) → Keeps t0 t1 → GroupsHeld d t0 mapping groups acc n
+    → GroupsHeld d t1 mapping groups acc n
+groups_kept d t0 t1 mapping groups acc n keeps held i lt g at gi maps =
+    let h = held i lt g at gi maps in
+    (h.0, h.1, group_kept d t0 t1 h.0 g keeps h.2)
+
+pub trees_kept : (d : List ℕ) (t0 t1 : HuffmanTables) (htrees : List HTreeRef) (hg : HTreeGroup) (g : Group)
+    (j : ℕ) (triv : Bool) (total maxb : ℕ) → Keeps t0 t1 → Trees d t0 htrees hg g j triv total maxb
+    → Trees d t1 htrees hg g j triv total maxb
+trees_kept d t0 t1 htrees hg g j triv total maxb keeps trees =
+    ( trees.0, trees.1
+    , (λ k lt.
+        let h = trees.2 k lt in
+        (h.0, h.1, h.2, keeps h.0 (trees.0 k) (trees.1 k) h.3, h.4))
+    , trees.3 )
+
+-- The port's groups change only at an index that none of the first `n` groups goes to.
+pub groups_set : (d : List ℕ) (tables : HuffmanTables) (mapping : Option (List ℤ))
+    (groups groups' : List HTreeGroup) (acc : List Group) (n gi : ℕ)
+    → GroupsHeld d tables mapping groups acc n
+    → ((k : ℕ) → k ≢ gi → get_elem? groups' k ≡ get_elem? groups k)
+    → ((i' gi' : ℕ) → i' < n → Maps mapping i' gi' → gi' ≢ gi)
+    → GroupsHeld d tables mapping groups' acc n
+groups_set d tables mapping groups groups' acc n gi held others apart i lt g at gi' maps =
+    let h = held i lt g at gi' maps in
+    (h.0, others gi' (apart i gi' lt maps) ∙ h.1, h.2)
+
+pub trees_none : (d : List ℕ) (tables : HuffmanTables) (htrees : List HTreeRef) (hg : HTreeGroup) (g : Group)
+    → Trees d tables htrees hg g 0 true 0 0
+trees_none d tables htrees hg g =
+    ((λ k. []), (λ k. []), (λ k lt. absurd (omega (lt))), scan_none (λ k. []) (λ k. []))
+
+-- One more tree: `htrees[j] = ref; htree_group->htrees[j] = htrees[j]`.
+pub trees_add : (d : List ℕ) (tables : HuffmanTables) (htrees htrees' : List HTreeRef) (hg hg' : HTreeGroup)
+    (g : Group) (j j' : ℕ) (ref : HTreeRef) (lens : List ℕ) (part : List HuffmanCode)
+    (triv triv' : Bool) (total total' maxb maxb' fb : ℕ)
+    → Trees d tables htrees hg g j triv total maxb → j' ≡ j + 1 → HeldAt tables ref lens part
+    → build d lens ≡ Some (code_of g j)
+    → htrees' ≡ set htrees j ref → j < length htrees → hg'.htrees ≡ set hg.htrees j ref → j < length hg.htrees
+    → (1 ≤ j → length lens ≤ cond (eqb j 4) 40 256) → bits_at part 0 ≡ fb
+    → (((1 ≤ j) × (j ≤ 3) × (triv ≡ true) × (triv' ≡ eqb fb 0))
+       ⊎ (((j ≡ 0) ⊎ (4 ≤ j) ⊎ (triv ≡ false)) × (triv' ≡ triv)))
+    → total' ≡ total + fb
+    → (((j ≤ 3) × (maxb' ≡ maxb + top_len lens)) ⊎ ((4 ≤ j) × (maxb' ≡ maxb)))
+    → Trees d tables htrees' hg' g j' triv' total' maxb'
+trees_add d tables htrees htrees' hg hg' g j j' ref lens part triv triv' total total' maxb maxb' fb trees j_is held
+        built hs hlen gs glen len first tv tot mx =
+    let L : ℕ → List ℕ = λ k. if eqb k j then lens else trees.0 k in
+    let P : ℕ → List HuffmanCode = λ k. if eqb k j then part else trees.1 k in
+    ( L, P
+    , (λ k lt.
+        let cases : (k ≡ j) ⊎ (k < j) = omega (lt, j_is) in
+        elim cases [
+          inl here ↦
+            let l_is : L k ≡ lens = grind (here) in
+            let p_is : P k ≡ part = grind (here) in
+            ( ref
+            , ap (λ l. get_elem? l k) hs ∙ ap (λ x. get_elem? (set htrees j ref) x) here ∙ at_set_same htrees j ref hlen
+            , ap (λ l. get_elem? l k) gs ∙ ap (λ x. get_elem? (set hg.htrees j ref) x) here
+              ∙ at_set_same hg.htrees j ref glen
+            , subst (λ x. HeldAt tables ref x (P k)) (sym l_is) (subst (λ x. HeldAt tables ref lens x) (sym p_is) held)
+            , subst (λ x. build d (L k) ≡ Some (code_of g x)) (sym here)
+                (subst (λ x. build d x ≡ Some (code_of g j)) (sym l_is) built) )
+        | inr below ↦
+            let h = trees.2 k below in
+            let l_is : L k ≡ trees.0 k = grind (below) in
+            let p_is : P k ≡ trees.1 k = grind (below) in
+            ( h.0
+            , ap (λ l. get_elem? l k) hs ∙ at_set_other htrees j k ref (λ e. omega (e, below)) ∙ h.1
+            , ap (λ l. get_elem? l k) gs ∙ at_set_other hg.htrees j k ref (λ e. omega (e, below)) ∙ h.2
+            , subst (λ x. HeldAt tables h.0 x (P k)) (sym l_is)
+                (subst (λ x. HeldAt tables h.0 (trees.0 k) x) (sym p_is) h.3)
+            , subst (λ x. build d x ≡ Some (code_of g k)) (sym l_is) h.4 )
+        ])
+    , (let lj : L j ≡ lens = grind in
+       let pj : P j ≡ part = grind in
+       let js : suc j ≡ j' = omega (j_is) in
+       subst (λ x. Scan L P x triv' total' maxb') js
+         (scan_add trees.0 L trees.1 P j lens part triv triv' total total' maxb maxb' fb trees.3
+           (λ k lt. let e : L k ≡ trees.0 k = grind (lt) in e)
+           (λ k lt. let e : P k ≡ trees.1 k = grind (lt) in e) lj pj len first tv tot mx)) )
+
+-- One more group of the specification.
+pub groups_more : (d : List ℕ) (tables : HuffmanTables) (mapping : Option (List ℤ)) (groups : List HTreeGroup)
+    (acc : List Group) (i : ℕ) (g : Group) → GroupsHeld d tables mapping groups acc i → length acc ≡ i
+    → ((gi : ℕ) → Maps mapping i gi → (hg : HTreeGroup) × (get_elem? groups gi ≡ Some hg) × GroupHeld d tables hg g)
+    → GroupsHeld d tables mapping groups (acc ++ [ g ]) (i + 1)
+groups_more d tables mapping groups acc i g held len last i0 lt g0 at gi maps =
+    let cases : (i0 < i) ⊎ (i0 ≡ i) = omega (lt) in
+    elim cases [
+      inl below ↦ held i0 below g0 (sym (at_front acc [ g ] i0 (omega (below, len))) ∙ at) gi maps
+    | inr here ↦
+        let at0 : get_elem? [ g ] 0 ≡ Some g0 = sym (at_back acc [ g ] i0 0 (omega (here, len))) ∙ at in
+        let g_is : g ≡ g0 = cc at0 in
+        let h = last gi (subst (λ x. Maps mapping x gi) here maps) in
+        (h.0, h.1, subst (λ x. GroupHeld d tables h.0 x) g_is h.2)
+    ]
+
+-- After the five codes of the `i`-th group.
+pub reading_done : (d : List ℕ) (cb total : ℕ) (r : List Group × ℕ) (br : BitReader) (i i' j : ℕ)
+    (acc : List Group) (g : Group) → Reading d cb total r br i j acc g → j ≡ 5 → i' ≡ i + 1
+    → Between d cb total r br i' (acc ++ [ g ])
+reading_done d cb total r br i i' j acc g reading j_is i_is =
+    let at : reading.1 5 ≡ position br = subst (λ x. reading.1 x ≡ position br) j_is reading.2 in
+    let left : total - (i + 1) ≡ total - i' = omega (i_is) in
+    ( length-append acc [ g ] ∙ omega (reading.0, i_is)
+    , subst (λ k. read_groups spec_prims d cb k (acc ++ [ g ]) (position br) ≡ Some r) left
+        (subst (λ x. read_groups spec_prims d cb (total - (i + 1)) (acc ++ [ g ]) x ≡ Some r) at reading.4) )
+
+-- ---- Stores into `htree_groups[gi]`
+
+-- `htree_groups[gi] = v`, where it held `e`.
+abbrev pub Updated : ℕ → List HTreeGroup → List HTreeGroup → HTreeGroup → HTreeGroup → Type 0
+Updated gi G G' e v = (get_elem? G gi ≡ Some e) × (G' ≡ set G gi v)
+
+-- As the port does it: through a slice `R` of the vector.
+pub updated_one : (gi : ℕ) (G G' Rold Rnew : List HTreeGroup) (e v : HTreeGroup) → Rold ≡ G
+    → get_elem? Rold gi ≡ Some e → Rnew ≡ set Rold gi v → Rnew ≡ G' → Updated gi G G' e v
+updated_one gi G G' Rold Rnew e v before at stored after =
+    ( subst (λ x. get_elem? x gi ≡ Some e) before at
+    , sym after ∙ stored ∙ ap (λ x. set x gi v) before )
+
+set_set : {A : Type 0} → (l : List A) (i : ℕ) (a b : A) → set (set l i a) i b ≡ set l i b
+set_set [] i a b = refl
+set_set (x ∷ rest) zero a b = refl
+set_set (x ∷ rest) (suc i) a b = ap (λ t. x ∷ t) (set_set rest i a b)
+
+pub updated_two : (gi : ℕ) (G0 G1 G2 : List HTreeGroup) (e0 v0 e1 v1 : HTreeGroup) → Updated gi G0 G1 e0 v0
+    → Updated gi G1 G2 e1 v1 → (e1 ≡ v0) × Updated gi G0 G2 e0 v1
+updated_two gi G0 G1 G2 e0 v0 e1 v1 a b =
+    let inside : gi < length G0 = at_bound G0 gi a.0 in
+    let here : get_elem? G1 gi ≡ Some v0 = ap (λ l. get_elem? l gi) a.1 ∙ at_set_same G0 gi v0 inside in
+    ( cc (sym b.0 ∙ here)
+    , (a.0, b.1 ∙ ap (λ x. set x gi v1) a.1 ∙ set_set G0 gi v0 v1) )
+
+-- Stores that leave `htrees` as it was.
+abbrev pub Renewed : ℕ → List HTreeGroup → List HTreeGroup → HTreeGroup → Type 0
+Renewed gi G G' e0 = (v : HTreeGroup) × Updated gi G G' e0 v × (v.htrees ≡ e0.htrees)
+
+pub renewed_one : (gi : ℕ) (G G' Rold Rnew : List HTreeGroup) (e v : HTreeGroup) → Rold ≡ G
+    → get_elem? Rold gi ≡ Some e → Rnew ≡ set Rold gi v → Rnew ≡ G' → v.htrees ≡ e.htrees → Renewed gi G G' e
+renewed_one gi G G' Rold Rnew e v before at stored after same =
+    (v, updated_one gi G G' Rold Rnew e v before at stored after, same)
+
+pub renewed_two : (gi : ℕ) (G0 G1 G2 Rold Rnew : List HTreeGroup) (e0 e1 v1 : HTreeGroup) → Renewed gi G0 G1 e0
+    → Rold ≡ G1 → get_elem? Rold gi ≡ Some e1 → Rnew ≡ set Rold gi v1 → Rnew ≡ G2 → v1.htrees ≡ e1.htrees
+    → Renewed gi G0 G2 e0
+renewed_two gi G0 G1 G2 Rold Rnew e0 e1 v1 first before at stored after same =
+    let two = updated_two gi G0 G1 G2 e0 first.0 e1 v1 first.1 (updated_one gi G1 G2 Rold Rnew e1 v1 before at stored after) in
+    (v1, two.1, same ∙ ap (λ x. x.htrees) two.0 ∙ first.2)
+
+pub renewed_as : (gi : ℕ) (G0 G1 G2 : List HTreeGroup) (e0 : HTreeGroup) → Renewed gi G0 G1 e0 → G2 ≡ G1
+    → Renewed gi G0 G2 e0
+renewed_as gi G0 G1 G2 e0 first same = subst (λ x. Renewed gi G0 x e0) (sym same) first
+
+pub tables_as : (t : HuffmanTables) (S : List HuffmanTablesSegment) (C : ℕ) → S ≡ t.segments → C ≡ t.curr_segment
+    → record { segments = S; curr_segment = C } ≡ t
+tables_as t S C a b =
+    subst (λ x. record { segments = x; curr_segment = C } ≡ t) (sym a)
+      (subst (λ y. record { segments = t.segments; curr_segment = y } ≡ t) (sym b) refl)
+
+-- ---- The loops of `ReadHuffmanCodesHelper`
+
+-- Before the `i`-th group.
+abbrev pub TablesLoop : ℕ → ℕ → Option (List ℤ) → BitReader → BitReader → HuffmanTables → List HTreeGroup → ℕ
+    → Type 0
+TablesLoop cb total mapping start br tables groups i =
+    (r : List Group × ℕ) → GroupsGiven cb total start r → Injective mapping total
+    → Current tables × (acc : List Group) × Between start.buf.now cb total r br i acc
+      × GroupsHeld start.buf.now tables mapping groups acc i
+
+-- Before the `j`-th code of an unused group (its tables are not kept).
+abbrev pub SkipLoop : ℕ → ℕ → Option (List ℤ) → BitReader → BitReader → HuffmanTables → List HTreeGroup → ℕ → ℕ
+    → Type 0
+SkipLoop cb total mapping start br tables groups i j =
+    (r : List Group × ℕ) → GroupsGiven cb total start r → Injective mapping total
+    → Current tables × (acc : List Group) × (g : Group) × Reading start.buf.now cb total r br i j acc g
+      × GroupsHeld start.buf.now tables mapping groups acc i
+
+-- Before the `j`-th code of the group that goes to `htree_groups[gi]`.
+abbrev pub TreesLoop : ℕ → ℕ → Option (List ℤ) → BitReader → BitReader → HuffmanTables → List HTreeGroup
+    → List HTreeRef → ℕ → ℕ → ℕ → Bool → ℕ → ℕ → Type 0
+TreesLoop cb total mapping start br tables groups htrees gi i j triv tsize maxb =
+    (r : List Group × ℕ) → GroupsGiven cb total start r → Injective mapping total
+    → Current tables × (acc : List Group) × (g : Group) × Reading start.buf.now cb total r br i j acc g
+      × GroupsHeld start.buf.now tables mapping groups acc i
+      × ((hg : HTreeGroup) → get_elem? groups gi ≡ Some hg
+         → Trees start.buf.now tables htrees hg g j triv tsize maxb)
+
+-- `ReadHuffmanCodesHelper`, the tables: where the specification reads `total` groups (and no two
+-- of them go to the same group of the port), every group of the specification is held by the
+-- port's group it goes to: its five `htrees` point at tables that decode the group's five codes
+-- (`held_refers` gives `SymbolReadAt`'s hypothesis).
+abbrev pub GroupsStored : ℕ → ℕ → Option (List ℤ) → BitReader → HuffmanTables → List HTreeGroup → Type 0
+GroupsStored cb total mapping old tables groups =
+    (r : List Group × ℕ) → GroupsGiven cb total old r → Injective mapping total
+    → GroupsHeld old.buf.now tables mapping groups r.0 total
+
+pub tables_init : (cb total size : ℕ) (mapping : Option (List ℤ)) (start : BitReader) (tables : HuffmanTables)
+    (groups : List HTreeGroup) (ok : Bool) → Allocated size tables ok
+    → TablesLoop cb total mapping start start tables groups 0
+tables_init cb total size mapping start tables groups ok alloc r given inj =
+    let whole : total ≡ total - 0 = omega in
+    let here : get_elem? tables.segments tables.curr_segment ≡ Some alloc.2 =
+        ap (λ c. get_elem? tables.segments c) alloc.1 ∙ ap (λ l. get_elem? l 0) alloc.3 in
+    ( (alloc.2, here), [], (refl, subst (λ k. read_groups spec_prims start.buf.now cb k [] (position start) ≡ Some r) whole given.2)
+    , (λ i lt. absurd (omega (lt))) )
+
+pub skip_init : (cb total : ℕ) (mapping : Option (List ℤ)) (start br : BitReader) (tables : HuffmanTables)
+    (groups : List HTreeGroup) (i : ℕ) → TablesLoop cb total mapping start br tables groups i → i < total
+    → SkipLoop cb total mapping start br tables groups i 0
+skip_init cb total mapping start br tables groups i loop more r given inj =
+    let inv = loop r given inj in
+    let rd = reading_init start.buf.now cb total r br i inv.1 inv.2 more in
+    (inv.0, inv.1, rd.0, rd.1, inv.3)
+
+pub trees_init : (cb total : ℕ) (mapping : Option (List ℤ)) (start br : BitReader) (tables : HuffmanTables)
+    (groups : List HTreeGroup) (htrees : List HTreeRef) (gi i : ℕ)
+    → TablesLoop cb total mapping start br tables groups i → i < total
+    → TreesLoop cb total mapping start br tables groups htrees gi i 0 true 0 0
+trees_init cb total mapping start br tables groups htrees gi i loop more r given inj =
+    let inv = loop r given inj in
+    let rd = reading_init start.buf.now cb total r br i inv.1 inv.2 more in
+    (inv.0, inv.1, rd.0, rd.1, inv.3, (λ hg at. trees_none start.buf.now tables htrees hg rd.0))
+
+-- What is asked of `ReadHuffmanCode` for the `j`-th code.
+pub code_asked_at : (cb total : ℕ) (start br : BitReader) (i j j' n : ℕ) (r : List Group × ℕ) (acc : List Group)
+    (g : Group) → GroupsGiven cb total start r → CodesLoop cb total start br i j
+    → Reading start.buf.now cb total r br i j acc g → j < 5 → j' ≡ j + 1 → cb < 12 → n ≡ alphabet cb j
+    → (q : ℕ) × CodeAsked n br (code_of g j) q × (br.buf.now ≡ start.buf.now)
+      × ((br' : BitReader) → position br' ≡ q → Reading start.buf.now cb total r br' i j' acc g)
+code_asked_at cb total start br i j j' n r acc g given codes reading more j_is small n_is =
+    let d = start.buf.now in
+    let mid = codes r given in
+    let rs = reading_step d cb total r br i j j' acc g reading more j_is in
+    ( rs.0
+    , ( mid.0, mid.1, subst (λ x. x ≤ 2 ^ 16) (sym n_is) (alphabet_small cb j small)
+      , subst (λ x. read_prefix_code spec_prims x n (position br) ≡ Some (code_of g j, rs.0)) (sym mid.2)
+          (subst (λ x. read_prefix_code spec_prims d x (position br) ≡ Some (code_of g j, rs.0)) (sym n_is) rs.1) )
+    , mid.2
+    , rs.2 )
+
+-- One `ReadHuffmanCode` of an unused group.
+pub skip_step : (cb total : ℕ) (mapping : Option (List ℤ)) (start br br' : BitReader) (tables : HuffmanTables)
+    (groups : List HTreeGroup) (i j j' n result : ℕ) (cl1 : List ℕ)
+    → SkipLoop cb total mapping start br tables groups i j → CodesLoop cb total start br i j
+    → j < 5 → j' ≡ j + 1 → cb < 12 → n ≡ alphabet cb j
+    → ((code : Code) (q : ℕ) → CodeAsked n br code q → CodeRead n br br' cl1 code q result)
+    → SkipLoop cb total mapping start br' tables groups i j'
+skip_step cb total mapping start br br' tables groups i j j' n result cl1 loop codes more j_is small n_is reads
+        r given inj =
+    let inv = loop r given inj in
+    let ca = code_asked_at cb total start br i j j' n r inv.1 inv.2 given codes inv.3 more j_is small n_is in
+    let got = reads (code_of inv.2 j) ca.0 ca.1 in
+    (inv.0, inv.1, inv.2, ca.3 br' got.4, inv.4)
+
+-- One `ReadHuffmanCode` of a group that is kept, with the lines that follow it up to
+-- `curr_table += size`.
+pub trees_step : (cb total : ℕ) (mapping : Option (List ℤ)) (start br br' : BitReader) (t0 t1 t2 : HuffmanTables)
+    (groups groups' : List HTreeGroup) (htrees htrees' : List HTreeRef) (gi i j j' n result : ℕ) (cl1 : List ℕ)
+    (ref : HTreeRef) (hg0 hg' : HTreeGroup) (sm : HuffmanTablesSegment)
+    (triv triv' : Bool) (tsize tsize' maxb maxb' : ℕ) (first : HuffmanCode)
+    → TreesLoop cb total mapping start br t0 groups htrees gi i j triv tsize maxb → CodesLoop cb total start br i j
+    → j < 5 → j' ≡ j + 1 → cb < 12 → n ≡ alphabet cb j → i < total → Maps mapping i gi
+    → ((code : Code) (q : ℕ) → CodeAsked n br code q → CodeRead n br br' cl1 code q result)
+    → Built result t0 t1
+    → ((code : Code) (q : ℕ) → CodeAsked n br code q → HeldNow 8 (take n cl1) result t1)
+    → Bumped result t1 t2
+    → ref.segment ≡ t1.curr_segment → get_elem? t1.segments t1.curr_segment ≡ Some sm → ref.offset ≡ sm.curr_table
+    → htrees' ≡ set htrees j ref → j < length htrees
+    → Updated gi groups groups' hg0 hg' → hg'.htrees ≡ set hg0.htrees j ref → j < length hg0.htrees
+    → CodeAt t1 ref 0 first
+    → (((1 ≤ j) × (j ≤ 3) × (triv ≡ true) × (triv' ≡ eqb first.bits 0))
+       ⊎ (((j ≡ 0) ⊎ (4 ≤ j) ⊎ (triv ≡ false)) × (triv' ≡ triv)))
+    → tsize' ≡ tsize + first.bits
+    → (((j ≤ 3) × (maxb' ≡ maxb + top_len (take n cl1))) ⊎ ((4 ≤ j) × (maxb' ≡ maxb)))
+    → TreesLoop cb total mapping start br' t2 groups' htrees' gi i j' triv' tsize' maxb'
+trees_step cb total mapping start br br' t0 t1 t2 groups groups' htrees htrees' gi i j j' n result cl1 ref hg0 hg' sm
+        triv triv' tsize tsize' maxb maxb' first
+        loop codes more j_is small n_is i_lt maps reads built helds bumped seg_is at_sm off_is hs hlen upd
+        hgs glen c_first tv tot mx r given inj =
+    let at_g = upd.0 in
+    let gs = upd.1 in
+    let d = start.buf.now in
+    let inv = loop r given inj in
+    let g = inv.2 in
+    let ca = code_asked_at cb total start br i j j' n r inv.1 g given codes inv.3 more j_is small n_is in
+    let got = reads (code_of g j) ca.0 ca.1 in
+    let now = helds (code_of g j) ca.0 ca.1 in
+    let keeps : Keeps t0 t2 =
+        keeps_both t0 t1 t2 (keeps_built result t0 t1 built inv.0) (keeps_bumped result t1 t2 bumped) in
+    let new = held_new result t1 t2 ref (take n cl1) now bumped seg_is sm at_sm off_is in
+    let built_is : build d (take n cl1) ≡ Some (code_of g j) =
+        subst (λ x. build x (take n cl1) ≡ Some (code_of g j)) ca.2 got.6 in
+    let inside : gi < length groups = at_bound groups gi at_g in
+    let first_is = code_held t2 ref 0 first (take n cl1) new.0 (code_bumped result t1 t2 ref 0 first bumped c_first)
+        new.1 (omega (new.1.2.0)) in
+    let trees : Trees d t2 htrees' hg' g j' triv' tsize' maxb' =
+        trees_add d t2 htrees htrees' hg0 hg' g j j' ref (take n cl1) new.0 triv triv' tsize tsize' maxb maxb'
+          first.bits
+          (trees_kept d t0 t2 htrees hg0 g j triv tsize maxb keeps (inv.5 hg0 at_g)) j_is new.1 built_is hs hlen
+          hgs glen
+          (λ a. let b : length (take n cl1) ≤ cond (eqb j 4) 40 256 = grind (n_is, a, more, take_le n cl1) in b)
+          first_is.0 tv tot mx in
+    ( current_bumped result t1 t2 bumped, inv.1, g, ca.3 br' got.4
+    , groups_set d t2 mapping groups groups' inv.1 i gi
+        (groups_kept d t0 t2 mapping groups inv.1 i keeps inv.4)
+        (λ k other. ap (λ l. get_elem? l k) gs ∙ at_set_other groups gi k hg' other)
+        (maps_apart mapping total i gi inj i_lt maps)
+    , (λ hg at.
+        let same : hg' ≡ hg = cc (sym (ap (λ l. get_elem? l gi) gs ∙ at_set_same groups gi hg' inside) ∙ at) in
+        subst (λ x. Trees d t2 htrees' x g j' triv' tsize' maxb') same trees) )
+
+-- After the last code of a group that is kept, and the lines that set the group's other fields.
+pub tables_next : (cb total : ℕ) (mapping : Option (List ℤ)) (start br : BitReader) (t t' : HuffmanTables)
+    (groups groups' : List HTreeGroup) (htrees : List HTreeRef) (gi i i' j : ℕ) (hg0 hg' : HTreeGroup)
+    (triv : Bool) (tsize maxb : ℕ)
+    → TreesLoop cb total mapping start br t groups htrees gi i j triv tsize maxb → 5 ≤ j → j ≤ 5 → i' ≡ i + 1
+    → i < total
+    → Maps mapping i gi → (Current t → Current t') → (Current t → Keeps t t')
+    → Updated gi groups groups' hg0 hg' → hg'.htrees ≡ hg0.htrees
+    → ((g : Group) (L : ℕ → List ℕ) (P : ℕ → List HuffmanCode) → TreesAt start.buf.now t htrees hg0 g j L P
+       → Scan L P j triv tsize maxb → Keeps t t' → Shortcuts hg' L P)
+    → TablesLoop cb total mapping start br t' groups' i'
+tables_next cb total mapping start br t t' groups groups' htrees gi i i' j hg0 hg' triv tsize maxb loop over under
+        i_is i_lt maps cur_of keeps_of upd same short r given inj =
+    let d = start.buf.now in
+    let cur : Current t' = cur_of (loop r given inj).0 in
+    let keeps : Keeps t t' = keeps_of (loop r given inj).0 in
+    let at_g = upd.0 in
+    let at_g' : get_elem? groups' gi ≡ Some hg' =
+        ap (λ l. get_elem? l gi) upd.1 ∙ at_set_same groups gi hg' (at_bound groups gi upd.0) in
+    let others : (k : ℕ) → k ≢ gi → get_elem? groups' k ≡ get_elem? groups k =
+        λ k other. ap (λ l. get_elem? l k) upd.1 ∙ at_set_other groups gi k hg' other in
+    let inv = loop r given inj in
+    let g = inv.2 in
+    let tr = inv.5 hg0 at_g in
+    let held : GroupHeld d t' hg' g =
+        ( tr.0, tr.1
+        , (λ k lt.
+            let h = tr.2 k (omega (lt, over)) in
+            (h.0, ap (λ l. get_elem? l k) same ∙ h.2, keeps h.0 (tr.0 k) (tr.1 k) h.3, h.4))
+        , short g tr.0 tr.1 tr.2 tr.3 keeps ) in
+    let before : GroupsHeld d t' mapping groups' inv.1 i =
+        groups_set d t' mapping groups groups' inv.1 i gi (groups_kept d t t' mapping groups inv.1 i keeps inv.4)
+          others (maps_apart mapping total i gi inj i_lt maps) in
+    ( cur, inv.1 ++ [ g ]
+    , reading_done d cb total r br i i' j inv.1 g inv.3 (omega (over, under)) i_is
+    , subst (λ x. GroupsHeld d t' mapping groups' (inv.1 ++ [ g ]) x) (sym i_is)
+        (groups_more d t' mapping groups' inv.1 i g before inv.3.0
+          (λ gi' maps'.
+            let e : gi ≡ gi' = maps_one mapping i gi gi' maps maps' in
+            (hg', subst (λ x. get_elem? groups' x ≡ Some hg') e at_g', held))) )
+
+-- The `i`-th group is unused: `mapping[i] == -1`.
+abbrev pub Unused : Option (List ℤ) → ℕ → Type 0
+Unused mapping i =
+    (m : List ℤ) × (mapping ≡ Some m) × (v : ℤ) × (get_elem? m i ≡ Some v) × (eqb_ℤ v (neg_ℤ (pos 1)) ≡ true)
+
+minus_one : (gi : ℕ) → eqb_ℤ (pos gi) (neg_ℤ (pos 1)) ≡ true → gi + 1 ≡ gi
+minus_one gi e = grind integers
+
+pub unused_none : {A : Type 0} → (mapping : Option (List ℤ)) (i gi : ℕ) → Unused mapping i → Maps mapping i gi → A
+unused_none mapping i gi unused maps =
+    elim maps [
+      inl none ↦ absurd (cc (sym none.0 ∙ unused.1))
+    | inr some ↦
+        let same : some.0 ≡ unused.0 = cc (sym some.1 ∙ unused.1) in
+        let v_is : pos gi ≡ unused.2 = cc (sym some.2 ∙ ap (λ m. get_elem? m i) same ∙ unused.3) in
+        absurd (omega (minus_one gi (subst (λ v. eqb_ℤ v (neg_ℤ (pos 1)) ≡ true) (sym v_is) unused.4)))
+    ]
+
+-- After the last code of an unused group.
+pub tables_skip : (cb total : ℕ) (mapping : Option (List ℤ)) (start br : BitReader) (t : HuffmanTables)
+    (groups : List HTreeGroup) (i i' j : ℕ)
+    → SkipLoop cb total mapping start br t groups i j → 5 ≤ j → j ≤ 5 → i' ≡ i + 1 → Unused mapping i
+    → TablesLoop cb total mapping start br t groups i'
+tables_skip cb total mapping start br t groups i i' j loop over under i_is unused r given inj =
+    let d = start.buf.now in
+    let inv = loop r given inj in
+    ( inv.0, inv.1 ++ [ inv.2 ]
+    , reading_done d cb total r br i i' j inv.1 inv.2 inv.3 (omega (over, under)) i_is
+    , subst (λ x. GroupsHeld d t mapping groups (inv.1 ++ [ inv.2 ]) x) (sym i_is)
+        (groups_more d t mapping groups inv.1 i inv.2 inv.4 inv.3.0
+          (λ gi maps. unused_none mapping i gi unused maps)) )
+
+pub tables_end : (cb total : ℕ) (mapping : Option (List ℤ)) (start br : BitReader) (t : HuffmanTables)
+    (groups : List HTreeGroup) (i : ℕ) → TablesLoop cb total mapping start br t groups i → total ≤ i → i ≤ total
+    → GroupsStored cb total mapping start t groups
+tables_end cb total mapping start br t groups i loop over under r given inj =
+    let d = start.buf.now in
+    let inv = loop r given inj in
+    let none : total - i ≡ 0 = omega (over) in
+    let all : r.0 ≡ inv.1 =
+        groups_all d cb inv.1 (position br) r
+          (subst (λ k. read_groups spec_prims d cb k inv.1 (position br) ≡ Some r) none inv.2.1) in
+    let i_is : i ≡ total = omega (over, under) in
+    subst (λ x. GroupsHeld d t mapping groups x total) (sym all)
+      (subst (λ x. GroupsHeld d t mapping groups inv.1 x) i_is inv.3)
+
+-- The same state, as the port's variables hold it after a branch.
+pub tables_same : (cb total : ℕ) (mapping : Option (List ℤ)) (start br br' : BitReader) (t : HuffmanTables)
+    (S : List HuffmanTablesSegment) (C : ℕ) (groups groups' : List HTreeGroup) (i : ℕ)
+    → TablesLoop cb total mapping start br t groups i → br' ≡ br → S ≡ t.segments → C ≡ t.curr_segment
+    → groups' ≡ groups
+    → TablesLoop cb total mapping start br' (record { segments = S; curr_segment = C }) groups' i
+tables_same cb total mapping start br br' t S C groups groups' i loop br_is s_is c_is g_is =
+    subst (λ x. TablesLoop cb total mapping start br' x groups' i) (sym (tables_as t S C s_is c_is))
+      (subst (λ x. TablesLoop cb total mapping start br' t x i) (sym g_is)
+        (subst (λ x. TablesLoop cb total mapping start x t groups i) (sym br_is) loop))
+
+-- `Maps` and `Unused` from the port's `match mapping`.
+pub maps_listed_none : {R : Type 0} → (f : R → List ℤ) (mapping : Option R) (i gi : ℕ) → mapping ≡ None → gi ≡ i
+    → Maps (listed f mapping) i gi
+unfolding listed
+maps_listed_none f mapping i gi is e = inl (ap (listed f) is, e)
+
+pub maps_listed_some : {R : Type 0} → (f : R → List ℤ) (mapping : Option R) (m : R) (i gi : ℕ) (v : ℤ)
+    → mapping ≡ Some m → get_elem? (f m) i ≡ Some v → v ≡ pos gi → Maps (listed f mapping) i gi
+unfolding listed
+maps_listed_some f mapping m i gi v is at v_is = inr (f m, ap (listed f) is, at ∙ ap (λ x. Some x) v_is)
+
+pub unused_listed : {R : Type 0} → (f : R → List ℤ) (mapping : Option R) (m : R) (i : ℕ) (v : ℤ) (u : Bool)
+    → mapping ≡ Some m → get_elem? (f m) i ≡ Some v → u ≡ eqb_ℤ v (neg_ℤ (pos 1)) → u ≡ true
+    → Unused (listed f mapping) i
+unfolding listed
+unused_listed f mapping m i v u is at u_is so = (f m, ap (listed f) is, v, at, sym u_is ∙ so)

@@ -1,0 +1,269 @@
+-- `ParseFilterHeader` against the specification's `decode_loopfilter_header`
+-- (spec_vp8/specs/Header.antt).
+
+from Rattle.webp_spec_vp8.specs.Basics use bool_to_nat, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.BoolDecoder use
+    BoolDecoder, BoolM, for_count_m, get_bit, get_uint, maybe_get_int, pure, spec_prims, ◌>>=◌
+from Rattle.webp_spec_vp8.specs.Header use LoopFilterHdr, decode_loopfilter_header
+from Rattle.utils_vp8.specs use GetsOne, GetsSignedValue, GetsValue, Rel
+from Rattle.dec_vp8.specs.Quant use Reads, goes_of, reads_maybe, reads_value
+from Rattle.dec_vp8.specs.Reading use
+    flag_off, flag_on, reads_bind, reads_bit, reads_map, reads_none, reads_pure, reads_turn
+from Rattle.dec_vp8.specs.Segment use int_body, stays_int_body
+from Rattle.dec_vp8.specs.Dry use Dry, Goes, Stays, stays_bind, stays_bit, stays_for, stays_if, stays_pure, stays_uint
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_other, take_next, written_next
+from native.List use take_of_length-le
+from RattleIntegers.Integer use eqb_ℤ
+from RattleIntegers.Proofs.Integer use integers
+from Rattle.utils_vp8.types use bit_reader_utils-VP8BitReader as VP8BitReader
+from Rattle.dec_vp8.types use vp8i_dec-VP8FilterHeader as VP8FilterHeader
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub no_deltas : List ℤ
+no_deltas = [ pos 0, pos 0, pos 0, pos 0 ]
+
+-- A read under a hypothesis `F` on the entry values; the buffer and `eof` need none.
+abbrev pub ReadsUnder : {A : Type 0} (F : Type 0) (m : BoolM A) (a b : VP8BitReader) (v : A) → Type 0
+ReadsUnder F m a b v = (b.buf.now ≡ a.buf.now) × (a.eof ≡ true → b.eof ≡ true) × (F → Reads m a b v)
+
+-- The loop over one array of deltas, `arr0` at its entry. libwebp leaves an entry that the header
+-- does not update as it was, the specification has 0 there.
+abbrev pub DeltaLoop : (start cur : VP8BitReader) (arr0 arr : List ℤ) (i : ℕ) → Type 0
+DeltaLoop start cur arr0 arr i =
+    (i ≤ 4) × ((j : ℕ) → i ≤ j → get_elem? arr j ≡ get_elem? arr0 j)
+    × ReadsUnder (arr0 ≡ no_deltas) (for_count_m i 0 [] (int_body 6)) start cur (take i arr)
+
+pub delta_start : (a : VP8BitReader) (arr0 : List ℤ) → DeltaLoop a a arr0 arr0 0
+delta_start a arr0 =
+    let z : take 0 arr0 ≡ [] = grind (elements) in
+    ( omega, (λ j le. refl)
+    , ( refl, (λ shut. shut)
+      , (λ _. subst (λ l. Reads (for_count_m 0 0 [] (int_body 6)) a a l) (sym z) (reads_none [] (int_body 6) a)) ) )
+
+zeros_at : (i : ℕ) → i < 4 → get_elem? no_deltas i ≡ Some (pos 0)
+zeros_at zero lt = refl
+zeros_at (suc zero) lt = refl
+zeros_at (suc (suc zero)) lt = refl
+zeros_at (suc (suc (suc zero))) lt = refl
+zeros_at (suc (suc (suc (suc n)))) lt = absurd omega
+
+pub delta_next : (a b0 b1 b2 : VP8BitReader) (arr0 arr arr' : List ℤ) (i i' flag : ℕ)
+    → DeltaLoop a b0 arr0 arr i → i < 4 → i < length arr → GetsOne b0 b1 flag
+    → ((v : ℤ) × (flag ≢ 0) × GetsSignedValue b1 6 b2 v × (arr' ≡ set arr i v))
+      ⊎ ((flag ≡ 0) × (b2 ≡ b1) × (arr' ≡ arr))
+    → i' ≡ i + 1 → DeltaLoop a b2 arr0 arr' i'
+delta_next a b0 b1 b2 arr0 arr arr' i i' flag inv lt inside one ways next =
+    let sucs : suc i ≡ i + 1 = omega in
+    let all : (w : ℤ) (arr'' : List ℤ) → take (i + 1) arr'' ≡ take i arr ++ [ w ]
+            → Reads (maybe_get_int spec_prims 6) b0 b2 w → arr0 ≡ no_deltas
+            → Reads (for_count_m (i + 1) 0 [] (int_body 6)) a b2 (take (i + 1) arr'') =
+        λ w arr'' stored read fresh.
+          subst (λ l. Reads (for_count_m (i + 1) 0 [] (int_body 6)) a b2 l) (sym stored)
+            (subst (λ k. Reads (for_count_m k 0 [] (int_body 6)) a b2 (take i arr ++ [ w ])) sucs
+              (reads_turn i [] (int_body 6) a b0 b2 (take i arr) (take i arr ++ [ w ]) (stays_int_body 6 i) (inv.2.2 fresh)
+                (reads_map (maybe_get_int spec_prims 6) (λ x. take i arr ++ [ x ]) b0 b2 w read))) in
+    subst (λ k. DeltaLoop a b2 arr0 arr' k) (sym next)
+      (elim ways [
+        inl w ↦
+          let read = reads_maybe b0 b1 b2 flag 6 w.0 omega one (inl (w.1, w.2)) in
+          subst (λ l. DeltaLoop a b2 arr0 l (i + 1)) (sym w.3)
+            ( omega (lt)
+            , (λ j le. at_set_other arr i j w.0 (omega (le)) ∙ inv.1 j (omega (le)))
+            , ( read.0 ∙ inv.2.0, (λ shut. read.1 (inv.2.1 shut))
+              , all w.0 (set arr i w.0) (written_next arr i w.0 inside) read ) )
+      | inr w ↦
+          let read = reads_maybe b0 b1 b2 flag 6 (pos 0) omega one (inr (w.0, w.1, refl)) in
+          subst (λ l. DeltaLoop a b2 arr0 l (i + 1)) (sym w.2)
+            ( omega (lt)
+            , (λ j le. inv.1 j (omega (le)))
+            , ( read.0 ∙ inv.2.0, (λ shut. read.1 (inv.2.1 shut))
+              , (λ fresh.
+                  all (pos 0) arr
+                    (take_next arr i (inv.1 i omega ∙ ap (λ l. get_elem? l i) fresh ∙ zeros_at i lt)) read fresh) ) )
+      ])
+
+pub delta_end : (a b : VP8BitReader) (arr0 arr : List ℤ) (i : ℕ) → DeltaLoop a b arr0 arr i → 4 ≤ i → length arr ≡ 4
+    → ReadsUnder (arr0 ≡ no_deltas) (for_count_m 4 0 [] (int_body 6)) a b arr
+delta_end a b arr0 arr i inv done len =
+    let at_end : i ≡ 4 = omega (inv.0, done) in
+    let whole : take 4 arr ≡ arr = take_of_length-le arr {i = 4} (omega (len)) in
+    ( inv.2.0, inv.2.1
+    , (λ fresh.
+        subst (λ l. Reads (for_count_m 4 0 [] (int_body 6)) a b l) whole
+          (subst (λ k. Reads (for_count_m k 0 [] (int_body 6)) a b (take k arr)) at_end (inv.2.2 fresh))) )
+
+-- ---- The header
+
+-- HYPOTHESIS (the entry state): no delta of the loop filter has been set. A decoder starts so
+-- (`VP8New`), and `VP8GetHeaders` runs once on it.
+abbrev pub FreshDeltas : (hdr0 : VP8FilterHeader) → Type 0
+FreshDeltas hdr0 =
+    (hdr0.ref_lf_delta ≡ [ pos 0, pos 0, pos 0, pos 0 ]) × (hdr0.mode_lf_delta ≡ [ pos 0, pos 0, pos 0, pos 0 ])
+
+-- What `ParseFilterHeader` leaves in `dec->filter_hdr` and `dec->filter_type`, for the
+-- specification's header `lf`.
+abbrev pub FilterVals : (lf : LoopFilterHdr) (hdr : VP8FilterHeader) (filter_type : ℕ) → Type 0
+FilterVals lf hdr filter_type =
+    (hdr.simple ≡ lf.use_simple) × (hdr.level ≡ pos lf.level) × (hdr.sharpness ≡ pos lf.sharpness)
+    × (hdr.use_lf_delta ≡ lf.delta_enabled) × (hdr.ref_lf_delta ≡ lf.ref_delta) × (hdr.mode_lf_delta ≡ lf.mode_delta)
+    × (filter_type ≡ cond (eqb lf.level 0) 0 (cond lf.use_simple 1 2))
+
+-- `ParseFilterHeader`: its result says whether the reader is at `eof`; where it is not, it has
+-- read the specification's `decode_loopfilter_header`.
+abbrev pub ParsesFilter : (br0 : VP8BitReader) (hdr0 : VP8FilterHeader) (br' : VP8BitReader) (hdr' : VP8FilterHeader)
+    (filter_type : ℕ) (result : Bool) → Type 0
+ParsesFilter br0 hdr0 br' hdr' filter_type result =
+    (br'.buf.now ≡ br0.buf.now) × (br0.eof ≡ true → br'.eof ≡ true) × (result ≡ not br'.eof)
+    × (FreshDeltas hdr0 → (d : BoolDecoder) → Rel br0 d → br'.eof ≡ false
+        → Rel br' (decode_loopfilter_header spec_prims d).1
+          × FilterVals (decode_loopfilter_header spec_prims d).0 hdr' filter_type)
+    × (FreshDeltas hdr0 → (d : BoolDecoder) → Goes br0 br' d (decode_loopfilter_header spec_prims d).1)
+
+abbrev updated : (up : Bool) → BoolM (List ℤ × List ℤ)
+updated up =
+    if up then
+      (for_count_m 4 0 [] (int_body 6) >>= λ r. for_count_m 4 0 [] (int_body 6) >>= λ m. pure {A = List ℤ × List ℤ} (r, m))
+    else pure {A = List ℤ × List ℤ} (no_deltas, no_deltas)
+
+abbrev pub deltas_part : (en : Bool) → BoolM (List ℤ × List ℤ)
+deltas_part en =
+    if en then (get_bit spec_prims >>= updated) else pure {A = List ℤ × List ℤ} (no_deltas, no_deltas)
+
+abbrev lf_hdr : (us : Bool) (lv sh : ℕ) (en : Bool) (ds : List ℤ × List ℤ) → LoopFilterHdr
+lf_hdr us lv sh en ds =
+    record { use_simple = us; level = lv; sharpness = sh; delta_enabled = en; ref_delta = ds.0; mode_delta = ds.1 }
+
+abbrev tail3 : (us : Bool) (lv sh : ℕ) (en : Bool) → BoolM LoopFilterHdr
+tail3 us lv sh en = deltas_part en >>= λ ds. pure (lf_hdr us lv sh en ds)
+
+abbrev tail2 : (us : Bool) (lv sh : ℕ) → BoolM LoopFilterHdr
+tail2 us lv sh = get_bit spec_prims >>= tail3 us lv sh
+
+abbrev tail1 : (us : Bool) (lv : ℕ) → BoolM LoopFilterHdr
+tail1 us lv = get_uint spec_prims 3 >>= tail2 us lv
+
+abbrev tail0 : (us : Bool) → BoolM LoopFilterHdr
+tail0 us = get_uint spec_prims 6 >>= tail1 us
+
+stays_four : Stays (for_count_m 4 0 [] (int_body 6))
+stays_four = stays_for (int_body 6) (stays_int_body 6) 4 0 []
+
+stays_updated : (up : Bool) → Stays (updated up)
+stays_updated up = stays_if up _ _ (λ d q. stays_four _ (stays_four d q)) (λ d q. q)
+
+stays_deltas : (en : Bool) → Stays (deltas_part en)
+stays_deltas en = stays_if en _ _ (stays_bind (get_bit spec_prims) updated stays_bit stays_updated) (λ d q. q)
+
+stays_tail3 : (us : Bool) (lv sh : ℕ) (en : Bool) → Stays (tail3 us lv sh en)
+stays_tail3 us lv sh en d q = stays_deltas en d q
+
+stays_tail2 : (us : Bool) (lv sh : ℕ) → Stays (tail2 us lv sh)
+stays_tail2 us lv sh = stays_bind (get_bit spec_prims) (tail3 us lv sh) stays_bit (stays_tail3 us lv sh)
+
+stays_tail1 : (us : Bool) (lv : ℕ) → Stays (tail1 us lv)
+stays_tail1 us lv = stays_bind (get_uint spec_prims 3) (tail2 us lv) (stays_uint 3) (stays_tail2 us lv)
+
+stays_tail0 : (us : Bool) → Stays (tail0 us)
+stays_tail0 us = stays_bind (get_uint spec_prims 6) (tail1 us) (stays_uint 6) (stays_tail1 us)
+
+header_is : (d : BoolDecoder) → decode_loopfilter_header spec_prims d ≡ (get_bit spec_prims >>= tail0) d
+unfolding decode_loopfilter_header
+header_is d = refl
+
+-- The deltas, as the port leaves them.
+pub deltas_off : (b : VP8BitReader) (hdr0 : VP8FilterHeader) (flag : ℕ) → flag ≡ 0
+    → ReadsUnder (FreshDeltas hdr0) (deltas_part (not (eqb flag 0))) b b (hdr0.ref_lf_delta, hdr0.mode_lf_delta)
+deltas_off b hdr0 flag off =
+    ( refl, (λ shut. shut)
+    , (λ fresh.
+        subst (λ e. Reads (deltas_part e) b b (hdr0.ref_lf_delta, hdr0.mode_lf_delta)) (sym (flag_off flag off))
+          (subst (λ r. Reads (pure {A = List ℤ × List ℤ} (no_deltas, no_deltas)) b b (r, hdr0.mode_lf_delta)) (sym fresh.0)
+            (subst (λ m. Reads (pure {A = List ℤ × List ℤ} (no_deltas, no_deltas)) b b (no_deltas, m)) (sym fresh.1)
+              (reads_pure {A = List ℤ × List ℤ} (no_deltas, no_deltas) b)))) )
+
+pub deltas_same : (b b1 : VP8BitReader) (hdr0 : VP8FilterHeader) (flag up : ℕ) → flag ≢ 0 → GetsOne b b1 up → up ≡ 0
+    → ReadsUnder (FreshDeltas hdr0) (deltas_part (not (eqb flag 0))) b b1 (hdr0.ref_lf_delta, hdr0.mode_lf_delta)
+deltas_same b b1 hdr0 flag up on one off =
+    ( one.0, one.1
+    , (λ fresh.
+        let V : List ℤ × List ℤ = (hdr0.ref_lf_delta, hdr0.mode_lf_delta) in
+        subst (λ e. Reads (deltas_part e) b b1 V) (sym (flag_on flag on))
+          (reads_bind (get_bit spec_prims) updated b b1 b1 (not (eqb up 0)) V stays_updated (reads_bit b b1 up one)
+            (subst (λ e. Reads (updated e) b1 b1 V) (sym (flag_off up off))
+              (subst (λ r. Reads (pure {A = List ℤ × List ℤ} (no_deltas, no_deltas)) b1 b1 (r, hdr0.mode_lf_delta)) (sym fresh.0)
+                (subst (λ m. Reads (pure {A = List ℤ × List ℤ} (no_deltas, no_deltas)) b1 b1 (no_deltas, m)) (sym fresh.1)
+                  (reads_pure {A = List ℤ × List ℤ} (no_deltas, no_deltas) b1)))))) )
+
+pub deltas_set : (b b1 b2 b3 : VP8BitReader) (hdr0 : VP8FilterHeader) (flag up : ℕ) (r m : List ℤ) → flag ≢ 0
+    → GetsOne b b1 up → up ≢ 0
+    → ReadsUnder (hdr0.ref_lf_delta ≡ no_deltas) (for_count_m 4 0 [] (int_body 6)) b1 b2 r
+    → ReadsUnder (hdr0.mode_lf_delta ≡ no_deltas) (for_count_m 4 0 [] (int_body 6)) b2 b3 m
+    → ReadsUnder (FreshDeltas hdr0) (deltas_part (not (eqb flag 0))) b b3 (r, m)
+deltas_set b b1 b2 b3 hdr0 flag up r m on one upd rr rm =
+    ( rm.0 ∙ rr.0 ∙ one.0, (λ shut. rm.1 (rr.1 (one.1 shut)))
+    , (λ fresh.
+        let V : List ℤ × List ℤ = (r, m) in
+        subst (λ e. Reads (deltas_part e) b b3 V) (sym (flag_on flag on))
+          (reads_bind (get_bit spec_prims) updated b b1 b3 (not (eqb up 0)) V stays_updated (reads_bit b b1 up one)
+            (subst (λ e. Reads (updated e) b1 b3 V) (sym (flag_on up upd))
+              (reads_bind (for_count_m 4 0 [] (int_body 6))
+                (λ r. for_count_m 4 0 [] (int_body 6) >>= λ m. pure {A = List ℤ × List ℤ} (r, m)) b1 b2 b3 r V (λ r d q. stays_four d q)
+                (rr.2 fresh.0)
+                (reads_map {B = List ℤ × List ℤ} (for_count_m 4 0 [] (int_body 6)) (λ m. (r, m)) b2 b3 m (rm.2 fresh.1)))))) )
+
+type_is : (lv : ℕ) (us : Bool) (level : ℤ) (ft : ℕ) → level ≡ pos lv
+    → ((level ≡ pos 0) × (ft ≡ 0)) ⊎ ((level ≢ pos 0) × (us ≡ true) × (ft ≡ 1)) ⊎ ((level ≢ pos 0) × (us ≡ false) × (ft ≡ 2))
+    → ft ≡ cond (eqb lv 0) 0 (cond us 1 2)
+type_is lv us level ft is ways =
+    elim ways [
+      inl a ↦ (let z : eqb lv 0 ≡ true = grind (integers, is, a.0) in a.1 ∙ sym (ap (λ b. cond b 0 (cond us 1 2)) z))
+    | inr b ↦
+        (elim b [
+          inl s ↦
+            let z : eqb lv 0 ≡ false = grind (integers, is, s.0) in
+            s.2 ∙ sym (ap (λ b. cond b 0 (cond us 1 2)) z ∙ ap (λ b. cond b 1 2) s.1)
+        | inr c ↦
+            let z : eqb lv 0 ≡ false = grind (integers, is, c.0) in
+            c.2 ∙ sym (ap (λ b. cond b 0 (cond us 1 2)) z ∙ ap (λ b. cond b 1 2) c.1)
+        ])
+    ]
+
+pub filter_done : (a b1 b2 b3 b4 z : VP8BitReader) (f0 lv sh f3 ft : ℕ) (hdr0 hdr : VP8FilterHeader)
+    → GetsOne a b1 f0 → GetsValue b1 6 b2 lv → GetsValue b2 3 b3 sh → GetsOne b3 b4 f3
+    → ReadsUnder (FreshDeltas hdr0) (deltas_part (not (eqb f3 0))) b4 z (hdr.ref_lf_delta, hdr.mode_lf_delta)
+    → hdr.simple ≡ not (eqb f0 0) → hdr.level ≡ pos lv → hdr.sharpness ≡ pos sh → hdr.use_lf_delta ≡ not (eqb f3 0)
+    → ((hdr.level ≡ pos 0) × (ft ≡ 0))
+      ⊎ ((hdr.level ≢ pos 0) × (hdr.simple ≡ true) × (ft ≡ 1))
+      ⊎ ((hdr.level ≢ pos 0) × (hdr.simple ≡ false) × (ft ≡ 2))
+    → ParsesFilter a hdr0 z hdr ft (not z.eof)
+filter_done a b1 b2 b3 b4 z f0 lv sh f3 ft hdr0 hdr g0 g1 g2 g3 ds us_is lv_is sh_is en_is ways =
+    let us = not (eqb f0 0) in
+    let en = not (eqb f3 0) in
+    let V : List ℤ × List ℤ = (hdr.ref_lf_delta, hdr.mode_lf_delta) in
+    let S = lf_hdr us lv sh en V in
+    let all : FreshDeltas hdr0 → Reads (get_bit spec_prims >>= tail0) a z S = λ fresh.
+          reads_bind (get_bit spec_prims) tail0 a b1 z us S stays_tail0 (reads_bit a b1 f0 g0)
+              (reads_bind (get_uint spec_prims 6) (tail1 us) b1 b2 z lv S (stays_tail1 us) (reads_value b1 b2 6 lv omega g1)
+                (reads_bind (get_uint spec_prims 3) (tail2 us lv) b2 b3 z sh S (stays_tail2 us lv) (reads_value b2 b3 3 sh omega g2)
+                  (reads_bind (get_bit spec_prims) (tail3 us lv sh) b3 b4 z en S (stays_tail3 us lv sh) (reads_bit b3 b4 f3 g3)
+                    (reads_map (deltas_part en) (lf_hdr us lv sh en) b4 z V (ds.2 fresh))))) in
+    ( ds.0 ∙ g3.0 ∙ g2.0 ∙ g1.0 ∙ g0.0
+    , (λ shut. ds.1 (g3.1 (g2.1 (g1.1 (g0.1 shut)))))
+    , refl
+    , (λ fresh d rel open_.
+        let h = (all fresh).2 d rel open_ in
+        let vals : FilterVals S hdr ft =
+            ( us_is, lv_is, sh_is, en_is, refl, refl
+            , type_is lv us hdr.level ft lv_is
+                (subst (λ u. ((hdr.level ≡ pos 0) × (ft ≡ 0)) ⊎ ((hdr.level ≢ pos 0) × (u ≡ true) × (ft ≡ 1))
+                              ⊎ ((hdr.level ≢ pos 0) × (u ≡ false) × (ft ≡ 2))) us_is ways) ) in
+        subst (λ x. Rel z x.1 × FilterVals x.0 hdr ft) (sym (header_is d))
+          (h.1, subst (λ s. FilterVals s hdr ft) h.0 vals))
+    , (λ fresh d. subst (λ x. Goes a z d x.1) (sym (header_is d)) (goes_of (get_bit spec_prims >>= tail0) a z S (all fresh) d)) )

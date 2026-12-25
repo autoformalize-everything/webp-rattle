@@ -1,0 +1,98 @@
+//! `src/dsp/upsampling.c`: YUV to RGB upsampling functions, for RGBA.
+//!
+//! Not ported: the other color spaces, the `DUAL_SAMPLE_FUNC` samplers (they exist only without
+//! `FANCY_UPSAMPLING`), and the YUV444 converters (`WebPYuv444ToRgba_C`, ..), which only the
+//! rescaler uses.
+
+use crate::yuv::vp8_yuv_to_rgba;
+
+/// `LOAD_UV`: we process u and v together stashed into 32bit (16bit each).
+pub fn load_uv(u: u8, v: u8) -> u32
+    ensures { result ≡ u + 65536 * v }
+{
+    (u as u32) | ((v as u32) << 16)
+}
+
+/// `UpsampleRgbaLinePair_C`: `UPSAMPLE_FUNC(UpsampleRgbaLinePair_C, VP8YuvToRgba, 4)`, which is
+/// `WebPUpsamplers[MODE_RGBA]`. The fancy upsampler.
+///
+/// Given samples laid out in a square as:
+///  [a b]
+///  [c d]
+/// we interpolate u/v as:
+///  ([9*a + 3*b + 3*c +   d    3*a + 9*b + 3*c +   d] + [8 8]) / 16
+///  ([3*a +   b + 9*c + 3*d      a + 3*b + 3*c + 9*d]   [8 8]) / 16
+///
+/// The C's `top_dst` and `bottom_dst` point into one buffer, which is `dst` here, at
+/// `dst[top_dst..]` and `dst[bottom_dst..]`. The C passes NULL for both `bottom_y` and
+/// `bottom_dst` when there is no bottom row; here `bottom_y` is `None` and `bottom_dst` is not
+/// used.
+///
+/// No sum below can carry out of its 16 bits: a sample is at most 255, so the largest is
+/// `4 * 255 + 8 + 4 * 255 = 2048`. The arithmetic is the C's `uint32_t` one, and no operation
+/// wraps.
+pub fn upsample_rgba_line_pair(
+    top_y: &[u8],
+    bottom_y: Option<&[u8]>,
+    top_u: &[u8],
+    top_v: &[u8],
+    cur_u: &[u8],
+    cur_v: &[u8],
+    dst: &mut [u8],
+    top_dst: usize,
+    bottom_dst: usize,
+    len: usize,
+)
+    ensures rows {
+        dst.new ≡ specs.upsample_rows top_y.now (specs.row_now bottom_y) top_u.now top_v.now cur_u.now cur_v.now dst.old top_dst bottom_dst len
+    }
+    ensures spec {
+        specs.UpsamplesFrame top_y.now (specs.row_now bottom_y) top_u.now top_v.now cur_u.now cur_v.now dst.old top_dst bottom_dst len dst.new
+    }
+{
+    let last_pixel_pair = (len - 1) >> 1;
+    let mut tl_uv = load_uv(top_u[0], top_v[0]); // top-left sample
+    let mut l_uv = load_uv(cur_u[0], cur_v[0]); // left-sample
+    {
+        let uv0 = (3 * tl_uv + l_uv + 0x00020002u32) >> 2;
+        vp8_yuv_to_rgba(top_y[0], (uv0 & 0xff) as u8, (uv0 >> 16) as u8, dst, top_dst);
+    }
+    if let Some(bottom_y) = bottom_y {
+        let uv0 = (3 * l_uv + tl_uv + 0x00020002u32) >> 2;
+        vp8_yuv_to_rgba(bottom_y[0], (uv0 & 0xff) as u8, (uv0 >> 16) as u8, dst, bottom_dst);
+    }
+    let mut x = 1;
+    'pairs: while x <= last_pixel_pair {
+        let t_uv = load_uv(top_u[x], top_v[x]); // top sample
+        let uv = load_uv(cur_u[x], cur_v[x]); // sample
+        // precompute invariant values associated with first and second diagonals
+        let avg = tl_uv + t_uv + l_uv + uv + 0x00080008u32;
+        let diag_12 = (avg + 2 * (t_uv + l_uv)) >> 3;
+        let diag_03 = (avg + 2 * (tl_uv + uv)) >> 3;
+        {
+            let uv0 = (diag_12 + tl_uv) >> 1;
+            let uv1 = (diag_03 + t_uv) >> 1;
+            vp8_yuv_to_rgba(top_y[2 * x - 1], (uv0 & 0xff) as u8, (uv0 >> 16) as u8, dst, top_dst + (2 * x - 1) * 4);
+            vp8_yuv_to_rgba(top_y[2 * x], (uv1 & 0xff) as u8, (uv1 >> 16) as u8, dst, top_dst + (2 * x) * 4);
+        }
+        if let Some(bottom_y) = bottom_y {
+            let uv0 = (diag_03 + l_uv) >> 1;
+            let uv1 = (diag_12 + uv) >> 1;
+            vp8_yuv_to_rgba(bottom_y[2 * x - 1], (uv0 & 0xff) as u8, (uv0 >> 16) as u8, dst, bottom_dst + (2 * x - 1) * 4);
+            vp8_yuv_to_rgba(bottom_y[2 * x], (uv1 & 0xff) as u8, (uv1 >> 16) as u8, dst, bottom_dst + (2 * x) * 4);
+        }
+        tl_uv = t_uv;
+        l_uv = uv;
+        x += 1;
+    }
+    if (len & 1) == 0 {
+        {
+            let uv0 = (3 * tl_uv + l_uv + 0x00020002u32) >> 2;
+            vp8_yuv_to_rgba(top_y[len - 1], (uv0 & 0xff) as u8, (uv0 >> 16) as u8, dst, top_dst + (len - 1) * 4);
+        }
+        if let Some(bottom_y) = bottom_y {
+            let uv0 = (3 * l_uv + tl_uv + 0x00020002u32) >> 2;
+            vp8_yuv_to_rgba(bottom_y[len - 1], (uv0 & 0xff) as u8, (uv0 >> 16) as u8, dst, bottom_dst + (len - 1) * 4);
+        }
+    }
+}

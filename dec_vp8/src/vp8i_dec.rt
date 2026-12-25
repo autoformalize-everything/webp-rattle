@@ -1,0 +1,334 @@
+//! `src/dec/vp8i_dec.h`: VP8 decoder, internal header. The types of the decoder.
+
+use crate::common_dec::{
+    MAX_NUM_PARTITIONS, MB_FEATURE_TREE_PROBS, NUM_BANDS, NUM_CTX, NUM_MB_SEGMENTS,
+    NUM_MODE_LF_DELTAS, NUM_PROBAS, NUM_REF_LF_DELTAS, NUM_TYPES,
+};
+use crate::AlphaState;
+use dec_common::VP8StatusCode;
+use dsp_dec::BPS;
+use utils_vp8::VP8BitReader;
+
+//------------------------------------------------------------------------------
+// Various defines and enums
+
+// YUV-cache parameters. Cache is 32-bytes wide (= one cacheline).
+// Constraints are: We need to store one 16x16 block of luma samples (y),
+// and two 8x8 chroma blocks (u/v). These are better be 16-bytes aligned,
+// in order to be SIMD-friendly. We also need to store the top, left and
+// top-left samples (from previously decoded blocks), along with four
+// extra top-right samples for luma (intra4x4 prediction only).
+// One possible layout is, using 32 * (17 + 9) bytes:
+//
+//   .+------   <- only 1 pixel high
+//   .|yyyyt.
+//   .|yyyyt.
+//   .|yyyyt.
+//   .|yyyy..
+//   .+--.+--   <- only 1 pixel high
+//   .|uu.|vv
+//   .|uu.|vv
+//
+// Every character is a 4x4 block, with legend:
+//  '.' = unused
+//  'y' = y-samples   'u' = u-samples     'v' = u-samples
+//  '|' = left sample,   '-' = top sample,    '+' = top-left sample
+//  't' = extra top-right sample for 4x4 modes
+pub const YUV_SIZE: usize = BPS * 17 + BPS * 9;
+pub const Y_OFF: usize = BPS * 1 + 8;
+pub const U_OFF: usize = Y_OFF + BPS * 16 + BPS;
+pub const V_OFF: usize = U_OFF + 16;
+
+//------------------------------------------------------------------------------
+// Headers
+
+/// `VP8FrameHeader`.
+#[derive(Clone, Copy, Debug)]
+pub struct VP8FrameHeader {
+    pub key_frame: bool,
+    pub profile: u8,
+    pub show: bool,
+    pub partition_length: u32,
+}
+
+/// `VP8PictureHeader`.
+#[derive(Clone, Copy, Debug)]
+pub struct VP8PictureHeader {
+    pub width: u16,
+    pub height: u16,
+    pub xscale: u8,
+    pub yscale: u8,
+    /// 0 = YCbCr
+    pub colorspace: u8,
+    pub clamp_type: u8,
+}
+
+/// `VP8SegmentHeader`: segment features.
+#[derive(Clone, Copy, Debug)]
+pub struct VP8SegmentHeader {
+    pub use_segment: bool,
+    /// whether to update the segment map or not
+    pub update_map: bool,
+    /// absolute or delta values for quantizer and filter
+    pub absolute_delta: bool,
+    /// quantization changes
+    pub quantizer: [i8; NUM_MB_SEGMENTS],
+    /// filter strength for segments
+    pub filter_strength: [i8; NUM_MB_SEGMENTS],
+}
+
+/// `VP8ProbaArray`: probas associated to one of the contexts.
+pub type VP8ProbaArray = [u8; NUM_PROBAS];
+
+/// `VP8BandProbas`: all the probas associated to one band.
+#[derive(Clone, Copy, Debug)]
+pub struct VP8BandProbas {
+    pub probas: [VP8ProbaArray; NUM_CTX],
+}
+
+/// `VP8Proba`: struct collecting all frame-persistent probabilities.
+#[derive(Clone, Debug)]
+pub struct VP8Proba {
+    pub segments: [u8; MB_FEATURE_TREE_PROBS],
+    /// Type: 0:Intra16-AC  1:Intra16-DC   2:Chroma   3:Intra4
+    pub bands: [[VP8BandProbas; NUM_BANDS]; NUM_TYPES],
+    /// The C has pointers here: `bands_ptr[t][b]` points to `bands[t][kBands[b]]`. This holds
+    /// the index `kBands[b]` in `bands[t]` instead.
+    pub bands_ptr: [[u8; 16 + 1]; NUM_TYPES],
+}
+
+/// `VP8FilterHeader`: filter parameters. `level` and `sharpness` are never negative, but they
+/// are kept as `i32` because `PrecomputeFilterStrengths` adds signed deltas to them.
+#[derive(Clone, Copy, Debug)]
+pub struct VP8FilterHeader {
+    /// 0=complex, 1=simple
+    pub simple: bool,
+    /// [0..63]
+    pub level: i32,
+    /// [0..7]
+    pub sharpness: i32,
+    pub use_lf_delta: bool,
+    pub ref_lf_delta: [i32; NUM_REF_LF_DELTAS],
+    pub mode_lf_delta: [i32; NUM_MODE_LF_DELTAS],
+}
+
+//------------------------------------------------------------------------------
+// Informations about the macroblocks.
+
+/// `VP8FInfo`: filter specs.
+#[derive(Clone, Copy, Debug)]
+pub struct VP8FInfo {
+    /// filter limit in [3..189], or 0 if no filtering
+    pub f_limit: u8,
+    /// inner limit in [1..63]
+    pub f_ilevel: u8,
+    /// do inner filtering?
+    pub f_inner: bool,
+    /// high edge variance threshold in [0..2]
+    pub hev_thresh: u8,
+}
+
+/// `VP8MB`: Top/Left Contexts used for syntax-parsing.
+#[derive(Clone, Copy, Debug)]
+pub struct VP8MB {
+    /// non-zero AC/DC coeffs (4bit for luma + 4bit for chroma)
+    pub nz: u8,
+    /// non-zero DC coeff (1bit)
+    pub nz_dc: u8,
+}
+
+/// `quant_t`: `[DC / AC]`, an `int[2]` in C.
+pub type QuantT = [i32; 2];
+
+/// `VP8QuantMatrix`: dequantization matrices.
+#[derive(Clone, Copy, Debug)]
+pub struct VP8QuantMatrix {
+    pub y1_mat: QuantT,
+    pub y2_mat: QuantT,
+    pub uv_mat: QuantT,
+    /// U/V quantizer value
+    pub uv_quant: i32,
+    /// dithering amplitude (0 = off, max=255). Dithering is not ported, so this stays 0.
+    pub dither: i32,
+}
+
+/// `VP8MBData`: data needed to reconstruct a macroblock.
+#[derive(Clone, Debug)]
+pub struct VP8MBData {
+    /// 384 coeffs = (16+4+4) * 4*4
+    pub coeffs: [i16; 384],
+    /// true if intra4x4
+    pub is_i4x4: bool,
+    /// one 16x16 mode (#0) or sixteen 4x4 modes
+    pub imodes: [u8; 16],
+    /// chroma prediction mode
+    pub uvmode: u8,
+    // bit-wise info about the content of each sub-4x4 blocks (in decoding order).
+    // Each of the 4x4 blocks for y/u/v is associated with a 2b code according to:
+    //   code=0 -> no coefficient
+    //   code=1 -> only DC
+    //   code=2 -> first three coefficients are non-zero
+    //   code=3 -> more than three coefficients are non-zero
+    // This allows to call specialized transform functions.
+    pub non_zero_y: u32,
+    pub non_zero_uv: u32,
+    /// local dithering strength (deduced from non_zero*)
+    pub dither: u8,
+    pub skip: bool,
+    pub segment: u8,
+}
+
+impl VP8MBData {
+    /// Everything zero. (The C does not initialize this memory: see `AllocateMemory`.)
+    pub fn new() -> VP8MBData {
+        VP8MBData {
+            coeffs: [0; 384],
+            is_i4x4: false,
+            imodes: [0; 16],
+            uvmode: 0,
+            non_zero_y: 0,
+            non_zero_uv: 0,
+            dither: 0,
+            skip: false,
+            segment: 0,
+        }
+    }
+}
+
+/// `VP8ThreadContext`: persistent information needed by the parallel processing. Threads are
+/// not ported (`mt_method` is 0), so that the C's `f_info` and `mb_data` here, which it swaps
+/// with those of the decoder, are always the decoder's own, and its copy of the `VP8Io` is
+/// not used.
+#[derive(Clone, Copy, Debug)]
+pub struct VP8ThreadContext {
+    /// cache row to process (in [0..2])
+    pub id: usize,
+    /// macroblock position of the row
+    pub mb_y: usize,
+    /// true if row-filtering is needed
+    pub filter_row: bool,
+}
+
+/// `VP8TopSamples`: saved top samples, per macroblock. Fits into a cache-line.
+#[derive(Clone, Copy, Debug)]
+pub struct VP8TopSamples {
+    pub y: [u8; 16],
+    pub u: [u8; 8],
+    pub v: [u8; 8],
+}
+
+//------------------------------------------------------------------------------
+// VP8Decoder: the main opaque structure handed over to user
+
+/// `VP8Decoder`.
+///
+/// The C carves one allocation (`mem`) into `intra_t`, `yuv_t`, `mb_info`, `f_info`, `yuv_b`,
+/// `mb_data`, the three caches and the alpha plane. Here each is a `Vec` of its own, and a
+/// pointer into one of them is an index:
+/// - `mb_info` has `mb_w + 1` entries and the C's pointer skips the first, so that the C's
+///   `mb_info[i]` (for `i` from -1, the left context) is `mb_info[i + 1]` here.
+/// - `cache_y`, `cache_u` and `cache_v` each start with the extra rows that the loop filter
+///   needs above the row of macroblocks (`kFilterExtraRows`); the C's pointers `cache_y`,
+///   `cache_u`, `cache_v` point after them, and are the indices `cache_y_off`, `cache_u_off`,
+///   `cache_v_off` here.
+/// - The alpha plane and the rest of the alpha decoder's state are in `alpha` (see `dec_vp8l`).
+///
+/// Not ported, and so without a field: `incremental`, `worker`, `mt_method` (0), the dithering
+/// state (`dither`, `dithering_rg`, `alpha_dithering`).
+pub struct VP8Decoder<'a> {
+    pub status: VP8StatusCode,
+    /// true if ready to decode a picture with VP8Decode()
+    pub ready: bool,
+    /// set when status is not OK.
+    pub error_msg: &'static str,
+
+    // Main data source
+    pub br: VP8BitReader<'a>,
+    /// The C's `io->data`, `io->data_size`: the input that `VP8GetHeaders` was given. `VP8Io`
+    /// holds no pointers here, so the decoder keeps it for `VP8Decode`.
+    pub data: &'a [u8],
+
+    // headers
+    pub frm_hdr: VP8FrameHeader,
+    pub pic_hdr: VP8PictureHeader,
+    pub filter_hdr: VP8FilterHeader,
+    pub segment_hdr: VP8SegmentHeader,
+
+    /// current cache row
+    pub cache_id: usize,
+    /// number of cached rows of 16 pixels (1, 2 or 3)
+    pub num_caches: usize,
+    /// Thread context
+    pub thread_ctx: VP8ThreadContext,
+
+    // dimension, in macroblock units.
+    pub mb_w: usize,
+    pub mb_h: usize,
+
+    // Macroblock to process/filter, depending on cropping and filter_type.
+    /// top-left MB that must be in-loop filtered
+    pub tl_mb_x: usize,
+    pub tl_mb_y: usize,
+    /// last bottom-right MB that must be decoded
+    pub br_mb_x: usize,
+    pub br_mb_y: usize,
+
+    /// number of partitions minus one.
+    pub num_parts_minus_one: u32,
+    /// per-partition boolean decoders.
+    pub parts: [VP8BitReader<'a>; MAX_NUM_PARTITIONS],
+
+    /// dequantization (one set of DC/AC dequant factor per segment)
+    pub dqm: [VP8QuantMatrix; NUM_MB_SEGMENTS],
+
+    // probabilities
+    pub proba: VP8Proba,
+    pub use_skip_proba: bool,
+    pub skip_p: u8,
+
+    // Boundary data cache and persistent buffers.
+    /// top intra modes values: 4 * mb_w
+    pub intra_t: Vec<u8>,
+    /// left intra modes values
+    pub intra_l: [u8; 4],
+
+    /// top y/u/v samples
+    pub yuv_t: Vec<VP8TopSamples>,
+
+    /// contextual macroblock info (mb_w + 1). The C's `mb_info[i]` is `mb_info[i + 1]`.
+    pub mb_info: Vec<VP8MB>,
+    /// filter strength info
+    pub f_info: Vec<VP8FInfo>,
+    /// main block for Y/U/V (size = YUV_SIZE)
+    pub yuv_b: Vec<u8>,
+
+    /// macroblock row for storing unfiltered samples, after `cache_y_off` bytes of extra rows
+    pub cache_y: Vec<u8>,
+    pub cache_u: Vec<u8>,
+    pub cache_v: Vec<u8>,
+    /// The C's pointers `cache_y`, `cache_u`, `cache_v`, as indices in the three buffers.
+    pub cache_y_off: usize,
+    pub cache_u_off: usize,
+    pub cache_v_off: usize,
+    pub cache_y_stride: usize,
+    pub cache_uv_stride: usize,
+
+    // Per macroblock non-persistent infos.
+    /// current position, in macroblock units
+    pub mb_x: usize,
+    pub mb_y: usize,
+    /// parsed reconstruction data
+    pub mb_data: Vec<VP8MBData>,
+
+    // Filtering side-info
+    /// 0=off, 1=simple, 2=complex
+    pub filter_type: usize,
+    /// precalculated per-segment/type
+    pub fstrengths: [[VP8FInfo; 2]; NUM_MB_SEGMENTS],
+
+    // Alpha
+    /// compressed alpha data (if present): the C's `alpha_data`, `alpha_data_size`
+    pub alpha_data: Option<&'a [u8]>,
+    /// The C's `alph_dec`, `alpha_plane`, `is_alpha_decoded`.
+    pub alpha: AlphaState<'a>,
+}

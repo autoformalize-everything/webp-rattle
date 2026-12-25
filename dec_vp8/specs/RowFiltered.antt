@@ -1,0 +1,294 @@
+-- One whole row in the caches and in the frame buffer: the window that the loop filter sees (the
+-- row, and the lines above it that were held back), the filter on it, and the lines that
+-- `FinishRow` holds back for the next row.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, transport, ◌∙◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.dec_vp8.specs.Blocks use copied_in
+from Rattle.dec_vp8.specs.Borders use copied_in_at
+from Rattle.dec_vp8.specs.Codes use Summary
+from Rattle.dec_vp8.specs.Edge use All, Same
+from Rattle.dec_vp8.specs.LoopFrame use
+    Stands, folds_normal_agree, folds_simple_agree, inner_at, lib_row_at, lib_row_length, params_at, win_u, win_v, win_y
+from Rattle.dec_vp8.specs.LoopRow use RowHolds, row_chroma, row_luma, turned_cache
+from Rattle.dec_vp8.specs.MbInfo use Quiet, StoresCoeffs, entry_filters_lib, lib_seen
+from Rattle.dec_vp8.specs.Residuals use some_same
+from Rattle.dec_vp8.specs.RowPlanes use times_up
+from Rattle.dec_vp8.specs.Strength use HoldsLimits, LevelInRange, Strengths
+from Rattle.dec_vp8.specs.Window use Room, Two, cell, sim_start
+from Rattle.dec_vp8.types use vp8i_dec-VP8FInfo as VP8FInfo, vp8i_dec-VP8MBData as VP8MBData
+from Rattle.webp_spec_vp8.specs.Basics use for_count, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.Header use LoopFilterHdr, SegmentHdr
+from Rattle.webp_spec_vp8.specs.LoopFilter use FilterParams, calculate_filter_parameters, loopfilter_process_row
+from Rattle.webp_spec_vp8.specs.ModeMV use B_PRED, MbInfo, mb_info_zero
+from Rattle.webp_spec_vp8.specs.Predict use Geom, Img
+from Rattle.webp_spec_vp8.specs.Quirks use lib_row
+
+-- ---- What the parser stored for the filter of a row
+
+-- The entry of column `c` is the one that `VP8DecodeMB` stores (`StoresFilter`) for a macroblock
+-- that `ParseResiduals` has read (`Summary`, `StoresCoeffs`).
+pub record EntryOf (seg : SegmentHdr) (lf : LoopFilterHdr) (tab : List (List VP8FInfo)) (f_info : List VP8FInfo) (c : ℕ)
+    (m : MbInfo) (T : List ℤ) : Type 0 where
+  pub blk : VP8MBData
+  pub row : List VP8FInfo
+  pub entry : VP8FInfo
+  pub at_row : get_elem? tab blk.segment ≡ Some row
+  pub at_entry : get_elem? row (cond blk.is_i4x4 1 0) ≡ Some entry
+  pub stored : get_elem? f_info c ≡ Some (record entry { f_inner = entry.f_inner || not (Quiet blk) })
+  pub small : blk.segment < 4
+  pub segment : m.segment_id ≡ blk.segment
+  pub kind : eqb m.y_mode B_PRED ≡ blk.is_i4x4
+  pub level : LevelInRange seg lf blk.segment
+  pub coeffs : StoresCoeffs m T blk.coeffs
+  pub codes : Summary blk.coeffs blk.non_zero_y blk.non_zero_uv m.eob_mask
+
+-- Then the row's entries are the specification's parameters and inner-edge tests under
+-- `libwebp_quirks`, for every column.
+pub row_holds_lib : (seg : SegmentHdr) (lf : LoopFilterHdr) (tab : List (List VP8FInfo)) (f_info : List VP8FInfo) (n : ℕ)
+    (mbi : List MbInfo) (coeffs : List (List ℤ)) → length mbi ≡ n → Strengths seg lf tab
+    → ((c : ℕ) → c < n → EntryOf seg lf tab f_info c (get_or mbi c mb_info_zero) (get_or coeffs c []))
+    → RowHolds f_info 0 (0 + n) (params_at seg lf (lib_row mbi coeffs)) (inner_at (lib_row mbi coeffs))
+row_holds_lib seg lf tab f_info n mbi coeffs is_n strengths entries c info lo hi at =
+    let m : MbInfo = get_or mbi c mb_info_zero in
+    let T : List ℤ = get_or coeffs c [] in
+    let e = entries c (omega (hi)) in
+    let info_is = some_same (get_elem? f_info c) _ info e.stored at in
+    let seen : get_or (lib_row mbi coeffs) c mb_info_zero ≡ lib_seen m T = lib_row_at mbi coeffs c (omega (hi, is_n)) in
+    let h = entry_filters_lib seg lf tab e.blk m T e.row e.entry strengths e.at_row e.at_entry e.small e.segment e.kind e.level e.coeffs e.codes in
+    transport
+      (λ i. let m : MbInfo = sym seen i in
+            let fp : FilterParams = calculate_filter_parameters seg lf m in
+            HoldsLimits fp.edge_limit fp.interior_limit fp.hev_threshold (info_is i)
+            × ((info_is i).f_inner ≡ (not (eqb m.eob_mask 0) || eqb m.y_mode B_PRED)))
+      (h.1, h.0)
+
+-- ---- Lines
+
+-- The `t` lines above a row and the row's `z` lines, `w` pixels each, are the same in two buffers.
+abbrev pub Lines : (t z w q1 s1 q2 s2 : ℕ) (b1 b2 : List ℕ) → Type 0
+Lines t z w q1 s1 q2 s2 b1 b2 =
+    (r c : ℕ) → r < t + z → c < w → get_or b1 (q1 - t * s1 + r * s1 + c) 0 ≡ get_or b2 (q2 - t * s2 + r * s2 + c) 0
+
+row_split : (t r s : ℕ) → t ≤ r → r * s ≡ t * s + (r - t) * s
+row_split t r s le =
+    let is : r ≡ t + (r - t) = omega (le) in
+    ap (λ r. r * s) is ∙ split t (r - t) s
+  where
+    split : (a b s : ℕ) → (a + b) * s ≡ a * s + b * s
+    split a b s = grind
+
+-- Put together from the lines held back and the pixels of `n` macroblocks of `z` x `z`.
+pub lines_join : (t z n q1 s1 q2 s2 : ℕ) (b1 b2 : List ℕ) → 0 < z → t * s1 ≤ q1 → t * s2 ≤ q2
+    → ((r c : ℕ) → r < t → c < z * n → get_or b1 (q1 - t * s1 + r * s1 + c) 0 ≡ get_or b2 (q2 - t * s2 + r * s2 + c) 0)
+    → ((x r c : ℕ) → x < n → r < z → c < z → get_or b1 (q1 + x * z + r * s1 + c) 0 ≡ get_or b2 (q2 + x * z + r * s2 + c) 0)
+    → Lines t z (z * n) q1 s1 q2 s2 b1 b2
+lines_join t z n q1 s1 q2 s2 b1 b2 some in1 in2 above pix r c lr lc =
+    let ways : (r < t) ⊎ (t ≤ r) = omega in
+    elim ways [
+      inl lt ↦ above r c lt lc
+    | inr ge ↦
+        (let d = cut c z n some lc in
+         let x : ℕ = d.0 in
+         let j : ℕ = d.1 in
+         let i : ℕ = r - t in
+         let e1 : q1 - t * s1 + r * s1 + c ≡ q1 + x * z + i * s1 + j = omega (row_split t r s1 ge, in1, d.4) in
+         let e2 : q2 + x * z + i * s2 + j ≡ q2 - t * s2 + r * s2 + c = omega (row_split t r s2 ge, in2, d.4) in
+         ap (λ k. get_or b1 k 0) e1 ∙ pix x i j d.2 (omega (lr, ge)) d.3 ∙ ap (λ k. get_or b2 k 0) e2)
+    ]
+  where
+    cut : (c z n : ℕ) → 0 < z → c < z * n → (x j : ℕ) × (x < n) × (j < z) × (c ≡ x * z + j)
+    cut c z zero some lt = absurd (omega (lt))
+    cut c z (suc n) some lt =
+        let e : z * suc n ≡ z * n + z = grind in
+        let ways : (c < z * n) ⊎ (z * n ≤ c) = omega in
+        elim ways [
+          inl lo ↦ (let d = cut c z n some lo in (d.0, d.1, omega (d.2), d.3, d.4))
+        | inr hi ↦ (let m : n * z ≡ z * n = grind in (n, c - z * n, omega, omega (lt, e, hi), omega (hi, m)))
+        ]
+
+-- The window lies in both planes.
+pub lines_room : (t z w q1 s1 q2 s2 r c : ℕ) (b1 b2 : List ℕ) → t * s1 ≤ q1 → t * s2 ≤ q2 → w ≤ s1 → w ≤ s2
+    → q1 + z * s1 ≤ length b1 → q2 + z * s2 ≤ length b2 → r < t + z → c < w
+    → (q1 - t * s1 + r * s1 + c < length b1) × (q2 - t * s2 + r * s2 + c < length b2)
+lines_room t z w q1 s1 q2 s2 r c b1 b2 in1 in2 w1 w2 l1 l2 lr lc =
+    ( omega (times_up (suc r) (t + z) s1 lr, more r s1, split t z s1, in1, w1, l1, lc)
+    , omega (times_up (suc r) (t + z) s2 lr, more r s2, split t z s2, in2, w2, l2, lc) )
+  where
+    more : (r s : ℕ) → suc r * s ≡ r * s + s
+    more r s = grind
+    split : (a b s : ℕ) → (a + b) * s ≡ a * s + b * s
+    split a b s = grind
+
+-- ---- The lines held back
+
+-- "rotate top samples if needed": the last `t` lines of the slot now stand above the first slot.
+-- `a` is the number of lines above the row that the two share (none above the frame's first row).
+pub held_back : (a t z w at id s q2 s2 : ℕ) (b F : List ℕ) → t ≤ z → a * s ≤ at → t * s ≤ at → a * s2 ≤ q2 → w ≤ s
+    → at + id * z * s + z * s ≤ length b
+    → Lines a z w (at + id * z * s) s q2 s2 b F
+    → (r c : ℕ) → r < t → c < w
+    → get_or (turned_cache true t z at id s b) (at - t * s + r * s + c) 0 ≡ get_or F (q2 + z * s2 - t * s2 + r * s2 + c) 0
+held_back a t z w at id s q2 s2 b F le in0 in1 in2 narrow room lines r c lr lc =
+    let up : t * s ≤ z * s = times_up t z s le in
+    let up2 : t * s2 ≤ z * s2 = times_up t z s2 le in
+    let i : ℕ = r * s + c in
+    let L : ℕ = a + (z - t) + r in
+    let li : i < t * s = omega (times_up (suc r) t s lr, more r s, lc, narrow) in
+    let e1 : at - t * s + id * z * s + z * s + i ≡ at + id * z * s - a * s + L * s + c =
+        omega (in0, in1, up, three a z t r s le) in
+    let e2 : q2 - a * s2 + L * s2 + c ≡ q2 + z * s2 - t * s2 + r * s2 + c = omega (in2, up2, three a z t r s2 le) in
+    copied_in_at (t * s) (at - t * s) (at - t * s + id * z * s + z * s) i (at - t * s + r * s + c) (at - t * s + id * z * s + z * s + i) b li omega refl
+      (inl (omega (up))) (omega (li, in1, room, up))
+    ∙ ap (λ k. get_or b k 0) e1 ∙ lines L c (omega (lr, le)) lc ∙ ap (λ k. get_or F k 0) e2
+  where
+    more : (r s : ℕ) → suc r * s ≡ r * s + s
+    more r s = grind
+    split : (a b s : ℕ) → (a + b) * s ≡ a * s + b * s
+    split a b s = grind
+    three : (a z t r s : ℕ) → t ≤ z → (a + (z - t) + r) * s + t * s ≡ a * s + z * s + r * s
+    three a z t r s le =
+        let d : ℕ = z - t in
+        let is : z ≡ d + t = omega (le) in
+        let e : (a + d + r) * s ≡ a * s + d * s + r * s = split (a + d) r s ∙ ap (λ x. x + r * s) (split a d s) in
+        let e3 : z * s ≡ d * s + t * s = ap (λ z. z * s) is ∙ split d t s in
+        omega (e, e3)
+
+-- ---- Predicting the next row leaves this row's window alone
+
+-- `kept`: what `RowAgrees.above_y` says of the next row, whose first pixel is `q + z * s`.
+pub window_kept : (t z w q s : ℕ) (F F' : List ℕ) → t * s ≤ q → 0 < z → w + 2 ≤ s
+    → ((k : ℕ) → (k < q + z * s - s - 1) ⊎ ((q + z * s - s ≤ k) × (k < q + z * s - 1)) → get_or F' k 0 ≡ get_or F k 0)
+    → (r c : ℕ) → r < t + z → c < w → get_or F' (q - t * s + r * s + c) 0 ≡ get_or F (q - t * s + r * s + c) 0
+window_kept t z w q s F F' in_ some narrow kept r c lr lc =
+    let last : suc (t + z - 1) ≡ t + z = omega (some) in
+    let all : (t + z - 1) * s + s ≡ t * s + z * s = sym (more (t + z - 1) s) ∙ ap (λ a. a * s) last ∙ split t z s in
+    let ways : (r ≡ t + z - 1) ⊎ (suc r ≤ t + z - 1) = omega (lr) in
+    elim ways [
+      inl e ↦ (let same : r * s ≡ (t + z - 1) * s = ap (λ a. a * s) e in kept (q - t * s + r * s + c) (inr (omega (same, all, in_, lc), omega (same, all, in_, lc, narrow))))
+    | inr lt ↦ kept (q - t * s + r * s + c) (inl (omega (times_up (suc r) (t + z - 1) s lt, more r s, all, in_, lc, narrow)))
+    ]
+  where
+    more : (r s : ℕ) → suc r * s ≡ r * s + s
+    more r s = grind
+    split : (a b s : ℕ) → (a + b) * s ≡ a * s + b * s
+    split a b s = grind
+
+-- ---- The filter on the window
+
+-- Where the row stands, and that both buffers have room for it.
+pub record Spot (g : Geom) (row n id s us oy ou ov t tc : ℕ) (C F : Img) : Type 0 where
+  pub st : Stands g row n id s us oy ou ov t tc
+  pub y1 : oy + id * 16 * s + 16 * s ≤ length C.y
+  pub u1 : ou + id * 8 * us + 8 * us ≤ length C.u
+  pub v1 : ov + id * 8 * us + 8 * us ≤ length C.v
+  pub y2 : g.y_origin + g.stride * row * 16 + 16 * g.stride ≤ length F.y
+  pub u2 : g.uv_origin + g.uv_stride * row * 8 + 8 * g.uv_stride ≤ length F.u
+  pub v2 : g.uv_origin + g.uv_stride * row * 8 + 8 * g.uv_stride ≤ length F.v
+
+-- The caches `C` and the frame `F` agree on the three windows.
+abbrev pub Agree : (g : Geom) (row n id s us oy ou ov t tc : ℕ) (C F : Img) → Type 0
+Agree g row n id s us oy ou ov t tc C F =
+    Lines t 16 (16 * n) (oy + id * 16 * s) s (g.y_origin + g.stride * row * 16) g.stride C.y F.y
+    × Lines tc 8 (8 * n) (ou + id * 8 * us) us (g.uv_origin + g.uv_stride * row * 8) g.uv_stride C.u F.u
+    × Lines tc 8 (8 * n) (ov + id * 8 * us) us (g.uv_origin + g.uv_stride * row * 8) g.uv_stride C.v F.v
+
+-- The filter of the row writes nothing of the frame outside of the window's lines, and the sizes stay.
+pub record Outside (g : Geom) (row t tc : ℕ) (C D F F' : Img) : Type 0 where
+  pub sizes : (length F'.y ≡ length F.y) × (length F'.u ≡ length F.u) × (length F'.v ≡ length F.v)
+  pub caches : (length D.y ≡ length C.y) × (length D.u ≡ length C.u) × (length D.v ≡ length C.v)
+  pub y : (k : ℕ) → (k < g.y_origin + g.stride * row * 16 - t * g.stride) ⊎ (g.y_origin + g.stride * row * 16 + 16 * g.stride ≤ k)
+      → get_or F'.y k 0 ≡ get_or F.y k 0
+  pub u : (k : ℕ)
+      → (k < g.uv_origin + g.uv_stride * row * 8 - tc * g.uv_stride) ⊎ (g.uv_origin + g.uv_stride * row * 8 + 8 * g.uv_stride ≤ k)
+      → get_or F'.u k 0 ≡ get_or F.u k 0
+  pub v : (k : ℕ)
+      → (k < g.uv_origin + g.uv_stride * row * 8 - tc * g.uv_stride) ⊎ (g.uv_origin + g.uv_stride * row * 8 + 8 * g.uv_stride ≤ k)
+      → get_or F'.v k 0 ≡ get_or F.v k 0
+
+-- The caches after `FilterRow`, as the contract of `finish_row` has them.
+abbrev pub port_filter : (filter_type : ℕ) (P : ℕ → FilterParams) (inner : ℕ → Bool) (row n id s us oy ou ov : ℕ) (C : Img) → Img
+port_filter filter_type P inner row n id s us oy ou ov C =
+    record {
+      y = row_luma P inner filter_type 0 n row (oy + id * 16 * s) s C.y;
+      u = row_chroma P inner filter_type 0 n row (ou + id * 8 * us) us C.u;
+      v = row_chroma P inner filter_type 0 n row (ov + id * 8 * us) us C.v;
+    }
+
+mod _ (g : Geom) (row n id s us oy ou ov t tc : ℕ) (C F : Img) (spot : Spot g row n id s us oy ou ov t tc C F)
+      (seg : SegmentHdr) (lf : LoopFilterHdr) (seen : List MbInfo) (is_n : length seen ≡ n)
+      (same : Agree g row n id s us oy ou ov t tc C F) where
+
+  roomy : Room (win_y g row n id s us oy ou ov t tc spot.st) C.y F.y
+  roomy r c lr lc =
+      lines_room t 16 (16 * n) (oy + id * 16 * s) s (g.y_origin + g.stride * row * 16) g.stride r c C.y F.y spot.st.ly1 spot.st.ly2
+        spot.st.wy1 spot.st.wy2 spot.y1 spot.y2 lr lc
+  roomu : Room (win_u g row n id s us oy ou ov t tc spot.st) C.u F.u
+  roomu r c lr lc =
+      lines_room tc 8 (8 * n) (ou + id * 8 * us) us (g.uv_origin + g.uv_stride * row * 8) g.uv_stride r c C.u F.u spot.st.lu1 spot.st.lu2
+        spot.st.wu1 spot.st.wu2 spot.u1 spot.u2 lr lc
+  roomv : Room (win_v g row n id s us oy ou ov t tc spot.st) C.v F.v
+  roomv r c lr lc =
+      lines_room tc 8 (8 * n) (ov + id * 8 * us) us (g.uv_origin + g.uv_stride * row * 8) g.uv_stride r c C.v F.v spot.st.lv1 spot.st.lu2
+        spot.st.wu1 spot.st.wu2 spot.v1 spot.v2 lr lc
+
+  sy : Same (win_y g row n id s us oy ou ov t tc spot.st) C.y F.y C.y F.y
+  sy = sim_start (win_y g row n id s us oy ou ov t tc spot.st) All All C.y F.y (λ r c lr lc k. same.0 r c lr lc)
+  su : Same (win_u g row n id s us oy ou ov t tc spot.st) C.u F.u C.u F.u
+  su = sim_start (win_u g row n id s us oy ou ov t tc spot.st) All All C.u F.u (λ r c lr lc k. same.1 r c lr lc)
+  sv : Same (win_v g row n id s us oy ou ov t tc spot.st) C.v F.v C.v F.v
+  sv = sim_start (win_v g row n id s us oy ou ov t tc spot.st) All All C.v F.v (λ r c lr lc k. same.2 r c lr lc)
+
+  -- A pixel from the next row on is outside of the window.
+  outside : (t z w q s k : ℕ) → t * s ≤ q → w ≤ s → (k < q - t * s) ⊎ (q + z * s ≤ k) → (r c : ℕ) → r < t + z → c < w → k ≢ q - t * s + r * s + c
+  outside t z w q s k in_ narrow ge r c lr lc e =
+      let more : suc r * s ≡ r * s + s = grind in
+      let split : (t + z) * s ≡ t * s + z * s = grind in
+      omega (times_up (suc r) (t + z) s lr, more, split, in_, narrow, ge, lc, e)
+
+  abbrev pub After : Img
+  After = loopfilter_process_row g F.y F.u F.v seg lf row seen
+
+  -- The normal filter.
+  pub filtered_normal : (filter_type : ℕ) → filter_type ≢ 1 → lf.use_simple ≡ false → (row ≢ 0 → 4 ≤ t) → (row ≢ 0 → 4 ≤ tc)
+      → let D : Img = port_filter filter_type (params_at seg lf seen) (inner_at seen) row n id s us oy ou ov C in
+        Agree g row n id s us oy ou ov t tc D After × Outside g row t tc C D F After
+  filtered_normal filter_type other normal above above_c =
+      let off : eqb filter_type 1 ≡ false = grind (other) in
+      let D : Img = port_filter filter_type (params_at seg lf seen) (inner_at seen) row n id s us oy ou ov C in
+      let r = folds_normal_agree g row n id s us oy ou ov t tc spot.st seg lf seen is_n C.y C.u C.v D.y D.u D.v F normal above above_c
+                (simp (off) refl, simp (off) refl, simp (off) refl) C.y F.y C.u F.u C.v F.v roomy roomu roomv sy su sv in
+      ( ( (λ a b la lb. r.0.same a b la lb refl), (λ a b la lb. r.1.same a b la lb refl), (λ a b la lb. r.2.same a b la lb refl) )
+      , record {
+          sizes = (r.0.len2, r.1.len2, r.2.len2);
+          caches = (r.0.len1, r.1.len1, r.2.len1);
+          y = λ k ge. r.0.kept2 k (λ a b la lb _. outside t 16 (16 * n) (g.y_origin + g.stride * row * 16) g.stride k spot.st.ly2 spot.st.wy2 ge a b la lb);
+          u = λ k ge. r.1.kept2 k (λ a b la lb _. outside tc 8 (8 * n) (g.uv_origin + g.uv_stride * row * 8) g.uv_stride k spot.st.lu2 spot.st.wu2 ge a b la lb);
+          v = λ k ge. r.2.kept2 k (λ a b la lb _. outside tc 8 (8 * n) (g.uv_origin + g.uv_stride * row * 8) g.uv_stride k spot.st.lu2 spot.st.wu2 ge a b la lb);
+        } )
+
+  -- The simple filter: chroma is left alone by both.
+  pub filtered_simple : lf.use_simple ≡ true → (row ≢ 0 → 2 ≤ t)
+      → let D : Img = port_filter 1 (params_at seg lf seen) (inner_at seen) row n id s us oy ou ov C in
+        Agree g row n id s us oy ou ov t tc D After × Outside g row t tc C D F After
+  filtered_simple simple above =
+      let D : Img = port_filter 1 (params_at seg lf seen) (inner_at seen) row n id s us oy ou ov C in
+      let r = folds_simple_agree g row n id s us oy ou ov t tc spot.st seg lf seen is_n C.y C.u C.v D.y D.u D.v F simple above
+                (refl, refl, refl) C.y F.y roomy sy in
+      ( ( (λ a b la lb. r.0.same a b la lb refl)
+        , (λ a b la lb. same.1 a b la lb ∙ ap (λ l. get_or l (g.uv_origin + g.uv_stride * row * 8 - tc * g.uv_stride + a * g.uv_stride + b) 0) (sym r.3))
+        , (λ a b la lb. same.2 a b la lb ∙ ap (λ l. get_or l (g.uv_origin + g.uv_stride * row * 8 - tc * g.uv_stride + a * g.uv_stride + b) 0) (sym r.4)) )
+      , record {
+          sizes = (r.0.len2, ap length r.3, ap length r.4);
+          caches = (r.0.len1, refl, refl);
+          y = λ k ge. r.0.kept2 k (λ a b la lb _. outside t 16 (16 * n) (g.y_origin + g.stride * row * 16) g.stride k spot.st.ly2 spot.st.wy2 ge a b la lb);
+          u = λ k ge. ap (λ l. get_or l k 0) r.3;
+          v = λ k ge. ap (λ l. get_or l k 0) r.4;
+        } )

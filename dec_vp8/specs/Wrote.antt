@@ -1,0 +1,214 @@
+-- A law of the specification's `block_tokens` alone: where a block writes. A run from position `c`
+-- that ends at position `e` writes at most the places `zigzag k` for `c ≤ k < e`, and `zigzag 15`
+-- if `e` is 15. No code here. (The induction of DcOnly.antt, with a general statement.)
+
+from Rattle.webp_spec_vp8.specs.Basics use bool_to_nat, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.BoolDecoder use BoolDecoder, BoolM, bool_get, pure, spec_prims
+from Rattle.webp_spec_vp8.specs.Tables use bands_x, zigzag
+from Rattle.webp_spec_vp8.specs.Tokens use ENTROPY_NODES, block_tokens, token_value
+from Rattle.dec_vp8.specs.TokenLaws use
+    bt_after, bt_after_last, bt_after_more, bt_sign_is, bt_top, bt_value, bt_value_is, bt_zero, coeff, row,
+    zero_last, zero_more
+from Rattle.dec_vp8.specs.MbLaws use Res, zigzag_lt, zigzag_pos
+from RattleIntegers.Integer use neg_ℤ
+from native.List use get_or-set-ne
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+cond_one : (P : Res → Type 0) (t : Bool) (X Y : BoolM (ℕ × List ℤ)) (d : BoolDecoder)
+    → P (X d) → P (Y d) → P (cond t X Y d)
+cond_one P true X Y d px py = px
+cond_one P false X Y d px py = py
+
+-- `p` is none of the places that a run from `c` to `e` at `base` may write.
+abbrev pub Apart : (base c e p : ℕ) → Type 0
+Apart base c e p = (k : ℕ) → c ≤ k → k < 16 → (k < e) ⊎ (e ≡ 15) → p ≢ base + get_or zigzag k 0
+
+mod _ (probs : List ℕ) (tp : ℕ) (dqf : ℤ × ℤ) (base : ℕ) where
+
+  abbrev pub Keeps : (c : ℕ) (T : List ℤ) (r : Res) → Type 0
+  Keeps c T r =
+      ((p : ℕ) → Apart base c r.0.0 p → get_or r.0.1 p (pos 0) ≡ get_or T p (pos 0)) × (c ≤ r.0.0)
+
+  abbrev pub Stm : (f : ℕ) (chk : Bool) → Type 0
+  Stm f chk = (c at : ℕ) (T : List ℤ) (d : BoolDecoder) → c < 16
+      → Keeps c T (block_tokens spec_prims probs tp dqf base f c at chk T d)
+
+  moved : (c : ℕ) (T : List ℤ) (r s : Res) → r ≡ s → Keeps c T s → Keeps c T r
+  moved c T r s e h = subst (λ x. Keeps c T x) (sym e) h
+
+  after : (f : ℕ) → Stm f false → (c : ℕ) (T : List ℤ) (sv : ℤ) (is_one : Bool) (d : BoolDecoder) → c < 16
+      → Keeps c T (bt_after probs tp dqf base f c T sv is_one d)
+  after f ih c T sv is_one d hi =
+      let T2 : List ℤ = set T (base + get_or zigzag c 0) (coeff dqf c sv) in
+      let cases : (c < 15) ⊎ (c ≡ 15) = omega (hi) in
+      elim cases [
+        inl few ↦
+          let at2 : ℕ = tp + ENTROPY_NODES * (if is_one then 1 else 2) + get_or bands_x (c + 1) 0 in
+          let h = ih (c + 1) at2 T2 d (omega (few)) in
+          moved c T (bt_after probs tp dqf base f c T sv is_one d)
+            (block_tokens spec_prims probs tp dqf base f (c + 1) at2 false T2 d)
+            (ap (λ g. g d) (bt_after_more probs tp dqf base f c T sv is_one few))
+            ( (λ p apart.
+                h.0 p (λ k lo hi2 in_run. apart k (omega (lo)) hi2 in_run)
+                ∙ get_or-set-ne T (base + get_or zigzag c 0) p (coeff dqf c sv) (pos 0)
+                    (λ same. apart c omega hi (inl (omega (h.1))) (sym same)))
+            , omega (h.1) )
+      | inr last ↦
+          moved c T (bt_after probs tp dqf base f c T sv is_one d) ((15, T2), d)
+            (ap (λ g. g d) (bt_after_last probs tp dqf base f c T sv is_one last))
+            ( (λ p apart.
+                get_or-set-ne T (base + get_or zigzag c 0) p (coeff dqf c sv) (pos 0)
+                  (λ same. apart c omega hi (inr refl) (sym same)))
+            , omega (last) )
+      ]
+
+  value : (f : ℕ) → Stm f false → (c at : ℕ) (T : List ℤ) (d : BoolDecoder) → c < 16
+      → Keeps c T (bt_value probs tp dqf base f c at T d)
+  value f ih c at T d hi =
+      let tv = token_value spec_prims (row probs at) 0 d in
+      let sv : ℤ = cond (bool_get tv.1 128).0 (neg_ℤ tv.0.0) tv.0.0 in
+      moved c T (bt_value probs tp dqf base f c at T d)
+        (bt_after probs tp dqf base f c T sv tv.0.1 (bool_get tv.1 128).1)
+        (bt_value_is probs tp dqf base f c at T d ∙ bt_sign_is probs tp dqf base f c T tv.0.0 tv.0.1 tv.1)
+        (after f ih c T sv tv.0.1 (bool_get tv.1 128).1 hi)
+
+  zero_case : (f : ℕ) → Stm f true → (c : ℕ) (T : List ℤ) (d : BoolDecoder) → c < 16
+      → Keeps c T
+          ((if ltb c 15 then
+              block_tokens spec_prims probs tp dqf base f (c + 1) (tp + get_or bands_x (c + 1) 0) true T
+              else pure (c, T)) d)
+  zero_case f ih c T d hi =
+      let cases : (c < 15) ⊎ (c ≡ 15) = omega (hi) in
+      elim cases [
+        inl few ↦
+          let h = ih (c + 1) (tp + get_or bands_x (c + 1) 0) T d (omega (few)) in
+          moved c T
+            ((if ltb c 15 then
+                block_tokens spec_prims probs tp dqf base f (c + 1) (tp + get_or bands_x (c + 1) 0) true T
+                else pure (c, T)) d)
+            (block_tokens spec_prims probs tp dqf base f (c + 1) (tp + get_or bands_x (c + 1) 0) true T d)
+            (ap (λ g. g d) (zero_more probs tp dqf base f c T few))
+            ( (λ p apart. h.0 p (λ k lo hi2 in_run. apart k (omega (lo)) hi2 in_run))
+            , omega (h.1) )
+      | inr last ↦
+          moved c T
+            ((if ltb c 15 then
+                block_tokens spec_prims probs tp dqf base f (c + 1) (tp + get_or bands_x (c + 1) 0) true T
+                else pure (c, T)) d)
+            ((15, T), d)
+            (ap (λ g. g d) (zero_last probs tp dqf base f c T last))
+            ((λ p apart. refl), omega (last))
+      ]
+
+  step_true : (f : ℕ) → Stm f true → Stm f false → Stm (suc f) true
+  step_true f iht ihf c at T d hi =
+      let b = bool_get d (get_or probs (at + 1) 0) in
+      moved c T (block_tokens spec_prims probs tp dqf base (suc f) c at true T d)
+        (cond (eqb (bool_to_nat b.0) 0)
+          (if ltb c 15 then
+            block_tokens spec_prims probs tp dqf base f (c + 1) (tp + get_or bands_x (c + 1) 0) true T
+            else pure (c, T))
+          (bt_value probs tp dqf base f c at T) b.1)
+        (bt_zero probs tp dqf base f c at T d)
+        (cond_one (Keeps c T) (eqb (bool_to_nat b.0) 0)
+          (if ltb c 15 then
+            block_tokens spec_prims probs tp dqf base f (c + 1) (tp + get_or bands_x (c + 1) 0) true T
+            else pure (c, T))
+          (bt_value probs tp dqf base f c at T)
+          b.1
+          (zero_case f iht c T b.1 hi)
+          (value f ihf c at T b.1 hi))
+
+  step_false : (f : ℕ) → Stm (suc f) true → Stm (suc f) false
+  step_false f st c at T d hi =
+      let b = bool_get d (get_or probs (at + 0) 0) in
+      moved c T (block_tokens spec_prims probs tp dqf base (suc f) c at false T d)
+        (cond (eqb (bool_to_nat b.0) 0) (pure (c, T))
+          (block_tokens spec_prims probs tp dqf base (suc f) c at true T) b.1)
+        (bt_top probs tp dqf base f c at T d)
+        (cond_one (Keeps c T) (eqb (bool_to_nat b.0) 0)
+          (pure (c, T)) (block_tokens spec_prims probs tp dqf base (suc f) c at true T)
+          b.1
+          ((λ p apart. refl), omega)
+          (st c at T b.1 hi))
+
+  zero_fuel : (chk : Bool) → Stm zero chk
+  unfolding block_tokens
+  zero_fuel chk c at T d hi = ((λ p apart. refl), omega)
+
+  both : (f : ℕ) → Stm f true × Stm f false
+  both zero = (zero_fuel true, zero_fuel false)
+  both (suc f) =
+      let ih = both f in
+      let t = step_true f ih.0 ih.1 in
+      (t, step_false f t)
+
+  pub bt_keeps_all : (f : ℕ) (chk : Bool) → Stm f chk
+  bt_keeps_all f true = (both f).0
+  bt_keeps_all f false = (both f).1
+
+-- A place that the run may not write is as before.
+pub bt_wrote : (probs : List ℕ) (tp : ℕ) (dqf : ℤ × ℤ) (base f c at : ℕ) (chk : Bool) (T : List ℤ)
+    (d : BoolDecoder) → c < 16 → (p : ℕ)
+    → Apart base c (block_tokens spec_prims probs tp dqf base f c at chk T d).0.0 p
+    → get_or (block_tokens spec_prims probs tp dqf base f c at chk T d).0.1 p (pos 0) ≡ get_or T p (pos 0)
+bt_wrote probs tp dqf base f c at chk T d hi =
+    (bt_keeps_all probs tp dqf base f chk c at T d hi).0
+
+-- ---- The same for a block at base 0, as the port's `GetCoeffs` sees it: `out` before and after
+
+-- The first three places of the scan are 0, 1 and 4.
+pub zigzag_low : (k : ℕ) → k < 3 → (get_or zigzag k 0 ≡ 0) ⊎ (get_or zigzag k 0 ≡ 1) ⊎ (get_or zigzag k 0 ≡ 4)
+unfolding zigzag
+zigzag_low zero h = inl refl
+zigzag_low (suc zero) h = inr (inl refl)
+zigzag_low (suc (suc zero)) h = inr (inr refl)
+zigzag_low (suc (suc (suc k))) h = absurd (omega (h))
+
+pub zigzag_zero : get_or zigzag 0 0 ≡ 0
+unfolding zigzag
+zigzag_zero = refl
+
+-- What a block from `first` that ended at `e` left of `old` in `new`:
+--   everything from 16 on; all but the places 0, 1, 4 if `e ≤ 3`; all but the place 0 if `e ≤ 1`;
+--   everything if `e` is 0; the place 0 if `first` is 1.
+abbrev pub Wrote : (first e : ℕ) (old new : List ℤ) → Type 0
+Wrote first e old new =
+    ((p : ℕ) → 16 ≤ p → get_or new p (pos 0) ≡ get_or old p (pos 0))
+    × (e ≤ 3 → (p : ℕ) → p ≢ 0 → p ≢ 1 → p ≢ 4 → get_or new p (pos 0) ≡ get_or old p (pos 0))
+    × (e ≤ 1 → (p : ℕ) → p ≢ 0 → get_or new p (pos 0) ≡ get_or old p (pos 0))
+    × (e ≡ 0 → get_or new 0 (pos 0) ≡ get_or old 0 (pos 0))
+    × (1 ≤ first → get_or new 0 (pos 0) ≡ get_or old 0 (pos 0))
+    × (first ≤ e)
+
+pub wrote_of : (probs : List ℕ) (tp : ℕ) (dqf : ℤ × ℤ) (f first at : ℕ) (chk : Bool) (T : List ℤ)
+    (d : BoolDecoder) → first < 16
+    → Wrote first (block_tokens spec_prims probs tp dqf 0 f first at chk T d).0.0 T
+        (block_tokens spec_prims probs tp dqf 0 f first at chk T d).0.1
+wrote_of probs tp dqf f first at chk T d hi =
+    let k = bt_keeps_all probs tp dqf 0 f chk first at T d hi in
+    let e : ℕ = (block_tokens spec_prims probs tp dqf 0 f first at chk T d).0.0 in
+    ( (λ p far. k.0 p (λ j lo hi2 in_run. omega (zigzag_lt j hi2, far)))
+    , (λ small p n0 n1 n4.
+        k.0 p (λ j lo hi2 in_run.
+          let low : j < 3 = elim in_run [ inl lt ↦ omega (lt, small) | inr last ↦ absurd (omega (last, small)) ] in
+          elim (zigzag_low j low) [
+            inl z ↦ omega (z, n0)
+          | inr more ↦ elim more [ inl z ↦ omega (z, n1) | inr z ↦ omega (z, n4) ]
+          ]))
+    , (λ small p n0.
+        k.0 p (λ j lo hi2 in_run.
+          let none : j ≡ 0 = elim in_run [ inl lt ↦ omega (lt, small) | inr last ↦ absurd (omega (last, small)) ] in
+          omega (ap (λ x. get_or zigzag x 0) none ∙ zigzag_zero, n0)))
+    , (λ none.
+        k.0 0 (λ j lo hi2 in_run.
+          elim in_run [ inl lt ↦ absurd (omega (lt, none)) | inr last ↦ absurd (omega (last, none)) ]))
+    , (λ one. k.0 0 (λ j lo hi2 in_run. omega (zigzag_pos j (omega (lo, one)) hi2)))
+    , k.1 )

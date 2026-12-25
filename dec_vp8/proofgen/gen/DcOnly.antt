@@ -1,0 +1,164 @@
+-- A law of the specification's `block_tokens` alone: a block that ends at position 0 or 1 has no
+-- coefficient but (at most) the first. No code here.
+
+from Rattle.webp_spec_vp8.specs.Basics use bool_to_nat, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.BoolDecoder use BoolDecoder, BoolM, bool_get, pure, spec_prims
+from Rattle.webp_spec_vp8.specs.Tables use bands_x, zigzag
+from Rattle.webp_spec_vp8.specs.Tokens use ENTROPY_NODES, block_tokens, token_value
+from Rattle.dec_vp8.specs.TokenLaws use
+    bt_after, bt_after_last, bt_after_more, bt_sign_is, bt_top, bt_value, bt_value_is, bt_zero, coeff, row,
+    zero_last, zero_more
+from Rattle.dec_vp8.specs.MbLaws use Res
+from RattleIntegers.Integer use neg_ℤ
+from native.List use get_or-set-ne
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+cond_one : (P : Res → Type 0) (t : Bool) (X Y : BoolM (ℕ × List ℤ)) (d : BoolDecoder)
+    → P (X d) → P (Y d) → P (cond t X Y d)
+cond_one P true X Y d px py = px
+cond_one P false X Y d px py = py
+
+zigzag_first : get_or zigzag 0 0 ≡ 0
+unfolding zigzag
+zigzag_first = refl
+
+mod _ (probs : List ℕ) (tp : ℕ) (dqf : ℤ × ℤ) (base : ℕ) where
+
+  -- The coefficients of the block but the first are those of `T`.
+  abbrev pub Low : (T U : List ℤ) → Type 0
+  Low T U = (j : ℕ) → 1 ≤ j → j < 16 → get_or U (base + j) (pos 0) ≡ get_or T (base + j) (pos 0)
+
+  abbrev pub Keeps : (c : ℕ) (T : List ℤ) (r : Res) → Type 0
+  Keeps c T r = (r.0.0 ≤ 1 → Low T r.0.1) × (c ≤ r.0.0)
+
+  abbrev pub Stm : (f : ℕ) (chk : Bool) → Type 0
+  Stm f chk = (c at : ℕ) (T : List ℤ) (d : BoolDecoder) → c < 16
+      → Keeps c T (block_tokens spec_prims probs tp dqf base f c at chk T d)
+
+  moved : (c : ℕ) (T : List ℤ) (r s : Res) → r ≡ s → Keeps c T s → Keeps c T r
+  moved c T r s e h = subst (λ x. Keeps c T x) (sym e) h
+
+  after : (f : ℕ) → Stm f false → (c : ℕ) (T : List ℤ) (sv : ℤ) (is_one : Bool) (d : BoolDecoder) → c < 16
+      → Keeps c T (bt_after probs tp dqf base f c T sv is_one d)
+  after f ih c T sv is_one d hi =
+      let T2 : List ℤ = set T (base + get_or zigzag c 0) (coeff dqf c sv) in
+      let cases : (c < 15) ⊎ (c ≡ 15) = omega (hi) in
+      elim cases [
+        inl few ↦
+          let at2 : ℕ = tp + ENTROPY_NODES * (if is_one then 1 else 2) + get_or bands_x (c + 1) 0 in
+          let h = ih (c + 1) at2 T2 d (omega (few)) in
+          moved c T (bt_after probs tp dqf base f c T sv is_one d)
+            (block_tokens spec_prims probs tp dqf base f (c + 1) at2 false T2 d)
+            (ap (λ g. g d) (bt_after_more probs tp dqf base f c T sv is_one few))
+            ( (λ small j lo hi2.
+                let first : c ≡ 0 = omega (small, h.1) in
+                let place : get_or zigzag c 0 ≡ 0 = ap (λ k. get_or zigzag k 0) first ∙ zigzag_first in
+                h.0 small j lo hi2
+                ∙ get_or-set-ne T (base + get_or zigzag c 0) (base + j) (coeff dqf c sv) (pos 0)
+                    (omega (place, lo)))
+            , omega (h.1) )
+      | inr last ↦
+          moved c T (bt_after probs tp dqf base f c T sv is_one d) ((15, T2), d)
+            (ap (λ g. g d) (bt_after_last probs tp dqf base f c T sv is_one last))
+            ((λ small. absurd (omega (small))), omega (last))
+      ]
+
+  value : (f : ℕ) → Stm f false → (c at : ℕ) (T : List ℤ) (d : BoolDecoder) → c < 16
+      → Keeps c T (bt_value probs tp dqf base f c at T d)
+  value f ih c at T d hi =
+      let tv = token_value spec_prims (row probs at) 0 d in
+      let sv : ℤ = cond (bool_get tv.1 128).0 (neg_ℤ tv.0.0) tv.0.0 in
+      moved c T (bt_value probs tp dqf base f c at T d)
+        (bt_after probs tp dqf base f c T sv tv.0.1 (bool_get tv.1 128).1)
+        (bt_value_is probs tp dqf base f c at T d ∙ bt_sign_is probs tp dqf base f c T tv.0.0 tv.0.1 tv.1)
+        (after f ih c T sv tv.0.1 (bool_get tv.1 128).1 hi)
+
+  zero_case : (f : ℕ) → Stm f true → (c : ℕ) (T : List ℤ) (d : BoolDecoder) → c < 16
+      → Keeps c T
+          ((if ltb c 15 then
+              block_tokens spec_prims probs tp dqf base f (c + 1) (tp + get_or bands_x (c + 1) 0) true T
+              else pure (c, T)) d)
+  zero_case f ih c T d hi =
+      let cases : (c < 15) ⊎ (c ≡ 15) = omega (hi) in
+      elim cases [
+        inl few ↦
+          let h = ih (c + 1) (tp + get_or bands_x (c + 1) 0) T d (omega (few)) in
+          moved c T
+            ((if ltb c 15 then
+                block_tokens spec_prims probs tp dqf base f (c + 1) (tp + get_or bands_x (c + 1) 0) true T
+                else pure (c, T)) d)
+            (block_tokens spec_prims probs tp dqf base f (c + 1) (tp + get_or bands_x (c + 1) 0) true T d)
+            (ap (λ g. g d) (zero_more probs tp dqf base f c T few))
+            (h.0, omega (h.1))
+      | inr last ↦
+          moved c T
+            ((if ltb c 15 then
+                block_tokens spec_prims probs tp dqf base f (c + 1) (tp + get_or bands_x (c + 1) 0) true T
+                else pure (c, T)) d)
+            ((15, T), d)
+            (ap (λ g. g d) (zero_last probs tp dqf base f c T last))
+            ((λ small j lo hi2. refl), omega (last))
+      ]
+
+  step_true : (f : ℕ) → Stm f true → Stm f false → Stm (suc f) true
+  step_true f iht ihf c at T d hi =
+      let b = bool_get d (get_or probs (at + 1) 0) in
+      moved c T (block_tokens spec_prims probs tp dqf base (suc f) c at true T d)
+        (cond (eqb (bool_to_nat b.0) 0)
+          (if ltb c 15 then
+            block_tokens spec_prims probs tp dqf base f (c + 1) (tp + get_or bands_x (c + 1) 0) true T
+            else pure (c, T))
+          (bt_value probs tp dqf base f c at T) b.1)
+        (bt_zero probs tp dqf base f c at T d)
+        (cond_one (Keeps c T) (eqb (bool_to_nat b.0) 0)
+          (if ltb c 15 then
+            block_tokens spec_prims probs tp dqf base f (c + 1) (tp + get_or bands_x (c + 1) 0) true T
+            else pure (c, T))
+          (bt_value probs tp dqf base f c at T)
+          b.1
+          (zero_case f iht c T b.1 hi)
+          (value f ihf c at T b.1 hi))
+
+  step_false : (f : ℕ) → Stm (suc f) true → Stm (suc f) false
+  step_false f st c at T d hi =
+      let b = bool_get d (get_or probs (at + 0) 0) in
+      moved c T (block_tokens spec_prims probs tp dqf base (suc f) c at false T d)
+        (cond (eqb (bool_to_nat b.0) 0) (pure (c, T))
+          (block_tokens spec_prims probs tp dqf base (suc f) c at true T) b.1)
+        (bt_top probs tp dqf base f c at T d)
+        (cond_one (Keeps c T) (eqb (bool_to_nat b.0) 0)
+          (pure (c, T)) (block_tokens spec_prims probs tp dqf base (suc f) c at true T)
+          b.1
+          ((λ small j lo hi2. refl), omega)
+          (st c at T b.1 hi))
+
+  zero_fuel : (chk : Bool) → Stm zero chk
+  unfolding block_tokens
+  zero_fuel chk c at T d hi = ((λ small j lo hi2. refl), omega)
+
+  both : (f : ℕ) → Stm f true × Stm f false
+  both zero = (zero_fuel true, zero_fuel false)
+  both (suc f) =
+      let ih = both f in
+      let t = step_true f ih.0 ih.1 in
+      (t, step_false f t)
+
+  pub bt_keeps : (f : ℕ) (chk : Bool) → Stm f chk
+  bt_keeps f true = (both f).0
+  bt_keeps f false = (both f).1
+
+-- A block that ends at position 0 or 1: every coefficient but the first is as before.
+pub bt_dc_only : (probs : List ℕ) (tp : ℕ) (dqf : ℤ × ℤ) (base f c at : ℕ) (chk : Bool) (T : List ℤ)
+    (d : BoolDecoder) → c < 16 → (block_tokens spec_prims probs tp dqf base f c at chk T d).0.0 ≤ 1
+    → (j : ℕ) → 1 ≤ j → j < 16
+    → get_or (block_tokens spec_prims probs tp dqf base f c at chk T d).0.1 (base + j) (pos 0)
+      ≡ get_or T (base + j) (pos 0)
+bt_dc_only probs tp dqf base f c at chk T d hi small =
+    (bt_keeps probs tp dqf base f chk c at T d hi).0 small

@@ -1,0 +1,536 @@
+-- The loop filters (`DoFilter2_C`, `DoFilter4_C`, `DoFilter6_C`, `Hev`, `NeedsFilter_C`,
+-- `NeedsFilter2_C` and the edge loops) against the specification's `LoopFilter`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.dsp_dec.specs.Clip use saturate_int5
+from Rattle.dsp_dec.specs.Ints use I32, negative_part-floor_div, positive_part-floor_div
+from Rattle.dsp_dec.specs.Wht use turns
+from RattleIntegers.Integer use
+    difference, eqb_ℤ, floor_div, leb_ℤ, ltb_ℤ, modulo, neg_ℤ, negative_part, negsuc, positive_part
+from RattleIntegers.Proofs.Integer use eq_of_parts, integers
+from Rattle.webp_spec_vp8.specs.Basics use asr, for_count, for_range, to_nat, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.IdctAdd use px, set_px
+from Rattle.webp_spec_vp8.specs.LoopFilter use
+    filter_common, filter_mb_edge, filter_mb_edge_loop, filter_simple_edge_loop, filter_subblock_edge_loop,
+    high_edge_variance, iabs, normal_threshold, p0, p1, p2, p3, q0, q1, q2, q3, saturate_int8, saturate_uint8,
+    simple_threshold
+from native.List use set-set, set_comm
+from native.Nat use add-mul
+
+-- `NeedsFilter_C(p, step, t)`: `4 * |p0 - q0| + |p1 - q1| <= t`.
+abbrev pub needs_filter : (b : List ℕ) (s step : ℕ) (t : ℕ) → Bool
+needs_filter b s step t =
+    leb_ℤ (pos 4 *ℤ iabs (p0 b s step -ℤ q0 b s step) +ℤ iabs (p1 b s step -ℤ q1 b s step)) (pos t)
+
+-- ---- Integers
+
+-- `min(x, 127)`, as `filter_common` writes it.
+abbrev pub cap127 : ℤ → ℤ
+cap127 x = if ltb_ℤ (pos 127) x then pos 127 else x
+
+-- Where `VP8ksclip2` stands in `filter_common`: libwebp shifts and then clips to [-16, 15], the
+-- specification clips to [-128, 127], adds, clips to 127 and then shifts.
+pub tap_is : (x : ℤ) (r : ℕ) → (r ≡ 3) ⊎ (r ≡ 4)
+    → saturate_int5 (asr (x +ℤ pos r) 3) ≡ asr (cap127 (saturate_int8 x +ℤ pos r)) 3
+unfolding saturate_int5 saturate_int8
+tap_is (pos n) r which = grind integers
+tap_is (negsuc n) r which = grind integers
+
+-- ---- Pixels
+
+-- A read that succeeded read the specification's pixel.
+pub px_of : (b : List ℕ) (i v : ℕ) → get_elem? b i ≡ Some v → pos v ≡ px b i
+px_of b i v here =
+    let read : v ≡ get_or b i 0 = cc (get_elem?-eq-get_or b 0 (at_bound b i here), here) in
+    ap pos read
+
+-- The byte that `VP8kclip1` gives is the one that the specification stores.
+pub byte_is : (r : ℕ) (v : ℤ) → pos r ≡ saturate_uint8 v → r < 256 → r ≡ to_nat (saturate_uint8 v) % 256
+byte_is r v same small =
+    let whole : r % 256 ≡ r = omega in
+    sym whole ∙ ap (λ z. to_nat z % 256) same
+
+-- ---- `DoFilter2_C` is `filter_common` with the outer taps
+
+pub filter2_is : (b : List ℕ) (s step : ℕ) (P1 P0 Q0 Q1 S a a1 a2 : ℤ) (r0 r1 : ℕ)
+    → P1 ≡ px b (s - 2 * step) → P0 ≡ px b (s - step) → Q0 ≡ px b s → Q1 ≡ px b (s + step)
+    → S ≡ saturate_int8 (P1 -ℤ Q1) → a ≡ pos 3 *ℤ (Q0 -ℤ P0) +ℤ S
+    → a1 ≡ saturate_int5 (asr (a +ℤ pos 4) 3) → a2 ≡ saturate_int5 (asr (a +ℤ pos 3) 3)
+    → pos r0 ≡ saturate_uint8 (P0 +ℤ a2) → r0 < 256 → pos r1 ≡ saturate_uint8 (Q0 -ℤ a1) → r1 < 256
+    → set (set b (s - step) r0) s r1 ≡ filter_common b s step true
+unfolding filter_common
+filter2_is b s step P1 P0 Q0 Q1 S a a1 a2 r0 r1 e1 e0 f0 f1 eS ea ea1 ea2 h0 small0 h1 small1 =
+    let a0 : ℤ = pos 3 *ℤ (px b s -ℤ px b (s - step)) +ℤ saturate_int8 (px b (s - 2 * step) -ℤ px b (s + step)) in
+    let a_is : a ≡ a0 = cc (e1, e0, f0, f1, eS, ea) in
+    let t1 : a1 ≡ asr (cap127 (saturate_int8 a0 +ℤ pos 4)) 3 =
+        ea1 ∙ ap (λ z. saturate_int5 (asr (z +ℤ pos 4) 3)) a_is ∙ tap_is a0 4 (inr refl) in
+    let t2 : a2 ≡ asr (cap127 (saturate_int8 a0 +ℤ pos 3)) 3 =
+        ea2 ∙ ap (λ z. saturate_int5 (asr (z +ℤ pos 3) 3)) a_is ∙ tap_is a0 3 (inl refl) in
+    let v0 = byte_is r0 _ (h0 ∙ (λ j. saturate_uint8 (e0 j +ℤ t2 j))) small0 in
+    let v1 = byte_is r1 _ (h1 ∙ (λ j. saturate_uint8 (f0 j -ℤ t1 j))) small1 in
+    λ j. set (set b (s - step) (v0 j)) s (v1 j)
+
+-- ---- Thresholds
+
+pub above : (t k : ℕ) → t < k → ltb_ℤ (pos t) (pos k) ≡ true
+above t k h = grind
+
+pub not_above : (t k : ℕ) → k ≤ t → ltb_ℤ (pos t) (pos k) ≡ false
+not_above t k h = grind
+
+-- The three ways of `Hev`'s `||`.
+pub hev_first : (b : List ℕ) (s step : ℕ) (P1 P0 : ℤ) (t k1 : ℕ)
+    → P1 ≡ px b (s - 2 * step) → P0 ≡ px b (s - step) → pos k1 ≡ iabs (P1 -ℤ P0) → t < k1
+    → true ≡ high_edge_variance b s step (pos t)
+unfolding high_edge_variance
+hev_first b s step P1 P0 t k1 e1 e0 d1 over =
+    let first : ltb_ℤ (pos t) (iabs (px b (s - 2 * step) -ℤ px b (s - step))) ≡ true =
+        ap (ltb_ℤ (pos t)) (sym (d1 ∙ (λ j. iabs (e1 j -ℤ e0 j)))) ∙ above t k1 over in
+    sym (ap (λ c. c || ltb_ℤ (pos t) (iabs (px b (s + step) -ℤ px b s))) first)
+
+pub hev_second : (b : List ℕ) (s step : ℕ) (P1 P0 Q0 Q1 : ℤ) (t k1 k2 : ℕ)
+    → P1 ≡ px b (s - 2 * step) → P0 ≡ px b (s - step) → Q0 ≡ px b s → Q1 ≡ px b (s + step)
+    → pos k1 ≡ iabs (P1 -ℤ P0) → pos k2 ≡ iabs (Q1 -ℤ Q0) → k1 ≤ t → t < k2
+    → true ≡ high_edge_variance b s step (pos t)
+unfolding high_edge_variance
+hev_second b s step P1 P0 Q0 Q1 t k1 k2 e1 e0 f0 f1 d1 d2 under over =
+    let first : ltb_ℤ (pos t) (iabs (px b (s - 2 * step) -ℤ px b (s - step))) ≡ false =
+        ap (ltb_ℤ (pos t)) (sym (d1 ∙ (λ j. iabs (e1 j -ℤ e0 j)))) ∙ not_above t k1 under in
+    let second : ltb_ℤ (pos t) (iabs (px b (s + step) -ℤ px b s)) ≡ true =
+        ap (ltb_ℤ (pos t)) (sym (d2 ∙ (λ j. iabs (f1 j -ℤ f0 j)))) ∙ above t k2 over in
+    sym (λ j. first j || second j)
+
+pub hev_neither : (b : List ℕ) (s step : ℕ) (P1 P0 Q0 Q1 : ℤ) (t k1 k2 : ℕ)
+    → P1 ≡ px b (s - 2 * step) → P0 ≡ px b (s - step) → Q0 ≡ px b s → Q1 ≡ px b (s + step)
+    → pos k1 ≡ iabs (P1 -ℤ P0) → pos k2 ≡ iabs (Q1 -ℤ Q0) → k1 ≤ t → k2 ≤ t
+    → false ≡ high_edge_variance b s step (pos t)
+unfolding high_edge_variance
+hev_neither b s step P1 P0 Q0 Q1 t k1 k2 e1 e0 f0 f1 d1 d2 under under' =
+    let first : ltb_ℤ (pos t) (iabs (px b (s - 2 * step) -ℤ px b (s - step))) ≡ false =
+        ap (ltb_ℤ (pos t)) (sym (d1 ∙ (λ j. iabs (e1 j -ℤ e0 j)))) ∙ not_above t k1 under in
+    let second : ltb_ℤ (pos t) (iabs (px b (s + step) -ℤ px b s)) ≡ false =
+        ap (ltb_ℤ (pos t)) (sym (d2 ∙ (λ j. iabs (f1 j -ℤ f0 j)))) ∙ not_above t k2 under' in
+    sym (λ j. first j || second j)
+
+-- `NeedsFilter_C`, from the two distances that `VP8kabs0` gave.
+pub needs_filter_is : (b : List ℕ) (s step : ℕ) (P1 P0 Q0 Q1 : ℤ) (t k1 k2 : ℕ)
+    → P1 ≡ px b (s - 2 * step) → P0 ≡ px b (s - step) → Q0 ≡ px b s → Q1 ≡ px b (s + step)
+    → pos k1 ≡ iabs (P0 -ℤ Q0) → pos k2 ≡ iabs (P1 -ℤ Q1)
+    → leb (4 * k1 + k2) t ≡ needs_filter b s step t
+needs_filter_is b s step P1 P0 Q0 Q1 t k1 k2 e1 e0 f0 f1 d1 d2 =
+    let naturals : leb (4 * k1 + k2) t ≡ leb_ℤ (pos 4 *ℤ pos k1 +ℤ pos k2) (pos t) = grind integers in
+    naturals ∙ (λ j. leb_ℤ (pos 4 *ℤ (d1 ∙ (λ i. iabs (e0 i -ℤ f0 i))) j +ℤ (d2 ∙ (λ i. iabs (e1 i -ℤ f1 i))) j) (pos t))
+
+-- libwebp's simple test is the specification's: `4 * |p0 - q0| + |p1 - q1| <= 2 * limit + 1`
+-- against `|p0 - q0| * 2 + (|p1 - q1| >> 1) <= limit`.
+pub simple_is : (x y : ℤ) (l : ℕ)
+    → leb_ℤ (pos 4 *ℤ iabs x +ℤ iabs y) (pos (2 * l + 1)) ≡ leb_ℤ (iabs x *ℤ pos 2 +ℤ asr (iabs y) 1) (pos l)
+unfolding iabs
+simple_is (pos m) (pos n) l = grind integers
+simple_is (pos m) (negsuc n) l = grind integers
+simple_is (negsuc m) (pos n) l = grind integers
+simple_is (negsuc m) (negsuc n) l = grind integers
+
+pub needs_filter_simple : (b : List ℕ) (s step : ℕ) (l : ℕ)
+    → needs_filter b s step (2 * l + 1) ≡ simple_threshold b s step (pos l)
+unfolding simple_threshold
+needs_filter_simple b s step l = simple_is (p0 b s step -ℤ q0 b s step) (p1 b s step -ℤ q1 b s step) l
+
+-- `NeedsFilter2_C(p, step, t, it)`.
+abbrev pub needs_filter2 : (b : List ℕ) (s step : ℕ) (t it : ℕ) → Bool
+needs_filter2 b s step t it =
+    needs_filter b s step t
+      && leb_ℤ (iabs (p3 b s step -ℤ p2 b s step)) (pos it)
+      && leb_ℤ (iabs (p2 b s step -ℤ p1 b s step)) (pos it)
+      && leb_ℤ (iabs (p1 b s step -ℤ p0 b s step)) (pos it)
+      && leb_ℤ (iabs (q3 b s step -ℤ q2 b s step)) (pos it)
+      && leb_ℤ (iabs (q2 b s step -ℤ q1 b s step)) (pos it)
+      && leb_ℤ (iabs (q1 b s step -ℤ q0 b s step)) (pos it)
+
+-- One of the six distances of the normal test, within the limit or beyond it.
+pub within : (b : List ℕ) (i j : ℕ) (X Y : ℤ) (k it : ℕ) → X ≡ px b i → Y ≡ px b j → pos k ≡ iabs (X -ℤ Y)
+    → k ≤ it → leb_ℤ (iabs (px b i -ℤ px b j)) (pos it) ≡ true
+within b i j X Y k it ex ey d inside =
+    let small : leb_ℤ (pos k) (pos it) ≡ true = grind in
+    ap (λ z. leb_ℤ z (pos it)) (sym (d ∙ (λ n. iabs (ex n -ℤ ey n)))) ∙ small
+
+pub beyond : (b : List ℕ) (i j : ℕ) (X Y : ℤ) (k it : ℕ) → X ≡ px b i → Y ≡ px b j → pos k ≡ iabs (X -ℤ Y)
+    → it < k → leb_ℤ (iabs (px b i -ℤ px b j)) (pos it) ≡ false
+beyond b i j X Y k it ex ey d outside =
+    let large : leb_ℤ (pos k) (pos it) ≡ false = grind in
+    ap (λ z. leb_ℤ z (pos it)) (sym (d ∙ (λ n. iabs (ex n -ℤ ey n)))) ∙ large
+
+pub leb_yes : (m n : ℕ) → m ≤ n → leb m n ≡ true
+leb_yes m n h = grind
+
+pub leb_no : (m n : ℕ) → n < m → leb m n ≡ false
+leb_no m n h = grind
+
+-- libwebp's normal test is the specification's, where `t = 2 * (2 * E + I) + 1` and `it = I`:
+-- the caller's `thresh` is `2 * level + ilevel` (`+ 4` on macroblock edges), and the loops
+-- double it and add one.
+pub needs_filter2_normal : (b : List ℕ) (s step : ℕ) (l it : ℕ) (E : ℤ) → pos l ≡ pos 2 *ℤ E +ℤ pos it
+    → needs_filter2 b s step (2 * l + 1) it ≡ normal_threshold b s step E (pos it)
+unfolding normal_threshold
+needs_filter2_normal b s step l it E limit =
+    let simple : needs_filter b s step (2 * l + 1) ≡ simple_threshold b s step (pos 2 *ℤ E +ℤ pos it) =
+        needs_filter_simple b s step l ∙ ap (simple_threshold b s step) limit in
+    λ j. simple j
+      && leb_ℤ (iabs (p3 b s step -ℤ p2 b s step)) (pos it)
+      && leb_ℤ (iabs (p2 b s step -ℤ p1 b s step)) (pos it)
+      && leb_ℤ (iabs (p1 b s step -ℤ p0 b s step)) (pos it)
+      && leb_ℤ (iabs (q3 b s step -ℤ q2 b s step)) (pos it)
+      && leb_ℤ (iabs (q2 b s step -ℤ q1 b s step)) (pos it)
+      && leb_ℤ (iabs (q1 b s step -ℤ q0 b s step)) (pos it)
+
+-- ---- Writes in another order
+
+pub set_past2 : (b : List ℕ) (i j k : ℕ) (u v w : ℕ) → k ≢ i → k ≢ j
+    → set (set (set b i u) j v) k w ≡ set (set (set b k w) i u) j v
+set_past2 b i j k u v w ki kj =
+    set_comm (set b i u) j k v w (λ e. kj (sym e)) ∙ ap (λ z. set z j v) (set_comm b i k u w (λ e. ki (sym e)))
+
+pub set_past4 : (b : List ℕ) (i1 i2 i3 i4 k : ℕ) (u1 u2 u3 u4 w : ℕ) → k ≢ i1 → k ≢ i2 → k ≢ i3 → k ≢ i4
+    → set (set (set (set (set b i1 u1) i2 u2) i3 u3) i4 u4) k w
+      ≡ set (set (set (set (set b k w) i1 u1) i2 u2) i3 u3) i4 u4
+set_past4 b i1 i2 i3 i4 k u1 u2 u3 u4 w k1 k2 k3 k4 =
+    set_past2 (set (set b i1 u1) i2 u2) i3 i4 k u3 u4 w k3 k4
+    ∙ ap (λ z. set (set z i3 u3) i4 u4) (set_past2 b i1 i2 k u1 u2 w k1 k2)
+
+pub set_twice : (b : List ℕ) (i j : ℕ) (u v : ℕ) → i ≡ j → set (set b i u) j v ≡ set b j v
+set_twice b i j u v same = ap (λ n. set (set b n u) j v) same ∙ set-set b j u v
+
+pub set_four_times : (b : List ℕ) (i1 i2 i3 i4 : ℕ) (u1 u2 u3 u4 : ℕ) → i1 ≡ i4 → i2 ≡ i4 → i3 ≡ i4
+    → set (set (set (set b i1 u1) i2 u2) i3 u3) i4 u4 ≡ set b i4 u4
+set_four_times b i1 i2 i3 i4 u1 u2 u3 u4 e1 e2 e3 =
+    set_twice (set (set b i1 u1) i2 u2) i3 i4 u3 u4 e3
+    ∙ set_twice (set b i1 u1) i2 i4 u2 u4 e2
+    ∙ set_twice b i1 i4 u1 u4 e1
+
+pub set_six_times : (b : List ℕ) (i1 i2 i3 i4 i5 i6 : ℕ) (u1 u2 u3 u4 u5 u6 : ℕ)
+    → i1 ≡ i6 → i2 ≡ i6 → i3 ≡ i6 → i4 ≡ i6 → i5 ≡ i6
+    → set (set (set (set (set (set b i1 u1) i2 u2) i3 u3) i4 u4) i5 u5) i6 u6 ≡ set b i6 u6
+set_six_times b i1 i2 i3 i4 i5 i6 u1 u2 u3 u4 u5 u6 e1 e2 e3 e4 e5 =
+    set_twice (set (set (set (set b i1 u1) i2 u2) i3 u3) i4 u4) i5 i6 u5 u6 e5
+    ∙ set_twice (set (set (set b i1 u1) i2 u2) i3 u3) i4 i6 u4 u6 e4
+    ∙ set_four_times b i1 i2 i3 i6 u1 u2 u3 u6 e1 e2 e3
+
+-- ---- `DoFilter4_C` is `filter_common` without the outer taps
+
+pub filter4_is : (b : List ℕ) (s step : ℕ) (P1 P0 Q0 Q1 a a1 a2 a3 : ℤ) (rp1 rp0 rq0 rq1 : ℕ)
+    → P1 ≡ px b (s - 2 * step) → P0 ≡ px b (s - step) → Q0 ≡ px b s → Q1 ≡ px b (s + step)
+    → a ≡ pos 3 *ℤ (Q0 -ℤ P0)
+    → a1 ≡ saturate_int5 (asr (a +ℤ pos 4) 3) → a2 ≡ saturate_int5 (asr (a +ℤ pos 3) 3)
+    → a3 ≡ asr (a1 +ℤ pos 1) 1
+    → pos rp1 ≡ saturate_uint8 (P1 +ℤ a3) → rp1 < 256 → pos rp0 ≡ saturate_uint8 (P0 +ℤ a2) → rp0 < 256
+    → pos rq0 ≡ saturate_uint8 (Q0 -ℤ a1) → rq0 < 256 → pos rq1 ≡ saturate_uint8 (Q1 -ℤ a3) → rq1 < 256
+    → 2 * step ≤ s
+    → set (set (set (set b (s - 2 * step) rp1) (s - step) rp0) s rq0) (s + step) rq1
+      ≡ filter_common b s step false
+unfolding filter_common
+filter4_is b s step P1 P0 Q0 Q1 a a1 a2 a3 rp1 rp0 rq0 rq1 e1 e0 f0 f1 ea ea1 ea2 ea3 h1 s1 h0 s0 g0 t0 g1 t1
+    fits =
+    let i1 : ℕ = s - 2 * step in
+    let i2 : ℕ = s - step in
+    let i4 : ℕ = s + step in
+    let a0 : ℤ = pos 3 *ℤ (px b s -ℤ px b i2) in
+    let a_is : a ≡ a0 = cc (e0, f0, ea) in
+    let F1 : ℤ = asr (cap127 (saturate_int8 a0 +ℤ pos 4)) 3 in
+    let F2 : ℤ = asr (cap127 (saturate_int8 a0 +ℤ pos 3)) 3 in
+    let A : ℤ = asr (F1 +ℤ pos 1) 1 in
+    let c1 : a1 ≡ F1 = ea1 ∙ ap (λ z. saturate_int5 (asr (z +ℤ pos 4) 3)) a_is ∙ tap_is a0 4 (inr refl) in
+    let c2 : a2 ≡ F2 = ea2 ∙ ap (λ z. saturate_int5 (asr (z +ℤ pos 3) 3)) a_is ∙ tap_is a0 3 (inl refl) in
+    let c3 : a3 ≡ A = ea3 ∙ ap (λ z. asr (z +ℤ pos 1) 1) c1 in
+    let W0 : ℕ = to_nat (saturate_uint8 (px b i2 +ℤ F2)) % 256 in
+    let W1 : ℕ = to_nat (saturate_uint8 (px b s -ℤ F1)) % 256 in
+    let W2 : ℕ = to_nat (saturate_uint8 (px b i1 +ℤ A)) % 256 in
+    let W3 : ℕ = to_nat (saturate_uint8 (px b i4 -ℤ A)) % 256 in
+    let v0 : rp0 ≡ W0 = byte_is rp0 _ (h0 ∙ (λ j. saturate_uint8 (e0 j +ℤ c2 j))) s0 in
+    let v1 : rq0 ≡ W1 = byte_is rq0 _ (g0 ∙ (λ j. saturate_uint8 (f0 j -ℤ c1 j))) t0 in
+    let v2 : rp1 ≡ W2 = byte_is rp1 _ (h1 ∙ (λ j. saturate_uint8 (e1 j +ℤ c3 j))) s1 in
+    let v3 : rq1 ≡ W3 = byte_is rq1 _ (g1 ∙ (λ j. saturate_uint8 (f1 j -ℤ c3 j))) t1 in
+    let values : set (set (set (set b i1 rp1) i2 rp0) s rq0) i4 rq1 ≡ set (set (set (set b i1 W2) i2 W0) s W1) i4 W3 =
+        λ j. set (set (set (set b i1 (v2 j)) i2 (v0 j)) s (v1 j)) i4 (v3 j) in
+    let cases : (step ≡ 0) ⊎ (0 < step) = omega in
+    let order : set (set (set (set b i1 W2) i2 W0) s W1) i4 W3 ≡ set (set (set (set b i2 W0) s W1) i1 W2) i4 W3 =
+        elim cases [
+          inl none ↦
+            set_four_times b i1 i2 s i4 W2 W0 W1 W3 (omega none) (omega none) (omega none)
+            ∙ sym (set_four_times b i2 s i1 i4 W0 W1 W2 W3 (omega none) (omega none) (omega none))
+        | inr some ↦
+            ap (λ z. set z i4 W3)
+              (sym (set_past2 b i2 s i1 W0 W1 W2 (λ e. absurd (omega (e, some, fits)))
+                      (λ e. absurd (omega (e, some, fits)))))
+        ] in
+    values ∙ order
+
+-- ---- `DoFilter6_C` is `filter_mb_edge`
+
+pub filter6_is : (b : List ℕ) (s step : ℕ) (P2 P1 P0 Q0 Q1 Q2 S a a1 a2 a3 : ℤ) (rp2 rp1 rp0 rq0 rq1 rq2 : ℕ)
+    → P2 ≡ px b (s - 3 * step) → P1 ≡ px b (s - 2 * step) → P0 ≡ px b (s - step)
+    → Q0 ≡ px b s → Q1 ≡ px b (s + step) → Q2 ≡ px b (s + 2 * step)
+    → S ≡ saturate_int8 (P1 -ℤ Q1) → a ≡ saturate_int8 (pos 3 *ℤ (Q0 -ℤ P0) +ℤ S)
+    → a1 ≡ asr (pos 27 *ℤ a +ℤ pos 63) 7 → a2 ≡ asr (pos 18 *ℤ a +ℤ pos 63) 7
+    → a3 ≡ asr (pos 9 *ℤ a +ℤ pos 63) 7
+    → pos rp2 ≡ saturate_uint8 (P2 +ℤ a3) → rp2 < 256 → pos rp1 ≡ saturate_uint8 (P1 +ℤ a2) → rp1 < 256
+    → pos rp0 ≡ saturate_uint8 (P0 +ℤ a1) → rp0 < 256 → pos rq0 ≡ saturate_uint8 (Q0 -ℤ a1) → rq0 < 256
+    → pos rq1 ≡ saturate_uint8 (Q1 -ℤ a2) → rq1 < 256 → pos rq2 ≡ saturate_uint8 (Q2 -ℤ a3) → rq2 < 256
+    → 3 * step ≤ s
+    → set (set (set (set (set (set b (s - 3 * step) rp2) (s - 2 * step) rp1) (s - step) rp0) s rq0) (s + step) rq1)
+        (s + 2 * step) rq2
+      ≡ filter_mb_edge b s step
+unfolding filter_mb_edge
+filter6_is b s step P2 P1 P0 Q0 Q1 Q2 S a a1 a2 a3 rp2 rp1 rp0 rq0 rq1 rq2 e2 e1 e0 f0 f1 f2 eS ea ea1 ea2 ea3
+    h2 s2 h1 s1 h0 s0 g0 t0 g1 t1 g2 t2 fits =
+    let i1 : ℕ = s - 3 * step in
+    let i2 : ℕ = s - 2 * step in
+    let i3 : ℕ = s - step in
+    let i5 : ℕ = s + step in
+    let i6 : ℕ = s + 2 * step in
+    let w : ℤ = saturate_int8 (saturate_int8 (px b i2 -ℤ px b i5) +ℤ pos 3 *ℤ (px b s -ℤ px b i3)) in
+    let swap : (x y : ℤ) → x +ℤ y ≡ y +ℤ x = λ x y. eq_of_parts _ _ (omega integers) in
+    let a_is : a ≡ w =
+        ea ∙ (λ j. saturate_int8 (pos 3 *ℤ (f0 j -ℤ e0 j) +ℤ (eS ∙ (λ n. saturate_int8 (e1 n -ℤ f1 n))) j))
+        ∙ ap saturate_int8 (swap (pos 3 *ℤ (px b s -ℤ px b i3)) (saturate_int8 (px b i2 -ℤ px b i5))) in
+    let A1 : ℤ = asr (pos 27 *ℤ w +ℤ pos 63) 7 in
+    let A2 : ℤ = asr (pos 18 *ℤ w +ℤ pos 63) 7 in
+    let A3 : ℤ = asr (pos 9 *ℤ w +ℤ pos 63) 7 in
+    let c1 : a1 ≡ A1 = ea1 ∙ ap (λ z. asr (pos 27 *ℤ z +ℤ pos 63) 7) a_is in
+    let c2 : a2 ≡ A2 = ea2 ∙ ap (λ z. asr (pos 18 *ℤ z +ℤ pos 63) 7) a_is in
+    let c3 : a3 ≡ A3 = ea3 ∙ ap (λ z. asr (pos 9 *ℤ z +ℤ pos 63) 7) a_is in
+    let W1 : ℕ = to_nat (saturate_uint8 (px b i1 +ℤ A3)) % 256 in
+    let W2 : ℕ = to_nat (saturate_uint8 (px b i2 +ℤ A2)) % 256 in
+    let W3 : ℕ = to_nat (saturate_uint8 (px b i3 +ℤ A1)) % 256 in
+    let W4 : ℕ = to_nat (saturate_uint8 (px b s -ℤ A1)) % 256 in
+    let W5 : ℕ = to_nat (saturate_uint8 (px b i5 -ℤ A2)) % 256 in
+    let W6 : ℕ = to_nat (saturate_uint8 (px b i6 -ℤ A3)) % 256 in
+    let v1 : rp2 ≡ W1 = byte_is rp2 _ (h2 ∙ (λ j. saturate_uint8 (e2 j +ℤ c3 j))) s2 in
+    let v2 : rp1 ≡ W2 = byte_is rp1 _ (h1 ∙ (λ j. saturate_uint8 (e1 j +ℤ c2 j))) s1 in
+    let v3 : rp0 ≡ W3 = byte_is rp0 _ (h0 ∙ (λ j. saturate_uint8 (e0 j +ℤ c1 j))) s0 in
+    let v4 : rq0 ≡ W4 = byte_is rq0 _ (g0 ∙ (λ j. saturate_uint8 (f0 j -ℤ c1 j))) t0 in
+    let v5 : rq1 ≡ W5 = byte_is rq1 _ (g1 ∙ (λ j. saturate_uint8 (f1 j -ℤ c2 j))) t1 in
+    let v6 : rq2 ≡ W6 = byte_is rq2 _ (g2 ∙ (λ j. saturate_uint8 (f2 j -ℤ c3 j))) t2 in
+    let values : set (set (set (set (set (set b i1 rp2) i2 rp1) i3 rp0) s rq0) i5 rq1) i6 rq2
+            ≡ set (set (set (set (set (set b i1 W1) i2 W2) i3 W3) s W4) i5 W5) i6 W6 =
+        λ j. set (set (set (set (set (set b i1 (v1 j)) i2 (v2 j)) i3 (v3 j)) s (v4 j)) i5 (v5 j)) i6 (v6 j) in
+    let cases : (step ≡ 0) ⊎ (0 < step) = omega in
+    let order : set (set (set (set (set (set b i1 W1) i2 W2) i3 W3) s W4) i5 W5) i6 W6
+            ≡ set (set (set (set (set (set b i3 W3) s W4) i2 W2) i5 W5) i1 W1) i6 W6 =
+        elim cases [
+          inl none ↦
+            set_six_times b i1 i2 i3 s i5 i6 W1 W2 W3 W4 W5 W6 (omega none) (omega none) (omega none) (omega none)
+              (omega none)
+            ∙ sym (set_six_times b i3 s i2 i5 i1 i6 W3 W4 W2 W5 W1 W6 (omega none) (omega none) (omega none)
+                     (omega none) (omega none))
+        | inr some ↦
+            let far : set (set (set (set (set b i3 W3) s W4) i2 W2) i5 W5) i1 W1
+                    ≡ set (set (set (set (set b i1 W1) i3 W3) s W4) i2 W2) i5 W5 =
+                set_past4 b i3 s i2 i5 i1 W3 W4 W2 W5 W1 (λ e. absurd (omega (e, some, fits)))
+                  (λ e. absurd (omega (e, some, fits))) (λ e. absurd (omega (e, some, fits)))
+                  (λ e. absurd (omega (e, some, fits))) in
+            let near : set (set (set (set b i1 W1) i3 W3) s W4) i2 W2 ≡ set (set (set (set b i1 W1) i2 W2) i3 W3) s W4 =
+                set_past2 (set b i1 W1) i3 s i2 W3 W4 W2 (λ e. absurd (omega (e, some, fits)))
+                  (λ e. absurd (omega (e, some, fits))) in
+            sym (ap (λ z. set z i6 W6) (far ∙ ap (λ z. set z i5 W5) near))
+        ] in
+    values ∙ order
+
+-- ---- Loops along an edge
+
+-- `for_range 0 n` is `turns n`.
+pub turns_shift : {S : Type 0} (n : ℕ) (s : S) (g : ℕ → S → S)
+    → turns n (g 0 s) (λ k. g (suc k)) ≡ turns (suc n) s g
+turns_shift zero s g = refl
+turns_shift (suc n) s g = ap (g (suc n)) (turns_shift n s g)
+
+pub for_count_turns : {S : Type 0} (n i : ℕ) (s : S) (f : ℕ → S → S)
+    → for_count n i s f ≡ turns n s (λ k. f (i + k))
+unfolding for_count
+for_count_turns zero i s f = refl
+for_count_turns (suc n) i s f =
+    let first : i ≡ i + 0 = omega in
+    let next : (k : ℕ) → suc i + k ≡ i + suc k = λ k. omega in
+    for_count_turns n (suc i) (f i s) f
+    ∙ (λ j. turns n (f (first j) s) (λ k. f (next k j)))
+    ∙ turns_shift n s (λ k. f (i + k))
+
+pub for_range_turns : {S : Type 0} (n : ℕ) (s : S) (f : ℕ → S → S) → for_range 0 n s f ≡ turns n s f
+for_range_turns n s f =
+    let same : (k : ℕ) → 0 + k ≡ k = λ k. omega in
+    let count : n - 0 ≡ n = omega in
+    ap (λ m. for_count m 0 s f) count ∙ for_count_turns n 0 s f ∙ (λ j. turns n s (λ k. f (same k j)))
+
+-- One position of an edge loop: pixel `i` along the edge, filtered by `act` where `test` says so.
+abbrev pub edge_turn : (test : List ℕ → ℕ → Bool) (act : List ℕ → ℕ → List ℕ) (src along : ℕ) (i : ℕ)
+    (b : List ℕ) → List ℕ
+edge_turn test act src along i b =
+    let s : ℕ = src + i * along in
+    if test b s then act b s else b
+
+pub turn_taken : (test : List ℕ → ℕ → Bool) (act : List ℕ → ℕ → List ℕ) (src along i s : ℕ) (b new : List ℕ)
+    → s ≡ src + i * along → test b s ≡ true → new ≡ act b s → new ≡ edge_turn test act src along i b
+turn_taken test act src along i s b new here passes acted =
+    acted ∙ ap (λ c. if c then act b s else b) (sym passes) ∙ ap (λ n. if test b n then act b n else b) here
+
+pub turn_skipped : (test : List ℕ → ℕ → Bool) (act : List ℕ → ℕ → List ℕ) (src along i s : ℕ) (b : List ℕ)
+    → s ≡ src + i * along → test b s ≡ false → b ≡ edge_turn test act src along i b
+turn_skipped test act src along i s b here fails =
+    ap (λ c. if c then act b s else b) (sym fails) ∙ ap (λ n. if test b n then act b n else b) here
+
+-- The simple filter along an edge (`SimpleVFilter16_C`: `across` = stride, `along` = 1;
+-- `SimpleHFilter16_C`: `across` = 1, `along` = stride), as the code tests it.
+abbrev pub simple_turn : (src across along : ℕ) (thresh : ℕ) (i : ℕ) (b : List ℕ) → List ℕ
+simple_turn src across along thresh =
+    edge_turn (λ b s. needs_filter b s across (2 * thresh + 1)) (λ b s. filter_common b s across true) src along
+
+pub simple_loop_is : (b : List ℕ) (src across along thresh : ℕ)
+    → turns 16 b (simple_turn src across along thresh) ≡ filter_simple_edge_loop b src across along (pos thresh)
+unfolding filter_simple_edge_loop
+simple_loop_is b src across along thresh =
+    let spec : filter_simple_edge_loop b src across along (pos thresh)
+            ≡ turns 16 b
+                (edge_turn (λ b s. simple_threshold b s across (pos thresh)) (λ b s. filter_common b s across true)
+                   src along) =
+        for_range_turns 16 b _ in
+    (λ j. turns 16 b
+            (edge_turn (λ b s. needs_filter_simple b s across thresh j) (λ b s. filter_common b s across true) src
+               along))
+    ∙ sym spec
+
+-- The three inner edges of a macroblock, 4, 8 and 12 `gap`s from `src`.
+abbrev pub three_edges : (loop : List ℕ → ℕ → List ℕ) (b : List ℕ) (src gap : ℕ) → List ℕ
+three_edges loop b src gap = loop (loop (loop b (src + 4 * gap)) (src + 8 * gap)) (src + 12 * gap)
+
+-- What `FilterLoop26_C` does at one position.
+abbrev pub act26 : (across hev : ℕ) (b : List ℕ) (s : ℕ) → List ℕ
+act26 across hev b s =
+    if high_edge_variance b s across (pos hev) then filter_common b s across true else filter_mb_edge b s across
+
+-- What `FilterLoop24_C` does at one position.
+abbrev pub act24 : (across hev : ℕ) (b : List ℕ) (s : ℕ) → List ℕ
+act24 across hev b s = filter_common b s across (high_edge_variance b s across (pos hev))
+
+-- `FilterLoop26_C(p, hstride, vstride, size, thresh, ithresh, hev_thresh)`, exactly.
+abbrev pub filter_loop26 : (b : List ℕ) (src across along size thresh ithresh hev : ℕ) → List ℕ
+filter_loop26 b src across along size thresh ithresh hev =
+    turns size b (edge_turn (λ b s. needs_filter2 b s across (2 * thresh + 1) ithresh) (act26 across hev) src along)
+
+-- `FilterLoop24_C`, exactly.
+abbrev pub filter_loop24 : (b : List ℕ) (src across along size thresh ithresh hev : ℕ) → List ℕ
+filter_loop24 b src across along size thresh ithresh hev =
+    turns size b (edge_turn (λ b s. needs_filter2 b s across (2 * thresh + 1) ithresh) (act24 across hev) src along)
+
+-- libwebp's thresholds against the specification's: the caller's `thresh` is `2 * E + I` and
+-- its `ithresh` is `I`, for the specification's edge limit `E` and interior limit `I`.
+abbrev pub Limits : (thresh ithresh : ℕ) (E : ℤ) → Type 0
+Limits thresh ithresh E = pos thresh ≡ pos 2 *ℤ E +ℤ pos ithresh
+
+pub loop26_is : (b : List ℕ) (src across along n thresh ithresh hev : ℕ) (E : ℤ) → Limits thresh ithresh E
+    → filter_loop26 b src across along (8 * n) thresh ithresh hev
+      ≡ filter_mb_edge_loop b src across along E (pos ithresh) (pos hev) n
+unfolding filter_mb_edge_loop
+loop26_is b src across along n thresh ithresh hev E limits =
+    let spec : filter_mb_edge_loop b src across along E (pos ithresh) (pos hev) n
+            ≡ turns (8 * n) b
+                (edge_turn (λ b s. normal_threshold b s across E (pos ithresh)) (act26 across hev) src along) =
+        for_range_turns (8 * n) b _ in
+    (λ j. turns (8 * n) b
+            (edge_turn (λ b s. needs_filter2_normal b s across thresh ithresh E limits j) (act26 across hev) src
+               along))
+    ∙ sym spec
+
+pub loop24_is : (b : List ℕ) (src across along n thresh ithresh hev : ℕ) (E : ℤ) → Limits thresh ithresh E
+    → filter_loop24 b src across along (8 * n) thresh ithresh hev
+      ≡ filter_subblock_edge_loop b src across along E (pos ithresh) (pos hev) n
+unfolding filter_subblock_edge_loop
+loop24_is b src across along n thresh ithresh hev E limits =
+    let spec : filter_subblock_edge_loop b src across along E (pos ithresh) (pos hev) n
+            ≡ turns (8 * n) b
+                (edge_turn (λ b s. normal_threshold b s across E (pos ithresh)) (act24 across hev) src along) =
+        for_range_turns (8 * n) b _ in
+    (λ j. turns (8 * n) b
+            (edge_turn (λ b s. needs_filter2_normal b s across thresh ithresh E limits j) (act24 across hev) src
+               along))
+    ∙ sym spec
+
+-- The two ways of `FilterLoop26_C` and of `FilterLoop24_C` where the test passed.
+pub act26_hev : (across hev : ℕ) (b : List ℕ) (s : ℕ) (new : List ℕ) (c : Bool)
+    → c ≡ high_edge_variance b s across (pos hev) → c ≡ true → new ≡ filter_common b s across true
+    → new ≡ act26 across hev b s
+act26_hev across hev b s new c tested high acted =
+    acted ∙ ap (λ t. if t then filter_common b s across true else filter_mb_edge b s across) (sym high ∙ tested)
+
+pub act26_flat : (across hev : ℕ) (b : List ℕ) (s : ℕ) (new : List ℕ) (c : Bool)
+    → c ≡ high_edge_variance b s across (pos hev) → c ≡ false → new ≡ filter_mb_edge b s across
+    → new ≡ act26 across hev b s
+act26_flat across hev b s new c tested low acted =
+    acted ∙ ap (λ t. if t then filter_common b s across true else filter_mb_edge b s across) (sym low ∙ tested)
+
+pub act24_hev : (across hev : ℕ) (b : List ℕ) (s : ℕ) (new : List ℕ) (c : Bool)
+    → c ≡ high_edge_variance b s across (pos hev) → c ≡ true → new ≡ filter_common b s across true
+    → new ≡ act24 across hev b s
+act24_hev across hev b s new c tested high acted = acted ∙ ap (filter_common b s across) (sym high ∙ tested)
+
+pub act24_flat : (across hev : ℕ) (b : List ℕ) (s : ℕ) (new : List ℕ) (c : Bool)
+    → c ≡ high_edge_variance b s across (pos hev) → c ≡ false → new ≡ filter_common b s across false
+    → new ≡ act24 across hev b s
+act24_flat across hev b s new c tested low acted = acted ∙ ap (filter_common b s across) (sym low ∙ tested)
+
+-- The C's `p += vstride`.
+pub next_position : (src along n m off off' : ℕ) → m ≡ n + 1 → off ≡ src + n * along → off' ≡ off + along
+    → off' ≡ src + m * along
+next_position src along n m off off' next here moved =
+    let more : (n + 1) * along ≡ n * along + 1 * along = add-mul n 1 along in
+    let same : m * along ≡ (n + 1) * along = ap (λ z. z * along) next in
+    omega (more, same, here, moved)
+
+-- ---- The three inner edges: `for (k = 3; k > 0; --k) { p += 4 * stride; .. }`
+
+-- One turn: the position moves by `gap`, then the edge there is filtered.
+abbrev pub inner_step : (loop : List ℕ → ℕ → List ℕ) (gap : ℕ) (j : ℕ) (state : List ℕ × ℕ) → List ℕ × ℕ
+inner_step loop gap j state = (loop state.0 (state.1 + gap), state.1 + gap)
+
+pub three_is : (loop : List ℕ → ℕ → List ℕ) (b : List ℕ) (src gap : ℕ)
+    → (turns 3 (b, src) (inner_step loop (4 * gap))).0 ≡ three_edges loop b src gap
+three_is loop b src gap =
+    let second : src + 4 * gap + 4 * gap ≡ src + 8 * gap = omega in
+    let third : src + 4 * gap + 4 * gap + 4 * gap ≡ src + 12 * gap = omega in
+    λ j. loop (loop (loop b (src + 4 * gap)) (second j)) (third j)
+
+-- The counter `k` of that loop, an `int` that goes from 3 down to 0.
+pub count_down : (k k' : ℤ) → negative_part k ≡ 0 → pos 0 <ℤ k → k' ≡ k -ℤ pos 1
+    → (negative_part k' ≡ 0) × (positive_part k' + 1 ≡ positive_part k)
+count_down (pos zero) k' none some next = absurd (omega (some.by_parts))
+count_down (pos (suc n)) k' none some next =
+    let parts : k' ≡ pos n = next ∙ eq_of_parts _ _ (omega integers) in
+    (ap negative_part parts, omega (ap positive_part parts))
+count_down (negsuc n) k' none some next = absurd (omega none)
+
+pub count_done : (k : ℤ) → negative_part k ≡ 0 → k ≤ℤ pos 0 → positive_part k ≡ 0
+count_done k none done = omega (none, done.by_parts)
+
+-- One more turn of that loop.
+pub inner_next : (loop : List ℕ → ℕ → List ℕ) (gap : ℕ) (b0 : List ℕ) (src : ℕ) (n m : ℕ) (b new : List ℕ)
+    (off off' : ℕ)
+    → m ≡ n + 1 → b ≡ (turns n (b0, src) (inner_step loop gap)).0 → off ≡ (turns n (b0, src) (inner_step loop gap)).1
+    → off' ≡ off + gap → new ≡ loop b off'
+    → (new ≡ (turns m (b0, src) (inner_step loop gap)).0) × (off' ≡ (turns m (b0, src) (inner_step loop gap)).1)
+inner_next loop gap b0 src n m b new off off' next so_far here moved acted =
+    let same : m ≡ suc n = omega next in
+    let state = turns n (b0, src) (inner_step loop gap) in
+    let position : off' ≡ state.1 + gap = moved ∙ ap (λ z. z + gap) here in
+    let pixels : new ≡ loop state.0 (state.1 + gap) = acted ∙ (λ j. loop (so_far j) (position j)) in
+    ( pixels ∙ ap (λ z. (turns z (b0, src) (inner_step loop gap)).0) (sym same)
+    , position ∙ ap (λ z. (turns z (b0, src) (inner_step loop gap)).1) (sym same) )

@@ -1,0 +1,531 @@
+-- One row of macroblocks: the turns of `VP8DecodeMB` (`RanMbs`) against `tokens_process_row`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from native.List use length-append, length-drop, length-replicate, length-take_of_le
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_other, at_set_same
+from Rattle.dec_vp8.specs.Room use Keeps, Rel, Spent
+from Rattle.utils_vp8.types use bit_reader_utils-VP8BitReader as VP8BitReader
+from Rattle.webp_spec_vp8.specs.Basics use for_count, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.BoolDecoder use BoolDecoder, BoolM, for_count_m, pure, spec_prims, ◌>>=◌
+from Rattle.webp_spec_vp8.specs.Dixie use Headers
+from Rattle.webp_spec_vp8.specs.Header use DequantFactors, dequant_init
+from Rattle.webp_spec_vp8.specs.ModeMV use B_PRED, MbInfo, mb_info_zero
+from Rattle.webp_spec_vp8.specs.Tokens use TokenCtx, decode_mb_tokens, reset_mb_context, tokens_process_row
+from Rattle.dec_vp8.types use
+    vp8i_dec-VP8Decoder as VP8Decoder, vp8i_dec-VP8FInfo as VP8FInfo, vp8i_dec-VP8MB as VP8MB, vp8i_dec-VP8MBData as VP8MBData,
+    vp8i_dec-VP8QuantMatrix as VP8QuantMatrix
+from Rattle.dec_vp8.specs.Codes use Summary
+from Rattle.dec_vp8.specs.Contexts use around, ctx_same, mid_at, mid_same, reset_above, reset_left, slice9, slice_get, slice_len
+from Rattle.dec_vp8.specs.FrameRows use DecodedMb, RanMbs, TriedMb, next_col
+from Rattle.dec_vp8.specs.MbInfo use Quiet, without
+from Rattle.dec_vp8.specs.ModeRange use InRange
+from Rattle.dec_vp8.specs.Modes use SameMode, app_new, app_old
+from Rattle.dec_vp8.specs.Proba use count_snoc
+from Rattle.dec_vp8.specs.Residuals use AllProbs, SameCtx, SameFactors, keeps_tokens, some_same
+from Rattle.dec_vp8.specs.TokenLaws use bool_cases
+from Rattle.dsp_dec.specs.Wht use put_dcs
+from Rattle.dec_vp8.specs.Residuals use wht_dcs
+
+-- ---- The specification's loop
+
+abbrev pub RowSt : Type 0
+RowSt = TokenCtx × TokenCtx × List (List ℤ) × List MbInfo
+
+abbrev pub no_factors : DequantFactors
+no_factors = record { quant_idx = pos 0; factor = [] }
+
+abbrev pub tok_turn : (probs : List ℕ) (dqf : List DequantFactors) (mbi : List MbInfo) → ℕ → RowSt → BoolM RowSt
+tok_turn probs dqf mbi col st =
+    let m : MbInfo = get_or mbi col mb_info_zero in
+    if m.skip_coeff then
+      (let la : TokenCtx × TokenCtx = reset_mb_context st.0 st.1 (9 * col) m.y_mode in
+        pure {A = RowSt} (la.0, la.1, st.2 ++ [ replicate (25 * 16) (pos 0) ], st.3 ++ [ record m { eob_mask = 0 } ]))
+      else
+        (decode_mb_tokens spec_prims st.0 st.1 (9 * col) m.y_mode probs (get_or dqf m.segment_id no_factors).factor >>= λ r.
+          pure {A = RowSt} (r.2, r.3, st.2 ++ [ r.0 ], st.3 ++ [ record m { eob_mask = r.1 } ]))
+
+-- The loop's state after `c` columns.
+abbrev pub toks_at : (probs : List ℕ) (dqf : List DequantFactors) (mbi : List MbInfo) (above : TokenCtx) (c : ℕ) (d : BoolDecoder)
+    → RowSt × BoolDecoder
+toks_at probs dqf mbi above c d = for_count_m {S = RowSt} c 0 (replicate 9 0, above, [], []) (tok_turn probs dqf mbi) d
+
+pub tokens_is : (probs : List ℕ) (dqf : List DequantFactors) (mbi : List MbInfo) (above : TokenCtx) (d : BoolDecoder)
+    → tokens_process_row spec_prims probs dqf mbi above d
+      ≡ (let z = toks_at probs dqf mbi above (length mbi - 0) d in ((z.0.2, z.0.3, z.0.1), z.1))
+unfolding tokens_process_row
+tokens_is probs dqf mbi above d = refl
+
+toks_next : (probs : List ℕ) (dqf : List DequantFactors) (mbi : List MbInfo) (above : TokenCtx) (c : ℕ) (d : BoolDecoder)
+    → toks_at probs dqf mbi above (suc c) d
+      ≡ tok_turn probs dqf mbi c (toks_at probs dqf mbi above c d).0 (toks_at probs dqf mbi above c d).1
+toks_next probs dqf mbi above c d =
+    let e : 0 + c ≡ c = omega in
+    count_snoc {S = RowSt} c 0 (replicate 9 0, above, [], []) (tok_turn probs dqf mbi) d
+    ∙ ap (λ k. tok_turn probs dqf mbi k (toks_at probs dqf mbi above c d).0 (toks_at probs dqf mbi above c d).1) e
+
+-- The row gives as many macroblocks as it gets.
+count_turn : (probs : List ℕ) (dqf : List DequantFactors) (mbi : List MbInfo) (col : ℕ) (st : RowSt) (d : BoolDecoder)
+    → length (tok_turn probs dqf mbi col st d).0.3 ≡ suc (length st.3)
+count_turn probs dqf mbi col st d =
+    let m : MbInfo = get_or mbi col mb_info_zero in
+    elim (bool_cases m.skip_coeff) [
+      inl on ↦ subst (λ b. length ((if b then skipped m else coded m) d).0.3 ≡ suc (length st.3)) (sym on) (length-append st.3 _ ∙ omega)
+    | inr off ↦ subst (λ b. length ((if b then skipped m else coded m) d).0.3 ≡ suc (length st.3)) (sym off) (length-append st.3 _ ∙ omega)
+    ]
+  where
+    skipped : MbInfo → BoolM RowSt
+    skipped m =
+        let la : TokenCtx × TokenCtx = reset_mb_context st.0 st.1 (9 * col) m.y_mode in
+        pure {A = RowSt} (la.0, la.1, st.2 ++ [ replicate (25 * 16) (pos 0) ], st.3 ++ [ record m { eob_mask = 0 } ])
+    coded : MbInfo → BoolM RowSt
+    coded m =
+        decode_mb_tokens spec_prims st.0 st.1 (9 * col) m.y_mode probs (get_or dqf m.segment_id no_factors).factor >>= λ r.
+          pure {A = RowSt} (r.2, r.3, st.2 ++ [ r.0 ], st.3 ++ [ record m { eob_mask = r.1 } ])
+
+pub tokens_count : (probs : List ℕ) (dqf : List DequantFactors) (mbi : List MbInfo) (above : TokenCtx) (d : BoolDecoder)
+    → length (tokens_process_row spec_prims probs dqf mbi above d).0.1 ≡ length mbi
+unfolding for_count_m
+tokens_count probs dqf mbi above d =
+    ap (λ w. length w.0.1) (tokens_is probs dqf mbi above d) ∙ upto (length mbi - 0) ∙ omega
+  where
+    upto : (c : ℕ) → length (toks_at probs dqf mbi above c d).0.3 ≡ c
+    upto zero = refl
+    upto (suc c) =
+        let z = toks_at probs dqf mbi above c d in
+        ap (λ (w : RowSt × BoolDecoder). length w.0.3) (toks_next probs dqf mbi above c d) ∙ count_turn probs dqf mbi c z.0 z.1 ∙ ap suc (upto c)
+
+-- A partition that is used up stays so over the rest of the row.
+keeps_turn : (probs : List ℕ) (dqf : List DequantFactors) (mbi : List MbInfo) (col : ℕ) (st : RowSt) → Keeps (tok_turn probs dqf mbi col st)
+keeps_turn probs dqf mbi col st d s =
+    let m : MbInfo = get_or mbi col mb_info_zero in
+    elim (bool_cases m.skip_coeff) [
+      inl on ↦ subst (λ b. Spent ((if b then skipped m else coded m) d).1) (sym on) s
+    | inr off ↦
+        subst (λ b. Spent ((if b then skipped m else coded m) d).1) (sym off)
+          (keeps_tokens st.0 st.1 (9 * col) m.y_mode probs (get_or dqf m.segment_id no_factors).factor d s)
+    ]
+  where
+    skipped : MbInfo → BoolM RowSt
+    skipped m =
+        let la : TokenCtx × TokenCtx = reset_mb_context st.0 st.1 (9 * col) m.y_mode in
+        pure {A = RowSt} (la.0, la.1, st.2 ++ [ replicate (25 * 16) (pos 0) ], st.3 ++ [ record m { eob_mask = 0 } ])
+    coded : MbInfo → BoolM RowSt
+    coded m =
+        decode_mb_tokens spec_prims st.0 st.1 (9 * col) m.y_mode probs (get_or dqf m.segment_id no_factors).factor >>= λ r.
+          pure {A = RowSt} (r.2, r.3, st.2 ++ [ r.0 ], st.3 ++ [ record m { eob_mask = r.1 } ])
+
+spent_on : (probs : List ℕ) (dqf : List DequantFactors) (mbi : List MbInfo) (above : TokenCtx) (d : BoolDecoder) (c k : ℕ)
+    → Spent (toks_at probs dqf mbi above c d).1 → Spent (toks_at probs dqf mbi above (k + c) d).1
+spent_on probs dqf mbi above d c zero s = (let e : c ≡ 0 + c = omega in subst (λ m. Spent (toks_at probs dqf mbi above m d).1) e s)
+spent_on probs dqf mbi above d c (suc k) s =
+    let z = toks_at probs dqf mbi above (k + c) d in
+    let e : suc (k + c) ≡ suc k + c = omega in
+    subst (λ m. Spent (toks_at probs dqf mbi above m d).1) e
+      (subst (λ (w : RowSt × BoolDecoder). Spent w.1) (sym (toks_next probs dqf mbi above (k + c) d))
+        (keeps_turn probs dqf mbi (k + c) z.0 z.1 (spent_on probs dqf mbi above d c k s)))
+
+pub keeps_token_row : (probs : List ℕ) (dqf : List DequantFactors) (mbi : List MbInfo) (above : TokenCtx)
+    → Keeps (tokens_process_row spec_prims probs dqf mbi above)
+unfolding for_count_m
+keeps_token_row probs dqf mbi above d s =
+    let n = length mbi - 0 in
+    let e : n + 0 ≡ n = omega in
+    subst (λ w. Spent w.1) (sym (tokens_is probs dqf mbi above d))
+      (subst (λ m. Spent (toks_at probs dqf mbi above m d).1) e (spent_on probs dqf mbi above d 0 n s))
+
+-- The reader `i` of `parts` is not at its end.
+abbrev pub OpenAt : (parts : List VP8BitReader) (i : ℕ) → Type 0
+OpenAt parts i = (br : VP8BitReader) → get_elem? parts i ≡ Some br → br.eof ≡ false
+
+-- ---- What a macroblock leaves
+
+-- No token was read, or they were and the port's coefficients and codes are theirs.
+abbrev pub Read : (raw : VP8MBData) (m : MbInfo) (T : List ℤ) → Type 0
+Read raw m T =
+    ((raw.non_zero_y ≡ 0) × (raw.non_zero_uv ≡ 0) × (m.eob_mask ≡ 0) × (T ≡ replicate 400 (pos 0)))
+    ⊎ ((raw.coeffs ≡ take 384 (cond raw.is_i4x4 T (put_dcs T (wht_dcs (drop 384 T)))))
+       × Summary raw.coeffs raw.non_zero_y raw.non_zero_uv m.eob_mask × (length raw.coeffs ≡ 384))
+
+-- The entry that the loop filter gets.
+abbrev pub Filtered : (filter_type : ℕ) (tab : List (List VP8FInfo)) (f_info : List VP8FInfo) (x : ℕ) (raw : VP8MBData) → Type 0
+Filtered filter_type tab f_info x raw =
+    filter_type ≢ 0
+    → (row : List VP8FInfo) × (entry : VP8FInfo) × (get_elem? tab raw.segment ≡ Some row)
+      × (get_elem? row (cond raw.is_i4x4 1 0) ≡ Some entry)
+      × (get_elem? f_info x ≡ Some (record entry { f_inner = entry.f_inner || not (Quiet raw) }))
+
+pub record Held (use_skip : Bool) (filter_type : ℕ) (tab : List (List VP8FInfo)) (blocks : List VP8MBData) (f_info : List VP8FInfo)
+    (x : ℕ) (m : MbInfo) (T : List ℤ) : Type 0 where
+  pub raw : VP8MBData
+  pub at_ : get_elem? blocks x ≡ Some raw
+  pub mode : SameMode use_skip raw m
+  pub read : Read raw m T
+  pub filter : Filtered filter_type tab f_info x raw
+
+-- ---- The row
+
+-- `b` is the decoder after the row's modes, `tb` the partition, `d0` the specification's decoder of it.
+mod _ (H : Headers) (n tb : ℕ) (mbi : List MbInfo) (above_ctx : TokenCtx) (d0 : BoolDecoder) (b : VP8Decoder) where
+
+  abbrev pub Z : (c : ℕ) → RowSt × BoolDecoder
+  Z c = toks_at H.ent.coeff_probs (dequant_init H.seg H.quant) mbi above_ctx c d0
+
+  -- What the headers and the modes have given.
+  pub record Ready : Type 0 where
+    pub probs : AllProbs H.ent.coeff_probs b.proba.bands b.proba.bands_ptr
+    pub factors : (s : ℕ) (q : VP8QuantMatrix) → s < 4 → (H.seg.update_map ≡ false → s ≡ 0) → get_elem? b.dqm s ≡ Some q
+        → SameFactors (get_or (dequant_init H.seg H.quant) s no_factors).factor q
+    pub modes : (x : ℕ) (blk : VP8MBData) → x < n → get_elem? b.mb_data x ≡ Some blk
+        → SameMode b.use_skip_proba blk (get_or mbi x mb_info_zero)
+    pub range : (x : ℕ) → x < n → InRange H.seg.update_map (get_or mbi x mb_info_zero)
+
+  -- Before column `c`.
+  pub record At (c : ℕ) (d : VP8Decoder) : Type 0 where
+    pub fixed : d ≡ record b { parts = d.parts; mb_data = d.mb_data; mb_info = d.mb_info; f_info = d.f_info; mb_x = d.mb_x }
+    -- (the reader of an empty partition is at `eof` from the start)
+    pub reader : (br : VP8BitReader) → get_elem? d.parts tb ≡ Some br → br.eof ≡ false → Rel br (Z c).1
+    pub left : (lm : VP8MB) → get_elem? d.mb_info 0 ≡ Some lm → SameCtx lm (Z c).0.0
+    pub wide : length (Z c).0.1 ≡ 9 * n
+    pub above : (x : ℕ) (am : VP8MB) → x < n → get_elem? d.mb_info (x + 1) ≡ Some am → SameCtx am (slice9 (Z c).0.1 x)
+    pub coeffs_len : length (Z c).0.2 ≡ c
+    pub out_len : length (Z c).0.3 ≡ c
+    pub held : (x : ℕ) → x < c
+        → Held b.use_skip_proba b.filter_type b.fstrengths d.mb_data d.f_info x (get_or (Z c).0.3 x mb_info_zero) (get_or (Z c).0.2 x [])
+    -- the modes are those that were read
+    pub out_is : (x : ℕ) → x < c
+        → (eob : ℕ) × (get_or (Z c).0.3 x mb_info_zero ≡ record (get_or mbi x mb_info_zero) { eob_mask = eob })
+    pub todo : (x : ℕ) → c ≤ x → get_elem? d.mb_data x ≡ get_elem? b.mb_data x
+    pub parts_len : length d.parts ≡ length b.parts
+    pub parts_same : (i : ℕ) → i ≢ tb → get_elem? d.parts i ≡ get_elem? b.parts i
+    pub info_len : length d.mb_info ≡ length b.mb_info
+
+  -- The turn for column `p.mb_x`, put together: what the specification and the port append.
+  mod _ (p m : VP8Decoder) (h : At p.mb_x p) (dec : DecodedMb tb p m) (lt : p.mb_x < n) where
+
+    abbrev c : ℕ
+    c = p.mb_x
+
+    abbrev mb : MbInfo
+    mb = get_or mbi c mb_info_zero
+
+    assemble : (left' above' : TokenCtx) (T : List ℤ) (eob : ℕ) (D' : BoolDecoder) (blk blk' : VP8MBData)
+        → Z (suc c) ≡ ((left', above', (Z c).0.2 ++ [ T ], (Z c).0.3 ++ [ record mb { eob_mask = eob } ]), D')
+        → ((br : VP8BitReader) → get_elem? m.parts tb ≡ Some br → br.eof ≡ false → Rel br D')
+        → ((lm : VP8MB) → get_elem? m.mb_info 0 ≡ Some lm → SameCtx lm left')
+        → length above' ≡ 9 * n
+        → ((j : ℕ) → (j < 9 * c) ⊎ (9 * c + 9 ≤ j) → get_or above' j 0 ≡ get_or (Z c).0.1 j 0)
+        → ((am : VP8MB) → get_elem? m.mb_info (c + 1) ≡ Some am → SameCtx am (slice9 above' c))
+        → get_elem? p.mb_data c ≡ Some blk → get_elem? m.mb_data c ≡ Some blk'
+        → SameMode b.use_skip_proba blk mb → Read blk' (record mb { eob_mask = eob }) T
+        → At (suc c) (next_col m)
+    assemble left' above' T eob D' blk blk' z reader left wide far here at_blk at_blk' mode read =
+        let k = dec.keep blk blk' at_blk at_blk' in
+        let ft : p.filter_type ≡ b.filter_type = ap (λ d. d.filter_type) h.fixed in
+        let tab : p.fstrengths ≡ b.fstrengths = ap (λ d. d.fstrengths) h.fixed in
+        let seg_is : blk'.segment ≡ blk.segment = ap (λ b. b.segment) k.1 in
+        let i4_is : blk'.is_i4x4 ≡ blk.is_i4x4 = ap (λ b. b.is_i4x4) k.1 in
+        let other : (x : ℕ) → x ≢ c → get_elem? m.f_info x ≡ get_elem? p.f_info x =
+            λ x ne.
+              (let ways : (p.filter_type ≡ 0) ⊎ (p.filter_type ≢ 0) = omega in
+               elim ways [
+                 inl off ↦ ap (λ l. get_elem? l x) (dec.filter.0 off)
+               | inr on ↦
+                   (let s = (dec.strength on).0 blk at_blk in
+                    ap (λ l. get_elem? l x)
+                      (dec.filter.1 on blk' s.0 s.1 at_blk' (ap (get_elem? p.fstrengths) seg_is ∙ s.2)
+                        (ap (λ i. get_elem? s.0 (cond i 1 0)) i4_is ∙ s.3))
+                    ∙ at_set_other p.f_info c x _ ne)
+               ]) in
+        let now : Filtered b.filter_type b.fstrengths m.f_info c blk' =
+            λ on.
+              (let on' : p.filter_type ≢ 0 = omega (on, ft) in
+               let st = dec.strength on' in
+               let s = st.0 blk at_blk in
+               let a1 : get_elem? p.fstrengths blk'.segment ≡ Some s.0 = ap (get_elem? p.fstrengths) seg_is ∙ s.2 in
+               let a2 : get_elem? s.0 (cond blk'.is_i4x4 1 0) ≡ Some s.1 = ap (λ i. get_elem? s.0 (cond i 1 0)) i4_is ∙ s.3 in
+               ( s.0, s.1, ap (λ t. get_elem? t blk'.segment) (sym tab) ∙ a1, a2
+               , ap (λ l. get_elem? l c) (dec.filter.1 on' blk' s.0 s.1 at_blk' a1 a2) ∙ at_set_same p.f_info c _ st.1 )) in
+        let data_other : (x : ℕ) → x ≢ c → get_elem? m.mb_data x ≡ get_elem? p.mb_data x =
+            λ x ne. ap (λ l. get_elem? l x) k.0 ∙ at_set_other p.mb_data c x blk' ne in
+        let mode' : SameMode b.use_skip_proba blk' (record mb { eob_mask = eob }) =
+            subst (λ r. SameMode b.use_skip_proba r mb) (sym k.1) mode in
+        record {
+          fixed = ap next_col dec.only ∙ ap (λ q. next_col (record q { parts = m.parts; mb_data = m.mb_data; mb_info = m.mb_info; f_info = m.f_info })) h.fixed
+                  ∙ ap (λ k. record b { parts = m.parts; mb_data = m.mb_data; mb_info = m.mb_info; f_info = m.f_info; mb_x = k + 1 })
+                      (sym (ap (λ d. d.mb_x) dec.only));
+          reader = λ br at still. subst (λ w. Rel br w.1) (sym z) (reader br at still);
+          left = λ lm at. subst (λ w. SameCtx lm w.0.0) (sym z) (left lm at);
+          wide = ap (λ w. length w.0.1) z ∙ wide;
+          above = λ x am in_row at.
+            subst (λ w. SameCtx am (slice9 w.0.1 x)) (sym z)
+              (let ways : (x ≡ c) ⊎ (x ≢ c) = omega in
+               elim ways [
+                 inl e ↦ subst (λ x. SameCtx am (slice9 above' x)) (sym e) (here am (ap (λ x. get_elem? m.mb_info (x + 1)) (sym e) ∙ at))
+               | inr ne ↦
+                   ctx_same am (slice9 (Z c).0.1 x) (slice9 above' x) (slice_len above' x (omega (wide, in_row)))
+                     (λ i i_lt.
+                       slice_get above' x i i_lt ∙ far (9 * x + i) (away x i ne i_lt) ∙ sym (slice_get (Z c).0.1 x i i_lt))
+                     (h.above x am in_row (sym (dec.others.3 (x + 1) omega (λ e. ne (omega (e)))) ∙ at))
+               ]);
+          coeffs_len = ap (λ w. length w.0.2) z ∙ length-append (Z c).0.2 [ T ] ∙ omega (h.coeffs_len);
+          out_len = ap (λ w. length w.0.3) z ∙ length-append (Z c).0.3 [ record mb { eob_mask = eob } ] ∙ omega (h.out_len);
+          held = λ x x_lt.
+            subst (λ w. Held b.use_skip_proba b.filter_type b.fstrengths m.mb_data m.f_info x (get_or w.0.3 x mb_info_zero) (get_or w.0.2 x [])) (sym z)
+              (let ways : (x < c) ⊎ (x ≡ c) = omega (x_lt) in
+               elim ways [
+                 inl old ↦
+                   (let o = h.held x old in
+                    let ne : x ≢ c = omega (old) in
+                    transport2 (Held b.use_skip_proba b.filter_type b.fstrengths m.mb_data m.f_info x)
+                      (sym (app_old (Z c).0.3 (record mb { eob_mask = eob }) mb_info_zero x (omega (old, h.out_len))))
+                      (sym (app_old (Z c).0.2 T [] x (omega (old, h.coeffs_len))))
+                      (record {
+                        raw = o.raw; at_ = data_other x ne ∙ o.at_; mode = o.mode; read = o.read;
+                        filter = λ on. (let f = o.filter on in (f.0, f.1, f.2, f.3, other x ne ∙ f.4));
+                      }))
+               | inr e ↦
+                   subst (λ x. Held b.use_skip_proba b.filter_type b.fstrengths m.mb_data m.f_info x
+                                 (get_or ((Z c).0.3 ++ [ record mb { eob_mask = eob } ]) x mb_info_zero) (get_or ((Z c).0.2 ++ [ T ]) x [])) (sym e)
+                     (transport2 (Held b.use_skip_proba b.filter_type b.fstrengths m.mb_data m.f_info c)
+                       (sym (app_new (Z c).0.3 (record mb { eob_mask = eob }) mb_info_zero c (sym h.out_len)))
+                       (sym (app_new (Z c).0.2 T [] c (sym h.coeffs_len)))
+                       (record { raw = blk'; at_ = at_blk'; mode = mode'; read = read; filter = now }))
+               ]);
+          out_is = λ x x_lt.
+            (let ways : (x < c) ⊎ (x ≡ c) = omega (x_lt) in
+             elim ways [
+               inl old ↦
+                 (let o = h.out_is x old in
+                  (o.0, ap (λ w. get_or w.0.3 x mb_info_zero) z
+                        ∙ app_old (Z c).0.3 (record mb { eob_mask = eob }) mb_info_zero x (omega (old, h.out_len)) ∙ o.1))
+             | inr e ↦
+                 ( eob, ap (λ w. get_or w.0.3 x mb_info_zero) z
+                        ∙ app_new (Z c).0.3 (record mb { eob_mask = eob }) mb_info_zero x (e ∙ sym h.out_len)
+                        ∙ ap (λ x. record (get_or mbi x mb_info_zero) { eob_mask = eob }) (sym e) )
+             ]);
+          todo = λ x le. data_other x (omega (le)) ∙ h.todo x (omega (le));
+          parts_len = dec.others.0 ∙ h.parts_len;
+          parts_same = λ i ne. dec.others.1 i ne ∙ h.parts_same i ne;
+          info_len = dec.others.2 ∙ h.info_len;
+        }
+      where
+        transport2 : {A B : Type 0} (P : A → B → Type 0) {x x' : A} {y y' : B} → x ≡ x' → y ≡ y' → P x y → P x' y'
+        transport2 P e f v = subst (λ x. P x _) e (subst (P _) f v)
+        away : (x i : ℕ) → x ≢ c → i < 9 → (9 * x + i < 9 * c) ⊎ (9 * c + 9 ≤ 9 * x + i)
+        away x i ne i_lt = omega (ne, i_lt)
+
+    -- The turn.
+    pub turn : Ready → At (suc c) (next_col m)
+    turn ready =
+        let S : RowSt = (Z c).0 in
+        let D : BoolDecoder = (Z c).1 in
+        let next = toks_next H.ent.coeff_probs (dequant_init H.seg H.quant) mbi above_ctx c d0 in
+        let f = dec.found in
+        let br = f.0.0 in
+        let blk = f.1.0 in
+        let at_blk = f.1.1 in
+        let lm = f.2.0 in
+        let at_lm = f.2.1 in
+        let am = f.3.0 in
+        let at_am = f.3.1 in
+        let mode : SameMode b.use_skip_proba blk mb = ready.modes c blk lt (sym (h.todo c omega) ∙ at_blk) in
+        let skip_is : p.use_skip_proba ≡ b.use_skip_proba = ap (λ d. d.use_skip_proba) h.fixed in
+        let room : 9 * c + 9 ≤ length S.1 = omega (h.wide, lt) in
+        let r = dec.residuals blk at_blk in
+        let flag : cond p.use_skip_proba blk.skip false ≡ mb.skip_coeff = ap (λ u. cond u blk.skip false) skip_is ∙ mode.1 in
+        elim (bool_cases mb.skip_coeff) [
+          inl on ↦
+            (let q = r.1 (flag ∙ on) in
+             let la : TokenCtx × TokenCtx = reset_mb_context S.0 S.1 (9 * c) mb.y_mode in
+             let blk' : VP8MBData = record blk { non_zero_y = 0; non_zero_uv = 0; dither = 0 } in
+             let ups = reset_above am S.0 S.1 c mb.y_mode room (h.above c am lt at_am) in
+             let ctx = q.2 lm am at_lm at_am in
+             assemble la.0 la.1 (replicate 400 (pos 0)) 0 D blk blk'
+               (next ∙ ap (λ s. (if s then pure {A = RowSt} (la.0, la.1, S.2 ++ [ replicate 400 (pos 0) ], S.3 ++ [ record mb { eob_mask = 0 } ])
+                                 else (decode_mb_tokens spec_prims S.0 S.1 (9 * c) mb.y_mode H.ent.coeff_probs
+                                         (get_or (dequant_init H.seg H.quant) mb.segment_id no_factors).factor >>= λ r.
+                                        pure {A = RowSt} (r.2, r.3, S.2 ++ [ r.0 ], S.3 ++ [ record mb { eob_mask = r.1 } ]))) D) on)
+               (λ br at still. h.reader br (ap (λ l. get_elem? l tb) (sym q.0) ∙ at) still)
+               (λ lm' at.
+                 subst (λ m. SameCtx m la.0)
+                   (ap (λ i. without i lm) (sym mode.2) ∙ some_same (get_elem? m.mb_info 0) (without blk.is_i4x4 lm) lm' ctx.0 at)
+                   (reset_left lm S.0 S.1 (9 * c) mb.y_mode (h.left lm at_lm)))
+               (ups.0 ∙ h.wide) ups.2
+               (λ am' at.
+                 subst (λ m. SameCtx m (slice9 la.1 c))
+                   (ap (λ i. without i am) (sym mode.2) ∙ some_same (get_elem? m.mb_info (c + 1)) (without blk.is_i4x4 am) am' ctx.1 at)
+                   ups.1)
+               at_blk (ap (λ l. get_elem? l c) q.1 ∙ at_set_same p.mb_data c blk' (at_bound p.mb_data c at_blk)) mode
+               (inl (refl, refl, refl, refl)))
+        | inr off ↦
+            (let is_off = flag ∙ off in
+             let rd = r.0 is_off in
+             let fq = dec.matrix blk at_blk is_off in
+             let range = ready.range c lt in
+             let seg : blk.segment ≡ mb.segment_id = mode.0 in
+             let dqm_is : p.dqm ≡ b.dqm = ap (λ d. d.dqm) h.fixed in
+             let factor : List ℤ = (get_or (dequant_init H.seg H.quant) mb.segment_id no_factors).factor in
+             let fac : SameFactors factor fq.0 =
+                 ready.factors mb.segment_id fq.0 range.segment range.no_map ((λ i. get_elem? (sym dqm_is i) (sym seg i)) ∙ fq.1) in
+             let ne : c + 1 ≢ 0 = omega in
+             let g = rd.1 br blk fq.0 lm am f.0.1 at_blk fq.1 at_lm at_am ne in
+             let br' = g.0 in
+             let blk' = g.1 in
+             let lm' = g.2 in
+             let am' = g.3 in
+             let pre : List ℕ = take (9 * c) S.1 in
+             let Ac : List ℕ = slice9 S.1 c in
+             let post : List ℕ = drop 9 (drop (9 * c) S.1) in
+             let split : S.1 ≡ pre ++ (Ac ++ post) = around S.1 c in
+             let pre_len : length pre ≡ 9 * c = length-take_of_le (9 * c) S.1 (omega (room)) in
+             let Ac_len : length Ac ≡ 9 = slice_len S.1 c room in
+             let R = decode_mb_tokens spec_prims S.0 S.1 (9 * c) mb.y_mode H.ent.coeff_probs factor D in
+             let open_ : br'.eof ≡ false = not_true br'.eof (dec.open_ br' g.4) in
+             let first_open : br.eof ≡ false = before_open br.eof br'.eof g.8.0 open_ in
+             let proba_is : p.proba ≡ b.proba = ap (λ d. d.proba) h.fixed in
+             let post_ = g.8.1 D H.ent.coeff_probs factor S.0 pre Ac post (9 * c) mb.y_mode
+                   ( h.reader br f.0.1 first_open, subst (λ q. AllProbs H.ent.coeff_probs q.bands q.bands_ptr) (sym proba_is) ready.probs, fac
+                   , h.left lm at_lm, h.above c am lt at_am, pre_len, sym mode.2 ) open_ in
+             let whole : decode_mb_tokens spec_prims S.0 (pre ++ (Ac ++ post)) (9 * c) mb.y_mode H.ent.coeff_probs factor D ≡ R =
+                 ap (λ l. decode_mb_tokens spec_prims S.0 l (9 * c) mb.y_mode H.ent.coeff_probs factor D) (sym split) in
+             let Ac' : List ℕ = post_.2.0 in
+             let up_is : R.0.3 ≡ pre ++ (Ac' ++ post) = ap (λ r. r.0.3) (sym whole) ∙ post_.2.1 in
+             let up_ctx : SameCtx am' Ac' = post_.2.2 in
+             let T : List ℤ = R.0.0 in
+             assemble R.0.2 R.0.3 T R.0.1 R.1 blk blk'
+               (next ∙ ap (λ s. (if s then pure {A = RowSt}
+                                   (let la : TokenCtx × TokenCtx = reset_mb_context S.0 S.1 (9 * c) mb.y_mode in
+                                    (la.0, la.1, S.2 ++ [ replicate 400 (pos 0) ], S.3 ++ [ record mb { eob_mask = 0 } ]))
+                                 else (decode_mb_tokens spec_prims S.0 S.1 (9 * c) mb.y_mode H.ent.coeff_probs factor >>= λ r.
+                                        pure {A = RowSt} (r.2, r.3, S.2 ++ [ r.0 ], S.3 ++ [ record mb { eob_mask = r.1 } ]))) D) off)
+               (λ br at still. subst (λ r. Rel br r) (ap (λ r. r.1) whole) (subst (λ q. Rel q _) (some_same (get_elem? m.parts tb) br' br g.4 at) post_.0))
+               (λ l at. subst (SameCtx l) (ap (λ r. r.0.2) whole) (subst (λ q. SameCtx q _) (some_same (get_elem? m.mb_info 0) lm' l g.6 at) post_.1))
+               (ap length up_is ∙ lens pre Ac Ac' post (Ac_len ∙ sym up_ctx.0) ∙ ap length (sym split) ∙ h.wide)
+               (λ j far.
+                 ap (λ l. get_or l j 0) up_is
+                 ∙ mid_same pre Ac Ac' post j (Ac_len ∙ sym up_ctx.0)
+                     (elim far [ inl near ↦ inl (omega (near, pre_len)) | inr past ↦ inr (omega (past, pre_len, Ac_len)) ])
+                 ∙ ap (λ l. get_or l j 0) (sym split))
+               (λ a at.
+                 subst (λ q. SameCtx q (slice9 R.0.3 c)) (some_same (get_elem? m.mb_info (c + 1)) am' a g.7 at)
+                   (ctx_same am' Ac' (slice9 R.0.3 c)
+                     (slice_len R.0.3 c (omega (ap length up_is ∙ lens pre Ac Ac' post (Ac_len ∙ sym up_ctx.0) ∙ ap length (sym split), room)))
+                     (λ i i_lt.
+                       let at_i : 9 * c + i ≡ length pre + i = omega (pre_len) in
+                       slice_get R.0.3 c i i_lt ∙ ap (λ l. get_or l (9 * c + i) 0) up_is ∙ ap (λ j. get_or (pre ++ (Ac' ++ post)) j 0) at_i
+                       ∙ mid_at pre Ac' post i (omega (i_lt, up_ctx.0)))
+                     up_ctx))
+               at_blk g.5 mode
+               (inr
+                 ( post_.3 ∙ ap (λ r. take 384 (cond blk.is_i4x4 r.0.0 (put_dcs r.0.0 (wht_dcs (drop 384 r.0.0))))) whole
+                   ∙ ap (λ i. take 384 (cond i T (put_dcs T (wht_dcs (drop 384 T))))) (sym (ap (λ b. b.is_i4x4) (dec.keep blk blk' at_blk g.5).1))
+                 , subst (λ r. Summary blk'.coeffs blk'.non_zero_y blk'.non_zero_uv r.0.1) whole post_.4
+                 , dec.sized blk' g.5 )))
+        ]
+      where
+        before_open : (x y : Bool) → (x ≡ true → y ≡ true) → y ≡ false → x ≡ false
+        before_open true y mono off = absurd (grind (mono refl, off))
+        before_open false y mono off = refl
+        not_true : (x : Bool) → true ≡ not x → x ≡ false
+        not_true true e = absurd (grind (e))
+        not_true false e = refl
+        lens : (pre a a' post : List ℕ) → length a ≡ length a' → length (pre ++ (a' ++ post)) ≡ length (pre ++ (a ++ post))
+        lens pre a a' post e =
+            length-append pre (a' ++ post) ∙ ap (λ k. length pre + k) (length-append a' post ∙ ap (λ k. k + length post) (sym e) ∙ sym (length-append a post))
+            ∙ sym (length-append pre (a ++ post))
+
+  -- All turns.
+  pub row_of : Ready → At 0 b → (k : ℕ) (d : VP8Decoder) → b.mb_x ≡ 0 → k ≤ n → RanMbs k tb b d → At k d × (d.mb_x ≡ k)
+  row_of ready start zero d at0 le is = (subst (At 0) (sym is) start, ap (λ d. d.mb_x) is ∙ at0)
+  row_of ready start (suc k) d at0 le (p, m, before, dec, is) =
+      let ih = row_of ready start k p at0 (omega (le)) before in
+      let h : At p.mb_x p = subst (λ c. At c p) (sym ih.1) ih.0 in
+      let t = turn p m h dec (omega (le, ih.1)) ready in
+      ( subst (At (suc k)) (sym is) (subst (λ c. At (suc c) (next_col m)) ih.1 t)
+      , ap (λ d. d.mb_x) is ∙ omega (ap (λ d. d.mb_x) dec.only, ih.1) )
+
+  -- The macroblock after which `VP8DecodeMB` gives false: the partition is used up after it, and so after the row.
+  pub tried : (p m : VP8Decoder) → At p.mb_x p → TriedMb tb p m → p.mb_x < n → Ready → OpenAt p.parts tb
+      → length mbi ≡ n → Spent (tokens_process_row spec_prims H.ent.coeff_probs (dequant_init H.seg H.quant) mbi above_ctx d0).1
+  tried p m h dec lt ready open_ len =
+      let c : ℕ = p.mb_x in
+      let mb : MbInfo = get_or mbi c mb_info_zero in
+      let S : RowSt = (Z c).0 in
+      let D : BoolDecoder = (Z c).1 in
+      let probs = H.ent.coeff_probs in
+      let dqf = dequant_init H.seg H.quant in
+      let f = dec.found in
+      let br = f.0.0 in
+      let blk = f.1.0 in
+      let at_blk = f.1.1 in
+      let lm = f.2.0 in
+      let am = f.3.0 in
+      let mode : SameMode b.use_skip_proba blk mb = ready.modes c blk lt (sym (h.todo c omega) ∙ at_blk) in
+      let skip_is : p.use_skip_proba ≡ b.use_skip_proba = ap (λ d. d.use_skip_proba) h.fixed in
+      let room : 9 * c + 9 ≤ length S.1 = omega (h.wide, lt) in
+      let r = dec.residuals blk at_blk in
+      let flag : cond p.use_skip_proba blk.skip false ≡ mb.skip_coeff = ap (λ u. cond u blk.skip false) skip_is ∙ mode.1 in
+      let first_open : br.eof ≡ false = open_ br f.0.1 in
+      let here : Spent (Z (suc c)).1 =
+          elim (bool_cases mb.skip_coeff) [
+            inl on ↦
+              (let q = r.1 (flag ∙ on) in
+               absurd (grind (dec.ended br (ap (λ l. get_elem? l tb) q.0 ∙ f.0.1), first_open)))
+          | inr off ↦
+              (let is_off = flag ∙ off in
+               let rd = r.0 is_off in
+               let fq = dec.matrix blk at_blk is_off in
+               let range = ready.range c lt in
+               let seg : blk.segment ≡ mb.segment_id = mode.0 in
+               let dqm_is : p.dqm ≡ b.dqm = ap (λ d. d.dqm) h.fixed in
+               let factor : List ℤ = (get_or dqf mb.segment_id no_factors).factor in
+               let fac : SameFactors factor fq.0 =
+                   ready.factors mb.segment_id fq.0 range.segment range.no_map ((λ i. get_elem? (sym dqm_is i) (sym seg i)) ∙ fq.1) in
+               let ne : c + 1 ≢ 0 = omega in
+               let g = rd.1 br blk fq.0 lm am f.0.1 at_blk fq.1 f.2.1 f.3.1 ne in
+               let br' = g.0 in
+               let pre : List ℕ = take (9 * c) S.1 in
+               let Ac : List ℕ = slice9 S.1 c in
+               let post : List ℕ = drop 9 (drop (9 * c) S.1) in
+               let split : S.1 ≡ pre ++ (Ac ++ post) = around S.1 c in
+               let pre_len : length pre ≡ 9 * c = length-take_of_le (9 * c) S.1 (omega (room)) in
+               let shut : br'.eof ≡ true = is_true br'.eof (dec.ended br' g.4) in
+               let proba_is : p.proba ≡ b.proba = ap (λ d. d.proba) h.fixed in
+               let gone = g.8.2 D probs factor S.0 pre Ac post (9 * c) mb.y_mode
+                     ( h.reader br f.0.1 first_open, subst (λ q. AllProbs probs q.bands q.bands_ptr) (sym proba_is) ready.probs, fac
+                     , h.left lm f.2.1, h.above c am lt f.3.1, pre_len, sym mode.2 ) first_open shut in
+               let whole : Spent (decode_mb_tokens spec_prims S.0 S.1 (9 * c) mb.y_mode probs factor D).1 =
+                   subst (λ l. Spent (decode_mb_tokens spec_prims S.0 l (9 * c) mb.y_mode probs factor D).1) (sym split) gone in
+               subst (λ (w : RowSt × BoolDecoder). Spent w.1)
+                 (sym (toks_next probs dqf mbi above_ctx c d0
+                   ∙ ap (λ s. (if s then pure {A = RowSt}
+                                   (let la : TokenCtx × TokenCtx = reset_mb_context S.0 S.1 (9 * c) mb.y_mode in
+                                    (la.0, la.1, S.2 ++ [ replicate 400 (pos 0) ], S.3 ++ [ record mb { eob_mask = 0 } ]))
+                                 else (decode_mb_tokens spec_prims S.0 S.1 (9 * c) mb.y_mode probs factor >>= λ r.
+                                        pure {A = RowSt} (r.2, r.3, S.2 ++ [ r.0 ], S.3 ++ [ record mb { eob_mask = r.1 } ]))) D) off))
+                 whole)
+          ] in
+      let k : ℕ = length mbi - 0 - suc c in
+      let e : k + suc c ≡ length mbi - 0 = omega (lt, len) in
+      subst (λ w. Spent w.1) (sym (tokens_is probs dqf mbi above_ctx d0))
+        (subst (λ m. Spent (toks_at probs dqf mbi above_ctx m d0).1) e (spent_on probs dqf mbi above_ctx d0 (suc c) k here))
+    where
+      is_true : (x : Bool) → false ≡ not x → x ≡ true
+      is_true true e = refl
+      is_true false e = absurd (grind (e))
+
+  -- The partition's reader is open after macroblocks that gave true, if it was before them.
+  pub still : (k : ℕ) (d : VP8Decoder) → RanMbs k tb b d → OpenAt b.parts tb → OpenAt d.parts tb
+  still zero d is open_ br at = open_ br (ap (λ d. get_elem? d.parts tb) (sym is) ∙ at)
+  still (suc k) d (p, m, before, dec, is) open_ br at = is_false br.eof (dec.open_ br (ap (λ d. get_elem? d.parts tb) (sym is) ∙ at))
+    where
+      is_false : (x : Bool) → true ≡ not x → x ≡ false
+      is_false true e = absurd (grind (e))
+      is_false false e = refl

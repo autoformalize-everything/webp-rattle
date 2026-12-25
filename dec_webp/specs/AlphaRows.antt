@@ -1,0 +1,187 @@
+-- What `DispatchAlpha_C` (`alpha_plane` of dsp_yuv) writes, byte by byte, and the specification's
+-- `set_alpha`, byte by byte.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.dsp_yuv.specs.Sample use alpha_line, alpha_plane, alpha_px
+from Rattle.dsp_yuv.specs.Upsample use for_count_snoc
+from Rattle.webp_spec.specs.Bits use byte
+from Rattle.webp_spec.specs.Core use if◌then◌else◌ as spec_if, range_from
+from Rattle.webp_spec.specs.Decode use set_alpha
+from Rattle.webp_spec_vp8.specs.Basics use for_count, for_range
+from Rattle.webp_spec_vp8.specs.ToRGBA use rd_plane
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, get_or-set-ne, get_or-set_same,
+    length-set, lengths, replicate, set
+from std.List use map
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- One row of `alpha_plane`
+
+px_length : (alpha : List ℕ) (a d n : ℕ) (out : List ℕ) → length (for_count n 0 out (alpha_px alpha a d)) ≡ length out
+unfolding for_count
+px_length alpha a d zero out = refl
+px_length alpha a d (suc n) out =
+    ap (λ l. length l) (for_count_snoc n 0 out (alpha_px alpha a d))
+    ∙ length-set (for_count n 0 out (alpha_px alpha a d)) (d + 4 * (0 + n)) (rd_plane alpha (a + (0 + n)))
+    ∙ px_length alpha a d n out
+
+px_on : (alpha : List ℕ) (a d n x : ℕ) (out : List ℕ) → x < n → d + 4 * n ≤ length out + 3
+    → get_or (for_count n 0 out (alpha_px alpha a d)) (d + 4 * x) 0 ≡ rd_plane alpha (a + x)
+unfolding for_count
+px_on alpha a d zero x out lt room = absurd (omega only (lt))
+px_on alpha a d (suc n) x out lt room =
+    let before = for_count n 0 out (alpha_px alpha a d) in
+    let v = rd_plane alpha (a + (0 + n)) in
+    let len = px_length alpha a d n out in
+    let cases : (x < n) ⊎ (x ≡ n) = omega only (lt) in
+    ap (λ l. get_or l (d + 4 * x) 0) (for_count_snoc n 0 out (alpha_px alpha a d))
+    ∙ elim cases [
+        inl old ↦
+          get_or-set-ne before (d + 4 * (0 + n)) (d + 4 * x) v 0 (λ e. absurd (omega only (e, old)))
+          ∙ px_on alpha a d n x out old (omega only (room))
+      | inr new ↦
+          let e1 : d + 4 * x ≡ d + 4 * (0 + n) = omega only (new) in
+          let e2 : a + (0 + n) ≡ a + x = omega only (new) in
+          ap (λ p. get_or (set before (d + 4 * (0 + n)) v) p 0) e1
+          ∙ get_or-set_same before (d + 4 * (0 + n)) v 0 (omega only (room, len))
+          ∙ ap (λ p. rd_plane alpha p) e2
+      ]
+
+px_off : (alpha : List ℕ) (a d n k : ℕ) (out : List ℕ) → ((x : ℕ) → x < n → k ≢ d + 4 * x)
+    → get_or (for_count n 0 out (alpha_px alpha a d)) k 0 ≡ get_or out k 0
+unfolding for_count
+px_off alpha a d zero k out off = refl
+px_off alpha a d (suc n) k out off =
+    ap (λ l. get_or l k 0) (for_count_snoc n 0 out (alpha_px alpha a d))
+    ∙ get_or-set-ne (for_count n 0 out (alpha_px alpha a d)) (d + 4 * (0 + n)) k (rd_plane alpha (a + (0 + n))) 0
+        (λ e. off n omega (omega only (e)))
+    ∙ px_off alpha a d n k out (λ x lt. off x (omega only (lt)))
+
+-- ---- All the rows
+
+stride_le : (a b s : ℕ) → a < b → a * s + s ≤ b * s
+stride_le a b s lt = let h : (a + 1) * s ≤ b * s = grind (lt) in let e : (a + 1) * s ≡ a * s + s = grind in omega only (h, e)
+
+abbrev lines : (alpha : List ℕ) (alpha_stride width o dst_stride n : ℕ) (out : List ℕ) → List ℕ
+lines alpha alpha_stride width o dst_stride n out =
+    for_count n 0 out (alpha_line alpha alpha_stride width o dst_stride)
+
+line_next : (alpha : List ℕ) (alpha_stride width o dst_stride n : ℕ) (out : List ℕ)
+    → lines alpha alpha_stride width o dst_stride (suc n) out
+      ≡ for_count width 0 (lines alpha alpha_stride width o dst_stride n out)
+          (alpha_px alpha (n * alpha_stride) (o + n * dst_stride))
+line_next alpha alpha_stride width o dst_stride n out =
+    let z : 0 + n ≡ n = omega in
+    let w : width - 0 ≡ width = omega in
+    for_count_snoc n 0 out (alpha_line alpha alpha_stride width o dst_stride)
+    ∙ ap (λ j. alpha_line alpha alpha_stride width o dst_stride j (lines alpha alpha_stride width o dst_stride n out)) z
+    ∙ ap (λ m. for_count m 0 (lines alpha alpha_stride width o dst_stride n out)
+        (alpha_px alpha (n * alpha_stride) (o + n * dst_stride))) w
+
+lines_length : (alpha : List ℕ) (alpha_stride width o dst_stride n : ℕ) (out : List ℕ)
+    → length (lines alpha alpha_stride width o dst_stride n out) ≡ length out
+unfolding for_count
+lines_length alpha alpha_stride width o dst_stride zero out = refl
+lines_length alpha alpha_stride width o dst_stride (suc n) out =
+    ap (λ l. length l) (line_next alpha alpha_stride width o dst_stride n out)
+    ∙ px_length alpha (n * alpha_stride) (o + n * dst_stride) width (lines alpha alpha_stride width o dst_stride n out)
+    ∙ lines_length alpha alpha_stride width o dst_stride n out
+
+lines_on : (alpha : List ℕ) (alpha_stride width o dst_stride n r x : ℕ) (out : List ℕ) → r < n → x < width
+    → 4 * width ≤ dst_stride → o + (n - 1) * dst_stride + 4 * width ≤ length out + 3
+    → get_or (lines alpha alpha_stride width o dst_stride n out) (o + r * dst_stride + 4 * x) 0
+      ≡ rd_plane alpha (r * alpha_stride + x)
+unfolding for_count
+lines_on alpha alpha_stride width o dst_stride zero r x out lr lx wide room = absurd (omega only (lr))
+lines_on alpha alpha_stride width o dst_stride (suc n) r x out lr lx wide room =
+    let before = lines alpha alpha_stride width o dst_stride n out in
+    let len = lines_length alpha alpha_stride width o dst_stride n out in
+    let last : (suc n - 1) * dst_stride ≡ n * dst_stride = grind in
+    let cases : (r < n) ⊎ (r ≡ n) = omega only (lr) in
+    ap (λ l. get_or l (o + r * dst_stride + 4 * x) 0) (line_next alpha alpha_stride width o dst_stride n out)
+    ∙ elim cases [
+        inl old ↦
+          let apart : r * dst_stride + dst_stride ≤ n * dst_stride = stride_le r n dst_stride old in
+          let less : (n - 1) * dst_stride ≤ n * dst_stride = grind in
+          px_off alpha (n * alpha_stride) (o + n * dst_stride) width (o + r * dst_stride + 4 * x) before
+            (λ y ly e. absurd (omega only (e, apart, lx, wide)))
+          ∙ lines_on alpha alpha_stride width o dst_stride n r x out old lx wide (omega only (room, last, less))
+      | inr new ↦
+          let e1 : r * dst_stride ≡ n * dst_stride = ap (λ r. r * dst_stride) new in
+          let e2 : n * alpha_stride + x ≡ r * alpha_stride + x = ap (λ r. r * alpha_stride + x) (sym new) in
+          ap (λ p. get_or (for_count width 0 before (alpha_px alpha (n * alpha_stride) (o + n * dst_stride)))
+              (o + p + 4 * x) 0) e1
+          ∙ px_on alpha (n * alpha_stride) (o + n * dst_stride) width x before lx (omega only (room, last, len))
+          ∙ ap (λ p. rd_plane alpha p) e2
+      ]
+
+lines_off : (alpha : List ℕ) (alpha_stride width o dst_stride n k : ℕ) (out : List ℕ)
+    → ((r x : ℕ) → r < n → x < width → k ≢ o + r * dst_stride + 4 * x)
+    → get_or (lines alpha alpha_stride width o dst_stride n out) k 0 ≡ get_or out k 0
+unfolding for_count
+lines_off alpha alpha_stride width o dst_stride zero k out off = refl
+lines_off alpha alpha_stride width o dst_stride (suc n) k out off =
+    ap (λ l. get_or l k 0) (line_next alpha alpha_stride width o dst_stride n out)
+    ∙ px_off alpha (n * alpha_stride) (o + n * dst_stride) width k (lines alpha alpha_stride width o dst_stride n out)
+        (λ x lx. off n x omega lx)
+    ∙ lines_off alpha alpha_stride width o dst_stride n k out (λ r x lr lx. off r x (omega only (lr)) lx)
+
+plane_lines : (alpha : List ℕ) (alpha_stride width n : ℕ) (out : List ℕ) (o dst_stride : ℕ)
+    → alpha_plane alpha alpha_stride width n out o dst_stride ≡ lines alpha alpha_stride width o dst_stride n out
+unfolding alpha_plane
+plane_lines alpha alpha_stride width n out o dst_stride =
+    let e : n - 0 ≡ n = omega in ap (λ m. lines alpha alpha_stride width o dst_stride m out) e
+
+pub plane_length : (alpha : List ℕ) (alpha_stride width n : ℕ) (out : List ℕ) (o dst_stride : ℕ)
+    → length (alpha_plane alpha alpha_stride width n out o dst_stride) ≡ length out
+plane_length alpha alpha_stride width n out o dst_stride =
+    ap (λ l. length l) (plane_lines alpha alpha_stride width n out o dst_stride)
+    ∙ lines_length alpha alpha_stride width o dst_stride n out
+
+-- The value `x` of row `r` goes to byte `o + r * dst_stride + 4 x`.
+pub plane_on : (alpha : List ℕ) (alpha_stride width n : ℕ) (out : List ℕ) (o dst_stride r x : ℕ) → r < n → x < width
+    → 4 * width ≤ dst_stride → o + (n - 1) * dst_stride + 4 * width ≤ length out + 3
+    → get_or (alpha_plane alpha alpha_stride width n out o dst_stride) (o + r * dst_stride + 4 * x) 0
+      ≡ rd_plane alpha (r * alpha_stride + x)
+plane_on alpha alpha_stride width n out o dst_stride r x lr lx wide room =
+    ap (λ l. get_or l (o + r * dst_stride + 4 * x) 0) (plane_lines alpha alpha_stride width n out o dst_stride)
+    ∙ lines_on alpha alpha_stride width o dst_stride n r x out lr lx wide room
+
+-- Every other byte stays.
+pub plane_off : (alpha : List ℕ) (alpha_stride width n : ℕ) (out : List ℕ) (o dst_stride k : ℕ)
+    → ((r x : ℕ) → r < n → x < width → k ≢ o + r * dst_stride + 4 * x)
+    → get_or (alpha_plane alpha alpha_stride width n out o dst_stride) k 0 ≡ get_or out k 0
+plane_off alpha alpha_stride width n out o dst_stride k off =
+    ap (λ l. get_or l k 0) (plane_lines alpha alpha_stride width n out o dst_stride)
+    ∙ lines_off alpha alpha_stride width o dst_stride n k out off
+
+-- ---- `set_alpha`
+
+abbrev alpha_byte : (rgba alpha : List ℕ) → ℕ → ℕ
+alpha_byte rgba alpha k = cond (eqb (k % 4) 3) (byte alpha (k / 4) % 256) (byte rgba k)
+
+map_at : (f : ℕ → ℕ) (n lo i : ℕ) → i < n → get_or (map f (range_from lo n)) i 0 ≡ f (lo + i)
+map_at f zero lo i lt = absurd (omega only (lt))
+map_at f (suc n) lo zero lt = let e : lo ≡ lo + 0 = omega in ap f e
+map_at f (suc n) lo (suc i) lt =
+    let e : suc lo + i ≡ lo + suc i = omega in
+    map_at f n (suc lo) i (omega only (lt)) ∙ ap f e
+
+map_length : (f : ℕ → ℕ) (n lo : ℕ) → length (map f (range_from lo n)) ≡ n
+map_length f zero lo = refl
+map_length f (suc n) lo = omega only (map_length f n (suc lo))
+
+pub set_alpha_length : (rgba alpha : List ℕ) → length (set_alpha rgba alpha) ≡ length rgba
+unfolding set_alpha
+set_alpha_length rgba alpha = map_length (alpha_byte rgba alpha) (length rgba) 0
+
+pub set_alpha_at : (rgba alpha : List ℕ) (k : ℕ) → k < length rgba
+    → get_or (set_alpha rgba alpha) k 0 ≡ cond (eqb (k % 4) 3) (byte alpha (k / 4) % 256) (byte rgba k)
+unfolding set_alpha
+set_alpha_at rgba alpha k lt =
+    let e : 0 + k ≡ k = omega in
+    map_at (alpha_byte rgba alpha) (length rgba) 0 k lt ∙ ap (alpha_byte rgba alpha) e

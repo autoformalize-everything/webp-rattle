@@ -1,0 +1,140 @@
+-- What a successful decoding of a payload by the specification says of the payload's header: the
+-- specification reads it (Bitstream.antt, `Head`), and the image has its size.
+--
+-- The lossy decoder is `lossy_with vq` of the crate `webp_spec_vp8`, for any choice `vq` of the loop filter's
+-- test: `lossy_with no_quirks` is `lossy`, the instance that the Lean specification gives for `vp8`
+-- (`lossy_is_exact`, LossyModes.antt), and `lossy_with libwebp_quirks` is what the port computes.
+
+from Rattle.dec_vp8.specs.Headers use accepted
+from Rattle.dec_vp8l.specs.Monad use bind_some, pure_some, run_some
+from Rattle.dec_webp.specs.Bitstream use Head, LosslessHead, LossyHead
+from Rattle.webp_spec.specs.Basic use RGBAImage
+from Rattle.webp_spec.specs.Bits use VP8, VP8L
+from Rattle.webp_spec.specs.Container use Chunk, is_bitstream
+from Rattle.webp_spec.specs.Core use if◌then◌else◌, ◌>>=◌
+from Rattle.webp_spec.specs.Decode use Components, argb_to_rgba, decode_image, payload, set_alpha, spec_components
+use Rattle.webp_spec.specs.Alpha
+from Rattle.webp_spec.specs.Lossless use
+    Image, M, and_then, decode_image_stream, pure, read_header, read_header_only, run, spec_prims
+use Rattle.webp_spec.specs.Lossless
+from Rattle.webp_spec_vp8.specs.Basics use map_opt
+use Rattle.webp_spec_vp8.specs.Basics
+from Rattle.webp_spec_vp8.specs.BoolDecoder use spec_prims as vp8_prims
+use Rattle.webp_spec_vp8.specs.Dixie
+from Rattle.webp_spec_vp8.specs.Frame use Frame
+from Rattle.webp_spec_vp8.specs.ToRGBA use frame_to_rgba
+from Rattle.webp_spec_vp8.specs.Quirks use Quirks, decode_quirks, decode_with_quirks, lossy_with
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.Bool use false≢true
+from std.Option use none-ne-some, some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev last_step : (hdr : ℕ × ℕ × Bool) (px : List ℕ) → M Image
+last_step hdr px = pure (record { width = hdr.0; height = hdr.1; alpha_hint = hdr.2; pixels = px })
+
+abbrev after_header : (pay : List ℕ) (hdr : ℕ × ℕ × Bool) → M Image
+after_header pay hdr = λ at. and_then (decode_image_stream spec_prims pay hdr.0 hdr.1 at) (last_step hdr)
+
+-- A lossless payload that decodes.
+pub lossless_head : (pay : List ℕ) (img : Image) → Lossless.decode pay ≡ Some img
+    → LosslessHead pay img.width img.height img.alpha_hint
+unfolding Lossless.decode Lossless.decode_with Lossless.read_header_only
+lossless_head pay img h =
+    let ran = run_some (λ at. and_then (read_header spec_prims pay at) (after_header pay)) 0 img h in
+    let s1 = bind_some (read_header spec_prims pay 0) (after_header pay) (img, ran.0) ran.1 in
+    let hdr = s1.0 in
+    let s2 = bind_some (decode_image_stream spec_prims pay hdr.0 hdr.1 s1.1) (last_step hdr) (img, ran.0) s1.3 in
+    let last =
+        (pure_some (record { width = hdr.0; height = hdr.1; alpha_hint = hdr.2; pixels = s2.0 }) s2.1 (img, ran.0) s2.3).0 in
+    ap (λ o. run (λ at. o) 0) s1.2
+    ∙ (λ j. Some ((sym last j).width, (sym last j).height, (sym last j).alpha_hint))
+
+pub map_some : {A B : Type 0} (f : A → B) (o : Option A) (b : B) → map_opt f o ≡ Some b → (a : A) × (o ≡ Some a) × (f a ≡ b)
+map_some f None b h = absurd (none-ne-some b h)
+map_some f (Some a) b h = (a, refl, some-injective (f a) b h)
+
+then_some : {A B : Type 0} (o : Option A) (k : A → Option B) (b : B) → Basics.and_then o k ≡ Some b
+    → (a : A) × (o ≡ Some a) × (k a ≡ Some b)
+then_some None k b h = absurd (none-ne-some b h)
+then_some (Some a) k b h = (a, refl, h)
+
+pub frame_size : (vq : Quirks) (pay : List ℕ) (fr : Frame) → decode_quirks vq pay ≡ Some fr
+    → (H : Dixie.Headers) × (Dixie.decode_headers vp8_prims pay ≡ Some H) × (fr.width ≡ H.hdr.w) × (fr.height ≡ H.hdr.h)
+unfolding decode_quirks decode_with_quirks
+frame_size vq pay fr h =
+    let t = then_some (Dixie.decode_headers vp8_prims pay) _ fr h in
+    let e = some-injective _ fr t.2 in
+    (t.0, t.1, sym (ap (λ x. x.width) e), sym (ap (λ x. x.height) e))
+
+-- A lossy payload that decodes.
+pub lossy_head : (vq : Quirks) (pay : List ℕ) (img : RGBAImage) → lossy_with vq pay ≡ Some img → LossyHead pay img.width img.height
+unfolding lossy_with
+lossy_head vq pay img h =
+    let m =
+        map_some {A = Frame} {B = RGBAImage}
+          (λ f. record { width = f.width; height = f.height; rgba = frame_to_rgba f }) (decode_quirks vq pay) img h in
+    let t = frame_size vq pay m.0 m.1 in
+    let acc = accepted pay t.0 t.1 in
+    let hdr_is : acc.0 ≡ t.0.hdr = ap (λ x. x.hdr) acc.7 in
+    ( acc.0, acc.2, acc.4, acc.3, acc.5
+    , ap (λ x. x.w) hdr_is ∙ sym t.2 ∙ ap (λ x. x.width) m.2
+    , ap (λ x. x.h) hdr_is ∙ sym t.3 ∙ ap (λ x. x.height) m.2 )
+
+pub opt_bind : {A B : Type 0} (o : Option A) (k : A → Option B) (b : B) → (o >>= k) ≡ Some b
+    → (a : A) × (o ≡ Some a) × (k a ≡ Some b)
+opt_bind None k b h = absurd (none-ne-some b h)
+opt_bind (Some a) k b h = (a, refl, h)
+
+-- The second half of a lossy image: the 'ALPH' chunk's plane, which leaves the size alone.
+abbrev pub with_plane : (d : List ℕ) (alph : Option Chunk) → RGBAImage → Option RGBAImage
+with_plane d alph i =
+    elim alph [
+      None ↦ Some i
+    | Some a ↦ Alpha.decode_with Alpha.unfilter Lossless.decode_stream (payload d a) i.width i.height
+                 >>= λ plane. Some (record { width = i.width; height = i.height; rgba = set_alpha i.rgba plane })
+    ]
+
+plane_size : (d : List ℕ) (alph : Option Chunk) (i img : RGBAImage) → with_plane d alph i ≡ Some img
+    → (i.width ≡ img.width) × (i.height ≡ img.height)
+plane_size d None i img h =
+    let e = some-injective i img h in
+    (ap (λ x. x.width) e, ap (λ x. x.height) e)
+plane_size d (Some a) i img h =
+    let s =
+        opt_bind (Alpha.decode_with Alpha.unfilter Lossless.decode_stream (payload d a) i.width i.height)
+          (λ plane. Some (record { width = i.width; height = i.height; rgba = set_alpha i.rgba plane })) img h in
+    let e = some-injective _ img s.2 in
+    (ap (λ x. x.width) e, ap (λ x. x.height) e)
+
+-- The image of one frame that decodes: the specification reads the header of its bitstream chunk,
+-- and the image has that size.
+pub image_head : (vq : Quirks) (d : List ℕ) (alph : Option Chunk) (bits : Chunk) (img : RGBAImage)
+    → is_bitstream bits.tag ≡ true → decode_image (spec_components (lossy_with vq)) d alph bits ≡ Some img
+    → (a : Bool) × Head bits.tag (payload d bits) img.width img.height a
+unfolding decode_image
+image_head vq d alph bits img tg h =
+    by_tag (eqb bits.tag VP8L) refl h
+  where
+    by_tag : (t : Bool) → eqb bits.tag VP8L ≡ t
+        → (if t then (Lossless.decode (payload d bits) >>= λ i. Some (record { width = i.width; height = i.height; rgba = argb_to_rgba i.pixels }))
+           else (lossy_with vq (payload d bits) >>= with_plane d alph)) ≡ Some img
+        → (a : Bool) × Head bits.tag (payload d bits) img.width img.height a
+    by_tag true e h =
+        let s = opt_bind (Lossless.decode (payload d bits)) (λ i. Some (record { width = i.width; height = i.height; rgba = argb_to_rgba i.pixels })) img h in
+        let i = some-injective _ img s.2 in
+        let hd = lossless_head (payload d bits) s.0 s.1 in
+        ( s.0.alpha_hint
+        , inl (grind (e), subst (λ x. LosslessHead (payload d bits) x.width x.height s.0.alpha_hint) i hd) )
+    by_tag false e h =
+        let s = opt_bind (lossy_with vq (payload d bits)) (with_plane d alph) img h in
+        let z = plane_size d alph s.0 img s.2 in
+        let hd = lossy_head vq (payload d bits) s.0 s.1 in
+        ( false
+        , inr ( grind (tg, e)
+              , subst (λ w. LossyHead (payload d bits) w img.height) z.0
+                  (subst (λ k. LossyHead (payload d bits) s.0.width k) z.1 hd)
+              , refl ) )

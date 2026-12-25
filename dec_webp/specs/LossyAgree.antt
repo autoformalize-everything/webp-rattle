@@ -1,0 +1,350 @@
+-- **When the two modes of the loop filter agree**: libwebp filters the inner edges of a macroblock by another test than RFC
+-- 6386 (`lib_coded` against `eob_mask != 0`; ../FINDINGS.md, table "libwebp vs RFC 6386", 11). On a stream without a
+-- macroblock on which the two tests differ (`EdgesAgree`), `decode_quirks libwebp_quirks` is `decode_quirks no_quirks`, which is
+-- the RFC's `decode`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, inl, inr, length, not, pos, refl, true, ℕ, ℤ, ⊤, ◌&&◌, ◌*◌, ◌+◌, ◌-◌,
+    ◌/◌, ◌||◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from Rattle.dec_webp.specs.LossyModes use decode_quirks_exact, lossy_exact
+from Rattle.webp_spec.specs.Basic use RGBAImage
+from Rattle.webp_spec_vp8.specs.Basics use and_then, for_count, for_range, if◌then◌else◌, map_opt
+from Rattle.webp_spec_vp8.specs.BoolDecoder use BoolDecoder, Prims, init_bool_decoder, spec_prims
+from Rattle.webp_spec_vp8.specs.Dixie use Headers, RowsState, crop_plane, decode, decode_headers, run_b
+from Rattle.webp_spec_vp8.specs.Frame use Frame
+from Rattle.webp_spec_vp8.specs.Header use DequantFactors, LoopFilterHdr, SegmentHdr, dequant_init
+from Rattle.webp_spec_vp8.specs.LoopFilter use
+    FilterParams, calculate_filter_parameters, filter_mb_edge_loop, filter_row_normal, filter_row_simple, filter_simple_edge_loop,
+    filter_subblock_edge_loop, loopfilter_process_row
+from Rattle.webp_spec_vp8.specs.ModeMV use B_PRED, MbInfo, mb_info_zero, modemv_process_row
+from Rattle.webp_spec_vp8.specs.Predict use Geom, Img, geom_of_mbs, img_alloc, predict_process_row
+from Rattle.webp_spec_vp8.specs.Quirks use
+    QuirkState, Quirks, decode_quirks, decode_rows_with, decode_with_quirks, lib_coded, lib_row, libwebp_quirks, lossy_with, no_quirks,
+    row_step
+from Rattle.webp_spec_vp8.specs.ToRGBA use frame_to_rgba
+from Rattle.webp_spec_vp8.specs.Tokens use TokenCtx, tokens_process_row
+from Rattle.webp_spec_vp8.specs.VP8 use lossy
+from RattleIntegers.Integer use eqb_ℤ, ◌*ℤ◌, ◌+ℤ◌
+from native.List use get_or, replicate, set
+from std.Bool use false≢true
+from std.List use map
+from std.Path use ap, fun_ext, subst, sym, ◌∙◌
+
+-- ---- The condition on the stream
+
+-- NAMED HYPOTHESIS for one row of macroblocks with their coefficients: each is `B_PRED`, or the two tests give the same.
+abbrev pub RowAgrees : List MbInfo → List (List ℤ) → Type 0
+RowAgrees [] coeffs = ⊤
+RowAgrees (m ∷ rest) coeffs =
+    ((m.y_mode ≡ B_PRED) ⊎ (lib_coded m (get_or coeffs 0 []) ≡ not (eqb m.eob_mask 0))) × RowAgrees rest (drop 1 coeffs)
+
+-- The macroblocks of the next row and their coefficients, as `row_step` reads them.
+abbrev pub row_read : (P : Prims) (H : Headers) (dqf : List DequantFactors) (dummy : BoolDecoder) (mb_cols : ℕ) (st : RowsState)
+    → List MbInfo × List (List ℤ)
+row_read P H dqf dummy mb_cols st =
+    let mbi : List MbInfo = (run_b (modemv_process_row P H.seg H.ent st.above mb_cols) st.bool).0 in
+    let r = (run_b (tokens_process_row P H.ent.coeff_probs dqf mbi st.above_ctx) (get_or st.token_bools st.partition dummy)).0 in
+    (r.1, r.0)
+
+-- The same for `n` rows from row `i` on, along the RFC's decoding.
+abbrev pub RowsAgree : (P : Prims) (H : Headers) (g : Geom) (dqf : List DequantFactors) (num_parts : ℕ) (dummy : BoolDecoder)
+    (mb_cols n i : ℕ) → QuirkState → Type 0
+RowsAgree P H g dqf num_parts dummy mb_cols zero i q = ⊤
+RowsAgree P H g dqf num_parts dummy mb_cols (suc n) i q =
+    (let r = row_read P H dqf dummy mb_cols q.st in RowAgrees r.0 r.1)
+    × RowsAgree P H g dqf num_parts dummy mb_cols n (suc i) (row_step no_quirks P H g dqf num_parts dummy mb_cols i q)
+
+abbrev pub rows_start : (buf : List ℕ) (H : Headers) (mb_cols mb_rows : ℕ) → QuirkState
+rows_start buf H mb_cols mb_rows =
+    record {
+      st = record {
+        img = img_alloc mb_cols mb_rows;
+        bool = H.bool;
+        token_bools = map {B = BoolDecoder} (λ os. init_bool_decoder buf os.0 os.1) H.parts;
+        above = replicate mb_cols mb_info_zero;
+        above_ctx = replicate (9 * mb_cols) 0;
+        partition = 0;
+      };
+      seen = replicate mb_cols mb_info_zero;
+    }
+
+-- NAMED HYPOTHESIS on the payload of a 'VP8 ' chunk, about its bytes alone: in no macroblock of the frame do the two tests differ.
+abbrev pub EdgesAgree : List ℕ → Type 0
+EdgesAgree pay =
+    (H : Headers) → decode_headers spec_prims pay ≡ Some H
+    → let mb_cols : ℕ = (H.hdr.w + 15) / 16 in
+      let mb_rows : ℕ = (H.hdr.h + 15) / 16 in
+      RowsAgree spec_prims H (geom_of_mbs mb_cols) (dequant_init H.seg H.quant) (length H.parts) (init_bool_decoder pay 0 0)
+        mb_cols (mb_rows - 0) 0 (rows_start pay H mb_cols mb_rows)
+
+-- ---- The filter does not see a difference
+
+-- Two macroblocks that the filter treats alike.
+abbrev Alike : MbInfo → MbInfo → Type 0
+Alike m n =
+    (e : ℕ) × (n ≡ record m { eob_mask = e }) × ((m.y_mode ≡ B_PRED) ⊎ (eqb m.eob_mask 0 ≡ eqb e 0))
+
+abbrev SameSeen : List MbInfo → List MbInfo → Type 0
+SameSeen [] [] = ⊤
+SameSeen [] (n ∷ b) = ⊥
+SameSeen (m ∷ a) [] = ⊥
+SameSeen (m ∷ a) (n ∷ b) = Alike m n × SameSeen a b
+
+alike_refl : (m : MbInfo) → Alike m m
+alike_refl m = (m.eob_mask, refl, inr refl)
+
+same_refl : (a : List MbInfo) → SameSeen a a
+same_refl [] = tt
+same_refl (m ∷ a) = (alike_refl m, same_refl a)
+
+same_length : (a b : List MbInfo) → SameSeen a b → length a ≡ length b
+same_length [] [] s = refl
+same_length [] (n ∷ b) s = absurd s
+same_length (m ∷ a) [] s = absurd s
+same_length (m ∷ a) (n ∷ b) s = ap suc (same_length a b s.1)
+
+same_at : (a b : List MbInfo) → SameSeen a b → (k : ℕ) → Alike (get_or a k mb_info_zero) (get_or b k mb_info_zero)
+same_at [] [] s k = alike_refl mb_info_zero
+same_at [] (n ∷ b) s k = absurd s
+same_at (m ∷ a) [] s k = absurd s
+same_at (m ∷ a) (n ∷ b) s zero = s.0
+same_at (m ∷ a) (n ∷ b) s (suc k) = same_at a b s.1 k
+
+-- What the filter asks of a macroblock: its strengths, and whether the inner edges are filtered.
+abbrev inner : MbInfo → Bool
+inner m = not (eqb m.eob_mask 0) || eqb m.y_mode B_PRED
+
+alike_inner : (m n : MbInfo) → Alike m n → inner m ≡ inner n
+alike_inner m n (e, is, inl b) =
+    either (not (eqb m.eob_mask 0)) (eqb m.y_mode B_PRED) (ap (λ y. eqb y B_PRED) b)
+    ∙ sym (either (not (eqb e 0)) (eqb m.y_mode B_PRED) (ap (λ y. eqb y B_PRED) b)) ∙ ap inner (sym is)
+  where
+    either : (a b : Bool) → b ≡ true → (a || b) ≡ true
+    either a b h = grind (h)
+alike_inner m n (e, is, inr same) = ap (λ z. not z || eqb m.y_mode B_PRED) same ∙ ap inner (sym is)
+
+alike_strength : (seg : SegmentHdr) (lf : LoopFilterHdr) (m n : MbInfo) → Alike m n
+    → calculate_filter_parameters seg lf m ≡ calculate_filter_parameters seg lf n
+unfolding calculate_filter_parameters
+alike_strength seg lf m n (e, is, how) = ap (λ n. calculate_filter_parameters seg lf n) (sym is)
+
+-- One macroblock of `filter_row_normal` and of `filter_row_simple` (spec_vp8/specs/LoopFilter.antt), with these two given.
+abbrev cell_normal : (g : Geom) (row : ℕ) (fp : FilterParams) (t : Bool) (col : ℕ) (img : Img) → Img
+cell_normal g row fp t col img =
+      let stride : ℕ = g.stride in
+      let uv_stride : ℕ = g.uv_stride in
+      let py : ℕ = g.y_origin + (stride * row + col) * 16 in
+      let pu : ℕ = g.uv_origin + (uv_stride * row + col) * 8 in
+      let E : ℤ = fp.edge_limit in
+      let I : ℤ = fp.interior_limit in
+      let H : ℤ = fp.hev_threshold in
+      if not (eqb_ℤ E (pos 0)) then
+        (let img : Img =
+            if not (eqb col 0) then
+              record {
+                y = filter_mb_edge_loop img.y py 1 stride (E +ℤ pos 2) I H 2;
+                u = filter_mb_edge_loop img.u pu 1 uv_stride (E +ℤ pos 2) I H 1;
+                v = filter_mb_edge_loop img.v pu 1 uv_stride (E +ℤ pos 2) I H 1;
+              }
+            else img in
+          -- "This conditional is actually dependent on the number of coefficients decoded, not
+          -- the skip flag as coded in the bitstream."
+          let img : Img =
+            if t then
+              (let y : List ℕ = filter_subblock_edge_loop img.y (py + 4) 1 stride E I H 2 in
+                let y : List ℕ = filter_subblock_edge_loop y (py + 8) 1 stride E I H 2 in
+                let y : List ℕ = filter_subblock_edge_loop y (py + 12) 1 stride E I H 2 in
+                record {
+                  y = y;
+                  u = filter_subblock_edge_loop img.u (pu + 4) 1 uv_stride E I H 1;
+                  v = filter_subblock_edge_loop img.v (pu + 4) 1 uv_stride E I H 1;
+                })
+            else img in
+          let img : Img =
+            if not (eqb row 0) then
+              record {
+                y = filter_mb_edge_loop img.y py stride 1 (E +ℤ pos 2) I H 2;
+                u = filter_mb_edge_loop img.u pu uv_stride 1 (E +ℤ pos 2) I H 1;
+                v = filter_mb_edge_loop img.v pu uv_stride 1 (E +ℤ pos 2) I H 1;
+              }
+            else img in
+          if t then
+            (let y : List ℕ = filter_subblock_edge_loop img.y (py + 4 * stride) stride 1 E I H 2 in
+              let y : List ℕ = filter_subblock_edge_loop y (py + 8 * stride) stride 1 E I H 2 in
+              let y : List ℕ = filter_subblock_edge_loop y (py + 12 * stride) stride 1 E I H 2 in
+              record {
+                y = y;
+                u = filter_subblock_edge_loop img.u (pu + 4 * uv_stride) uv_stride 1 E I H 1;
+                v = filter_subblock_edge_loop img.v (pu + 4 * uv_stride) uv_stride 1 E I H 1;
+              })
+          else img)
+      else img
+
+abbrev cell_simple : (g : Geom) (row : ℕ) (fp : FilterParams) (t : Bool) (col : ℕ) (y : List ℕ) → List ℕ
+cell_simple g row fp t col y =
+      let stride : ℕ = g.stride in
+      let py : ℕ = g.y_origin + (stride * row + col) * 16 in
+      let E : ℤ = fp.edge_limit in
+      let I : ℤ = fp.interior_limit in
+      if not (eqb_ℤ E (pos 0)) then
+        (let filter_subblocks : Bool = t in
+          let mb_limit : ℤ = (E +ℤ pos 2) *ℤ pos 2 +ℤ I in
+          let b_limit : ℤ = E *ℤ pos 2 +ℤ I in
+          let y : List ℕ =
+            if not (eqb col 0) then filter_simple_edge_loop y py 1 stride mb_limit else y in
+          let y : List ℕ =
+            if filter_subblocks then
+              (let y : List ℕ = filter_simple_edge_loop y (py + 4) 1 stride b_limit in
+                let y : List ℕ = filter_simple_edge_loop y (py + 8) 1 stride b_limit in
+                filter_simple_edge_loop y (py + 12) 1 stride b_limit)
+            else y in
+          let y : List ℕ =
+            if not (eqb row 0) then filter_simple_edge_loop y py stride 1 mb_limit else y in
+          if filter_subblocks then
+            (let y : List ℕ = filter_simple_edge_loop y (py + 4 * stride) stride 1 b_limit in
+              let y : List ℕ = filter_simple_edge_loop y (py + 8 * stride) stride 1 b_limit in
+              filter_simple_edge_loop y (py + 12 * stride) stride 1 b_limit)
+          else y)
+      else y
+
+same_loop : {S : Type 0} (n k i : ℕ) (s : S) (f h : ℕ → S → S) → n ≡ k → ((j : ℕ) (x : S) → f j x ≡ h j x)
+    → for_count n i s f ≡ for_count k i s h
+same_loop n k i s f h len turn = λ z. for_count (len z) i s (λ j x. turn j x z)
+
+normal_same : (g : Geom) (y u v : List ℕ) (seg : SegmentHdr) (lf : LoopFilterHdr) (row : ℕ) (a b : List MbInfo) → SameSeen a b
+    → filter_row_normal g y u v seg lf row a ≡ filter_row_normal g y u v seg lf row b
+unfolding filter_row_normal
+normal_same g y u v seg lf row a b s =
+    let turn : List MbInfo → ℕ → Img → Img =
+        λ l col img. (let m : MbInfo = get_or l col mb_info_zero in cell_normal g row (calculate_filter_parameters seg lf m) (inner m) col img) in
+    same_loop {S = Img} (length a - 0) (length b - 0) 0 (record { y = y; u = u; v = v }) (turn a) (turn b)
+      (ap (λ n. n - 0) (same_length a b s))
+      (λ col img. λ j.
+        cell_normal g row (alike_strength seg lf _ _ (same_at a b s col) j) (alike_inner _ _ (same_at a b s col) j) col img)
+
+simple_same : (g : Geom) (y : List ℕ) (seg : SegmentHdr) (lf : LoopFilterHdr) (row : ℕ) (a b : List MbInfo) → SameSeen a b
+    → filter_row_simple g y seg lf row a ≡ filter_row_simple g y seg lf row b
+unfolding filter_row_simple
+simple_same g y seg lf row a b s =
+    let turn : List MbInfo → ℕ → List ℕ → List ℕ =
+        λ l col y. (let m : MbInfo = get_or l col mb_info_zero in cell_simple g row (calculate_filter_parameters seg lf m) (inner m) col y) in
+    same_loop {S = List ℕ} (length a - 0) (length b - 0) 0 y (turn a) (turn b) (ap (λ n. n - 0) (same_length a b s))
+      (λ col y. λ j.
+        cell_simple g row (alike_strength seg lf _ _ (same_at a b s col) j) (alike_inner _ _ (same_at a b s col) j) col y)
+
+filter_same : (g : Geom) (y u v : List ℕ) (seg : SegmentHdr) (lf : LoopFilterHdr) (row : ℕ) (a b : List MbInfo) → SameSeen a b
+    → loopfilter_process_row g y u v seg lf row a ≡ loopfilter_process_row g y u v seg lf row b
+unfolding loopfilter_process_row
+filter_same g y u v seg lf row a b s =
+    ap {A = List ℕ × Img} (λ p. if lf.use_simple then record { y = p.0; u = u; v = v } else p.1)
+      (λ j. (simple_same g y seg lf row a b s j, normal_same g y u v seg lf row a b s j))
+
+-- ---- The rows
+
+row_same : (mbi : List MbInfo) (coeffs : List (List ℤ)) → RowAgrees mbi coeffs → SameSeen mbi (lib_row mbi coeffs)
+unfolding lib_row
+row_same [] coeffs h = tt
+row_same (m ∷ rest) coeffs h =
+    ( ( (if lib_coded m (get_or coeffs 0 []) then 1 else 0), refl
+      , elim h.0 [ inl b ↦ inl b | inr e ↦ inr (by m.eob_mask (lib_coded m (get_or coeffs 0 [])) e) ] )
+    , row_same rest (drop 1 coeffs) h.1 )
+  where
+    by : (a : ℕ) (c : Bool) → c ≡ not (eqb a 0) → eqb a 0 ≡ eqb (if c then 1 else 0) 0
+    by a true e = grind (e)
+    by a false e = grind (e)
+
+-- The state that a row leaves, with the filter of the row before as `L`.
+abbrev step_by : (L : List ℕ → List ℕ → List ℕ → Img) (P : Prims) (H : Headers) (g : Geom) (dqf : List DequantFactors)
+    (num_parts : ℕ) (dummy : BoolDecoder) (mb_cols row : ℕ) (st : RowsState) → RowsState
+step_by L P H g dqf num_parts dummy mb_cols row st =
+    let m = run_b (modemv_process_row P H.seg H.ent st.above mb_cols) st.bool in
+    let tb : BoolDecoder = get_or st.token_bools st.partition dummy in
+    let token_bools : List BoolDecoder = set st.token_bools st.partition dummy in
+    let t = run_b (tokens_process_row P H.ent.coeff_probs dqf m.0 st.above_ctx) tb in
+    let img : Img = predict_process_row g st.img.y st.img.u st.img.v row t.0.1 t.0.0 in
+    let partition : ℕ = st.partition + 1 in
+    record {
+      img = if not (eqb H.lf.level 0) && not (eqb row 0) then L img.y img.u img.v else img;
+      bool = m.1;
+      token_bools = set token_bools st.partition t.1;
+      above = t.0.1;
+      above_ctx = t.0.2;
+      partition = if eqb partition num_parts then 0 else partition;
+    }
+
+abbrev filter_of : Headers → Geom → ℕ → List MbInfo → List ℕ → List ℕ → List ℕ → Img
+filter_of H g row seen y u v = loopfilter_process_row g y u v H.seg H.lf (row - 1) seen
+
+step_same : (P : Prims) (H : Headers) (g : Geom) (dqf : List DequantFactors) (num_parts : ℕ) (dummy : BoolDecoder) (mb_cols row : ℕ)
+    (q p : QuirkState) → p.st ≡ q.st → SameSeen q.seen p.seen
+    → (let r = row_read P H dqf dummy mb_cols q.st in RowAgrees r.0 r.1)
+    → let a = row_step no_quirks P H g dqf num_parts dummy mb_cols row q in
+      let b = row_step libwebp_quirks P H g dqf num_parts dummy mb_cols row p in
+      (b.st ≡ a.st) × SameSeen a.seen b.seen
+unfolding row_step
+step_same P H g dqf num_parts dummy mb_cols row q p st seen agrees =
+    let r = row_read P H dqf dummy mb_cols q.st in
+    let L : filter_of H g row p.seen ≡ filter_of H g row q.seen =
+        sym (fun_ext (λ y. fun_ext (λ u. fun_ext (λ v. filter_same g y u v H.seg H.lf (row - 1) q.seen p.seen seen)))) in
+    ( (λ j. step_by (L j) P H g dqf num_parts dummy mb_cols row (st j))
+    , subst (λ s. let r' = row_read P H dqf dummy mb_cols s in SameSeen r.0 (lib_row r'.0 r'.1)) (sym st) (row_same r.0 r.1 agrees) )
+
+rows_same : (P : Prims) (H : Headers) (g : Geom) (dqf : List DequantFactors) (num_parts : ℕ) (dummy : BoolDecoder) (mb_cols n i : ℕ)
+    (q p : QuirkState) → p.st ≡ q.st → SameSeen q.seen p.seen → RowsAgree P H g dqf num_parts dummy mb_cols n i q
+    → let a = for_count n i q (row_step no_quirks P H g dqf num_parts dummy mb_cols) in
+      let b = for_count n i p (row_step libwebp_quirks P H g dqf num_parts dummy mb_cols) in
+      (b.st ≡ a.st) × SameSeen a.seen b.seen
+unfolding for_count
+rows_same P H g dqf num_parts dummy mb_cols zero i q p st seen agrees = (st, seen)
+rows_same P H g dqf num_parts dummy mb_cols (suc n) i q p st seen agrees =
+    let one = step_same P H g dqf num_parts dummy mb_cols i q p st seen agrees.0 in
+    rows_same P H g dqf num_parts dummy mb_cols n (suc i) (row_step no_quirks P H g dqf num_parts dummy mb_cols i q)
+      (row_step libwebp_quirks P H g dqf num_parts dummy mb_cols i p) one.0 one.1 agrees.1
+
+decode_rows_same : (P : Prims) (buf : List ℕ) (H : Headers) (mb_cols mb_rows : ℕ)
+    → RowsAgree P H (geom_of_mbs mb_cols) (dequant_init H.seg H.quant) (length H.parts) (init_bool_decoder buf 0 0) mb_cols
+        (mb_rows - 0) 0 (rows_start buf H mb_cols mb_rows)
+    → decode_rows_with libwebp_quirks P buf H mb_cols mb_rows ≡ decode_rows_with no_quirks P buf H mb_cols mb_rows
+unfolding decode_rows_with
+decode_rows_same P buf H mb_cols mb_rows agrees =
+    let g : Geom = geom_of_mbs mb_cols in
+    let start = rows_start buf H mb_cols mb_rows in
+    let turn : Quirks → ℕ → QuirkState → QuirkState = λ Q. row_step Q P H g (dequant_init H.seg H.quant) (length H.parts) (init_bool_decoder buf 0 0) mb_cols in
+    let a : QuirkState = for_range 0 mb_rows start (turn no_quirks) in
+    let b : QuirkState = for_range 0 mb_rows start (turn libwebp_quirks) in
+    let s = rows_same P H g (dequant_init H.seg H.quant) (length H.parts) (init_bool_decoder buf 0 0) mb_cols (mb_rows - 0) 0
+              start start refl (same_refl start.seen) agrees in
+    ap (λ st. if not (eqb H.lf.level 0) then loopfilter_process_row g st.img.y st.img.u st.img.v H.seg H.lf (mb_rows - 1) b.seen else st.img) s.0
+    ∙ ap (λ i. if not (eqb H.lf.level 0) then i else a.st.img)
+        (sym (filter_same g a.st.img.y a.st.img.u a.st.img.v H.seg H.lf (mb_rows - 1) a.seen b.seen s.1))
+
+-- ---- **The corollary**
+
+then_same : {A B : Type 0} (o : Option A) (f h : A → Option B) → ((x : A) → o ≡ Some x → f x ≡ h x) → and_then o f ≡ and_then o h
+then_same None f h s = refl
+then_same (Some x) f h s = s x refl
+
+pub modes_agree : (pay : List ℕ) → EdgesAgree pay → decode_quirks libwebp_quirks pay ≡ decode pay
+unfolding decode_quirks decode_with_quirks
+modes_agree pay agrees =
+    then_same (decode_headers spec_prims pay) _ _
+      (λ H at. λ i.
+        let w : ℕ = H.hdr.w in
+        let h : ℕ = H.hdr.h in
+        let img : Img = decode_rows_same spec_prims pay H ((w + 15) / 16) ((h + 15) / 16) (agrees H at) i in
+        let g : Geom = geom_of_mbs ((w + 15) / 16) in
+        Some (record {
+          width = w;
+          height = h;
+          y = crop_plane img.y g.y_origin g.stride w h;
+          u = crop_plane img.u g.uv_origin g.uv_stride ((w + 1) / 2) ((h + 1) / 2);
+          v = crop_plane img.v g.uv_origin g.uv_stride ((w + 1) / 2) ((h + 1) / 2);
+        }))
+    ∙ decode_quirks_exact pay
+
+pub lossy_agree : (pay : List ℕ) → EdgesAgree pay → lossy_with libwebp_quirks pay ≡ lossy pay
+unfolding lossy_with lossy
+lossy_agree pay agrees =
+    ap (map_opt {A = Frame} {B = RGBAImage}
+        (λ f. record { width = f.width; height = f.height; rgba = frame_to_rgba f })) (modes_agree pay agrees)

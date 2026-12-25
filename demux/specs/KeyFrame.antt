@@ -1,0 +1,268 @@
+-- libwebp's key-frame rule (`IsKeyFrame` of `src/demux/anim_decode.c`) against the
+-- specification (`spec/specs/Anim.antt`).
+--
+-- For a key frame `WebPAnimDecoderGetNext` clears the canvas (`ZeroFillCanvas`), decodes the
+-- frame's pixels into its rectangle as they are, and does not blend. For another frame it
+-- starts from the previous canvas after its disposal, decodes, and blends
+-- (`BlendPixelRowNonPremult`) if the frame asks for it. The specification has no key frames:
+-- `compose_go` always applies the previous frame's disposal, then `render_frame`.
+--
+-- `lib_key` is the C's rule, TRANSCRIBED: of the code, `is_key_frame`'s clauses `first`,
+-- `covers` and `only_if` are proved, not its use of the blend and dispose methods (in the Rust
+-- dialect `==` on an enum has no contract; see notes/P12.md, OPEN). The theorems below are
+-- about the specification alone: they say, for each reason that makes a frame a key frame, what
+-- the specification's canvas is.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.demux.specs.BlendSpec use
+    clear_color_none, opaque_alpha, opaque_color, over_clear_alpha, over_clear_color
+from Rattle.demux.specs.Canvas use blank
+from Rattle.demux.specs.CanvasLaws use dispose_byte, dispose_length, of_fn_at, of_fn_length
+from Rattle.demux.specs.BlendLaws use nonzero
+from Rattle.demux.specs.Rows use cond_all
+from Rattle.webp_spec.specs.Anim use blend_alpha, blend_color, dispose_frame, in_rect, render_frame
+from Rattle.webp_spec.specs.Container use FrameInfo
+from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff, leb-eq-true_iff, ltb-eq-true_iff
+from native.List use ext_get_or, get_or-replicate, length-replicate
+from native.Nat use div-add-mod, div-lt_iff_lt-mul, mod-lt, mul_comm
+
+-- `IsKeyFrame`: the first frame; or a frame that covers the canvas and either has no alpha
+-- (`has_alpha`: for a lossless frame the header's hint, for a lossy one whether it has an 'ALPH'
+-- chunk) or does not blend; or the previous frame is disposed to the background and either
+-- covered the canvas or was a key frame.
+abbrev pub lib_key : (first has_alpha no_blend covers prev_disposed prev_covers prev_key : Bool) → Bool
+lib_key first has_alpha no_blend covers prev_disposed prev_covers prev_key =
+    first || ((not has_alpha || no_blend) && covers) || (prev_disposed && (prev_covers || prev_key))
+
+-- The frame's rectangle is the canvas.
+abbrev pub Covers : (W H : ℕ) (f : FrameInfo) → Type 0
+Covers W H f = (f.x ≡ 0) × (f.y ≡ 0) × (f.width ≡ W) × (f.height ≡ H)
+
+-- ---- The specification's `render_frame`, byte by byte
+
+-- The pixel of the frame's image that is shown at byte `k` of the canvas.
+abbrev pub src_at : (W : ℕ) (f : FrameInfo) (k : ℕ) → ℕ
+src_at W f k = (k / 4 / W - f.y) * f.width + (k / 4 % W - f.x)
+
+-- Byte `k` of the rendered canvas, inside the frame's rectangle.
+abbrev pub inside_at : (W : ℕ) (canvas : List ℕ) (f : FrameInfo) (img : List ℕ) (k : ℕ) → ℕ
+inside_at W canvas f img k =
+    cond f.blend
+      (cond (eqb (k % 4) 3)
+          (blend_alpha (get_or img (4 * src_at W f k + 3) 0) (get_or canvas (4 * (k / 4) + 3) 0))
+          (blend_color (get_or img (4 * src_at W f k + k % 4) 0) (get_or img (4 * src_at W f k + 3) 0)
+            (get_or canvas (4 * (k / 4) + k % 4) 0) (get_or canvas (4 * (k / 4) + 3) 0))
+        % 256)
+      (get_or img (4 * src_at W f k + k % 4) 0 % 256)
+
+abbrev pub render_at : (W : ℕ) (canvas : List ℕ) (f : FrameInfo) (img : List ℕ) (k : ℕ) → ℕ
+render_at W canvas f img k =
+    cond (in_rect f (k / 4 % W) (k / 4 / W)) (inside_at W canvas f img k) (get_or canvas k 0)
+
+-- Lean `spec_renderFrame_size`.
+pub render_length : (W : ℕ) (canvas : List ℕ) (f : FrameInfo) (img : List ℕ)
+    → length (render_frame W canvas f img) ≡ length canvas
+unfolding render_frame
+render_length W canvas f img = of_fn_length (render_at W canvas f img) (length canvas) 0
+
+-- Lean `spec_renderFrame_byte`.
+pub render_byte : (W : ℕ) (canvas : List ℕ) (f : FrameInfo) (img : List ℕ) (k : ℕ) → k < length canvas
+    → get_or (render_frame W canvas f img) k 0 ≡ render_at W canvas f img k
+unfolding render_frame
+render_byte W canvas f img k lt =
+    let z : 0 + k ≡ k = omega in
+    of_fn_at (render_at W canvas f img) (length canvas) 0 k lt ∙ ap (λ j. render_at W canvas f img j) z
+
+pub render_in : (W : ℕ) (canvas : List ℕ) (f : FrameInfo) (img : List ℕ) (k : ℕ) → k < length canvas
+    → in_rect f (k / 4 % W) (k / 4 / W) ≡ true
+    → get_or (render_frame W canvas f img) k 0 ≡ inside_at W canvas f img k
+render_in W canvas f img k lt inside =
+    render_byte W canvas f img k lt ∙ ap (λ b. cond b (inside_at W canvas f img k) (get_or canvas k 0)) inside
+
+pub render_out : (W : ℕ) (canvas : List ℕ) (f : FrameInfo) (img : List ℕ) (k : ℕ) → k < length canvas
+    → in_rect f (k / 4 % W) (k / 4 / W) ≡ false
+    → get_or (render_frame W canvas f img) k 0 ≡ get_or canvas k 0
+render_out W canvas f img k lt outside =
+    render_byte W canvas f img k lt ∙ ap (λ b. cond b (inside_at W canvas f img k) (get_or canvas k 0)) outside
+
+-- ---- A frame that covers the canvas
+
+pub in_rect_yes : (f : FrameInfo) (cx cy : ℕ) → f.x ≤ cx → cx < f.x + f.width → f.y ≤ cy → cy < f.y + f.height
+    → in_rect f cx cy ≡ true
+in_rect_yes f cx cy a b c d =
+    let ea = (leb-eq-true_iff f.x cx).1 a in
+    let eb = (ltb-eq-true_iff cx (f.x + f.width)).1 b in
+    let ec = (leb-eq-true_iff f.y cy).1 c in
+    let ed = (ltb-eq-true_iff cy (f.y + f.height)).1 d in
+    λ j. ea j && eb j && ec j && ed j
+
+-- Byte `k` of a canvas of `W` x `H` pixels is in column `k / 4 % W` and row `k / 4 / W`.
+pub pixel_in : (W H k : ℕ) → 1 ≤ W → k < W * H * 4 → (k / 4 % W < W) × (k / 4 / W < H)
+pixel_in W H k hW lt =
+    let area : W * H ≡ H * W = mul_comm W H in
+    ( mod-lt (k / 4) {m = W} (omega (hW))
+    , (div-lt_iff_lt-mul {k = W} {x = k / 4} {y = H} (omega (hW))).1 (omega (lt, area)) )
+
+pub covers_in : (W H : ℕ) (f : FrameInfo) (k : ℕ) → 1 ≤ W → Covers W H f → k < W * H * 4
+    → in_rect f (k / 4 % W) (k / 4 / W) ≡ true
+covers_in W H f k hW cov lt =
+    let pin = pixel_in W H k hW lt in
+    in_rect_yes f (k / 4 % W) (k / 4 / W) (omega (cov.0)) (omega (cov.0, cov.2, pin.0)) (omega (cov.1))
+      (omega (cov.1, cov.3, pin.1))
+
+-- The pixel shown at byte `k` is pixel `k / 4` of the image.
+pub covers_src : (W H : ℕ) (f : FrameInfo) (k : ℕ) → Covers W H f → src_at W f k ≡ k / 4
+covers_src W H f k cov =
+    let e1 : src_at W f k ≡ (k / 4 / W - 0) * W + (k / 4 % W - 0) =
+        λ j. (k / 4 / W - cov.1 j) * cov.2 j + (k / 4 % W - cov.0 j) in
+    let row : k / 4 / W - 0 ≡ k / 4 / W = omega in
+    let e2 : (k / 4 / W - 0) * W ≡ W * (k / 4 / W) = ap (λ t. t * W) row ∙ mul_comm (k / 4 / W) W in
+    let dm : W * (k / 4 / W) + k / 4 % W ≡ k / 4 = div-add-mod (k / 4) W in
+    e1 ∙ omega (e2, dm)
+
+blank_byte : (n i : ℕ) → get_or {A = ℕ} (replicate n 0) i 0 ≡ 0
+unfolding replicate
+blank_byte zero i = refl
+blank_byte (suc n) zero = refl
+blank_byte (suc n) (suc i) = blank_byte n i
+
+-- KEY FRAME, reason "the previous frame is disposed to the background and covered the canvas":
+-- the specification's canvas is then blank too.
+pub dispose_covers : (W H : ℕ) (canvas : List ℕ) (f : FrameInfo) → 1 ≤ W → Covers W H f
+    → length canvas ≡ W * H * 4 → dispose_frame W canvas f ≡ blank W H
+dispose_covers W H canvas f hW cov len =
+    ext_get_or 0 (dispose_frame W canvas f) (blank W H)
+      (dispose_length W canvas f ∙ len ∙ sym (length-replicate {A = ℕ} (W * H * 4) 0))
+      (λ k lt.
+        let lt' : k < W * H * 4 = omega (lt, dispose_length W canvas f, len) in
+        dispose_byte W canvas f k (omega (lt', len))
+        ∙ ap (λ b. cond b 0 (get_or canvas k 0)) (covers_in W H f k hW cov lt')
+        ∙ sym (blank_byte (W * H * 4) k))
+
+-- KEY FRAME, reason "the previous frame is disposed to the background and was a key frame":
+-- a frame rendered on a blank canvas and disposed leaves the specification's canvas blank
+-- (whatever its rectangle, image and blend method).
+pub dispose_rendered : (W H : ℕ) (f : FrameInfo) (img : List ℕ)
+    → dispose_frame W (render_frame W (blank W H) f img) f ≡ blank W H
+dispose_rendered W H f img =
+    let n = W * H * 4 in
+    let shown = render_frame W (blank W H) f img in
+    let lb : length (blank W H) ≡ n = length-replicate {A = ℕ} n 0 in
+    let ls : length shown ≡ n = render_length W (blank W H) f img ∙ lb in
+    ext_get_or 0 (dispose_frame W shown f) (blank W H) (dispose_length W shown f ∙ ls ∙ sym lb)
+      (λ k lt.
+        let lt' : k < n = omega (lt, dispose_length W shown f, ls) in
+        dispose_byte W shown f k (omega (lt', ls))
+        ∙ cond_all (in_rect f (k / 4 % W) (k / 4 / W)) (λ v. v) 0 (get_or shown k 0) (get_or (blank W H) k 0)
+            (λ inside. sym (blank_byte n k))
+            (λ outside. render_out W (blank W H) f img k (omega (lt', lb)) outside))
+
+-- KEY FRAME, reason "covers the canvas and does not blend": the specification's canvas is the
+-- frame's image, whatever the canvas was.
+pub render_covers_plain : (W H : ℕ) (canvas : List ℕ) (f : FrameInfo) (img : List ℕ) (k : ℕ) → 1 ≤ W
+    → Covers W H f → f.blend ≡ false → length canvas ≡ W * H * 4 → k < W * H * 4
+    → get_or (render_frame W canvas f img) k 0 ≡ get_or img k 0 % 256
+render_covers_plain W H canvas f img k hW cov plain len lt =
+    let at : 4 * src_at W f k + k % 4 ≡ k = omega (covers_src W H f k cov) in
+    render_in W canvas f img k (omega (lt, len)) (covers_in W H f k hW cov lt)
+    ∙ ap
+        (λ b.
+          cond b
+            (cond (eqb (k % 4) 3)
+                (blend_alpha (get_or img (4 * src_at W f k + 3) 0) (get_or canvas (4 * (k / 4) + 3) 0))
+                (blend_color (get_or img (4 * src_at W f k + k % 4) 0) (get_or img (4 * src_at W f k + 3) 0)
+                  (get_or canvas (4 * (k / 4) + k % 4) 0) (get_or canvas (4 * (k / 4) + 3) 0))
+              % 256)
+            (get_or img (4 * src_at W f k + k % 4) 0 % 256))
+        plain
+    ∙ ap (λ t. get_or img t 0 % 256) at
+
+-- .. so the canvas before it does not matter: cleared (libwebp) or kept (the specification).
+pub render_covers_plain_same : (W H : ℕ) (canvas other : List ℕ) (f : FrameInfo) (img : List ℕ) → 1 ≤ W
+    → Covers W H f → f.blend ≡ false → length canvas ≡ W * H * 4 → length other ≡ W * H * 4
+    → render_frame W canvas f img ≡ render_frame W other f img
+render_covers_plain_same W H canvas other f img hW cov plain len len' =
+    ext_get_or 0 (render_frame W canvas f img) (render_frame W other f img)
+      (render_length W canvas f img ∙ len ∙ sym (render_length W other f img ∙ len'))
+      (λ k lt.
+        let lt' : k < W * H * 4 = omega (lt, render_length W canvas f img, len) in
+        render_covers_plain W H canvas f img k hW cov plain len lt'
+        ∙ sym (render_covers_plain W H other f img k hW cov plain len' lt'))
+
+-- KEY FRAME, reason "covers the canvas and has no alpha", where that is TRUE of the pixel: a
+-- blended pixel whose alpha is 255 is the image's pixel, whatever the canvas was.
+pub render_covers_opaque : (W H : ℕ) (canvas : List ℕ) (f : FrameInfo) (img : List ℕ) (k : ℕ) → 1 ≤ W
+    → Covers W H f → f.blend ≡ true → length canvas ≡ W * H * 4 → k < W * H * 4
+    → get_or img (4 * (k / 4) + 3) 0 ≡ 255
+    → get_or (render_frame W canvas f img) k 0 ≡ get_or img k 0 % 256
+render_covers_opaque W H canvas f img k hW cov blends len lt opaque =
+    let src : src_at W f k ≡ k / 4 = covers_src W H f k cov in
+    let da = get_or canvas (4 * (k / 4) + 3) 0 in
+    let dc = get_or canvas (4 * (k / 4) + k % 4) 0 in
+    let alpha : get_or img (4 * src_at W f k + 3) 0 ≡ 255 = ap (λ t. get_or img (4 * t + 3) 0) src ∙ opaque in
+    render_in W canvas f img k (omega (lt, len)) (covers_in W H f k hW cov lt)
+    ∙ ap
+        (λ b.
+          cond b
+            (cond (eqb (k % 4) 3) (blend_alpha (get_or img (4 * src_at W f k + 3) 0) da)
+                (blend_color (get_or img (4 * src_at W f k + k % 4) 0) (get_or img (4 * src_at W f k + 3) 0) dc da)
+              % 256)
+            (get_or img (4 * src_at W f k + k % 4) 0 % 256))
+        blends
+    ∙ cond_all (eqb (k % 4) 3) (λ v. v % 256) (blend_alpha (get_or img (4 * src_at W f k + 3) 0) da)
+        (blend_color (get_or img (4 * src_at W f k + k % 4) 0) (get_or img (4 * src_at W f k + 3) 0) dc da)
+        (get_or img k 0 % 256)
+        (λ last.
+          let c3 : k % 4 ≡ 3 = (eqb-eq-true_iff (k % 4) 3).0 last in
+          let at : 4 * (k / 4) + 3 ≡ k = omega (c3) in
+          ap (λ t. blend_alpha t da % 256) alpha ∙ ap (λ t. t % 256) (opaque_alpha da)
+          ∙ ap (λ t. t % 256) (sym opaque) ∙ ap (λ t. get_or img t 0 % 256) at)
+        (λ colour.
+          let at : 4 * src_at W f k + k % 4 ≡ k = omega (src) in
+          ap (λ t. blend_color (get_or img (4 * src_at W f k + k % 4) 0) t dc da % 256) alpha
+          ∙ ap (λ t. t % 256) (opaque_color (get_or img (4 * src_at W f k + k % 4) 0) dc da)
+          ∙ ap (λ t. get_or img t 0 % 256) at)
+
+-- ---- A blended frame on a blank canvas
+
+-- What the specification shows where a BLENDED frame is drawn on a blank canvas (the first
+-- frame, or after the disposals above): the image's pixel, but transparent black where its
+-- alpha is 0. libwebp's key-frame path stores the image's pixel as it is, so the two differ
+-- exactly at pixels with alpha 0 and a colour that is not 0 (Witness.antt, "key frame").
+pub render_blank_blend : (W H : ℕ) (f : FrameInfo) (img : List ℕ) (k : ℕ) → f.blend ≡ true → k < W * H * 4
+    → in_rect f (k / 4 % W) (k / 4 / W) ≡ true
+    → get_or (render_frame W (blank W H) f img) k 0
+      ≡ cond (eqb (k % 4) 3) (get_or img (4 * src_at W f k + 3) 0)
+          (cond (eqb (get_or img (4 * src_at W f k + 3) 0) 0) 0 (get_or img (4 * src_at W f k + k % 4) 0))
+        % 256
+render_blank_blend W H f img k blends lt inside =
+    let n = W * H * 4 in
+    let canvas = blank W H in
+    let sa = get_or img (4 * src_at W f k + 3) 0 in
+    let sc = get_or img (4 * src_at W f k + k % 4) 0 in
+    let lb : length canvas ≡ n = length-replicate {A = ℕ} n 0 in
+    let da : get_or canvas (4 * (k / 4) + 3) 0 ≡ 0 = blank_byte n (4 * (k / 4) + 3) in
+    let dc : get_or canvas (4 * (k / 4) + k % 4) 0 ≡ 0 = blank_byte n (4 * (k / 4) + k % 4) in
+    render_in W canvas f img k (omega (lt, lb)) inside
+    ∙ ap
+        (λ b.
+          cond b
+            (cond (eqb (k % 4) 3) (blend_alpha sa (get_or canvas (4 * (k / 4) + 3) 0))
+                (blend_color sc sa (get_or canvas (4 * (k / 4) + k % 4) 0) (get_or canvas (4 * (k / 4) + 3) 0))
+              % 256)
+            (sc % 256))
+        blends
+    ∙ (λ j. cond (eqb (k % 4) 3) (blend_alpha sa (da j)) (blend_color sc sa (dc j) (da j)) % 256)
+    ∙ ap (λ t. cond (eqb (k % 4) 3) t (blend_color sc sa 0 0) % 256) (over_clear_alpha sa)
+    ∙ ap (λ t. cond (eqb (k % 4) 3) sa t % 256)
+        (sym
+          (cond_all (eqb sa 0) (λ v. v) 0 sc (blend_color sc sa 0 0)
+            (λ none. sym (ap (λ t. blend_color sc t 0 0) ((eqb-eq-true_iff sa 0).0 none) ∙ clear_color_none sc 0))
+            (λ some. sym (over_clear_color sc sa 0 (omega ((eqb-eq-false_iff sa 0).0 some))))))

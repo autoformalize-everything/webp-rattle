@@ -1,0 +1,207 @@
+-- **A demuxer is returned** for an animation of the specification (`DemuxPasses`), under the
+-- conditions `Accepted`: `ParseVP8X`, `IsValidExtendedFormat` and `WebPDemuxInternal`.
+
+from Rattle.dec_webp.specs.Bitstream use Head
+from Rattle.dec_webp.specs.Chunks use chunk_at, next_at, seq_head, seq_le
+from Rattle.demux.specs.Animation use
+    AllShown, AnimChunks, AnimFacts, FileShown, anim_facts, frames_cases
+from Rattle.demux.specs.ChunkLists use frames_anmf
+from Rattle.demux.specs.Passing use Ahead, Fits, PackedChunk
+from Rattle.demux.specs.Storing use Placed
+from Prim.Native.Nat use suc, zero
+from native.Bits use bit_and_step
+from native.List use get_elem?
+from std.Option use none-ne-some, some-injective
+from Rattle.demux.types use
+    demux-ChunkData as ChunkData, demux-Frame as Frame, demux-ParseStatus as ParseStatus, demux-WebPDemuxer as Demuxer
+from Rattle.webp_spec.specs.Bits use VP8X, byte, u16, u32
+from Rattle.webp_spec.specs.Container use
+    CanvasOk, Chunk, ChunkSeq, Demux, FrameChunk, FrameInCanvas, FrameInfo, Frames, Layout, RiffFile, VP8XInfo,
+    VP8XInfo-animation, vp8x_info
+from Rattle.webp_spec.specs.Core use ForAll
+from Rattle.webp_spec.specs.Decode use payload
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, inl, inr, length, min, pos, refl, true, ℕ, ℤ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌,
+    ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from std.List use cons-ne-nil, head-eq_of_cons-eq, tail-eq_of_cons-eq
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- `ParseVP8X`
+
+abbrev pub Vp8xPassAt : (d : List ℕ) (p stop riff_end n : ℕ) → List Frame → Demuxer → ParseStatus → Type 0
+Vp8xPassAt d p stop riff_end n port dm r =
+    (a : Chunk) (frames : List FrameInfo) → AnimChunks d (next_at d p) stop a frames → 6 ≤ a.size
+    → VP8XInfo-animation (vp8x_info d (chunk_at d p)) ≡ true → 10 ≤ u32 d (p + 4)
+    → CanvasOk (vp8x_info d (chunk_at d p)) → stop ≡ riff_end → stop ≤ length d → stop ≤ 4294967294 → port ≡ [] → n ≡ 0
+    → Ahead d (next_at d p) stop → ForAll (Fits d) frames
+    → (r ≡ ParseStatus.ParseOk) × ForAll Placed dm.frames
+
+abbrev pub Vp8xPasses : (dm0 dm : Demuxer) → ParseStatus → Type 0
+Vp8xPasses dm0 dm r =
+    Vp8xPassAt dm0.mem.buf.now dm0.mem.start dm0.mem.end dm0.mem.riff_end dm0.num_frames dm0.frames dm r
+
+-- ---- `IsValidExtendedFormat`
+
+-- A stored frame that the test accepts, on a canvas of `W` x `H`.
+abbrev pub Sound : (W H : ℕ) → Frame → Type 0
+Sound W H fr =
+    Placed fr × (1 ≤ fr.width) × (1 ≤ fr.height) × (fr.x_offset + fr.width ≤ W) × (fr.y_offset + fr.height ≤ H)
+
+abbrev pub ValidAnim : Demuxer → Type 0
+ValidAnim dm =
+    (W : ℕ) × (H : ℕ) × (dm.canvas_width ≡ pos W) × (dm.canvas_height ≡ pos H) × (1 ≤ W) × (1 ≤ H) × (W ≤ 16777216)
+    × (H ≤ 16777216) × (bit_and dm.feature_flags 2 ≢ 0) × (dm.feature_flags % 2 ≡ 0) × (dm.feature_flags < 64)
+    × (dm.frames ≢ []) × ForAll (Sound W H) dm.frames
+
+-- ---- The file
+
+-- The flags byte of the 'VP8X' chunk has no reserved bit: the lowest bit and the two highest are 0.
+-- It excludes the files with such a bit, which the specification tells a reader to ignore
+-- (../FINDINGS.md, 17). (The three reserved BYTES after it are free.)
+abbrev pub NoReservedFlags : VP8XInfo → Type 0
+NoReservedFlags x = (x.flags % 2 ≡ 0) × (x.flags < 64)
+
+-- In every 'ANMF' chunk of the file the frame data starts with the image chunks.
+abbrev pub AllPacked : List ℕ → Type 0
+AllPacked d = (cs : List Chunk) → RiffFile d cs → ForAll (PackedChunk d) cs
+
+-- The header of the frame's bitstream can be read, and has the size of the 'ANMF' chunk.
+abbrev pub Headed : List ℕ → FrameInfo → Type 0
+Headed d f = (a : Bool) × Head f.bits.tag (payload d f.bits) f.width f.height a
+
+abbrev pub Accepted : List ℕ → VP8XInfo → List FrameInfo → Type 0
+Accepted d x frames = NoReservedFlags x × AllPacked d × ForAll (Headed d) frames
+
+-- **`WebPDemux` gives a demuxer.**
+abbrev pub DemuxPasses : List ℕ → Option Demuxer → Type 0
+DemuxPasses d result =
+    (x : VP8XInfo) (bg loops : ℕ) (frames : List FrameInfo) → Demux d (Layout.animated x bg loops frames)
+    → Accepted d x frames → (dm : Demuxer) × (result ≡ Some dm)
+
+-- ---- The facts of the file
+
+small_area : (w h W H : ℕ) → w ≤ W → h ≤ H → W * H ≤ 4294967295 → w * h < 4294967296
+small_area w h W H a b c =
+    let one : w * h ≤ W * h = grind only (a) in
+    let two : W * h ≤ W * H = grind only (b) in
+    omega only (one, two, c)
+
+-- `anim_facts` with what else the demuxer tests.
+abbrev pub MoreFacts : List ℕ → VP8XInfo → (bg loops : ℕ) → List FrameInfo → Type 0
+MoreFacts d x bg loops frames =
+    (a : Chunk) × AnimChunks d (next_at d 12) (8 + u32 d 4) a frames × (6 ≤ a.size)
+    × (VP8XInfo-animation (vp8x_info d (chunk_at d 12)) ≡ true) × (10 ≤ u32 d 16)
+    × CanvasOk (vp8x_info d (chunk_at d 12)) × (8 + u32 d 4 ≤ length d) × (8 + u32 d 4 ≤ 4294967294)
+    × (x ≡ vp8x_info d (chunk_at d 12)) × (frames ≢ []) × ForAll (λ f. FrameInCanvas x f) frames
+    × ((c : Chunk) × (rest : List Chunk) × RiffFile d (c ∷ rest) × ChunkSeq d (next_at d 12) (8 + u32 d 4) rest)
+
+pub more_facts : {d : List ℕ} {x : VP8XInfo} {bg loops : ℕ} {frames : List FrameInfo}
+    → Demux d (Layout.animated x bg loops frames) → MoreFacts d x bg loops frames
+more_facts {d} (Demux.animated c rest iccps a anmfs frames hr hx hs hc hanim hf hi ha has hne hfr hin) =
+    let hd = seq_head hr.chunks in
+    let e = hd.0 in
+    ( a, (rest, iccps, anmfs, hd.1, hf, hi, ha, hfr), has
+    , sym (ap (λ z. VP8XInfo-animation (vp8x_info d z)) e) ∙ hanim, subst (λ z. 10 ≤ z) (ap (λ z. z.size) e) hs
+    , subst (λ z. CanvasOk (vp8x_info d z)) e hc, hr.fits, omega (hr.size_max), ap (vp8x_info d) e
+    , not_nil hne hfr, hin, (c, rest, hr, hd.1) )
+  where
+    not_nil : {cs : List Chunk} {fs : List FrameInfo} → cs ≢ [] → Frames d cs fs → fs ≢ []
+    not_nil ne fr z =
+        elim (frames_cases fr) [ inl n ↦ ne n.0 | inr s ↦ cons-ne-nil s.1 s.3 (sym s.5 ∙ z) ]
+
+-- Every frame of an accepted file fits.
+pub all_fit : {d : List ℕ} {x : VP8XInfo} (frames : List FrameInfo) → CanvasOk x → ForAll (λ f. FrameInCanvas x f) frames
+    → ForAll (Headed d) frames → ForAll (Fits d) frames
+all_fit [] area inc hd = tt
+all_fit {d = d} {x = x} (f ∷ fs) area inc hd =
+    ( (hd.0, small_area f.width f.height x.canvas_width x.canvas_height (omega (inc.0.0)) (omega (inc.0.1)) area)
+    , all_fit {d = d} {x = x} fs area inc.1 hd.1 )
+
+-- The stored frames are sound.
+pub all_sound : {d : List ℕ} {x : VP8XInfo} (n : ℕ) (port : List Frame) (frames : List FrameInfo)
+    → AllShown d n port frames → ForAll Placed port → ForAll (Headed d) frames → ForAll (λ f. FrameInCanvas x f) frames
+    → ForAll (λ f. (1 ≤ f.width) × (1 ≤ f.height)) frames → ForAll (Sound x.canvas_width x.canvas_height) port
+all_sound n [] fs sh pl hd inc some = tt
+all_sound n (fr ∷ port) [] sh pl hd inc some = absurd sh
+all_sound {d = d} {x = x} n (fr ∷ port) (f ∷ fs) sh pl hd inc some =
+    let img = sh.0.1.1 f.width f.height hd.0.0 hd.0.1 in
+    let cr = sh.0.0 in
+    ( ( pl.0, omega (img.0, some.0.0), omega (img.1, some.0.1), omega (cr.0, img.0, inc.0.0)
+      , omega (cr.1, img.1, inc.0.1) )
+    , all_sound {d = d} {x = x} (n + 1) port fs sh.1 pl.1 hd.1 inc.1 some.1 )
+
+pub sizes_some : {d : List ℕ} {cs : List Chunk} {fs : List FrameInfo} → Frames d cs fs
+    → ForAll (λ f. (1 ≤ f.width) × (1 ≤ f.height)) fs
+sizes_some Frames.nil = tt
+sizes_some {d} (Frames.cons c f cs fs fc rest) =
+    let i = fc.2.4 in
+    ((omega (ap (λ z. z.width) i), omega (ap (λ z. z.height) i)), sizes_some rest)
+
+pub shown_some : {d : List ℕ} (port : List Frame) (fs : List FrameInfo) → AllShown d 1 port fs → fs ≢ [] → port ≢ []
+shown_some [] [] h ne e = ne refl
+shown_some [] (f ∷ fs) h ne e = absurd h
+shown_some (q ∷ port) fs h ne e = cons-ne-nil q port e
+
+-- The claim of `ParseVP8X`, at the first chunk of the file.
+pub vp8x_goes : {d e : List ℕ} {p stop riff_end n : ℕ} {port : List Frame} {dm : Demuxer} {r : ParseStatus} {x : VP8XInfo}
+    {bg loops : ℕ} {frames : List FrameInfo}
+    → Vp8xPassAt e p stop riff_end n port dm r → e ≡ d → p ≡ 12 → stop ≡ 8 + u32 d 4 → riff_end ≡ 8 + u32 d 4 → n ≡ 0
+    → port ≡ [] → Demux d (Layout.animated x bg loops frames) → Accepted d x frames
+    → (r ≡ ParseStatus.ParseOk) × ForAll Placed dm.frames
+vp8x_goes {d} {e} {p} {stop} {riff_end} {n} {port} {dm} {r} {x} {bg} {loops} {frames} h ed ep es er en eo dem ac =
+    let f = more_facts dem in
+    let at : Vp8xPassAt d 12 (8 + u32 d 4) riff_end n port dm r =
+        subst (λ q. Vp8xPassAt d q (8 + u32 d 4) riff_end n port dm r) ep
+          (subst (λ q. Vp8xPassAt d p q riff_end n port dm r) es (subst (λ l. Vp8xPassAt l p stop riff_end n port dm r) ed h)) in
+    let file = f.11 in
+    at f.0 frames f.1 f.2 f.3 f.4 f.5 (sym er) f.6 f.7 eo en
+      (file.1, file.3, (ac.1 (file.0 ∷ file.1) file.2).1)
+      (all_fit {d = d} {x = x} frames (subst CanvasOk (sym f.8) f.5) f.10 ac.2)
+
+-- The demuxer that `ParseVP8X` leaves passes `IsValidExtendedFormat`.
+pub file_valid : {d : List ℕ} {x : VP8XInfo} {bg loops : ℕ} {frames : List FrameInfo} {dm : Demuxer}
+    → Demux d (Layout.animated x bg loops frames) → Accepted d x frames → FileShown d x bg loops frames dm
+    → ForAll Placed dm.frames → (x.canvas_width ≤ 16777216) × (x.canvas_height ≤ 16777216) → bit_and x.flags 2 ≢ 0
+    → ValidAnim dm
+file_valid {d} {x} {bg} {loops} {frames} {dm} dem ac sh pl small fl =
+    let f = more_facts dem in
+    let some = sizes_some f.1.7 in
+    ( x.canvas_width, x.canvas_height, sh.0, sh.1, omega (ap (λ z. z.canvas_width) f.8)
+    , omega (ap (λ z. z.canvas_height) f.8), small.0, small.1, λ z. fl (ap (λ q. bit_and q 2) (sym sh.2) ∙ z)
+    , ap (λ z. z % 2) sh.2 ∙ ac.0.0, subst (λ z. z < 64) (sym sh.2) ac.0.1, shown_some {d = d} dm.frames frames sh.5 f.9
+    , all_sound {d = d} {x = x} 1 dm.frames frames sh.5 pl ac.2 f.10 some )
+
+-- ---- For the proofs
+
+forall_at : {P : Frame → Type 0} (xs : List Frame) (i : ℕ) (y : Frame) → ForAll P xs → get_elem? xs i ≡ Some y → P y
+forall_at [] i y h e = absurd (none-ne-some y e)
+forall_at {P = P} (x ∷ xs) zero y h e = subst P (some-injective x y e) h.0
+forall_at {P = P} (x ∷ xs) (suc i) y h e = forall_at {P = P} xs i y h.1 e
+
+-- What the test sees of one frame: its two image chunks and its place.
+pub valid_frame : {dm : Demuxer} (i : ℕ) (fr : Frame) (im al : ChunkData) → (v : ValidAnim dm)
+    → get_elem? dm.frames i ≡ Some fr → get_elem? fr.img_components 0 ≡ Some im → get_elem? fr.img_components 1 ≡ Some al
+    → (fr.complete ≡ true) × (0 < im.size) × ((al.size ≡ 0) ⊎ (al.offset ≤ im.offset)) × (1 ≤ fr.width) × (1 ≤ fr.height)
+      × (fr.x_offset + fr.width ≤ v.0) × (fr.y_offset + fr.height ≤ v.1)
+valid_frame {dm} i fr im al v at a0 a1 =
+    let s = forall_at {P = Sound v.0 v.1} dm.frames i fr v.12 at in
+    let pl = s.0 in
+    let e0 : pl.0 ≡ im = some-injective pl.0 im (sym (ap (λ l. get_elem? l 0) pl.2) ∙ a0) in
+    let e1 : pl.1 ≡ al = some-injective pl.1 al (sym (ap (λ l. get_elem? l 1) pl.2) ∙ a1) in
+    ( pl.3, subst (λ z. 0 < z.size) e0 pl.4
+    , subst (λ z. (z.size ≡ 0) ⊎ (z.offset ≤ im.offset)) e1
+        (subst (λ z. (pl.1.size ≡ 0) ⊎ (pl.1.offset ≤ z.offset)) e0 pl.5)
+    , s.1, s.2, s.3, s.4 )
+
+-- `!ALL_VALID_FLAGS` takes the lowest bit and the bits from 6 on.
+pub no_reserved : (n : ℕ) → n % 2 ≡ 0 → n < 64 → bit_and n (2 ^ 32 - 1 - 62) ≡ 0
+no_reserved n even small =
+    let s0 : bit_and n 4294967233 ≡ bit_and (n / 2) 2147483616 * 2 + min (n % 2) 1 = bit_and_step n 4294967233 in
+    let s1 : bit_and (n / 2) 2147483616 ≡ bit_and (n / 2 / 2) 1073741808 * 2 + min (n / 2 % 2) 0 = bit_and_step (n / 2) 2147483616 in
+    let s2 : bit_and (n / 2 / 2) 1073741808 ≡ bit_and (n / 2 / 2 / 2) 536870904 * 2 + min (n / 2 / 2 % 2) 0 = bit_and_step (n / 2 / 2) 1073741808 in
+    let s3 : bit_and (n / 2 / 2 / 2) 536870904 ≡ bit_and (n / 2 / 2 / 2 / 2) 268435452 * 2 + min (n / 2 / 2 / 2 % 2) 0 = bit_and_step (n / 2 / 2 / 2) 536870904 in
+    let s4 : bit_and (n / 2 / 2 / 2 / 2) 268435452 ≡ bit_and (n / 2 / 2 / 2 / 2 / 2) 134217726 * 2 + min (n / 2 / 2 / 2 / 2 % 2) 0 = bit_and_step (n / 2 / 2 / 2 / 2) 268435452 in
+    let s5 : bit_and (n / 2 / 2 / 2 / 2 / 2) 134217726 ≡ bit_and (n / 2 / 2 / 2 / 2 / 2 / 2) 67108863 * 2 + min (n / 2 / 2 / 2 / 2 / 2 % 2) 0 = bit_and_step (n / 2 / 2 / 2 / 2 / 2) 134217726 in
+    let top : n / 2 / 2 / 2 / 2 / 2 / 2 ≡ 0 = omega only (small) in
+    let z : bit_and (n / 2 / 2 / 2 / 2 / 2 / 2) 67108863 ≡ 0 = ap (λ q. bit_and q 67108863) top in
+    omega (s0, s1, s2, s3, s4, s5, z, even)

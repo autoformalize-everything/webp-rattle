@@ -1,0 +1,313 @@
+-- Canonical prefix codes: ranks of symbols, stream prefixes, and prefix-freedom.
+-- Translated from webp-lean/WebP/Proofs/Prefix.lean, from the top through `matches_unique`. The
+-- rest of that file is about the Lean project's own decoder (`puff`, its lookup table), which
+-- libwebp does not have; PrefixKeys, PrefixBuild, PrefixKraft and PrefixOrder hold what libwebp's
+-- table builder needs in its place.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, leb, length, ltb, not, refl, take, true, ℕ,
+    ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.webp_spec.specs.Bits use bit, byte, read_bits_val
+from Rattle.webp_spec.specs.Core use any, filter, find, list_count, range, range_from
+from Rattle.webp_spec.specs.Prefix use
+    Code, bits_msb, build, coded, codeword, count, first_code, kraft, matches_at, max_len
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_back, at_bound, at_end, at_front
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, get_or-eq_default, length-append, take-length, take-suc
+from native.Nat use div-div-eq-div-mul, le-div_iff_mul-le, mul-le-mul_right, pow-add, pow-suc, pow-succ'
+from native.Bits use two-pow-pos
+from std.Logic use ◌↔◌
+from std.Path use ap, sym, ◌∙◌
+
+-- ---- Filters of `range` (Lean section `FilterRange`)
+
+fr_from_suc : (p : ℕ → Bool) (n lo : ℕ)
+    → filter p (range_from lo (suc n)) ≡ filter p (range_from lo n) ++ cond (p (lo + n)) [ lo + n ] []
+fr_from_suc p zero lo =
+    let here : lo ≡ lo + 0 = omega in
+    ap (λ x. cond (p x) [ x ] []) here
+fr_from_suc p (suc n) lo =
+    let there : suc lo + n ≡ lo + suc n = omega in
+    let ih : filter p (range_from (suc lo) (suc n))
+        ≡ filter p (range_from (suc lo) n) ++ cond (p (lo + suc n)) [ lo + suc n ] [] =
+        fr_from_suc p n (suc lo) ∙ ap (λ x. filter p (range_from (suc lo) n) ++ cond (p x) [ x ] []) there in
+    grind_qf (ih)
+
+-- Lean `fr_succ`
+pub fr_suc : (p : ℕ → Bool) (n : ℕ) → filter p (range (suc n)) ≡ filter p (range n) ++ cond (p n) [ n ] []
+fr_suc p n =
+    let here : 0 + n ≡ n = omega in
+    fr_from_suc p n 0 ∙ ap (λ x. filter p (range n) ++ cond (p x) [ x ] []) here
+
+-- The length form of `fr_suc`, which `omega` and `grind` can use.
+pub fr_len_suc : (p : ℕ → Bool) (n : ℕ)
+    → length (filter p (range (suc n))) ≡ length (filter p (range n)) + cond (p n) 1 0
+fr_len_suc p n =
+    let split : length (filter p (range (suc n))) ≡ length (filter p (range n)) + length (cond (p n) [ n ] []) =
+        ap length (fr_suc p n) ∙ length-append (filter p (range n)) (cond (p n) [ n ] []) in
+    grind_qf (split)
+
+-- Lean `fr_len_mono`
+pub fr_len_mono : (p : ℕ → Bool) (m n : ℕ) → m ≤ n
+    → length (filter p (range m)) ≤ length (filter p (range n))
+fr_len_mono p m zero h =
+    let e : m ≡ 0 = omega in
+    let same : length (filter p (range m)) ≡ length (filter p (range 0)) = ap (λ x. length (filter p (range x))) e in
+    omega
+fr_len_mono p m (suc n) h =
+    let cases : (m ≡ suc n) ⊎ (m ≤ n) = omega in
+    elim cases [
+      inl e ↦
+        let same : length (filter p (range m)) ≡ length (filter p (range (suc n))) =
+            ap (λ x. length (filter p (range x))) e in
+        omega
+    | inr le ↦ grind_qf (fr_len_mono p m n le, fr_len_suc p n)
+    ]
+
+-- Lean `fr_len_lt`
+pub fr_len_lt : (p : ℕ → Bool) (s n : ℕ) → s < n → p s ≡ true
+    → length (filter p (range s)) < length (filter p (range n))
+fr_len_lt p s n hs hp = grind_qf (fr_len_mono p (suc s) n hs, fr_len_suc p s)
+
+-- Lean `fr_getElem_rank`
+pub fr_get_elem_rank : (p : ℕ → Bool) (s n : ℕ) → s < n → p s ≡ true
+    → get_elem? (filter p (range n)) (length (filter p (range s))) ≡ Some s
+fr_get_elem_rank p s zero hs hp = absurd omega
+fr_get_elem_rank p s (suc n) hs hp =
+    let front = filter p (range n) in
+    let k = length (filter p (range s)) in
+    let cases : (s < n) ⊎ (s ≡ n) = omega in
+    elim cases [
+      inl lt ↦
+        ap (λ l. get_elem? l k) (fr_suc p n)
+        ∙ at_front front (cond (p n) [ n ] []) k (fr_len_lt p s n lt hp)
+        ∙ fr_get_elem_rank p s n lt hp
+    | inr e ↦
+        let hn : p n ≡ true = sym (ap p e) ∙ hp in
+        let whole : filter p (range (suc n)) ≡ front ++ [ n ] =
+            fr_suc p n ∙ ap (λ b. front ++ cond b [ n ] []) hn in
+        let place : k ≡ length front = ap (λ x. length (filter p (range x))) e in
+        ap (λ l. get_elem? l k) whole
+        ∙ ap (get_elem? (front ++ [ n ])) place
+        ∙ at_end front n
+        ∙ ap Some (sym e)
+    ]
+
+one_or_none : (b : Bool) (n j s : ℕ) → get_elem? (cond b [ n ] []) j ≡ Some s → (b ≡ true) × (j ≡ 0) × (s ≡ n)
+one_or_none false n j s h = absurd (cc h)
+one_or_none true n zero s h = (refl, refl, cc h)
+one_or_none true n (suc j) s h = absurd (cc h)
+
+-- Lean `fr_rank_of_getElem`
+pub fr_rank_of_get_elem : (p : ℕ → Bool) (n k s : ℕ) → get_elem? (filter p (range n)) k ≡ Some s
+    → (p s ≡ true) × (s < n) × (length (filter p (range s)) ≡ k)
+fr_rank_of_get_elem p zero k s h = absurd (cc h)
+fr_rank_of_get_elem p (suc n) k s h =
+    let front = filter p (range n) in
+    let back = cond (p n) [ n ] [] in
+    let h' : get_elem? (front ++ back) k ≡ Some s = sym (ap (λ l. get_elem? l k) (fr_suc p n)) ∙ h in
+    let cases : (k < length front) ⊎ (length front ≤ k) = omega in
+    elim cases [
+      inl lt ↦
+        let ih = fr_rank_of_get_elem p n k s (sym (at_front front back k lt) ∙ h') in
+        (ih.0, omega (ih.1), ih.2)
+    | inr ge ↦
+        let j = k - length front in
+        let one = one_or_none (p n) n j s (sym (at_back front back k j omega) ∙ h') in
+        let e : n ≡ s = sym one.2 in
+        (sym (ap p e) ∙ one.0, omega, sym (ap (λ x. length (filter p (range x))) e) ∙ omega (one.1))
+    ]
+
+-- ---- Symbol counts and ranks
+
+-- Lean `rank`: number of symbols `< s` with code length `l`.
+unfoldable pub rank : List ℕ → ℕ → ℕ → ℕ
+rank lens l s = length (filter (λ t. eqb (get_or lens t 0) l) (range s))
+
+pub rank_zero : (lens : List ℕ) (l : ℕ) → rank lens l 0 ≡ 0
+unfolding rank
+rank_zero lens l = refl
+
+pub rank_suc : (lens : List ℕ) (l s : ℕ)
+    → rank lens l (suc s) ≡ rank lens l s + cond (eqb (get_or lens s 0) l) 1 0
+unfolding rank
+rank_suc lens l s = fr_len_suc (λ t. eqb (get_or lens t 0) l) s
+
+-- Lean `getD_eq`
+pub get_d_eq : (lens : List ℕ) (s : ℕ) → s < length lens → get_elem? lens s ≡ Some (get_or lens s 0)
+get_d_eq lens s hs = get_elem?-eq-get_or lens 0 hs
+
+-- Lean `lt_of_getD_ne`
+pub lt_of_get_d_ne : (lens : List ℕ) (s : ℕ) → get_or lens s 0 ≢ 0 → s < length lens
+lt_of_get_d_ne lens s h =
+    let cases : (s < length lens) ⊎ (length lens ≤ s) = omega in
+    elim cases [
+      inl lt ↦ lt
+    | inr ge ↦ absurd (h (get_or-eq_default lens 0 ge))
+    ]
+
+pub list_count-append : (xs ys : List ℕ) (a : ℕ) → list_count (xs ++ ys) a ≡ list_count xs a + list_count ys a
+list_count-append [] ys a = omega
+list_count-append (x ∷ xs) ys a = grind_qf (list_count-append xs ys a)
+
+-- Lean `count_take_eq`
+pub count_take_eq : (lens : List ℕ) (l s : ℕ) → s ≤ length lens → list_count (take s lens) l ≡ rank lens l s
+count_take_eq lens l zero hs = sym (rank_zero lens l)
+count_take_eq lens l (suc s) hs =
+    let more : list_count (take (suc s) lens) l ≡ list_count (take s lens) l + list_count [ get_or lens s 0 ] l =
+        ap (λ xs. list_count xs l) (take-suc lens s 0 hs)
+        ∙ list_count-append (take s lens) [ get_or lens s 0 ] l in
+    grind_qf (more, count_take_eq lens l s omega, rank_suc lens l s)
+
+-- Lean `count_eq_rank`
+pub count_eq_rank : (lens : List ℕ) (l : ℕ) → count lens l ≡ rank lens l (length lens)
+count_eq_rank lens l =
+    sym (ap (λ xs. list_count xs l) (take-length lens)) ∙ count_take_eq lens l (length lens) omega
+
+-- Lean `codeword_eq`
+pub codeword_eq : (lens : List ℕ) (s : ℕ) → s < length lens
+    → codeword lens s ≡ first_code lens (get_or lens s 0) + rank lens (get_or lens s 0) s
+unfolding codeword
+codeword_eq lens s hs =
+    ap (λ x. first_code lens (get_or lens s 0) + x) (count_take_eq lens (get_or lens s 0) s omega)
+
+-- ---- Stream prefixes and first codewords
+
+-- Lean `bit_lt_two`
+pub bit_lt_two : (d : List ℕ) (i : ℕ) → bit d i < 2
+bit_lt_two d i = omega
+
+-- Lean `bitsMSB_succ`
+pub bits_msb_suc : (d : List ℕ) (pos n : ℕ) → bits_msb d pos (suc n) ≡ bits_msb d pos n * 2 + bit d (pos + n)
+unfolding bits_msb
+bits_msb_suc d pos n = refl
+
+-- Lean `bitsMSB_prefix`
+pub bits_msb_prefix : (d : List ℕ) (pos l k : ℕ) → bits_msb d pos (l + k) / 2 ^ k ≡ bits_msb d pos l
+bits_msb_prefix d pos l zero =
+    let same : l + 0 ≡ l = omega in
+    ap (λ x. bits_msb d pos x / 2 ^ 0) same ∙ omega
+bits_msb_prefix d pos l (suc k) =
+    let same : l + suc k ≡ suc (l + k) = omega in
+    let whole = bits_msb d pos (l + k) * 2 + bit d (pos + (l + k)) in
+    let halved : whole / 2 ≡ bits_msb d pos (l + k) = omega (bit_lt_two d (pos + (l + k))) in
+    ap (λ x. bits_msb d pos x / 2 ^ suc k) same
+    ∙ ap (λ x. x / 2 ^ suc k) (bits_msb_suc d pos (l + k))
+    ∙ ap (λ c. whole / c) (pow-succ' 2 k)
+    ∙ sym (div-div-eq-div-mul whole 2 (2 ^ k))
+    ∙ ap (λ x. x / 2 ^ k) halved
+    ∙ bits_msb_prefix d pos l k
+
+-- Lean `firstCode_succ`
+pub first_code_suc : (lens : List ℕ) (l : ℕ) → 1 ≤ l
+    → first_code lens (suc l) ≡ (first_code lens l + count lens l) * 2
+unfolding first_code
+first_code_suc lens zero hl = absurd omega
+first_code_suc lens (suc l) hl = grind_qf
+
+-- Lean `firstCode_double`
+pub first_code_double : (lens : List ℕ) (m : ℕ) → first_code lens m * 2 ≤ first_code lens (suc m)
+unfolding first_code
+first_code_double lens m = grind_qf
+
+-- Lean `firstCode_ge`
+pub first_code_ge : (lens : List ℕ) (l1 : ℕ) → 1 ≤ l1 → (k : ℕ)
+    → (first_code lens l1 + count lens l1) * 2 ^ suc k ≤ first_code lens (suc l1 + k)
+first_code_ge lens l1 h1 zero =
+    let same : suc l1 + 0 ≡ suc l1 = omega in
+    omega (first_code_suc lens l1 h1, ap (first_code lens) same)
+first_code_ge lens l1 h1 (suc k) =
+    let same : suc l1 + suc k ≡ suc (suc l1 + k) = omega in
+    omega (first_code_ge lens l1 h1 k, first_code_double lens (suc l1 + k), ap (first_code lens) same,
+        pow-suc 2 (suc k))
+
+-- Lean `firstCode_ge`, with the two lengths named.
+pub first_code_past : (lens : List ℕ) (l1 l2 : ℕ) → 1 ≤ l1 → l1 < l2
+    → (first_code lens l1 + count lens l1) * 2 ^ (l2 - l1) ≤ first_code lens l2
+first_code_past lens l1 l2 h1 hlt =
+    let k = l2 - suc l1 in
+    let e1 : suc k ≡ l2 - l1 = omega in
+    let e2 : suc l1 + k ≡ l2 = omega in
+    omega (first_code_ge lens l1 h1 k, ap (λ x. (first_code lens l1 + count lens l1) * 2 ^ x) e1,
+        ap (first_code lens) e2)
+
+-- ---- Canonical codes are prefix-free
+
+pub pos_of_ne : (n : ℕ) → n ≢ 0 → 1 ≤ n
+pos_of_ne zero h = absurd (h refl)
+pos_of_ne (suc n) h = omega
+
+-- Lean `matches_iff`
+pub matches_iff : (d lens : List ℕ) (pos s : ℕ)
+    → (matches_at d lens pos s ≡ true)
+      ↔ ((get_or lens s 0 ≢ 0) × (pos + get_or lens s 0 ≤ 8 * length d)
+         × (bits_msb d pos (get_or lens s 0) ≡ codeword lens s))
+unfolding matches_at
+matches_iff d lens pos s = (λ h. (grind, grind, grind), λ h. grind)
+
+-- Lean `rank_strict`
+pub rank_strict : (lens : List ℕ) (l s1 s2 : ℕ) → s1 < s2 → get_or lens s1 0 ≡ l
+    → rank lens l s1 < rank lens l s2
+unfolding rank
+rank_strict lens l s1 s2 h h1 = fr_len_lt (λ t. eqb (get_or lens t 0) l) s1 s2 h grind
+
+-- Lean `rank_lt_count`
+pub rank_lt_count : (lens : List ℕ) (s : ℕ) → s < length lens
+    → rank lens (get_or lens s 0) s < count lens (get_or lens s 0)
+rank_lt_count lens s hs =
+    omega (count_eq_rank lens (get_or lens s 0), rank_strict lens (get_or lens s 0) s (length lens) hs refl)
+
+-- Lean `no_match_longer`
+pub no_match_longer : (d lens : List ℕ) (pos s1 s2 : ℕ)
+    → matches_at d lens pos s1 ≡ true → matches_at d lens pos s2 ≡ true
+    → get_or lens s1 0 < get_or lens s2 0 → ⊥
+no_match_longer d lens pos s1 s2 h1 h2 hlt =
+    let l1 = get_or lens s1 0 in
+    let l2 = get_or lens s2 0 in
+    let m1 = (matches_iff d lens pos s1).0 h1 in
+    let m2 = (matches_iff d lens pos s2).0 h2 in
+    let hs1 : s1 < length lens = lt_of_get_d_ne lens s1 m1.0 in
+    let hs2 : s2 < length lens = lt_of_get_d_ne lens s2 m2.0 in
+    let k = l2 - l1 in
+    let c1 : bits_msb d pos l1 ≡ first_code lens l1 + rank lens l1 s1 = m1.2 ∙ codeword_eq lens s1 hs1 in
+    let c2 : bits_msb d pos l2 ≡ first_code lens l2 + rank lens l2 s2 = m2.2 ∙ codeword_eq lens s2 hs2 in
+    let hr : rank lens l1 s1 < count lens l1 = rank_lt_count lens s1 hs1 in
+    let hge : (first_code lens l1 + count lens l1) * 2 ^ k ≤ first_code lens l2 =
+        first_code_past lens l1 l2 (pos_of_ne l1 m1.0) hlt in
+    let split : l2 ≡ l1 + k = omega in
+    let hpre : (first_code lens l2 + rank lens l2 s2) / 2 ^ k ≡ bits_msb d pos l1 =
+        sym (ap (λ x. x / 2 ^ k) c2)
+        ∙ ap (λ x. bits_msb d pos x / 2 ^ k) split
+        ∙ bits_msb_prefix d pos l1 k in
+    let past : first_code lens l1 + count lens l1 ≤ (first_code lens l2 + rank lens l2 s2) / 2 ^ k =
+        (le-div_iff_mul-le (two-pow-pos k)).1 omega in
+    omega
+
+-- Lean `matches_unique`
+pub matches_unique : (d lens : List ℕ) (pos s1 s2 : ℕ)
+    → matches_at d lens pos s1 ≡ true → matches_at d lens pos s2 ≡ true → s1 ≡ s2
+matches_unique d lens pos s1 s2 h1 h2 =
+    let l1 = get_or lens s1 0 in
+    let l2 = get_or lens s2 0 in
+    let cases : (l1 < l2) ⊎ ((l2 < l1) ⊎ (l1 ≡ l2)) = omega in
+    elim cases [
+      inl lt ↦ absurd (no_match_longer d lens pos s1 s2 h1 h2 lt)
+    | inr (inl gt) ↦ absurd (no_match_longer d lens pos s2 s1 h2 h1 gt)
+    | inr (inr hl) ↦
+        let m1 = (matches_iff d lens pos s1).0 h1 in
+        let m2 = (matches_iff d lens pos s2).0 h2 in
+        let hs1 : s1 < length lens = lt_of_get_d_ne lens s1 m1.0 in
+        let hs2 : s2 < length lens = lt_of_get_d_ne lens s2 m2.0 in
+        let e1 : bits_msb d pos l1 ≡ first_code lens l1 + rank lens l1 s1 = m1.2 ∙ codeword_eq lens s1 hs1 in
+        let e2 : bits_msb d pos l1 ≡ first_code lens l1 + rank lens l1 s2 =
+            ap (bits_msb d pos) hl
+            ∙ m2.2
+            ∙ codeword_eq lens s2 hs2
+            ∙ sym (ap (λ x. first_code lens x + rank lens x s2) hl) in
+        let order : (s1 < s2) ⊎ ((s2 < s1) ⊎ (s1 ≡ s2)) = omega in
+        elim order [
+          inl lt ↦ absurd (omega (rank_strict lens l1 s1 s2 lt refl))
+        | inr (inl gt) ↦ absurd (omega (rank_strict lens l1 s2 s1 gt (sym hl)))
+        | inr (inr same) ↦ same
+        ]
+    ]

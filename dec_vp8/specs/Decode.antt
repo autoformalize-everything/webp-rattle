@@ -1,0 +1,65 @@
+-- `VP8Decode` as the sequence of its stages, with the hooks' calls.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.Path use ap, subst, sym, transport, ◌∙◌
+from Rattle.dec_common.types use VP8Io, VP8StatusCode
+from Rattle.dec_vp8.types use vp8i_dec-VP8Decoder as VP8Decoder
+from Rattle.dec_vp8.specs.FrameRows use FrameStops, ParsesFrame
+from Rattle.dec_vp8.specs.Headers use GetsHeaders, SizesRead
+from Rattle.dec_vp8.specs.LoopRow use PutsRel
+from Rattle.dec_vp8.specs.Setup use Entered, Inited
+
+-- The ghost members `Sets` and `Tears` of the hooks.
+abbrev pub SetsRel : Type 0 → Type 1
+SetsRel S = S → VP8Io → Bool → S → VP8Io → Type 0
+abbrev pub TearsRel : Type 0 → Type 1
+TearsRel S = S → VP8Io → S → Type 0
+
+-- `VP8EnterCritical` calls `io->setup()` once, and gives `Ok` just when that gives true.
+abbrev pub SetsUp : {S : Type 0} (Sets : SetsRel S) (h0 : S) (io0 : VP8Io) (r : VP8StatusCode) (h : S) (io : VP8Io) → Type 0
+SetsUp Sets h0 io0 r h io =
+    ((r ≡ VP8StatusCode.Ok) × Sets h0 io0 true h io) ⊎ ((r ≢ VP8StatusCode.Ok) × Sets h0 io0 false h io)
+
+-- `io` after `VP8GetHeaders` for a picture `w` x `h`: the whole picture, not scaled.
+abbrev pub headers_io : (w h : ℕ) (io : VP8Io) → VP8Io
+headers_io w h io =
+    record io {
+      width = w; height = h; use_cropping = false; crop_top = 0; crop_left = 0; crop_right = w; crop_bottom = h;
+      use_scaling = false; scaled_width = w; scaled_height = h; mb_w = w; mb_h = h;
+    }
+
+-- The decoder `d1` and `i1` when `VP8Decode` goes on to `VP8EnterCritical`: as they came, if the
+-- headers were read before, or as `VP8GetHeaders` leaves them.
+abbrev pub Opened : (d0 d1 : VP8Decoder) (i0 i1 : VP8Io) → Type 0
+Opened d0 d1 i0 i1 =
+    ((d0.ready ≡ true) × (d1 ≡ d0) × (i1 ≡ i0))
+    ⊎ ((d0.ready ≡ false) × GetsHeaders d0 d0.data.now d1 true × (i1 ≡ headers_io d1.pic_hdr.width d1.pic_hdr.height i0)
+       × (d1.alpha_data ≡ d0.alpha_data) × SizesRead d0.data.now d1 × (d1.alpha ≡ d0.alpha))
+
+-- The stages after `setup` gave true: `d2` after `VP8EnterCritical`, `d3` after `VP8InitFrame`, `d4`
+-- after `ParseFrame`, which gave `r`; `teardown` comes last whatever `r` is.
+pub record Stages {S : Type 0} (Puts : PutsRel S) (Tears : TearsRel S) (d1 : VP8Decoder) (i2 : VP8Io) (h2 h9 : S) (r : Bool) : Type 0 where
+  pub d2 : VP8Decoder
+  pub d3 : VP8Decoder
+  pub d4 : VP8Decoder
+  pub i4 : VP8Io
+  pub h4 : S
+  pub entered : Entered d1 i2 d2
+  pub inited : Inited d2 d3
+  pub rows : ParsesFrame Puts d3 d4 (record i2 { mb_y = 0; y_stride = d3.cache_y_stride; uv_stride = d3.cache_uv_stride }) i4 h2 h4 r
+  pub stops : r ≡ false → FrameStops Puts d3 (record i2 { mb_y = 0; y_stride = d3.cache_y_stride; uv_stride = d3.cache_uv_stride }) h2 h4
+  pub torn : Tears h4 i4 h9
+
+-- `VP8Decode`: the headers are refused and no hook is called; or `setup` gives false, and it is the
+-- only call; or the stages run, and the result is that of `ParseFrame`.
+abbrev pub DecodeRuns : {S : Type 0} (Sets : SetsRel S) (Puts : PutsRel S) (Tears : TearsRel S) (d0 : VP8Decoder) (i0 : VP8Io) (h0 h9 : S)
+    (r : Bool) → Type 0
+DecodeRuns {S} Sets Puts Tears d0 i0 h0 h9 r =
+    ((d0.ready ≡ false) × (r ≡ false) × (h9 ≡ h0) × ((d1 : VP8Decoder) × GetsHeaders d0 d0.data.now d1 false))
+    ⊎ ((d1 : VP8Decoder) × (i1 : VP8Io) × (i2 : VP8Io) × (h2 : S) × Opened d0 d1 i0 i1
+        × (((r ≡ false) × Sets h0 i1 false h2 i2 × (h9 ≡ h2))
+          ⊎ (Sets h0 i1 true h2 i2 × Stages Puts Tears d1 i2 h2 h9 r)))

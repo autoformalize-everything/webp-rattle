@@ -1,0 +1,236 @@
+-- `BlendPixelRowNonPremult` byte by byte: what `blend_row` leaves at each byte of the canvas
+-- (`RowBytes`).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.demux.specs.Blend use
+    RowBytes, blend_pixel, blend_row, blend_step, chan, dst_factor, lib_alpha, lib_channel, lib_out, lib_scale,
+    lib_scaled, pack, pixel_at, put_px, turns
+from Rattle.demux.specs.BlendLaws use channel_small, factor_small, turns_snoc
+from Rattle.webp_lemmas.specs.BitLaws use Bytes, byte_lt
+from native.List use get_or-set-ne, get_or-set_same, length-set
+
+-- ---- Cases
+
+pub cond_map : {A B : Type 0} (b : Bool) (f : A → B) (x y : A) (x' y' : B)
+    → (b ≡ true → f x ≡ x') → (b ≡ false → f y ≡ y') → f (cond b x y) ≡ cond b x' y'
+cond_map true f x y x' y' ht hf = ht refl
+cond_map false f x y x' y' ht hf = hf refl
+
+pub cond_all : {A B : Type 0} (b : Bool) (f : A → B) (x y : A) (z : B)
+    → (b ≡ true → f x ≡ z) → (b ≡ false → f y ≡ z) → f (cond b x y) ≡ z
+cond_all true f x y z ht hf = ht refl
+cond_all false f x y z ht hf = hf refl
+
+pub four : (P : ℕ → Type 0) → P 0 → P 1 → P 2 → P 3 → (c : ℕ) → c < 4 → P c
+four P p0 p1 p2 p3 zero h = p0
+four P p0 p1 p2 p3 (suc zero) h = p1
+four P p0 p1 p2 p3 (suc (suc zero)) h = p2
+four P p0 p1 p2 p3 (suc (suc (suc zero))) h = p3
+four P p0 p1 p2 p3 (suc (suc (suc (suc n)))) h = absurd (omega (h))
+
+-- ---- Pixels and their bytes
+
+pub chan_pack : (r g b a : ℕ) → r < 256 → g < 256 → b < 256 → a < 256
+    → (chan (pack r g b a) 0 ≡ r) × (chan (pack r g b a) 1 ≡ g) × (chan (pack r g b a) 2 ≡ b)
+      × (chan (pack r g b a) 3 ≡ a)
+chan_pack r g b a hr hg hb ha =
+    (omega (hr, hg, hb, ha), omega (hr, hg, hb, ha), omega (hr, hg, hb, ha), omega (hr, hg, hb, ha))
+
+-- The channels of a pixel read from four bytes are those bytes.
+pub chan_pixel : (canvas : List ℕ) (i : ℕ) → ((ch : ℕ) → get_or canvas (i * 4 + ch) 0 < 256)
+    → (c : ℕ) → c < 4 → chan (pixel_at canvas i) c ≡ get_or canvas (i * 4 + c) 0
+chan_pixel canvas i small =
+    let z : i * 4 + 0 ≡ i * 4 = omega in
+    let h0 : get_or canvas (i * 4) 0 < 256 = subst (λ t. get_or canvas t 0 < 256) z (small 0) in
+    let cp =
+        chan_pack (get_or canvas (i * 4) 0) (get_or canvas (i * 4 + 1) 0) (get_or canvas (i * 4 + 2) 0)
+          (get_or canvas (i * 4 + 3) 0) h0 (small 1) (small 2) (small 3) in
+    four (λ c. chan (pixel_at canvas i) c ≡ get_or canvas (i * 4 + c) 0)
+      (cp.0 ∙ ap (λ t. get_or canvas t 0) (sym z)) cp.1 cp.2 cp.3
+
+set_other : (l : List ℕ) (a v k : ℕ) → (k < a) ⊎ (a < k) → get_or (set l a v) k 0 ≡ get_or l k 0
+set_other l a v k h =
+    get_or-set-ne l a k v 0 (λ e. elim h [ inl lt ↦ absurd (omega (e, lt)) | inr gt ↦ absurd (omega (e, gt)) ])
+
+set_same : (l : List ℕ) (a v : ℕ) → a < length l → get_or (set l a v) a 0 ≡ v
+set_same l a v h = get_or-set_same l a v 0 h
+
+pub put_px_length : (canvas : List ℕ) (i p : ℕ) → length (put_px canvas i p) ≡ length canvas
+put_px_length canvas i p =
+    length-set (set (set (set canvas (i * 4) (chan p 0)) (i * 4 + 1) (chan p 1)) (i * 4 + 2) (chan p 2))
+      (i * 4 + 3) (chan p 3)
+    ∙ length-set (set (set canvas (i * 4) (chan p 0)) (i * 4 + 1) (chan p 1)) (i * 4 + 2) (chan p 2)
+    ∙ length-set (set canvas (i * 4) (chan p 0)) (i * 4 + 1) (chan p 1)
+    ∙ length-set canvas (i * 4) (chan p 0)
+
+-- A byte outside the pixel is not touched.
+pub put_px_out : (canvas : List ℕ) (i p k : ℕ) → (k < i * 4) ⊎ (i * 4 + 4 ≤ k)
+    → get_or (put_px canvas i p) k 0 ≡ get_or canvas k 0
+put_px_out canvas i p k h =
+    let a = i * 4 in
+    let l1 = set canvas a (chan p 0) in
+    let l2 = set l1 (a + 1) (chan p 1) in
+    let l3 = set l2 (a + 2) (chan p 2) in
+    let o0 : (k < a) ⊎ (a < k) = elim h [ inl lt ↦ inl lt | inr ge ↦ inr (omega (ge)) ] in
+    let o1 : (k < a + 1) ⊎ (a + 1 < k) = elim h [ inl lt ↦ inl (omega (lt)) | inr ge ↦ inr (omega (ge)) ] in
+    let o2 : (k < a + 2) ⊎ (a + 2 < k) = elim h [ inl lt ↦ inl (omega (lt)) | inr ge ↦ inr (omega (ge)) ] in
+    let o3 : (k < a + 3) ⊎ (a + 3 < k) = elim h [ inl lt ↦ inl (omega (lt)) | inr ge ↦ inr (omega (ge)) ] in
+    set_other l3 (a + 3) (chan p 3) k o3 ∙ set_other l2 (a + 2) (chan p 2) k o2
+    ∙ set_other l1 (a + 1) (chan p 1) k o1 ∙ set_other canvas a (chan p 0) k o0
+
+-- The four bytes of the pixel are the channels written.
+pub put_px_in : (canvas : List ℕ) (i p : ℕ) → i * 4 + 3 < length canvas → (c : ℕ) → c < 4
+    → get_or (put_px canvas i p) (i * 4 + c) 0 ≡ chan p c
+put_px_in canvas i p fits =
+    let a = i * 4 in
+    let l1 = set canvas a (chan p 0) in
+    let l2 = set l1 (a + 1) (chan p 1) in
+    let l3 = set l2 (a + 2) (chan p 2) in
+    let n1 : length l1 ≡ length canvas = length-set canvas a (chan p 0) in
+    let n2 : length l2 ≡ length canvas = length-set l1 (a + 1) (chan p 1) ∙ n1 in
+    let n3 : length l3 ≡ length canvas = length-set l2 (a + 2) (chan p 2) ∙ n2 in
+    let z : a + 0 ≡ a = omega in
+    four (λ c. get_or (put_px canvas i p) (a + c) 0 ≡ chan p c)
+      (ap (λ t. get_or (put_px canvas i p) t 0) z
+        ∙ set_other l3 (a + 3) (chan p 3) a (inl omega) ∙ set_other l2 (a + 2) (chan p 2) a (inl omega)
+        ∙ set_other l1 (a + 1) (chan p 1) a (inl omega) ∙ set_same canvas a (chan p 0) (omega (fits)))
+      (set_other l3 (a + 3) (chan p 3) (a + 1) (inl omega) ∙ set_other l2 (a + 2) (chan p 2) (a + 1) (inl omega)
+        ∙ set_same l1 (a + 1) (chan p 1) (omega (fits, n1)))
+      (set_other l3 (a + 3) (chan p 3) (a + 2) (inl omega) ∙ set_same l2 (a + 2) (chan p 2) (omega (fits, n2)))
+      (set_same l3 (a + 3) (chan p 3) (omega (fits, n3)))
+
+-- ---- One turn of the row loop
+
+pub step_length : (dst cur : List ℕ) (off i : ℕ) → length (blend_step dst off i cur) ≡ length cur
+step_length dst cur off i =
+    cond_all (eqb (chan (pixel_at cur (off + i)) 3) 255) (λ l. length l) cur
+      (put_px cur (off + i) (blend_pixel (pixel_at cur (off + i)) (pixel_at dst (off + i)))) (length cur)
+      (λ _. refl)
+      (λ _. put_px_length cur (off + i) (blend_pixel (pixel_at cur (off + i)) (pixel_at dst (off + i))))
+
+pub step_other : (dst cur : List ℕ) (off i k : ℕ) → (k < (off + i) * 4) ⊎ ((off + i) * 4 + 4 ≤ k)
+    → get_or (blend_step dst off i cur) k 0 ≡ get_or cur k 0
+step_other dst cur off i k h =
+    cond_all (eqb (chan (pixel_at cur (off + i)) 3) 255) (λ l. get_or l k 0) cur
+      (put_px cur (off + i) (blend_pixel (pixel_at cur (off + i)) (pixel_at dst (off + i)))) (get_or cur k 0)
+      (λ _. refl)
+      (λ _. put_px_out cur (off + i) (blend_pixel (pixel_at cur (off + i)) (pixel_at dst (off + i))) k h)
+
+pub step_at : (dst cur : List ℕ) → Bytes dst → (off i : ℕ)
+    → ((ch : ℕ) → get_or cur ((off + i) * 4 + ch) 0 < 256) → (off + i) * 4 + 3 < length cur
+    → (c : ℕ) → c < 4
+    → get_or (blend_step dst off i cur) ((off + i) * 4 + c) 0
+      ≡ lib_out c (get_or cur ((off + i) * 4 + c) 0) (get_or cur ((off + i) * 4 + 3) 0)
+          (get_or dst ((off + i) * 4 + c) 0) (get_or dst ((off + i) * 4 + 3) 0)
+step_at dst cur bd off i small fits c hc =
+    let p = off + i in
+    let sp = pixel_at cur p in
+    let dp = pixel_at dst p in
+    let sa = get_or cur (p * 4 + 3) 0 in
+    let da = get_or dst (p * 4 + 3) 0 in
+    let sc = get_or cur (p * 4 + c) 0 in
+    let dc = get_or dst (p * 4 + c) 0 in
+    let cs = chan_pixel cur p small in
+    let cd = chan_pixel dst p (λ ch. byte_lt dst bd (p * 4 + ch)) in
+    let e3 : chan sp 3 ≡ sa = cs 3 omega in
+    let d3 : chan dp 3 ≡ da = cd 3 omega in
+    let cr = lib_channel (chan sp 0) (chan sp 3) (chan dp 0) (chan dp 3) in
+    let cg = lib_channel (chan sp 1) (chan sp 3) (chan dp 1) (chan dp 3) in
+    let cb = lib_channel (chan sp 2) (chan sp 3) (chan dp 2) (chan dp 3) in
+    let ca = lib_alpha (chan sp 3) (chan dp 3) in
+    let blended : eqb sa 0 ≡ false
+        → chan (pack cr cg cb ca) c ≡ cond (eqb c 3) (lib_alpha sa da) (lib_channel sc sa dc da) =
+        λ nz.
+          let some : 1 ≤ sa = grind (nz) in
+          let hr : cr ≤ 255 =
+              channel_small (chan sp 0) (chan sp 3) (chan dp 0) (dst_factor (chan sp 3) (chan dp 3)) omega omega in
+          let hg : cg ≤ 255 =
+              channel_small (chan sp 1) (chan sp 3) (chan dp 1) (dst_factor (chan sp 3) (chan dp 3)) omega omega in
+          let hb : cb ≤ 255 =
+              channel_small (chan sp 2) (chan sp 3) (chan dp 2) (dst_factor (chan sp 3) (chan dp 3)) omega omega in
+          let ha : ca ≤ 255 = factor_small (chan sp 3) (chan dp 3) (omega (e3, some)) omega omega in
+          let cp = chan_pack cr cg cb ca (omega (hr)) (omega (hg)) (omega (hb)) (omega (ha)) in
+          four
+            (λ c'. chan (pack cr cg cb ca) c'
+                ≡ cond (eqb c' 3) (lib_alpha sa da)
+                    (lib_channel (get_or cur (p * 4 + c') 0) sa (get_or dst (p * 4 + c') 0) da))
+            (cp.0 ∙ (λ j. lib_channel (cs 0 omega j) (e3 j) (cd 0 omega j) (d3 j)))
+            (cp.1 ∙ (λ j. lib_channel (cs 1 omega j) (e3 j) (cd 1 omega j) (d3 j)))
+            (cp.2 ∙ (λ j. lib_channel (cs 2 omega j) (e3 j) (cd 2 omega j) (d3 j)))
+            (cp.3 ∙ (λ j. lib_alpha (e3 j) (d3 j)))
+            c hc in
+    let inner : chan (blend_pixel sp dp) c
+          ≡ cond (eqb sa 0) dc (cond (eqb c 3) (lib_alpha sa da) (lib_channel sc sa dc da)) =
+        ap (λ t. chan (cond (eqb t 0) dp (pack cr cg cb ca)) c) e3
+        ∙ cond_map (eqb sa 0) (λ v. chan v c) dp (pack cr cg cb ca) dc
+            (cond (eqb c 3) (lib_alpha sa da) (lib_channel sc sa dc da)) (λ _. cd c hc) blended in
+    ap (λ t. get_or (cond (eqb t 255) cur (put_px cur p (blend_pixel sp dp))) (p * 4 + c) 0) e3
+    ∙ cond_map (eqb sa 255) (λ l. get_or l (p * 4 + c) 0) cur (put_px cur p (blend_pixel sp dp)) sc
+        (cond (eqb sa 0) dc (cond (eqb c 3) (lib_alpha sa da) (lib_channel sc sa dc da)))
+        (λ _. refl) (λ _. put_px_in cur p (blend_pixel sp dp) fits c hc ∙ inner)
+
+-- ---- The row
+
+pub row_snoc : (src dst : List ℕ) (off n : ℕ)
+    → blend_row src dst off (suc n) ≡ blend_step dst off n (blend_row src dst off n)
+row_snoc src dst off n =
+    let z : 0 + n ≡ n = omega in
+    turns_snoc n 0 (blend_step dst off) src ∙ ap (λ j. blend_step dst off j (blend_row src dst off n)) z
+
+pub row_length : (src dst : List ℕ) (off n : ℕ) → length (blend_row src dst off n) ≡ length src
+unfolding turns
+row_length src dst off zero = refl
+row_length src dst off (suc n) =
+    ap (λ l. length l) (row_snoc src dst off n) ∙ step_length dst (blend_row src dst off n) off n
+    ∙ row_length src dst off n
+
+pub row_out : (src dst : List ℕ) (off n k : ℕ) → (k < off * 4) ⊎ ((off + n) * 4 ≤ k)
+    → get_or (blend_row src dst off n) k 0 ≡ get_or src k 0
+unfolding turns
+row_out src dst off zero k h = refl
+row_out src dst off (suc n) k h =
+    ap (λ l. get_or l k 0) (row_snoc src dst off n)
+    ∙ step_other dst (blend_row src dst off n) off n k
+        (elim h [ inl lt ↦ inl (omega (lt)) | inr ge ↦ inr (omega (ge)) ])
+    ∙ row_out src dst off n k (elim h [ inl lt ↦ inl lt | inr ge ↦ inr (omega (ge)) ])
+
+pub row_in : (src dst : List ℕ) → Bytes src → Bytes dst → (off n : ℕ) → (off + n) * 4 ≤ length src
+    → (i c : ℕ) → i < n → c < 4
+    → get_or (blend_row src dst off n) ((off + i) * 4 + c) 0
+      ≡ lib_out c (get_or src ((off + i) * 4 + c) 0) (get_or src ((off + i) * 4 + 3) 0)
+          (get_or dst ((off + i) * 4 + c) 0) (get_or dst ((off + i) * 4 + 3) 0)
+row_in src dst bs bd off zero fits i c lt hc = absurd (omega (lt))
+row_in src dst bs bd off (suc n) fits i c lt hc =
+    let cur = blend_row src dst off n in
+    let k = (off + i) * 4 + c in
+    let cases : (i < n) ⊎ (i ≡ n) = omega (lt) in
+    ap (λ l. get_or l k 0) (row_snoc src dst off n)
+    ∙ elim cases [
+        inl before ↦
+          step_other dst cur off n k (inl (omega (before, hc)))
+          ∙ row_in src dst bs bd off n (omega (fits)) i c before hc
+      | inr last ↦
+          let same : (ch : ℕ) → get_or cur ((off + i) * 4 + ch) 0 ≡ get_or src ((off + i) * 4 + ch) 0 =
+              λ ch. row_out src dst off n ((off + i) * 4 + ch) (inr (omega (last))) in
+          ap (λ j. get_or (blend_step dst off j cur) k 0) (sym last)
+          ∙ step_at dst cur bd off i
+              (λ ch. subst (λ v. v < 256) (sym (same ch)) (byte_lt src bs ((off + i) * 4 + ch)))
+              (omega (row_length src dst off n, fits, last)) c hc
+          ∙ (λ j. lib_out c (same c j) (same 3 j) (get_or dst ((off + i) * 4 + c) 0)
+                (get_or dst ((off + i) * 4 + 3) 0))
+      ]
+
+-- All of it, as the `bytes` clause of `blend_pixel_row_non_premult` has it.
+pub row_bytes : (old dst : List ℕ) (off n : ℕ) (new : List ℕ) → Bytes old → Bytes dst
+    → new ≡ blend_row old dst off n → RowBytes old dst off n new
+row_bytes old dst off n new bs bd e =
+    ( ap (λ l. length l) e ∙ row_length old dst off n
+    , (λ k h. ap (λ l. get_or l k 0) e ∙ row_out old dst off n k h)
+    , (λ fits i c lt hc. ap (λ l. get_or l ((off + i) * 4 + c) 0) e ∙ row_in old dst bs bd off n fits i c lt hc) )

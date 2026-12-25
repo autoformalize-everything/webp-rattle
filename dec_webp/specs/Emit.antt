@@ -1,0 +1,141 @@
+-- The output stage of the lossy decoder (src/io_dec.rt, libwebp's io_dec.c) against the
+-- specification's picture: `frame_to_rgba` of the planes that are handed in, with the alpha plane
+-- merged by `set_alpha` if there is one.
+--
+-- The decoder hands over the frame's rows from top to bottom in calls of `custom_put`. The fancy
+-- upsampler leaves the last row of a call unfinished until the next one, so after `n` rows handed in
+-- the rows `0 .. finished H n - 1` of the picture are done. The output buffer may have any stride, and
+-- the bytes outside the picture's rows stay as they were.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.dec_common.types use VP8Io
+pub from Rattle.dec_vp8.specs.Picture use Band, Cut, Handed
+from Rattle.dec_webp.specs.PixelRows use Off
+from Rattle.dec_webp.types use
+    io_dec-OutputAlphaFunc as OutputAlphaFunc, io_dec-OutputFunc as OutputFunc, webp_dec-WebPDecParams as Params
+from Rattle.dsp_yuv.specs.Frames use RowOf
+from Rattle.dsp_yuv.specs.Upsample use row_now
+from Rattle.webp_spec.specs.Decode use set_alpha
+from Rattle.webp_spec_vp8.specs.Frame use Frame
+from Rattle.webp_spec_vp8.specs.ToRGBA use frame_to_rgba, rd_plane
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Rows of a picture in a buffer
+
+-- The rows of the picture that are final once `n` rows of a frame of `H` rows were handed in.
+abbrev pub finished : (H n : ℕ) → ℕ
+finished H n = cond (ltb n H) (n - 1) H
+
+-- The rows `d0 .. d1 - 1` of the buffer `out`, `stride` bytes apart, are those of `picture`, which has
+-- `4 * w` bytes a row.
+abbrev pub RowsAre : (out picture : List ℕ) (stride w d0 d1 : ℕ) → Type 0
+RowsAre out picture stride w d0 d1 =
+    (j i : ℕ) → d0 ≤ j → j < d1 → i < 4 * w → get_or out (j * stride + i) 0 ≡ get_or picture (4 * (j * w) + i) 0
+
+-- `k` is no byte of the rows `d0 .. d1 - 1`.
+abbrev pub OffRows : (stride w d0 d1 k : ℕ) → Type 0
+OffRows stride w d0 d1 k = (j : ℕ) → d0 ≤ j → j < d1 → Off (j * stride) (4 * w) k
+
+-- Only the bytes of the rows `d0 .. d1 - 1` differ.
+abbrev pub RestKept : (old new : List ℕ) (stride w d0 d1 : ℕ) → Type 0
+RestKept old new stride w d0 d1 =
+    (length new ≡ length old) × ((k : ℕ) → OffRows stride w d0 d1 k → get_or new k 0 ≡ get_or old k 0)
+
+-- The buffer holds `h` rows of `4 * w` bytes, `stride` bytes apart (`MIN_BUFFER_SIZE`).
+abbrev pub Holds : (w h stride : ℕ) (out : List ℕ) → Type 0
+Holds w h stride out = (4 * w ≤ stride) × (stride * (h - 1) + 4 * w ≤ length out)
+
+-- ---- The calls
+
+-- The whole picture is asked for (no cropping), with the fancy upsampler: what
+-- `webp_io_init_from_options` sets and the decoder keeps in every call.
+abbrev pub WholePicture : (w h : ℕ) → VP8Io → Type 0
+WholePicture w h io =
+    (io.mb_w ≡ w) × (io.crop_top ≡ 0) × (io.crop_bottom ≡ h) × (io.fancy_upsampling ≡ true) × (1 ≤ w)
+
+-- What the lossy decoder hands over in a call: `Cut`, `Band` and `Handed` of dec_vp8/specs/Picture.antt (re-exported above).
+-- `Cut`: at least one row, from an even row on, up to an even row or to the last one. These are the splits that `FinishRow` can
+-- make: its first row is `16 * mb_y` less 0, 2 or 8 (the delay of the loop filter), and so is its end, but for the last call, which
+-- ends at the frame's last row. `Band`: `n` rows of `w` samples, `stride` apart, are the rows of a plane from row `first` on.
+-- `Handed`: the three slices are the frame's rows `mb_y .. mb_y + mb_h - 1`, and the chroma rows for them.
+
+-- What the upsampler keeps between two calls: the luma row `n - 1` and its chroma row, where `n` rows
+-- were handed in.
+abbrev pub LeftOver : Frame → ℕ → (tmp_y tmp_u tmp_v : List ℕ) → Type 0
+LeftOver f n tmp_y tmp_u tmp_v =
+    n ≢ 0
+    → RowOf f.y ((n - 1) * f.width) f.width tmp_y
+      × RowOf f.u ((n / 2 - 1) * ((f.width + 1) / 2)) ((f.width + 1) / 2) tmp_u
+      × RowOf f.v ((n / 2 - 1) * ((f.width + 1) / 2)) ((f.width + 1) / 2) tmp_v
+
+-- ---- `emit_fancy_rgb`
+
+-- For every frame whose rows are handed in: the call finishes the rows of the picture from where the
+-- call before stopped, changes nothing else of the buffer, returns their number, and keeps its last row
+-- for the next call.
+abbrev pub FancyEmitted : (io : VP8Io) (p0 p1 : Params) (y u v : List ℕ) (result : ℕ) → Type 0
+FancyEmitted io p0 p1 y u v result =
+    (f : Frame) → WholePicture f.width f.height io → Cut f.height io
+    → Holds f.width f.height p0.output.stride p0.output.rgba → LeftOver f io.mb_y p0.tmp_y p0.tmp_u p0.tmp_v
+    → Handed f io y u v
+    → (result + finished f.height io.mb_y ≡ finished f.height (io.mb_y + io.mb_h))
+      × RowsAre p1.output.rgba (frame_to_rgba f) p0.output.stride f.width (finished f.height io.mb_y)
+          (finished f.height (io.mb_y + io.mb_h))
+      × RestKept p0.output.rgba p1.output.rgba p0.output.stride f.width (finished f.height io.mb_y)
+          (finished f.height (io.mb_y + io.mb_h))
+      × (io.mb_y + io.mb_h < f.height → LeftOver f (io.mb_y + io.mb_h) p1.tmp_y p1.tmp_u p1.tmp_v)
+
+-- The fields that the upsampler writes.
+abbrev pub FancyKept : (p0 p1 : Params) → Type 0
+FancyKept p0 p1 =
+    p1
+    ≡ record p0 {
+        output = record p0.output { rgba = p1.output.rgba }; tmp_y = p1.tmp_y; tmp_u = p1.tmp_u; tmp_v = p1.tmp_v }
+
+-- ---- `get_alpha_source_row`
+
+abbrev pub source_start : VP8Io → ℕ
+source_start io = cond io.fancy_upsampling (io.mb_y - 1) io.mb_y
+
+abbrev pub source_back : VP8Io → Bool
+source_back io = io.fancy_upsampling && not (eqb io.mb_y 0)
+
+abbrev pub source_rows : VP8Io → ℕ
+source_rows io =
+    cond io.fancy_upsampling
+      (cond (eqb (io.crop_top + io.mb_y + io.mb_h) io.crop_bottom) (io.crop_bottom - io.crop_top - (io.mb_y - 1))
+        (cond (eqb io.mb_y 0) (io.mb_h - 1) io.mb_h))
+      io.mb_h
+
+-- ---- `emit_alpha_rgb`
+
+-- `k` is no alpha byte of the rows `d0 .. d1 - 1`.
+abbrev pub NotAlpha : (stride w d0 d1 k : ℕ) → Type 0
+NotAlpha stride w d0 d1 k = (j x : ℕ) → d0 ≤ j → j < d1 → x < w → k ≢ j * stride + 4 * x + 3
+
+abbrev pub AlphaRow : (plane : List ℕ) (w n : ℕ) (tmp_a : List ℕ) → Type 0
+AlphaRow plane w n tmp_a = n ≢ 0 → RowOf plane ((n - 1) * w) w tmp_a
+
+-- For every alpha plane whose rows are handed in: the call writes the alpha bytes of the rows that the
+-- upsampler finished in this call, and nothing else, and keeps its last row for the next call.
+abbrev pub AlphaEmitted : (io : VP8Io) (p0 p1 : Params) (a : Option (List ℕ)) → Type 0
+AlphaEmitted io p0 p1 None = p1 ≡ p0
+AlphaEmitted io p0 p1 (Some rows) =
+    (plane : List ℕ) (w h : ℕ) → WholePicture w h io → Cut h io → Holds w h p0.output.stride p0.output.rgba
+    → AlphaRow plane w io.mb_y p0.tmp_a → Band rows plane io.width w io.mb_y io.mb_h
+    → ((j x : ℕ) → finished h io.mb_y ≤ j → j < finished h (io.mb_y + io.mb_h) → x < w
+        → get_or p1.output.rgba (j * p0.output.stride + 4 * x + 3) 0 ≡ rd_plane plane (j * w + x))
+      × (length p1.output.rgba ≡ length p0.output.rgba)
+      × ((k : ℕ) → NotAlpha p0.output.stride w (finished h io.mb_y) (finished h (io.mb_y + io.mb_h)) k
+        → get_or p1.output.rgba k 0 ≡ get_or p0.output.rgba k 0)
+      × AlphaRow plane w (io.mb_y + io.mb_h) p1.tmp_a
+
+abbrev pub AlphaKept : (p0 p1 : Params) → Type 0
+AlphaKept p0 p1 =
+    p1 ≡ record p0 { output = record p0.output { rgba = p1.output.rgba }; tmp_a = p1.tmp_a }

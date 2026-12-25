@@ -1,0 +1,223 @@
+-- `GetCopyDistance`, `GetCopyLength` against the specification's `prefix_value_minus_one`, and
+-- `PlaneCodeToDistance` against `plane_code_to_distance`.
+
+from Rattle.dec_vp8l.specs.Monad use if_some, pure_some, rb_bind
+from Rattle.dec_vp8l.specs.Reader use read_at, room_less
+from Rattle.dec_vp8l.types use vp8l_dec-K_CODE_TO_PLANE as K_CODE_TO_PLANE
+from Rattle.utils_vp8l.specs.BitReader use Loaded, Reads, Ready, Room, position, ready_loaded, ready_room
+from Rattle.utils_vp8l.types use bit_reader_utils-VP8LBitReader as BitReader
+from Rattle.webp_spec.specs.Bits use read_bits_val
+from Rattle.webp_spec.specs.Core use if◌then◌else◌
+from Rattle.webp_spec.specs.Lossless use distance_map, plane_code_to_distance, prefix_value_minus_one, spec_prims
+from native.Bool use eq_of_all_below
+from RattleIntegers.Integer use floor_div, ltb_ℤ, modulo, neg_ℤ, negative_part, negsuc, positive_part
+from RattleIntegers.Proofs.Integer use integers
+from RattleLanguage.Operators use bitwise, wrap
+from RattleLanguage.Proofs.Value use from_bits-to_bits
+from RattleLanguage.Syntax use i32
+from RattleLanguage.Value use from_bits, max_value
+from native.Bits use bit_and-two-pow-sub-one, mul-two-pow-lt-two-pow
+from native.Nat use mod-eq_of_lt
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- `GetCopyDistance(ps, br)` and `GetCopyLength(ps, br)`: where the specification reads the
+-- value of the prefix symbol `ps` (minus one), the port gives that value plus one. `n` is the
+-- room in the window before the call. The hypothesis `ps ≤ 51` says that the symbol has at
+-- most 24 extra bits, which is the most that `VP8LReadBits` reads.
+abbrev pub PrefixRead : ℕ → BitReader → BitReader → ℕ → Type 0
+PrefixRead ps old new result =
+    Loaded old → (n : ℕ) → Room old n → (ps - 2) / 2 ≤ n → n ≤ 56 → ps ≤ 51
+    → (v q : ℕ) → prefix_value_minus_one spec_prims old.buf.now ps (position old) ≡ Some (v, q)
+    → (result ≡ v + 1) × (position new ≡ q) × Loaded new × (new.buf.now ≡ old.buf.now)
+      × Room new (n - (ps - 2) / 2)
+
+-- `PlaneCodeToDistance(xsize, plane_code)`, for a width that fits an `int`.
+abbrev pub PlaneDistance : ℕ → ℕ → ℕ → Type 0
+PlaneDistance xsize plane_code result = xsize < 2 ^ 31 → result ≡ plane_code_to_distance xsize plane_code
+
+-- What `prefix_value_minus_one` reads: nothing for the first four symbols, else the extra bits.
+pub prefix_read : (d : List ℕ) (ps at : ℕ) (r : ℕ × ℕ) → prefix_value_minus_one spec_prims d ps at ≡ Some r
+    → ((ps < 4) × (r.0 ≡ ps) × (r.1 ≡ at))
+      ⊎ ((4 ≤ ps) × (at + (ps - 2) / 2 ≤ 8 * length d)
+         × (r.0 ≡ (2 + ps % 2) * 2 ^ ((ps - 2) / 2) + read_bits_val d at ((ps - 2) / 2))
+         × (r.1 ≡ at + (ps - 2) / 2))
+unfolding prefix_value_minus_one
+prefix_read d ps at r given =
+    elim (if_some (ltb ps 4) _ _ at r given) [
+      inl small ↦
+        let got = pure_some ps at r small.1 in
+        inl (grind only (small.0), got.0, got.1)
+    | inr large ↦
+        let read = rb_bind d ((ps - 2) / 2) at _ r large.1 in
+        let got = pure_some _ _ r read.1 in
+        inr (grind only (large.0), read.0, got.0, got.1)
+    ]
+
+-- `GetCopyDistance` for a symbol below 4: no bit is read.
+pub prefix_small : (old new : BitReader) (ps : ℕ) → new ≡ old → ps < 4 → PrefixRead ps old new (ps + 1)
+prefix_small old new ps same small loaded n room le n56 fits v q given =
+    elim (prefix_read old.buf.now ps (position old) (v, q) given) [
+      inl none ↦
+        ( ap (λ x. x + 1) (sym none.1)
+        , ap (λ b. position b) same ∙ sym none.2
+        , subst (λ b. Loaded b) (sym same) loaded
+        , ap (λ b. b.buf.now) same
+        , subst (λ b. Room b (n - (ps - 2) / 2)) (sym same) (room_less old n (n - (ps - 2) / 2) room omega)
+        )
+    | inr extra ↦ absurd (omega (extra.0, small))
+    ]
+
+-- `GetCopyDistance` for a symbol with extra bits: `e`, `off` are the code's `extra_bits` and
+-- `offset` as the goal shows them, `rd` is what `VP8LReadBits` gave.
+pub prefix_extra : (old new : BitReader) (ps e off rd space : ℕ) → space ≡ 2 ^ 64 → 4 ≤ ps
+    → e ≡ (ps - 2) / 2 ^ 1 → off ≡ (2 + bit_and ps 1) * 2 ^ e % space → Reads old (e % 2 ^ 32) new rd
+    → PrefixRead ps old new (off + rd + 1)
+prefix_extra old new ps e off rd space space_is large e_is off_is reads loaded n room le n56 fits v q given =
+    let d = old.buf.now in
+    let at = position old in
+    elim (prefix_read d ps at (v, q) given) [
+      inl none ↦ absurd (omega (none.0, large))
+    | inr extra ↦
+        let cast : e ≡ e % 2 ^ 32 = omega (e_is, fits) in
+        let got = read_at d old new e n rd at (subst (λ k. Reads old k new rd) (sym cast) reads) loaded room
+            (omega (e_is, le)) (omega (e_is, fits)) refl refl (omega (extra.1, e_is)) in
+        let low : bit_and ps 1 ≡ ps % 2 = bit_and-two-pow-sub-one 1 ps in
+        let inside : (2 + ps % 2) * 2 ^ e < 2 ^ 64 =
+            mul-two-pow-lt-two-pow 2 e 64 (2 + ps % 2) omega (omega (e_is, fits)) in
+        let offset : off ≡ (2 + ps % 2) * 2 ^ e =
+            off_is ∙ ap (λ sp. (2 + bit_and ps 1) * 2 ^ e % sp) space_is
+            ∙ ap (λ b. (2 + b) * 2 ^ e % 2 ^ 64) low ∙ mod-eq_of_lt inside in
+        ( ap (λ x. x + rd + 1) offset
+          ∙ ap (λ y. (2 + ps % 2) * 2 ^ e + y + 1) got.0
+          ∙ ap (λ k. (2 + ps % 2) * 2 ^ k + read_bits_val d at k + 1) e_is
+          ∙ ap (λ x. x + 1) (sym extra.2)
+        , omega (got.2, extra.3, e_is)
+        , ready_loaded new got.1
+        , got.3
+        , room_less new 56 (n - (ps - 2) / 2) (ready_room new got.1) omega
+        )
+    ]
+
+-- ---- PlaneCodeToDistance
+
+-- The specification's offset `(dx, dy)` of the distance code `i + 1`, as two numbers:
+-- `dx + 8` and `dy + 1`.
+map_x : ℕ → ℕ
+map_x i = positive_part ((get_or distance_map i (pos 0, pos 0)).0 +ℤ pos 8)
+
+map_y : ℕ → ℕ
+map_y i = positive_part ((get_or distance_map i (pos 0, pos 0)).1 +ℤ pos 1)
+
+-- libwebp's table packs the specification's: entry `(yi << 4) | (8 - xi)`.
+packed_x : (i : ℕ) → i < 120 → map_x i ≡ 16 - get_or K_CODE_TO_PLANE i 0 % 16
+unfolding distance_map map_x
+packed_x = eq_of_all_below 120 map_x (λ i. 16 - get_or K_CODE_TO_PLANE i 0 % 16) refl
+
+packed_y : (i : ℕ) → i < 120 → map_y i ≡ get_or K_CODE_TO_PLANE i 0 / 16 + 1
+unfolding distance_map map_y
+packed_y = eq_of_all_below 120 map_y (λ i. get_or K_CODE_TO_PLANE i 0 / 16 + 1) refl
+
+pos_swap : (a b : ℤ) → a +ℤ b ≡ b +ℤ a
+pos_swap a b = grind integers
+
+x_of : (dx : ℤ) (r : ℕ) → r < 16 → positive_part (dx +ℤ pos 8) ≡ 16 - r → dx ≡ pos 8 -ℤ pos r
+x_of dx r small given = grind integers
+
+y_of : (dy : ℤ) (k : ℕ) → positive_part (dy +ℤ pos 1) ≡ k + 1 → dy ≡ pos k
+y_of dy k given = grind integers
+
+-- The specification's offset of a distance code, from libwebp's table entry `e`.
+pub plane_entry : (i e : ℕ) → i < 120 → get_elem? K_CODE_TO_PLANE i ≡ Some e
+    → get_or distance_map i (pos 0, pos 0) ≡ (pos 8 -ℤ pos (e % 16), pos (e / 16))
+unfolding map_x map_y
+plane_entry i e small at =
+    let inside : i < length K_CODE_TO_PLANE = omega in
+    let read : get_elem? K_CODE_TO_PLANE i ≡ Some (get_or K_CODE_TO_PLANE i 0) =
+        get_elem?-eq-get_or K_CODE_TO_PLANE 0 inside in
+    let same : get_or K_CODE_TO_PLANE i 0 ≡ e = cc (at, read) in
+    let o = get_or distance_map i (pos 0, pos 0) in
+    let x : o.0 ≡ pos 8 -ℤ pos (e % 16) =
+        x_of o.0 (e % 16) omega (packed_x i small ∙ ap (λ v. 16 - v % 16) same) in
+    let y : o.1 ≡ pos (e / 16) = y_of o.1 (e / 16) (packed_y i small ∙ ap (λ v. v / 16 + 1) same) in
+    λ j. (x j, y j)
+
+-- The specification's distance for a code up to 120, from libwebp's table entry.
+pub plane_spec : (w code e : ℕ) → 1 ≤ code → code ≤ 120 → get_elem? K_CODE_TO_PLANE (code - 1) ≡ Some e
+    → plane_code_to_distance w code
+      ≡ (if ltb_ℤ (pos 8 -ℤ pos (e % 16) +ℤ pos (e / 16) *ℤ pos w) (pos 1) then 1
+         else positive_part (pos 8 -ℤ pos (e % 16) +ℤ pos (e / 16) *ℤ pos w))
+unfolding plane_code_to_distance
+plane_spec w code e low high at =
+    let test : ltb 120 code ≡ false = grind in
+    ap (λ t. if t then code - 120 else
+              (let offset = get_or distance_map (code - 1) (pos 0, pos 0) in
+               let dist = offset.0 +ℤ offset.1 *ℤ pos w in
+               if ltb_ℤ dist (pos 1) then 1 else positive_part dist)) test
+    ∙ ap (λ o. if ltb_ℤ (o.0 +ℤ o.1 *ℤ pos w) (pos 1) then 1 else positive_part (o.0 +ℤ o.1 *ℤ pos w))
+        (plane_entry (code - 1) e omega at)
+
+-- ---- The C's `int` arithmetic in `PlaneCodeToDistance`
+
+from_bits_small : (b : ℕ) → b < 2 ^ 31 → from_bits i32 b ≡ pos b
+from_bits_small b small = grind
+
+and_low : (e : ℕ) → e < 256 → bitwise bit_and i32 (pos e) (pos 15) ≡ pos (e % 16)
+and_low e small =
+    let whole : e % 2 ^ 32 ≡ e = mod-eq_of_lt (omega (small)) in
+    let kept : bit_and (e % 2 ^ 32) 15 ≡ e % 16 = ap (λ x. bit_and x 15) whole ∙ bit_and-two-pow-sub-one 4 e in
+    ap (from_bits i32) kept ∙ from_bits_small (e % 16) omega
+
+wrap_small : (n : ℕ) → n < 2 ^ 31 → wrap i32 (pos n) ≡ pos n
+wrap_small n small = from_bits-to_bits i32 (pos n) grind
+
+shift_low : (e : ℕ) → floor_div (pos e) (2 ^ 4) ≡ pos (e / 16)
+shift_low e = grind integers
+
+-- `dist = yoffset * xsize + xoffset` of the code is the specification's `dx + dy * w`.
+pub plane_dist : (w e : ℕ) (dc yoff xoff dist : ℤ) → w < 2 ^ 31 → e < 256 → dc ≡ pos e
+    → yoff ≡ floor_div dc (2 ^ 4) → xoff ≡ pos 8 -ℤ bitwise bit_and i32 dc (pos 15)
+    → dist ≡ yoff *ℤ wrap i32 (pos w) +ℤ xoff
+    → dist ≡ pos 8 -ℤ pos (e % 16) +ℤ pos (e / 16) *ℤ pos w
+plane_dist w e dc yoff xoff dist fits byte dc_is yoff_is xoff_is dist_is =
+    let y : yoff ≡ pos (e / 16) = yoff_is ∙ ap (λ c. floor_div c (2 ^ 4)) dc_is ∙ shift_low e in
+    let x : xoff ≡ pos 8 -ℤ pos (e % 16) =
+        xoff_is ∙ ap (λ c. pos 8 -ℤ bitwise bit_and i32 c (pos 15)) dc_is
+        ∙ ap (λ c. pos 8 -ℤ c) (and_low e byte) in
+    let whole : dist ≡ pos (e / 16) *ℤ pos w +ℤ (pos 8 -ℤ pos (e % 16)) =
+        dist_is ∙ ap (λ c. yoff *ℤ c +ℤ xoff) (wrap_small w fits) ∙ ap (λ c. c *ℤ pos w +ℤ xoff) y
+        ∙ ap (λ c. pos (e / 16) *ℤ pos w +ℤ c) x in
+    whole ∙ pos_swap (pos (e / 16) *ℤ pos w) (pos 8 -ℤ pos (e % 16))
+
+-- `PlaneCodeToDistance` where the distance is at least 1: `(size_t)dist`.
+pub plane_far : (w code e space : ℕ) (dist : ℤ) → space ≡ 2 ^ 64 → 1 ≤ code → code ≤ 120
+    → get_elem? K_CODE_TO_PLANE (code - 1) ≡ Some e
+    → dist ≡ pos 8 -ℤ pos (e % 16) +ℤ pos (e / 16) *ℤ pos w → pos 1 ≤ℤ dist → dist ≤ℤ max_value i32
+    → modulo dist space ≡ plane_code_to_distance w code
+plane_far w code e space dist space_is low high at dist_is far fits =
+    let test : ltb_ℤ dist (pos 1) ≡ false = grind integers in
+    let cast : modulo dist space ≡ positive_part dist = grind integers in
+    cast ∙ sym (plane_spec w code e low high at
+                ∙ ap (λ c. if ltb_ℤ c (pos 1) then 1 else positive_part c) (sym dist_is)
+                ∙ ap (λ t. if t then 1 else positive_part dist) test)
+
+-- `PlaneCodeToDistance` where the distance is below 1 ("can happen if xsize is very small").
+pub plane_near : (w code e : ℕ) (dist : ℤ) → 1 ≤ code → code ≤ 120
+    → get_elem? K_CODE_TO_PLANE (code - 1) ≡ Some e
+    → dist ≡ pos 8 -ℤ pos (e % 16) +ℤ pos (e / 16) *ℤ pos w → dist <ℤ pos 1
+    → 1 ≡ plane_code_to_distance w code
+plane_near w code e dist low high at dist_is near =
+    let test : ltb_ℤ dist (pos 1) ≡ true = grind integers in
+    sym (plane_spec w code e low high at
+         ∙ ap (λ c. if ltb_ℤ c (pos 1) then 1 else positive_part c) (sym dist_is)
+         ∙ ap (λ t. if t then 1 else positive_part dist) test)
+
+-- Codes above 120 are the distance itself, moved by 120.
+pub plane_large : (w code : ℕ) → 120 < code → code - 120 ≡ plane_code_to_distance w code
+unfolding plane_code_to_distance
+plane_large w code large = grind

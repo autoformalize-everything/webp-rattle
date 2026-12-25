@@ -1,0 +1,172 @@
+-- What `Held` (TokenRow.antt) gives the pipeline after the parser, for one macroblock: `MbOk`,
+-- `Matches` and the filter's entry. What is left to ask is asked of the specification's values alone.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from native.List use get_or-eq_default, get_or-replicate, length-replicate
+from native.Bits use bit_or-eq-zero_iff, test_bit, zero-test_bit
+from std.Path use ap, subst, sym, transport, ◌∙◌
+from Rattle.webp_spec_vp8.specs.Basics use for_count, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.Tokens use to_short
+from Rattle.webp_spec_vp8.specs.Header use LoopFilterHdr, SegmentHdr
+from Rattle.webp_spec_vp8.specs.ModeMV use B_PRED, MbInfo, mb_info_zero
+from Rattle.webp_spec_vp8.specs.Predict use fixup_dc_coeffs
+from Rattle.webp_spec_vp8.specs.IdctAdd use walsh
+from Rattle.webp_spec_vp8.specs.Quirks use lib_spread
+from Rattle.dec_vp8.types use vp8i_dec-VP8FInfo as VP8FInfo, vp8i_dec-VP8MBData as VP8MBData
+from Rattle.dec_vp8.specs.Codes use Coded, Shape, Summary, pk, summary_skip
+from Rattle.dec_vp8.specs.MbInfo use Quiet, StoresCoeffs
+from Rattle.dec_vp8.specs.MbPlanes use Matches
+from Rattle.dec_vp8.specs.ModeRange use InRange
+from Rattle.dec_vp8.specs.Modes use SameMode, big_mode, sub_mode
+from Rattle.dec_vp8.specs.Residuals use coeffs_fixup, coeffs_plain
+from Rattle.dec_vp8.specs.RowFiltered use EntryOf
+from Rattle.dec_vp8.specs.Strength use LevelInRange
+from Rattle.dec_vp8.specs.TokenLaws use bool_cases
+from Rattle.dec_vp8.specs.TokenRow use Filtered, Held, Read
+from Rattle.dec_vp8.specs.WorkBuffer use Holding, MbOk, settled, settled_coeffs
+from Rattle.dsp_dec.specs.Idct use ColumnsFit
+from Rattle.dsp_dec.specs.Wht use WalshFits
+
+-- HYPOTHESES about the specification's tokens `T` of a macroblock `m` (libwebp keeps `int`s where the
+-- specification has `short`s; every stream made by an encoder of real pictures satisfies them):
+--   the first pass of the Walsh transform fits in 16 bits, where there is a Y2 block;
+--   the first pass of each inverse DCT fits in 16 bits.
+pub record TokensFit (m : MbInfo) (T : List ℤ) : Type 0 where
+  pub walsh_fits : eqb m.y_mode B_PRED ≡ false → WalshFits T 384
+  pub columns : (j : ℕ) → j < 24 → ColumnsFit (take 384 (lib_spread m T)) (j * 16)
+
+-- ---- Numbers of modes
+
+sub_back : (m : ℕ) → sub_mode m ≤ 9 → m ≤ 9
+sub_back m low =
+    let ways : (m ≤ 9) ⊎ (10 ≤ m) = omega in
+    elim ways [
+      inl ok ↦ ok
+    | inr far ↦
+        (let e4 : eqb m 4 ≡ false = grind (far) in
+         let e5 : eqb m 5 ≡ false = grind (far) in
+         let e6 : eqb m 6 ≡ false = grind (far) in
+         let is : sub_mode m ≡ m = simp (e4, e5, e6) refl in
+         omega (is, low))
+    ]
+
+big_back : (m : ℕ) → big_mode m ≤ 3 → m ≤ 3
+big_back m low =
+    let ways : (m ≤ 3) ⊎ (4 ≤ m) = omega in
+    elim ways [
+      inl ok ↦ ok
+    | inr far ↦
+        (let e1 : eqb m 1 ≡ false = grind (far) in
+         let e2 : eqb m 2 ≡ false = grind (far) in
+         let e3 : eqb m 3 ≡ false = grind (far) in
+         let is : big_mode m ≡ m = simp (e1, e2, e3) refl in
+         omega (is, low))
+    ]
+
+-- ---- Coefficients
+
+all_zero : (n : ℕ) (l : List ℤ) → length l ≡ n → ((p : ℕ) → p < n → get_or l p (pos 0) ≡ pos 0) → replicate n (pos 0) ≡ l
+unfolding replicate
+all_zero zero [] len z = refl
+all_zero zero (x ∷ l) len z = absurd (omega (len))
+all_zero (suc n) [] len z = absurd (omega (len))
+all_zero (suc n) (x ∷ l) len z =
+    λ i. sym (z 0 omega) i ∷ all_zero n l (omega (len)) (λ p lt. z (suc p) (omega (lt))) i
+
+-- No token at all.
+zero_spread : (i4 : Bool) → replicate 384 (pos 0) ≡ take 384 (if i4 then replicate 400 (pos 0) else fixup_dc_coeffs (replicate 400 (pos 0)))
+unfolding fixup_dc_coeffs walsh replicate for_count to_short
+zero_spread true = refl
+zero_spread false = refl
+
+zero_at : (p : ℕ) → get_or (replicate 384 (pos 0)) p (pos 0) ≡ pos 0
+zero_at p =
+    let ways : (p < 384) ⊎ (384 ≤ p) = omega in
+    elim ways [
+      inl lt ↦ get_or-replicate (pos 0) (pos 0) 384 lt
+    | inr out ↦
+        (let far : length (replicate 384 (pos 0)) ≤ p = omega (out, length-replicate 384 (pos 0)) in
+         get_or-eq_default (replicate 384 (pos 0)) (pos 0) far)
+    ]
+
+zero_summary : Summary (replicate 384 (pos 0)) 0 0 0
+zero_summary =
+    ( (λ j. 0), refl, refl
+    , (λ j lt. (omega, (λ _ q _ _ _ _. zero_at (16 * j + q)), (λ _ q _ _. zero_at (16 * j + q)), (λ _. zero_at (16 * j))))
+    , (λ j lt ne. absurd (ne refl))
+    , (λ j lt. simp (zero_at (16 * j), zero-test_bit j) refl) )
+
+-- The coefficients that count are the specification's, and the codes say what they hold.
+pub counted : (raw : VP8MBData) (m : MbInfo) (T : List ℤ) → raw.is_i4x4 ≡ eqb m.y_mode 4 → Read raw m T → TokensFit m T
+    → StoresCoeffs m T (settled_coeffs raw) × Summary (settled_coeffs raw) raw.non_zero_y raw.non_zero_uv m.eob_mask
+counted raw m T kind read fit =
+    elim read [
+      inl none ↦
+        (let quiet : Quiet raw ≡ true = (λ i. eqb (bit_or (none.0 i) (none.1 i)) 0) in
+         let is : settled_coeffs raw ≡ replicate 384 (pos 0) = simp (quiet) refl in
+         ( is ∙ zero_spread (eqb m.y_mode B_PRED) ∙ ap (λ t. take 384 (lib_spread m t)) (sym none.3)
+         , transport (λ i. Summary (sym is i) (sym none.0 i) (sym none.1 i) (sym none.2 i)) zero_summary ))
+    | inr some ↦
+        (let is : raw.coeffs ≡ settled_coeffs raw =
+             elim (bool_cases (Quiet raw)) [
+               inl quiet ↦
+                 (let z : bit_or raw.non_zero_y raw.non_zero_uv ≡ 0 = grind (quiet) in
+                  sym (all_zero 384 raw.coeffs some.2 (summary_skip raw.coeffs raw.non_zero_y raw.non_zero_uv m.eob_mask some.1 z))
+                  ∙ simp (quiet) refl)
+             | inr loud ↦ simp (loud) refl
+             ] in
+         let stored : StoresCoeffs m T raw.coeffs =
+             elim (bool_cases (eqb m.y_mode 4)) [
+               inl on ↦ coeffs_plain raw.is_i4x4 raw.coeffs T (kind ∙ on) some.0 ∙ simp (on) refl
+             | inr off ↦ coeffs_fixup raw.is_i4x4 raw.coeffs T (kind ∙ off) (fit.walsh_fits off) some.0 ∙ simp (off) refl
+             ] in
+         (subst (StoresCoeffs m T) is stored, subst (λ c. Summary c raw.non_zero_y raw.non_zero_uv m.eob_mask) is some.1))
+    ]
+
+mod _ (seg : SegmentHdr) (lf : LoopFilterHdr) (use_skip : Bool) (filter_type : ℕ) (tab : List (List VP8FInfo))
+      (blocks : List VP8MBData) (f_info : List VP8FInfo) (x : ℕ) (m : MbInfo) (T : List ℤ)
+      (h : Held use_skip filter_type tab blocks f_info x m T) (range : InRange seg.update_map m) (fit : TokensFit m T) where
+
+  raw : VP8MBData
+  raw = h.raw
+
+  pub held_is : Holding blocks x (settled h.raw)
+  held_is = record { raw = h.raw; at_ = h.at_; is = refl }
+
+  pub held_ok : MbOk (settled h.raw)
+  held_ok =
+      let c = counted h.raw m T h.mode.2 h.read fit in
+      let s = c.1 in
+      record {
+        K = s.0; nz_y = s.1; nz_uv = s.2; shapes = s.3;
+        fits = λ j lt. subst (λ l. ColumnsFit l (j * 16)) (sym c.0) (fit.columns j lt);
+        modes4 = λ on n lt. sub_back (get_or h.raw.imodes n 0) (omega (h.mode.4 on n lt, range.modes n lt));
+        mode16 = λ off.
+          (let ne : m.y_mode ≢ 4 = (let e : eqb m.y_mode 4 ≡ false = sym h.mode.2 ∙ off in grind (e)) in
+           big_back (get_or h.raw.imodes 0 0) (omega (h.mode.3 off, range.y, ne)));
+        mode8 = big_back h.raw.uvmode (omega (h.mode.5, range.uv));
+      }
+
+  pub held_matches : Matches (settled h.raw) m T
+  held_matches =
+      let c = counted h.raw m T h.mode.2 h.read fit in
+      record {
+        kind = h.mode.2; y16 = h.mode.3; y4 = h.mode.4; uv = h.mode.5;
+        coeffs = c.0 ∙ ap (λ i. take 384 (if i then T else fixup_dc_coeffs T)) (sym h.mode.2);
+      }
+
+  pub held_entry : filter_type ≢ 0 → LevelInRange seg lf m.segment_id → EntryOf seg lf tab f_info x m T
+  held_entry on level =
+      let c = counted h.raw m T h.mode.2 h.read fit in
+      let f = h.filter on in
+      record {
+        blk = settled h.raw; row = f.0; entry = f.1; at_row = f.2; at_entry = f.3; stored = f.4;
+        small = omega (h.mode.0, range.segment); segment = sym h.mode.0; kind = sym h.mode.2;
+        level = subst (LevelInRange seg lf) (sym h.mode.0) level; coeffs = c.0; codes = c.1;
+      }

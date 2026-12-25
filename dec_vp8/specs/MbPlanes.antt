@@ -1,0 +1,350 @@
+-- One macroblock, plane by plane: if the borders in the work buffer are those in the specification's
+-- frame buffer, then so are the macroblock's pixels after `mb_work` (WorkBuffer.antt) and after the
+-- specification's `predict_intra_luma` and `predict_intra_chroma_plane`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, transport, ◌∙◌
+from Rattle.dec_vp8.specs.Blocks use copied_from, copied_in, filled
+from Rattle.dec_vp8.specs.Borders use copied_from_at, copied_from_bytes, copied_from_length, copied_from_out, loop_keeps
+from Rattle.dec_vp8.specs.Corner use filled_in, filled_length, filled_out
+from Rattle.dec_vp8.specs.Edge use All
+from Rattle.dec_vp8.specs.EdgeDc use EdgeSame, Kept, edge_moved, sim_pred_at, two_at
+from Rattle.dec_vp8.specs.Macroblock use
+    SameCoeffs, big_small, coeffs_uv, four_is, luma4_is, luma_four, luma_split, chroma_split, pred_n_spec, sim_residual16,
+    sim_residual8, sim_spec_pred, sixteen_is, spec_pred, spec_residual16, spec_residual8
+from Rattle.dec_vp8.specs.Modes use big_mode, sub_mode
+from Rattle.dec_vp8.specs.Recon use Inside, sim_b_pred, sim_block
+from Rattle.dec_vp8.specs.TokenLaws use bool_cases
+from Rattle.dec_vp8.specs.Window use Room, Sim, Two, bytes_set, cell, sim_start, sim_weaken
+from Rattle.dec_vp8.specs.WorkBuffer use MbOk, chroma, edge_dc, half_dc, luma16, luma4, pred_at, pred_at_plain
+from Rattle.dec_vp8.types use vp8i_dec-VP8MBData as VP8MBData
+from Rattle.dsp_dec.specs.Idct use Bytes, idct_add_four
+from Rattle.dsp_dec.specs.Predict use left_sum, put_block, put_is, top_sum
+from Rattle.webp_spec_vp8.specs.Basics use for_count, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.ModeMV use MbInfo
+from Rattle.webp_spec_vp8.specs.Predict use fixup_dc_coeffs, predict_intra_chroma_plane, predict_intra_luma
+
+-- The port's macroblock `blk` is the specification's: `mbi` its modes, `T` its tokens. (The first
+-- four are in `SameMode`, proved of `ParseIntraMode`; the last is `coeffs_fixup` or `coeffs_plain`.)
+pub record Matches (blk : VP8MBData) (mbi : MbInfo) (T : List ℤ) : Type 0 where
+  pub kind : blk.is_i4x4 ≡ eqb mbi.y_mode 4
+  pub y16 : blk.is_i4x4 ≡ false → big_mode (get_or blk.imodes 0 0) ≡ mbi.y_mode
+  pub y4 : blk.is_i4x4 ≡ true → (k : ℕ) → k < 16 → sub_mode (get_or blk.imodes k 0) ≡ get_or mbi.modes k 0
+  pub uv : big_mode blk.uvmode ≡ mbi.uv_mode
+  pub coeffs : SameCoeffs blk.is_i4x4 blk.coeffs T
+
+-- What a macroblock does to one plane: `V` is the work buffer after it, `F` and `F'` the plane
+-- before and after. The column to the left is not among the cells that are the same: it may be
+-- outside of the frame. So may be the row above, in the first row.
+pub record Step (row o z w s p : ℕ) (V F F' : List ℕ) : Type 0 where
+  pub same : (r c : ℕ) → r ≤ z → 1 ≤ c → c ≤ z → (row ≢ 0) ⊎ (1 ≤ r) → get_or V (o + r * 32 + c) 0 ≡ get_or F' (p - s - 1 + r * s + c) 0
+  pub len : length F' ≡ length F
+  pub kept : (k : ℕ) → ((r c : ℕ) → 1 ≤ r → r ≤ z → 1 ≤ c → c < w → k ≢ p - s - 1 + r * s + c) → get_or F' k 0 ≡ get_or F k 0
+
+-- The plane has room for it.
+abbrev pub Holds : (z w s p : ℕ) (F : List ℕ) → Type 0
+Holds z w s p F = (r c : ℕ) → r ≤ z → c < w → p - s - 1 + r * s + c < length F
+
+-- The same length, bytes as before, and what is outside of `Out` as before.
+pub record Local (Out : ℕ → Type 0) (b b' : List ℕ) : Type 0 where
+  pub len : length b' ≡ length b
+  pub bytes : Bytes b → Bytes b'
+  pub kept : (k : ℕ) → Out k → get_or b' k 0 ≡ get_or b k 0
+
+pub local_then : (Out : ℕ → Type 0) (a b c : List ℕ) → Local Out a b → Local Out b c → Local Out a c
+local_then Out a b c f s =
+    record { len = s.len ∙ f.len; bytes = λ h. s.bytes (f.bytes h); kept = λ k out. s.kept k out ∙ f.kept k out }
+
+-- ---- Luma
+
+-- The four samples at the top right, where the mode needs them.
+abbrev pub cornered : (i4 : Bool) (mb_y : ℕ) (last : Bool) (y next b : List ℕ) → List ℕ
+cornered i4 mb_y last y next b =
+    if i4 then (if ltb 0 mb_y then (if last then filled 4 24 (get_or y 15 0) b else copied_from 4 b 24 next 0) else b) else b
+
+pub cornered_is : (i4 : Bool) (mb_y : ℕ) (last : Bool) (y next b : List ℕ) → Bytes y → Bytes next → 832 ≤ length b
+    → Local (λ k. (k < 24) ⊎ (28 ≤ k)) b (cornered i4 mb_y last y next b)
+      × (i4 ≡ true → ltb 0 mb_y ≡ true → (j : ℕ) → j < 4
+          → get_or (cornered i4 mb_y last y next b) (24 + j) 0 ≡ (if last then get_or y 15 0 else get_or next j 0))
+      × (ltb 0 mb_y ≡ false → cornered i4 mb_y last y next b ≡ b)
+cornered_is i4 mb_y last y next b yb nb long =
+    go i4 (ltb 0 mb_y) last
+  where
+    still : Local (λ k. (k < 24) ⊎ (28 ≤ k)) b b
+    still = record { len = refl; bytes = λ h. h; kept = λ k out. refl }
+    go : (i4 up last : Bool)
+        → let r : List ℕ = if i4 then (if up then (if last then filled 4 24 (get_or y 15 0) b else copied_from 4 b 24 next 0) else b) else b in
+          Local (λ k. (k < 24) ⊎ (28 ≤ k)) b r
+          × (i4 ≡ true → up ≡ true → (j : ℕ) → j < 4 → get_or r (24 + j) 0 ≡ (if last then get_or y 15 0 else get_or next j 0))
+          × (up ≡ false → r ≡ b)
+    go false up last = (still, (λ no. absurd (grind (no))), (λ _. refl))
+    go true false last = (still, (λ _ no. absurd (grind (no))), (λ _. refl))
+    go true true true =
+        ( record {
+            len = filled_length 4 24 (get_or y 15 0) b;
+            bytes = λ h. loop_keeps Bytes 4 b (λ i b. set b (24 + i) (get_or y 15 0)) (λ j b h. bytes_set b (24 + j) (get_or y 15 0) (yb 15) h) h;
+            kept = λ k out. filled_out 4 24 (get_or y 15 0) k b (omega (out));
+          }
+        , (λ _ _ j lt. filled_in 4 24 (get_or y 15 0) (24 + j) b omega (omega (lt)) (omega (lt, long)))
+        , (λ no. absurd (grind (no))) )
+    go true true false =
+        ( record {
+            len = copied_from_length 4 24 0 b next;
+            bytes = λ h. copied_from_bytes 4 24 0 b next nb h;
+            kept = λ k out. copied_from_out 4 24 0 k b next (omega (out));
+          }
+        , (λ _ _ j lt. copied_from_at 4 24 0 j (24 + j) j b next lt refl omega (omega (lt, long)))
+        , (λ no. absurd (grind (no))) )
+
+-- The luma part of `mb_work`.
+abbrev pub luma_work : (x mb_y : ℕ) (last : Bool) (y next : List ℕ) (m : VP8MBData) (b : List ℕ) → List ℕ
+luma_work x mb_y last y next m b =
+    if m.is_i4x4 then luma4 mb_y last y next m.imodes m.coeffs b else luma16 x mb_y (get_or m.imodes 0 0) m.coeffs b
+
+-- The cells known before a macroblock with sixteen modes: the borders, with the four samples at
+-- the top right.
+abbrev pub LumaBorder : (r c : ℕ) → Type 0
+LumaBorder r c = ((c ≡ 0) × (r < 17)) ⊎ ((r ≡ 0) × (c < 17)) ⊎ ((r ≡ 0) × (c < 21))
+
+abbrev pub Square : (z r c : ℕ) → Type 0
+Square z r c = (r ≤ z) × (c ≤ z)
+
+-- The specification's luma step on two buffers with the same borders.
+luma_two : (g : Two) (mbi : MbInfo) (T : List ℤ) (a1 a2 : List ℕ) (p1 p2 : ℕ)
+    → Room g a1 a2 → 17 ≤ g.H → 21 ≤ g.W → p1 ≡ cell g.o1 g.s1 1 1 → p2 ≡ cell g.o2 g.s2 1 1
+    → mbi.y_mode ≡ 4 → Sim g Inside LumaBorder a1 a2 a1 a2
+    → Sim g Inside (Square 16) a1 a2 (predict_intra_luma a1 p1 g.s1 mbi T) (predict_intra_luma a2 p2 g.s2 mbi T)
+luma_two g mbi T a1 a2 p1 p2 room hr hc at1 at2 four s =
+    transport (λ i. Sim g Inside (Square 16) a1 a2 (sym (luma_four a1 p1 g.s1 mbi T four) i) (sym (luma_four a2 p2 g.s2 mbi T four) i))
+      (sim_b_pred g LumaBorder (Square 16) a1 a2 a1 a2 p1 p2 mbi.modes T room hr hc at1 at2
+        (λ r c lr lc e. elim e [ inl z ↦ inr (inr (z, lc)) | inr z ↦ inl (z, lr) ])
+        (λ r c lr lc k. (omega (k.0), omega (k.1))) s)
+
+-- What luma leaves alone in the work buffer: the row above the block up to the four samples at the
+-- top right (in the frame's first row: these too), and everything from the chroma blocks' rows on.
+abbrev pub LumaOut : (mb_y k : ℕ) → Type 0
+LumaOut mb_y k = (k < 24) ⊎ (544 ≤ k) ⊎ ((ltb 0 mb_y ≡ false) × (k < 40))
+
+pub luma_step : (x mb_y : ℕ) (last : Bool) (y next : List ℕ) (m : VP8MBData) (mbi : MbInfo) (T : List ℤ) (B F : List ℕ) (s p : ℕ)
+    → MbOk m → Matches m mbi T → Bytes B → 832 ≤ length B → Bytes y → Bytes next
+    → 21 ≤ s → s + 1 ≤ p → Holds 16 21 s p F
+    → (m.is_i4x4 ≡ true → (r c : ℕ) → LumaBorder r c
+        → get_or (cornered m.is_i4x4 mb_y last y next B) (7 + r * 32 + c) 0 ≡ get_or F (p - s - 1 + r * s + c) 0)
+    → (m.is_i4x4 ≡ false → EdgeSame x mb_y (get_or m.imodes 0 0) 16 s 7 p (cornered m.is_i4x4 mb_y last y next B) F)
+    → Step mb_y 7 16 21 s p (luma_work x mb_y last y next m B) F (predict_intra_luma F p s mbi T)
+      × Local (LumaOut mb_y) B (luma_work x mb_y last y next m B)
+luma_step x mb_y last y next m mbi T B F s p ok is bytes long yb nb wide far holds border edge =
+    let C : List ℕ = cornered m.is_i4x4 mb_y last y next B in
+    let V : List ℕ = luma_work x mb_y last y next m B in
+    let c = cornered_is m.is_i4x4 mb_y last y next B yb nb long in
+    let cb : Bytes C = c.0.bytes bytes in
+    let g : Two = two_at 7 16 21 s p omega wide in
+    let room : Room g C F = λ r c' lr lc. (omega (lr, lc, long, c.0.len), holds r c' (omega (lr)) lc) in
+    let sim : Sim g Inside (Kept mb_y 16) C F V (predict_intra_luma F p s mbi T) =
+        elim (bool_cases m.is_i4x4) [
+          inl on ↦
+            (let four : mbi.y_mode ≡ 4 = (let e = sym is.kind ∙ on in grind (e)) in
+             let D : List ℕ = if ltb 0 mb_y then (if last then filled 4 24 (get_or y 15 0) B else copied_from 4 B 24 next 0) else B in
+             let c_is : C ≡ D = simp (on) refl in
+             let v_is : V ≡ predict_intra_luma C 40 32 mbi T =
+                 simp (on) refl
+                 ∙ luma4_is m.imodes m.coeffs T mbi D (subst Bytes c_is cb) four (ok.modes4 on) (is.y4 on)
+                     (subst (λ i. SameCoeffs i m.coeffs T) on is.coeffs)
+                 ∙ ap (λ z. predict_intra_luma z 40 32 mbi T) (sym c_is) in
+             subst (λ v. Sim g Inside (Kept mb_y 16) C F v (predict_intra_luma F p s mbi T)) (sym v_is)
+               (sim_weaken g Inside (Square 16) (Kept mb_y 16) C F _ _ (λ r c' lr lc k. (k.0, k.2))
+                 (luma_two g mbi T C F 40 p room omega omega omega (omega (far)) four
+                   (sim_start g Inside LumaBorder C F (λ r c' lr lc k. border on r c' k)))))
+        | inr off ↦
+            (let k0 : ℕ = get_or m.imodes 0 0 in
+             let same : SameCoeffs false m.coeffs T = subst (λ i. SameCoeffs i m.coeffs T) off is.coeffs in
+             let mode : big_mode k0 ≡ mbi.y_mode = is.y16 off in
+             let small : mbi.y_mode ≤ 3 = subst (λ k. k ≤ 3) mode (big_small k0 (ok.mode16 off)) in
+             let c_is : C ≡ B = simp (off) refl in
+             let v_is : V ≡ spec_residual16 (fixup_dc_coeffs T) 40 32 (pred_at x mb_y k0 C 40 16) =
+                 simp (off) refl ∙ sixteen_is m.coeffs T same (pred_at x mb_y k0 B 40 16)
+                 ∙ ap (λ z. spec_residual16 (fixup_dc_coeffs T) 40 32 (pred_at x mb_y k0 z 40 16)) (sym c_is) in
+             let start = sim_pred_at 7 16 21 s p omega wide C F room far omega (inl refl) x mb_y k0 mbi.y_mode 40 (ok.mode16 off) mode refl (edge off) in
+             transport (λ i. Sim g Inside (Kept mb_y 16) C F (sym v_is i) (sym (luma_split F p s mbi T small) i))
+               (sim_residual16 g All (Kept mb_y 16) C F 40 p 16 room omega omega omega (omega (far)) (λ r c' lr lc e. refl) (λ r c' lr lc k. inl refl)
+                 (λ r c' lo lr lo' lc. (lr, lo', lc, inr lo)) refl (fixup_dc_coeffs T) _ _ start))
+        ] in
+    ( record {
+        same = λ r c' lr lo lc w. sim.same r c' (omega (lr)) (omega (lc)) (lr, lo, lc, w);
+        len = sim.len2;
+        kept = λ k out. sim.kept2 k (λ r c' lr lc i. out r c' i.0 (omega (lr)) i.1 lc);
+      }
+    , record {
+        len = sim.len1 ∙ c.0.len;
+        bytes = λ _. sim.bytes1 cb;
+        kept = λ k out.
+          sim.kept1 k (λ r c' lr lc i e. omega (e, i.0, i.1, lr, lc, the_place k out))
+          ∙ elim out [
+              inl lo ↦ c.0.kept k (inl lo)
+            | inr w ↦ elim w [ inl hi ↦ c.0.kept k (inr (omega (hi))) | inr z ↦ ap (λ l. get_or l k 0) (c.2 z.0) ]
+            ];
+      } )
+  where
+    the_place : (k : ℕ) → LumaOut mb_y k → (k < 40) ⊎ (544 ≤ k)
+    the_place k out =
+        elim out [ inl lo ↦ inl (omega (lo)) | inr w ↦ elim w [ inl hi ↦ inr hi | inr z ↦ inl z.1 ] ]
+
+-- ---- Chroma
+
+-- Outside of the 8x8 block whose window starts at `o`.
+abbrev pub Far : (o k : ℕ) → Type 0
+Far o k = (r c : ℕ) → 1 ≤ r → r ≤ 8 → 1 ≤ c → c < 9 → k ≢ o + r * 32 + c
+
+abbrev pub Edge8 : (r c : ℕ) → Type 0
+Edge8 r c = (r ≤ 8) × (c ≤ 8) × ((r ≡ 0) ⊎ (c ≡ 0))
+
+mod _ (g : Two) (a1 a2 : List ℕ) (p1 p2 : ℕ) (room : Room g a1 a2) (hr : 9 ≤ g.H) (hc : 9 ≤ g.W)
+      (at1 : p1 ≡ cell g.o1 g.s1 1 1) (at2 : p2 ≡ cell g.o2 g.s2 1 1) where
+
+  inside8 : (r c : ℕ) → r < g.H → c < g.W → Square 8 r c → Edge8 r c ⊎ ((1 ≤ r) × (r < 1 + 8) × (1 ≤ c) × (c < 1 + 8))
+  inside8 r c lr lc k =
+      let ways : (r ≡ 0) ⊎ (c ≡ 0) ⊎ ((1 ≤ r) × (1 ≤ c)) = omega in
+      elim ways [
+        inl z ↦ inl (k.0, k.1, inl z)
+      | inr w ↦ elim w [ inl z ↦ inl (k.0, k.1, inr z) | inr b ↦ inr (b.0, omega (k.0), b.1, omega (k.1)) ]
+      ]
+
+  pred8 : (mode : ℕ) (b1 b2 : List ℕ) → mode ≤ 3 → Sim g Inside Edge8 a1 a2 b1 b2
+      → Sim g Inside (Square 8) a1 a2 (spec_pred mode b1 p1 g.s1 8) (spec_pred mode b2 p2 g.s2 8)
+  pred8 mode b1 b2 small s =
+      sim_spec_pred g Edge8 (Square 8) a1 a2 p1 p2 8 room hr hc at1 at2 (λ r c lr lc e. (lr, lc, e)) inside8
+        (λ r c _ lr _ lc. (lr, lc)) mode b1 b2 small s
+
+  res8 : (K : ℕ → ℕ → Type 0) → ((r c : ℕ) → 1 ≤ r → r ≤ 8 → 1 ≤ c → c ≤ 8 → K r c) → (T : List ℤ) (first : ℕ) (b1 b2 : List ℕ)
+      → Sim g Inside K a1 a2 b1 b2 → Sim g Inside K a1 a2 (spec_residual8 T p1 g.s1 first b1) (spec_residual8 T p2 g.s2 first b2)
+  res8 K known T first b1 b2 s =
+      sim_residual8 g All K a1 a2 p1 p2 8 room hr hc at1 at2 (λ r c lr lc e. refl) (λ r c lr lc k. inl refl) known refl T first b1 b2 s
+
+-- Each step on the work buffer touches its own block only (the buffer run against itself).
+local8 : (o p : ℕ) (b c : List ℕ) → Sim (record { o1 = o; s1 = 32; o2 = o; s2 = 32; H = 9; W = 9; wide1 = omega; wide2 = omega }) Inside (Square 8) b b c c
+    → Local (Far o) b c
+local8 o p b c s =
+    record {
+      len = s.len1; bytes = s.bytes1;
+      kept = λ k out. s.kept1 k (λ r c lr lc i. out r c i.0 (omega (lr)) i.1 lc);
+    }
+
+mod _ (o p : ℕ) (b : List ℕ) (at_ : p ≡ o + 33) (inside : o + 265 ≤ length b) where
+
+  abbrev gs : Two
+  gs = record { o1 = o; s1 = 32; o2 = o; s2 = 32; H = 9; W = 9; wide1 = omega; wide2 = omega }
+
+  room_s : Room gs b b
+  room_s r c lr lc = (omega (lr, lc, inside), omega (lr, lc, inside))
+
+  pred8_local : (mode : ℕ) → mode ≤ 3 → Local (Far o) b (spec_pred mode b p 32 8)
+  pred8_local mode small =
+      local8 o p b _ (pred8 gs b b p p room_s omega omega (omega (at_)) (omega (at_)) mode b b small
+        (sim_start gs Inside Edge8 b b (λ r c lr lc k. refl)))
+
+  res8_local : (T : List ℤ) (first : ℕ) → Local (Far o) b (spec_residual8 T p 32 first b)
+  res8_local T first =
+      local8 o p b _ (res8 gs b b p p room_s omega omega (omega (at_)) (omega (at_)) (Square 8) (λ r c _ lr _ lc. (lr, lc)) T first b b
+        (sim_start gs Inside (Square 8) b b (λ r c lr lc k. refl)))
+
+  put_local : (v : ℤ) → Local (Far o) b (put_block b p 8 v)
+  put_local v =
+      local8 o p b _ (subst (λ l. Sim gs Inside (Square 8) b b l l) (sym (put_is b p 8 v))
+        (sim_block gs Inside All (Square 8) b b b b p p 0 0 8 room_s omega omega (omega (at_)) (omega (at_))
+          (λ i j li lj. (omega, omega)) (λ r c lr lc k. inl refl) (λ i j a b. v) (λ i j a b. v) (λ i j x1 x2 y1 y2 li lj sx sy. refl)
+          (sim_start gs Inside All b b (λ r c lr lc k. refl))))
+
+  pred_at_local : (x y m : ℕ) → m ≤ 3 → Local (Far o) b (pred_at x y m b p 8)
+  pred_at_local x y m small =
+      elim (bool_cases (edge_dc x y m)) [
+        inl on ↦
+          (let v : ℤ = half_dc 8 (if eqb x 0 then top_sum b p 8 else left_sum b p 8) in
+           let e : put_block b p 8 v ≡ pred_at x y m b p 8 = simp (on) refl in
+           subst (Local (Far o) b) e (put_local v))
+      | inr off ↦
+          subst (Local (Far o) b) (sym (pred_at_plain x y m b p 8 off ∙ pred_n_spec m b p 8 small)) (pred8_local (big_mode m) (big_small m small))
+      ]
+
+-- The work buffer may change elsewhere between two steps.
+rebase : (g : Two) (K : ℕ → ℕ → Type 0) (Out : ℕ → Type 0) (a1 a2 b1 b2 c1 : List ℕ)
+    → ((r c : ℕ) → r < g.H → c < g.W → Out (cell g.o1 g.s1 r c)) → Local Out b1 c1
+    → Sim g Inside K a1 a2 b1 b2 → Sim g Inside K c1 a2 c1 b2
+rebase g K Out a1 a2 b1 b2 c1 far l s =
+    record {
+      len1 = refl; len2 = s.len2; kept1 = λ k out. refl; kept2 = s.kept2; bytes1 = λ b. b; bytes2 = s.bytes2;
+      same = λ r c lr lc k. l.kept (cell g.o1 g.s1 r c) (far r c lr lc) ∙ s.same r c lr lc k;
+    }
+
+mod _ (o s p : ℕ) (wide : 9 ≤ s) where
+
+  plane8 : (row : ℕ) (a F V F' : List ℕ) → Sim (two_at o 8 9 s p omega wide) Inside (Kept row 8) a F V F' → Step row o 8 9 s p V F F'
+  plane8 row a F V F' sim =
+      record {
+        same = λ r c lr lo lc w. sim.same r c (omega (lr)) (omega (lc)) (lr, lo, lc, w);
+        len = sim.len2;
+        kept = λ k out. sim.kept2 k (λ r c lr lc i. out r c i.0 (omega (lr)) i.1 lc);
+      }
+
+-- The four steps on the work buffer.
+pub chroma_is : (x y m : ℕ) (C T : List ℤ) (b : List ℕ)
+    → ((k : ℕ) → 256 ≤ k → k < 384 → get_or C k (pos 0) ≡ get_or T k (pos 0))
+    → chroma x y m C b
+      ≡ spec_residual8 T 600 32 20 (spec_residual8 T 584 32 16 (pred_at x y m (pred_at x y m b 584 8) 600 8))
+chroma_is x y m C T b same =
+    four_is C T 600 20 _ (λ k lt. same (20 * 16 + k) omega (omega (lt)))
+    ∙ ap (spec_residual8 T 600 32 20) (four_is C T 584 16 _ (λ k lt. same (16 * 16 + k) omega (omega (lt))))
+
+pub chroma_step : (x y m : ℕ) (C T : List ℤ) (M : ℕ) (L Fu Fv : List ℕ) (s p : ℕ) → m ≤ 3 → big_mode m ≡ M
+    → ((k : ℕ) → 256 ≤ k → k < 384 → get_or C k (pos 0) ≡ get_or T k (pos 0))
+    → 832 ≤ length L → 9 ≤ s → s + 1 ≤ p → Holds 8 9 s p Fu → Holds 8 9 s p Fv
+    → EdgeSame x y m 8 s 551 p L Fu → EdgeSame x y m 8 s 567 p L Fv
+    → Step y 551 8 9 s p (chroma x y m C L) Fu (predict_intra_chroma_plane Fu p s M T 16)
+      × Step y 567 8 9 s p (chroma x y m C L) Fv (predict_intra_chroma_plane Fv p s M T 20)
+      × Local (λ k. k < 584) L (chroma x y m C L)
+unfolding predict_intra_chroma_plane for_count
+chroma_step x y m C T M L Fu Fv s p small mode same long wide far hu hv eu ev =
+    let P1 : List ℕ = pred_at x y m L 584 8 in
+    let P2 : List ℕ = pred_at x y m P1 600 8 in
+    let R1 : List ℕ = spec_residual8 T 584 32 16 P2 in
+    let R2 : List ℕ = spec_residual8 T 600 32 20 R1 in
+    let V : List ℕ = chroma x y m C L in
+    let v_is : R2 ≡ V = sym (chroma_is x y m C T L same) in
+    let K : ℕ → ℕ → Type 0 = Kept y 8 in
+    let in_k : (r c : ℕ) → 1 ≤ r → r ≤ 8 → 1 ≤ c → c ≤ 8 → K r c = λ r c lo lr lo' lc. (lr, lo', lc, inr lo) in
+    let l1 = pred_at_local 551 584 L omega (omega (long)) x y m small in
+    let l2 = pred_at_local 567 600 P1 omega (omega (long, l1.len)) x y m small in
+    let l3 = res8_local 551 584 P2 omega (omega (long, l1.len, l2.len)) T 16 in
+    let l4 = res8_local 567 600 R1 omega (omega (long, l1.len, l2.len, l3.len)) T 20 in
+    let gu : Two = two_at 551 8 9 s p omega wide in
+    let gv : Two = two_at 567 8 9 s p omega wide in
+    let ru : (b : List ℕ) → length b ≡ length L → Room gu b Fu = λ b e r c lr lc. (omega (lr, lc, e, long), hu r c (omega (lr)) lc) in
+    let rv : (b : List ℕ) → length b ≡ length L → Room gv b Fv = λ b e r c lr lc. (omega (lr, lc, e, long), hv r c (omega (lr)) lc) in
+    let u_far : (r c : ℕ) → r < 9 → c < 9 → Far 567 (551 + r * 32 + c) = λ r c lr lc r' c' a b d e h. omega (h, lr, lc, a, b, d, e) in
+    let v_far : (r c : ℕ) → r < 9 → c < 9 → Far 551 (567 + r * 32 + c) = λ r c lr lc r' c' a b d e h. omega (h, lr, lc, a, b, d, e) in
+    let e2 : length P2 ≡ length L = l2.len ∙ l1.len in
+    let u1 = sim_pred_at 551 8 9 s p omega wide L Fu (ru L refl) far omega (inr refl) x y m M 584 small mode refl eu in
+    let u2 = rebase gu K (Far 567) L Fu P1 _ P2 u_far l2 u1 in
+    let u3 = res8 gu P2 Fu 584 p (ru P2 e2) omega omega omega (omega (far)) K in_k T 16 P2 _ u2 in
+    let u4 = rebase gu K (Far 567) P2 Fu R1 _ R2 u_far l4 u3 in
+    let ev1 : EdgeSame x y m 8 s 567 p P1 Fv =
+        edge_moved x y m 8 s 567 p L P1 Fv (λ r c lr lc w. l1.kept (567 + r * 32 + c) (v_far r c (omega (lr)) (omega (lc)))) ev in
+    let v1 = sim_pred_at 567 8 9 s p omega wide P1 Fv (rv P1 l1.len) far omega (inr refl) x y m M 600 small mode refl ev1 in
+    let v2 = rebase gv K (Far 551) P1 Fv P2 _ R1 v_far l3 v1 in
+    let v3 = res8 gv R1 Fv 600 p (rv R1 (l3.len ∙ e2)) omega omega omega (omega (far)) K in_k T 20 R1 _ v2 in
+    let low5 : (k : ℕ) → k < 584 → Far 551 k = λ k lt r c a b d e h. omega (h, lt, a, b, d, e) in
+    let low6 : (k : ℕ) → k < 584 → Far 567 k = λ k lt r c a b d e h. omega (h, lt, a, b, d, e) in
+    transport (λ i. Step y 551 8 9 s p (v_is i) Fu (predict_intra_chroma_plane Fu p s M T 16)
+                    × Step y 567 8 9 s p (v_is i) Fv (predict_intra_chroma_plane Fv p s M T 20)
+                    × Local (λ k. k < 584) L (v_is i))
+      ( plane8 551 s p wide y _ Fu R2 _ u4, plane8 567 s p wide y _ Fv R2 _ v3
+      , record {
+          len = l4.len ∙ l3.len ∙ e2;
+          bytes = λ b. l4.bytes (l3.bytes (l2.bytes (l1.bytes b)));
+          kept = λ k lt. l4.kept k (low6 k lt) ∙ l3.kept k (low5 k lt) ∙ l2.kept k (low6 k lt) ∙ l1.kept k (low5 k lt);
+        } )

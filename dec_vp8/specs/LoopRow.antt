@@ -1,0 +1,555 @@
+-- The loop filter of one macroblock and of one row: `DoFilter` and `FilterRow` against the bodies of
+-- the specification's `filter_row_normal` and `filter_row_simple` (spec_vp8/specs/LoopFilter.antt).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from Rattle.dec_common.types use VP8Io
+from Rattle.dec_vp8l.specs use AlphaBetween, CodedRows, RawRows, plane_of
+from Rattle.dec_vp8l.types use alpha_dec-AlphaState as AlphaState
+from RattleOwnership.References use RefValue
+from std.Path use ap, subst, sym, transport, ◌∙◌
+from RattleIntegers.Integer use eqb_ℤ
+from RattleIntegers.Proofs.Integer use eq_of_parts, integers
+from Rattle.dsp_dec.specs.Filter use Limits, three_edges
+from Rattle.webp_spec_vp8.specs.Basics use for_count, for_range, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.Header use LoopFilterHdr, SegmentHdr
+from Rattle.webp_spec_vp8.specs.LoopFilter use
+    FilterParams, calculate_filter_parameters, filter_mb_edge_loop, filter_row_normal, filter_row_simple,
+    filter_simple_edge_loop, filter_subblock_edge_loop, loopfilter_process_row
+from Rattle.webp_spec_vp8.specs.ModeMV use B_PRED, MbInfo, mb_info_zero
+from Rattle.webp_spec_vp8.specs.Predict use Geom, Img
+from Rattle.dec_vp8.specs.Strength use HoldsLimits
+from Rattle.dec_vp8.specs.Codes use for_same
+from Rattle.core.specs.Lemmas.Unsafe.Elements use has_some
+from Rattle.dec_vp8.specs.TokenLaws use bool_cases
+from Rattle.dec_vp8.types use vp8i_dec-VP8Decoder as VP8Decoder, vp8i_dec-VP8FInfo as VP8FInfo
+
+-- ---- One plane of one macroblock
+
+-- Which edges: the left and the top one (not at the frame's border), and the inner ones.
+pub record Edges : Type 0 where
+  pub left : Bool
+  pub top : Bool
+  pub inner : Bool
+
+-- The luma plane under the normal filter; the macroblock's first pixel is `p`.
+abbrev pub luma_normal : (s : ℕ) (E I H : ℤ) (e : Edges) (p : ℕ) (b : List ℕ) → List ℕ
+luma_normal s E I H e p b =
+    if not (eqb_ℤ E (pos 0)) then
+      (let b : List ℕ = if e.left then filter_mb_edge_loop b p 1 s (E +ℤ pos 2) I H 2 else b in
+        let b : List ℕ = if e.inner then three_edges (λ b src. filter_subblock_edge_loop b src 1 s E I H 2) b p 1 else b in
+        let b : List ℕ = if e.top then filter_mb_edge_loop b p s 1 (E +ℤ pos 2) I H 2 else b in
+        if e.inner then three_edges (λ b src. filter_subblock_edge_loop b src s 1 E I H 2) b p s else b)
+    else b
+
+-- A chroma plane under the normal filter.
+abbrev pub chroma_normal : (s : ℕ) (E I H : ℤ) (e : Edges) (p : ℕ) (b : List ℕ) → List ℕ
+chroma_normal s E I H e p b =
+    if not (eqb_ℤ E (pos 0)) then
+      (let b : List ℕ = if e.left then filter_mb_edge_loop b p 1 s (E +ℤ pos 2) I H 1 else b in
+        let b : List ℕ = if e.inner then filter_subblock_edge_loop b (p + 4) 1 s E I H 1 else b in
+        let b : List ℕ = if e.top then filter_mb_edge_loop b p s 1 (E +ℤ pos 2) I H 1 else b in
+        if e.inner then filter_subblock_edge_loop b (p + 4 * s) s 1 E I H 1 else b)
+    else b
+
+-- The luma plane under the simple filter.
+abbrev pub luma_simple : (s : ℕ) (E I : ℤ) (e : Edges) (p : ℕ) (b : List ℕ) → List ℕ
+luma_simple s E I e p b =
+    if not (eqb_ℤ E (pos 0)) then
+      (let outer : ℤ = (E +ℤ pos 2) *ℤ pos 2 +ℤ I in
+        let within : ℤ = E *ℤ pos 2 +ℤ I in
+        let b : List ℕ = if e.left then filter_simple_edge_loop b p 1 s outer else b in
+        let b : List ℕ = if e.inner then three_edges (λ b src. filter_simple_edge_loop b src 1 s within) b p 1 else b in
+        let b : List ℕ = if e.top then filter_simple_edge_loop b p s 1 outer else b in
+        if e.inner then three_edges (λ b src. filter_simple_edge_loop b src s 1 within) b p s else b)
+    else b
+
+-- ---- The specification's rows, by these
+
+-- The edges of the macroblock in column `col` of row `row`.
+abbrev pub edges_of : (m : MbInfo) (row col : ℕ) → Edges
+edges_of m row col =
+    record { left = not (eqb col 0); top = not (eqb row 0); inner = not (eqb m.eob_mask 0) || eqb m.y_mode B_PRED }
+
+abbrev pub normal_turn : (g : Geom) (seg : SegmentHdr) (lf : LoopFilterHdr) (row : ℕ) (mbi : List MbInfo) (col : ℕ) (img : Img) → Img
+normal_turn g seg lf row mbi col img =
+    let m : MbInfo = get_or mbi col mb_info_zero in
+    let fp : FilterParams = calculate_filter_parameters seg lf m in
+    record {
+      y = luma_normal g.stride fp.edge_limit fp.interior_limit fp.hev_threshold (edges_of m row col)
+            (g.y_origin + (g.stride * row + col) * 16) img.y;
+      u = chroma_normal g.uv_stride fp.edge_limit fp.interior_limit fp.hev_threshold (edges_of m row col)
+            (g.uv_origin + (g.uv_stride * row + col) * 8) img.u;
+      v = chroma_normal g.uv_stride fp.edge_limit fp.interior_limit fp.hev_threshold (edges_of m row col)
+            (g.uv_origin + (g.uv_stride * row + col) * 8) img.v;
+    }
+
+-- A choice between images, plane by plane.
+img_if : (c : Bool) (a b : Img)
+    → (if c then a else b)
+      ≡ record { y = if c then a.y else b.y; u = if c then a.u else b.u; v = if c then a.v else b.v }
+img_if true a b = refl
+img_if false a b = refl
+
+-- ---- The contract of `DoFilter`
+
+-- `DoFilter`, where `info` is the macroblock's entry in `dec->f_info`: whatever parameters `(E, I, H)` the entry
+-- holds, each plane of the cache is filtered as the specification filters that macroblock. The
+-- simple filter (type 1) leaves the chroma planes.
+abbrev pub FiltersMb : (f_info : List VP8FInfo) (filter_type mb_x mb_y id s us oy ou ov : ℕ)
+    (y0 u0 v0 y' u' v' : List ℕ) → Type 0
+FiltersMb f_info filter_type mb_x mb_y id s us oy ou ov y0 u0 v0 y' u' v' =
+    (info : VP8FInfo) (E I H : ℤ) → get_elem? f_info mb_x ≡ Some info → HoldsLimits E I H info
+    → let e : Edges = record { left = not (eqb mb_x 0); top = not (eqb mb_y 0); inner = info.f_inner } in
+      (filter_type ≡ 1
+        → (y' ≡ luma_simple s E I e (oy + id * 16 * s + mb_x * 16) y0) × (u' ≡ u0) × (v' ≡ v0))
+      × (filter_type ≢ 1
+        → (y' ≡ luma_normal s E I H e (oy + id * 16 * s + mb_x * 16) y0)
+          × (u' ≡ chroma_normal us E I H e (ou + id * 8 * us + mb_x * 8) u0)
+          × (v' ≡ chroma_normal us E I H e (ov + id * 8 * us + mb_x * 8) v0))
+
+-- ---- The specification's rows are folds of the planes' filters
+
+unfolded_normal : (g : Geom) (seg : SegmentHdr) (lf : LoopFilterHdr) (row col : ℕ) (m : MbInfo) (img : Img) → Img
+unfolded_normal g seg lf row col m img =
+    let stride : ℕ = g.stride in
+    let uv_stride : ℕ = g.uv_stride in
+    let py : ℕ = g.y_origin + (stride * row + col) * 16 in
+    let pu : ℕ = g.uv_origin + (uv_stride * row + col) * 8 in
+    let fp : FilterParams = calculate_filter_parameters seg lf m in
+    let E : ℤ = fp.edge_limit in
+    let I : ℤ = fp.interior_limit in
+    let H : ℤ = fp.hev_threshold in
+    if not (eqb_ℤ E (pos 0)) then
+      (let img : Img =
+          if not (eqb col 0) then
+            record {
+              y = filter_mb_edge_loop img.y py 1 stride (E +ℤ pos 2) I H 2;
+              u = filter_mb_edge_loop img.u pu 1 uv_stride (E +ℤ pos 2) I H 1;
+              v = filter_mb_edge_loop img.v pu 1 uv_stride (E +ℤ pos 2) I H 1;
+            }
+          else img in
+        let img : Img =
+          if not (eqb m.eob_mask 0) || eqb m.y_mode B_PRED then
+            record {
+              y = three_edges (λ b src. filter_subblock_edge_loop b src 1 stride E I H 2) img.y py 1;
+              u = filter_subblock_edge_loop img.u (pu + 4) 1 uv_stride E I H 1;
+              v = filter_subblock_edge_loop img.v (pu + 4) 1 uv_stride E I H 1;
+            }
+          else img in
+        let img : Img =
+          if not (eqb row 0) then
+            record {
+              y = filter_mb_edge_loop img.y py stride 1 (E +ℤ pos 2) I H 2;
+              u = filter_mb_edge_loop img.u pu uv_stride 1 (E +ℤ pos 2) I H 1;
+              v = filter_mb_edge_loop img.v pu uv_stride 1 (E +ℤ pos 2) I H 1;
+            }
+          else img in
+        if not (eqb m.eob_mask 0) || eqb m.y_mode B_PRED then
+          record {
+            y = three_edges (λ b src. filter_subblock_edge_loop b src stride 1 E I H 2) img.y py stride;
+            u = filter_subblock_edge_loop img.u (pu + 4 * uv_stride) uv_stride 1 E I H 1;
+            v = filter_subblock_edge_loop img.v (pu + 4 * uv_stride) uv_stride 1 E I H 1;
+          }
+        else img)
+    else img
+
+-- The same choices made once for the three planes or for each plane.
+by_planes : (g : Geom) (seg : SegmentHdr) (lf : LoopFilterHdr) (row : ℕ) (mbi : List MbInfo) (col : ℕ) (img : Img)
+    → unfolded_normal g seg lf row col (get_or mbi col mb_info_zero) img ≡ normal_turn g seg lf row mbi col img
+unfolding unfolded_normal
+by_planes g seg lf row mbi col img =
+    let m : MbInfo = get_or mbi col mb_info_zero in
+    let E : ℤ = (calculate_filter_parameters seg lf m).edge_limit in
+    elim (bool_cases (not (eqb_ℤ E (pos 0)))) [
+      inr off ↦ grind only (off)
+    | inl on ↦
+        elim (bool_cases (not (eqb col 0))) [
+          inl l ↦ elim (bool_cases (not (eqb m.eob_mask 0) || eqb m.y_mode B_PRED)) [
+            inl i ↦ elim (bool_cases (not (eqb row 0))) [ inl t ↦ simp (on, l, i, t) refl | inr t ↦ simp (on, l, i, t) refl ]
+          | inr i ↦ elim (bool_cases (not (eqb row 0))) [ inl t ↦ simp (on, l, i, t) refl | inr t ↦ simp (on, l, i, t) refl ]
+          ]
+        | inr l ↦ elim (bool_cases (not (eqb m.eob_mask 0) || eqb m.y_mode B_PRED)) [
+            inl i ↦ elim (bool_cases (not (eqb row 0))) [ inl t ↦ simp (on, l, i, t) refl | inr t ↦ simp (on, l, i, t) refl ]
+          | inr i ↦ elim (bool_cases (not (eqb row 0))) [ inl t ↦ simp (on, l, i, t) refl | inr t ↦ simp (on, l, i, t) refl ]
+          ]
+        ]
+    ]
+
+pub normal_row : (g : Geom) (y u v : List ℕ) (seg : SegmentHdr) (lf : LoopFilterHdr) (row : ℕ) (mbi : List MbInfo)
+    → filter_row_normal g y u v seg lf row mbi
+      ≡ for_range 0 (length mbi) (record { y = y; u = u; v = v }) (normal_turn g seg lf row mbi)
+unfolding filter_row_normal unfolded_normal
+normal_row g y u v seg lf row mbi =
+    for_same (length mbi - 0) 0 (record { y = y; u = u; v = v }) _ (normal_turn g seg lf row mbi)
+      (λ col img lo hi. by_planes g seg lf row mbi col img)
+
+abbrev pub simple_turn : (g : Geom) (seg : SegmentHdr) (lf : LoopFilterHdr) (row : ℕ) (mbi : List MbInfo) (col : ℕ) (y : List ℕ) → List ℕ
+simple_turn g seg lf row mbi col y =
+    let m : MbInfo = get_or mbi col mb_info_zero in
+    let fp : FilterParams = calculate_filter_parameters seg lf m in
+    luma_simple g.stride fp.edge_limit fp.interior_limit (edges_of m row col) (g.y_origin + (g.stride * row + col) * 16) y
+
+pub simple_row : (g : Geom) (y : List ℕ) (seg : SegmentHdr) (lf : LoopFilterHdr) (row : ℕ) (mbi : List MbInfo)
+    → filter_row_simple g y seg lf row mbi ≡ for_range 0 (length mbi) y (simple_turn g seg lf row mbi)
+unfolding filter_row_simple
+simple_row g y seg lf row mbi = refl
+
+-- ---- The contract of `FilterRow`
+
+-- The entries of `dec->f_info` for the columns `lo` to `hi` hold the parameters `P` of the
+-- macroblocks, and `inner` says which have their inner edges filtered.
+abbrev pub RowHolds : (f_info : List VP8FInfo) (lo hi : ℕ) (P : ℕ → FilterParams) (inner : ℕ → Bool) → Type 0
+RowHolds f_info lo hi P inner =
+    (c : ℕ) (info : VP8FInfo) → lo ≤ c → c < hi → get_elem? f_info c ≡ Some info
+    → HoldsLimits (P c).edge_limit (P c).interior_limit (P c).hev_threshold info × (info.f_inner ≡ inner c)
+
+abbrev pub at_col : (mb_y : ℕ) (inner : ℕ → Bool) (c : ℕ) → Edges
+at_col mb_y inner c = record { left = not (eqb c 0); top = not (eqb mb_y 0); inner = inner c }
+
+-- `FilterRow` over the columns from `lo`, `n` of them: each plane of the cache goes through the
+-- macroblocks' filters from left to right.
+abbrev pub FiltersRow : (f_info : List VP8FInfo) (filter_type lo n mb_y id s us oy ou ov : ℕ)
+    (y0 u0 v0 y' u' v' : List ℕ) → Type 0
+FiltersRow f_info filter_type lo n mb_y id s us oy ou ov y0 u0 v0 y' u' v' =
+    (P : ℕ → FilterParams) (inner : ℕ → Bool) → RowHolds f_info lo (lo + n) P inner
+    → (filter_type ≡ 1
+        → (y' ≡ for_count n lo y0
+              (λ c. luma_simple s (P c).edge_limit (P c).interior_limit (at_col mb_y inner c) (oy + id * 16 * s + c * 16)))
+          × (u' ≡ u0) × (v' ≡ v0))
+      × (filter_type ≢ 1
+        → (y' ≡ for_count n lo y0
+              (λ c. luma_normal s (P c).edge_limit (P c).interior_limit (P c).hev_threshold (at_col mb_y inner c)
+                (oy + id * 16 * s + c * 16)))
+          × (u' ≡ for_count n lo u0
+              (λ c. chroma_normal us (P c).edge_limit (P c).interior_limit (P c).hev_threshold (at_col mb_y inner c)
+                (ou + id * 8 * us + c * 8)))
+          × (v' ≡ for_count n lo v0
+              (λ c. chroma_normal us (P c).edge_limit (P c).interior_limit (P c).hev_threshold (at_col mb_y inner c)
+                (ov + id * 8 * us + c * 8))))
+
+-- One more turn of a loop, at its end.
+pub for_last : {S : Type 0} (n i : ℕ) (s : S) (f : ℕ → S → S) → for_count (suc n) i s f ≡ f (i + n) (for_count n i s f)
+unfolding for_count
+for_last zero i s f = let e : i ≡ i + 0 = omega in ap (λ k. f k s) e
+for_last (suc n) i s f =
+    let e : suc i + n ≡ i + suc n = omega in
+    for_last n (suc i) (f i s) f ∙ ap (λ k. f k (for_count n (suc i) (f i s) f)) e
+
+-- The caches when the loop of `FilterRow` is at column `x`.
+abbrev pub FilterRowInv : (f_info : List VP8FInfo) (filter_type lo hi mb_y id s us oy ou ov : ℕ)
+    (y0 u0 v0 : List ℕ) (x : ℕ) (y' u' v' : List ℕ) → Type 0
+FilterRowInv f_info filter_type lo hi mb_y id s us oy ou ov y0 u0 v0 x y' u' v' =
+    (lo ≤ x) × (x ≤ lo + (hi - lo))
+    × FiltersRow f_info filter_type lo (x - lo) mb_y id s us oy ou ov y0 u0 v0 y' u' v'
+
+pub row_start : (f_info : List VP8FInfo) (filter_type lo hi mb_y id s us oy ou ov : ℕ) (y0 u0 v0 : List ℕ)
+    → FilterRowInv f_info filter_type lo hi mb_y id s us oy ou ov y0 u0 v0 lo y0 u0 v0
+unfolding for_count
+row_start f_info filter_type lo hi mb_y id s us oy ou ov y0 u0 v0 =
+    let none : 0 ≡ lo - lo = omega in
+    ( omega, omega
+    , subst (λ n. FiltersRow f_info filter_type lo n mb_y id s us oy ou ov y0 u0 v0 y0 u0 v0) none
+        (λ P inner holds. ((λ t. (refl, refl, refl)), (λ t. (refl, refl, refl)))) )
+
+pub row_next : (f_info : List VP8FInfo) (filter_type lo hi mb_y id s us oy ou ov : ℕ) (y0 u0 v0 : List ℕ) (x x' : ℕ)
+    (y1 u1 v1 y2 u2 v2 : List ℕ)
+    → FilterRowInv f_info filter_type lo hi mb_y id s us oy ou ov y0 u0 v0 x y1 u1 v1 → x < hi → x' ≡ x + 1
+    → x < length f_info
+    → FiltersMb f_info filter_type x mb_y id s us oy ou ov y1 u1 v1 y2 u2 v2
+    → FilterRowInv f_info filter_type lo hi mb_y id s us oy ou ov y0 u0 v0 x' y2 u2 v2
+row_next f_info filter_type lo hi mb_y id s us oy ou ov y0 u0 v0 x x' y1 u1 v1 y2 u2 v2 inv lt next inside one =
+    let n : ℕ = x - lo in
+    let more : suc n ≡ x' - lo = omega (next, inv.0) in
+    let at : lo + n ≡ x = omega (inv.0) in
+    ( omega (inv.0, next), omega (inv.0, lt, next)
+    , subst (λ n. FiltersRow f_info filter_type lo n mb_y id s us oy ou ov y0 u0 v0 y2 u2 v2) more
+        (λ P inner holds.
+          let before = inv.2 P inner (λ c info lo_c c_lt at_c. holds c info lo_c (omega (c_lt)) at_c) in
+          let there = has_some f_info x inside in
+          let info : VP8FInfo = there.0 in
+          let h = holds x info (inv.0) (omega (at)) there.1 in
+          let turn = one info (P x).edge_limit (P x).interior_limit (P x).hev_threshold there.1 h.0 in
+          let e : record { left = not (eqb x 0); top = not (eqb mb_y 0); inner = info.f_inner } ≡ at_col mb_y inner x =
+              λ i. record { left = not (eqb x 0); top = not (eqb mb_y 0); inner = h.1 i } in
+          ( (λ simple.
+              let t = turn.0 simple in
+              let b = before.0 simple in
+              let F : ℕ → List ℕ → List ℕ =
+                  λ c. luma_simple s (P c).edge_limit (P c).interior_limit (at_col mb_y inner c) (oy + id * 16 * s + c * 16) in
+              ( t.0 ∙ (λ i. luma_simple s (P x).edge_limit (P x).interior_limit (e i) (oy + id * 16 * s + x * 16) (b.0 i))
+                ∙ ap (λ c. F c (for_count n lo y0 F)) (sym at) ∙ sym (for_last n lo y0 F)
+              , t.1 ∙ b.1, t.2 ∙ b.2 ))
+          , (λ normal.
+              let t = turn.1 normal in
+              let b = before.1 normal in
+              let F : ℕ → List ℕ → List ℕ =
+                  λ c. luma_normal s (P c).edge_limit (P c).interior_limit (P c).hev_threshold (at_col mb_y inner c)
+                         (oy + id * 16 * s + c * 16) in
+              let C : ℕ → ℕ → List ℕ → List ℕ =
+                  λ o c. chroma_normal us (P c).edge_limit (P c).interior_limit (P c).hev_threshold (at_col mb_y inner c)
+                           (o + id * 8 * us + c * 8) in
+              let chroma : (o : ℕ) (w0 w1 w2 : List ℕ) → w1 ≡ for_count n lo w0 (C o)
+                      → w2 ≡ chroma_normal us (P x).edge_limit (P x).interior_limit (P x).hev_threshold
+                              (record { left = not (eqb x 0); top = not (eqb mb_y 0); inner = info.f_inner })
+                              (o + id * 8 * us + x * 8) w1
+                      → w2 ≡ for_count (suc n) lo w0 (C o) =
+                  λ o w0 w1 w2 b_is t_is.
+                    t_is
+                    ∙ (λ i. chroma_normal us (P x).edge_limit (P x).interior_limit (P x).hev_threshold (e i)
+                              (o + id * 8 * us + x * 8) (b_is i))
+                    ∙ ap (λ c. C o c (for_count n lo w0 (C o))) (sym at) ∙ sym (for_last n lo w0 (C o)) in
+              ( t.0
+                ∙ (λ i. luma_normal s (P x).edge_limit (P x).interior_limit (P x).hev_threshold (e i)
+                          (oy + id * 16 * s + x * 16) (b.0 i))
+                ∙ ap (λ c. F c (for_count n lo y0 F)) (sym at) ∙ sym (for_last n lo y0 F)
+              , chroma ou u0 u1 u2 b.1 t.1, chroma ov v0 v1 v2 b.2 t.2 )) )) )
+
+pub row_done : (f_info : List VP8FInfo) (filter_type lo hi mb_y id s us oy ou ov : ℕ) (y0 u0 v0 : List ℕ) (x : ℕ)
+    (y1 u1 v1 : List ℕ) → FilterRowInv f_info filter_type lo hi mb_y id s us oy ou ov y0 u0 v0 x y1 u1 v1 → hi ≤ x
+    → FiltersRow f_info filter_type lo (hi - lo) mb_y id s us oy ou ov y0 u0 v0 y1 u1 v1
+row_done f_info filter_type lo hi mb_y id s us oy ou ov y0 u0 v0 x y1 u1 v1 inv past =
+    let all : x - lo ≡ hi - lo = omega (inv.0, inv.1, past) in
+    subst (λ n. FiltersRow f_info filter_type lo n mb_y id s us oy ou ov y0 u0 v0 y1 u1 v1) all inv.2
+
+-- ---- `FinishRow` and `VP8ProcessRow`
+
+-- `n` bytes `buf[src ..]` stored at `buf[dst ..]` one after the other, within one buffer.
+abbrev pub copied_in : (n dst src : ℕ) (buf : List ℕ) → List ℕ
+copied_in n dst src buf = for_count n 0 buf (λ i b. set b (dst + i) (get_or b (src + i) 0))
+
+-- `kFilterExtraRows[filter_type]`: the pixel rows kept back because the next row's filter still
+-- changes them.
+abbrev pub extra_rows : (filter_type : ℕ) → ℕ
+extra_rows filter_type = get_or (0 ∷ 2 ∷ 8 ∷ []) filter_type 0
+
+-- A row of macroblocks filtered in one plane of the cache: `FiltersRow` as a function.
+abbrev pub row_luma : (P : ℕ → FilterParams) (inner : ℕ → Bool) (filter_type lo n mb_y at s : ℕ) (b : List ℕ) → List ℕ
+row_luma P inner filter_type lo n mb_y at s b =
+    if eqb filter_type 1 then
+      for_count n lo b (λ c. luma_simple s (P c).edge_limit (P c).interior_limit (at_col mb_y inner c) (at + c * 16))
+    else
+      for_count n lo b
+        (λ c. luma_normal s (P c).edge_limit (P c).interior_limit (P c).hev_threshold (at_col mb_y inner c) (at + c * 16))
+
+abbrev pub row_chroma : (P : ℕ → FilterParams) (inner : ℕ → Bool) (filter_type lo n mb_y at s : ℕ) (b : List ℕ) → List ℕ
+row_chroma P inner filter_type lo n mb_y at s b =
+    if eqb filter_type 1 then b
+    else
+      for_count n lo b
+        (λ c. chroma_normal s (P c).edge_limit (P c).interior_limit (P c).hev_threshold (at_col mb_y inner c) (at + c * 8))
+
+-- "rotate top samples if needed": the last `rows` pixel rows of the cache go in front of it, after
+-- the cache's last slot and unless the frame ends. `at` is the plane's first pixel in slot 0,
+-- `deep` the height of a slot.
+abbrev pub turned_cache : (go : Bool) (rows deep at id s : ℕ) (b : List ℕ) → List ℕ
+turned_cache go rows deep at id s b =
+    if go then copied_in (rows * s) (at - rows * s) (at - rows * s + id * deep * s + deep * s) b else b
+
+abbrev pub turns_cache : (d : VP8Decoder) → Bool
+turns_cache d = eqb (d.thread_ctx.id + 1) d.num_caches && ltb d.thread_ctx.mb_y (d.br_mb_y - 1)
+
+-- The caches after `FinishRow`, from those before it. Without alpha data: a failing alpha plane
+-- ends the function before the rotation. (`io->put` cannot change the caches.)
+abbrev pub CachesFinished : (d : VP8Decoder) (filter_it : Bool) (mb_y : ℕ) (f_info : List VP8FInfo)
+    (y0 u0 v0 y' u' v' : List ℕ) → Type 0
+CachesFinished d filter_it mb_y f_info y0 u0 v0 y' u' v' =
+    let lo : ℕ = d.tl_mb_x in
+    let n : ℕ = d.br_mb_x - d.tl_mb_x in
+    let id : ℕ = d.thread_ctx.id in
+    let s : ℕ = d.cache_y_stride in
+    let us : ℕ = d.cache_uv_stride in
+    let rows : ℕ = extra_rows d.filter_type in
+    let go : Bool = eqb (id + 1) d.num_caches && ltb mb_y (d.br_mb_y - 1) in
+    (P : ℕ → FilterParams) (inner : ℕ → Bool) → (filter_it ≡ true → RowHolds f_info lo (lo + n) P inner)
+    → let fy : List ℕ = if filter_it then row_luma P inner d.filter_type lo n mb_y (d.cache_y_off + id * 16 * s) s y0 else y0 in
+      let fu : List ℕ = if filter_it then row_chroma P inner d.filter_type lo n mb_y (d.cache_u_off + id * 8 * us) us u0 else u0 in
+      let fv : List ℕ = if filter_it then row_chroma P inner d.filter_type lo n mb_y (d.cache_v_off + id * 8 * us) us v0 else v0 in
+      (y' ≡ turned_cache go rows 16 d.cache_y_off id s fy)
+      × (u' ≡ turned_cache go (rows / 2) 8 d.cache_u_off id us fu)
+      × (v' ≡ turned_cache go (rows / 2) 8 d.cache_v_off id us fv)
+
+-- There is no alpha plane, or its rows were decoded: `FinishRow` ends early with false where they are not.
+abbrev pub NoAlphaError : (d0 : VP8Decoder) (r : Bool) → Type 0
+NoAlphaError d0 r = (d0.alpha_data ≡ None) ⊎ (r ≡ true)
+
+abbrev pub FinishesRow : (d0 d : VP8Decoder) (r : Bool) → Type 0
+FinishesRow d0 d r =
+    NoAlphaError d0 r
+    → CachesFinished d0 d0.thread_ctx.filter_row d0.thread_ctx.mb_y d0.f_info d0.cache_y d0.cache_u d0.cache_v
+        d.cache_y d.cache_u d.cache_v
+
+-- `FinishRow` writes nothing of the decoder but the caches and the alpha decoder's state.
+abbrev pub KeptFinish : (d0 d : VP8Decoder) (r : Bool) → Type 0
+KeptFinish d0 d r =
+    NoAlphaError d0 r → d ≡ record d0 { cache_y = d.cache_y; cache_u = d.cache_u; cache_v = d.cache_v; alpha = d.alpha }
+
+-- ---- What `FinishRow` hands to `io->put`
+
+-- The ghost member `Puts` of the hooks: before, `io`, `y`, `u`, `v`, `a`, the result, after.
+abbrev pub PutsRel : Type 0 → Type 1
+PutsRel S = S → VP8Io → List ℕ → List ℕ → List ℕ → Option (List ℕ) → Bool → S → Type 0
+
+-- The lines above row `mb_y` that were held back, the first pixel row of the call, and the end: the
+-- lines that the next row's filter still changes are held back, unless the frame ends here.
+abbrev pub held_above : (rows mb_y : ℕ) → ℕ
+held_above rows mb_y = if eqb mb_y 0 then 0 else rows
+abbrev pub rows_from : (rows mb_y : ℕ) → ℕ
+rows_from rows mb_y = mb_y * 16 - held_above rows mb_y
+abbrev pub rows_to : (rows mb_y br_mb_y crop_bottom : ℕ) → ℕ
+rows_to rows mb_y br_mb_y crop_bottom = min ((mb_y + 1) * 16 - (if ltb mb_y (br_mb_y - 1) then rows else 0)) crop_bottom
+
+abbrev pub io_for : (io : VP8Io) (first last : ℕ) → VP8Io
+io_for io first last = record io { mb_y = first; mb_w = io.crop_right; mb_h = last - first }
+
+-- The state of the alpha decoder before its first call (`AlphaState::new`), whatever the chunk is.
+abbrev pub AlphaFresh : AlphaState → Type 0
+AlphaFresh st = (dat : List ℕ) (io : VP8Io) → AlphaBetween st dat io 0
+
+-- The one call of `io->put` in `FinishRow`, for the lines `first .. last`: it gave `r`.
+abbrev pub GivesRow : {S : Type 0} (Puts : PutsRel S) (d : VP8Decoder) (io0 io : VP8Io) (h0 h : S) (r : Bool) → Type 0
+GivesRow {S} Puts d io0 io h0 h r =
+    let rows : ℕ = extra_rows d.filter_type in
+    let mb_y : ℕ = d.thread_ctx.mb_y in
+    let up : ℕ = held_above rows mb_y in
+    let first : ℕ = rows_from rows mb_y in
+    let last : ℕ = rows_to rows mb_y d.br_mb_y io0.crop_bottom in
+    let lo : ℕ = d.tl_mb_x in
+    let n : ℕ = d.br_mb_x - d.tl_mb_x in
+    let id : ℕ = d.thread_ctx.id in
+    let s : ℕ = d.cache_y_stride in
+    let us : ℕ = d.cache_uv_stride in
+    let flt : Bool = d.thread_ctx.filter_row in
+    (a : Option (List ℕ)) × (d.alpha_data ≡ None → a ≡ None) × (d.alpha_data ≢ None → a ≢ None)
+    × (io ≡ io_for io0 first last)
+    × ((P : ℕ → FilterParams) (inner : ℕ → Bool) → (flt ≡ true → RowHolds d.f_info lo (lo + n) P inner)
+      → Puts h0 io
+          (drop (d.cache_y_off - up * s + id * 16 * s)
+            (if flt then row_luma P inner d.filter_type lo n mb_y (d.cache_y_off + id * 16 * s) s d.cache_y else d.cache_y))
+          (drop (d.cache_u_off - (up / 2) * us + id * 8 * us)
+            (if flt then row_chroma P inner d.filter_type lo n mb_y (d.cache_u_off + id * 8 * us) us d.cache_u else d.cache_u))
+          (drop (d.cache_v_off - (up / 2) * us + id * 8 * us)
+            (if flt then row_chroma P inner d.filter_type lo n mb_y (d.cache_v_off + id * 8 * us) us d.cache_v else d.cache_v))
+          a r h)
+
+-- Where `io` crops nothing at the top and at the left. `io->put` is called once, with the filtered
+-- caches from the first line on that was held back, if there are rows to give; or not at all. The
+-- alternative with false is an alpha plane that cannot be decoded: then there is no call.
+abbrev pub HandsRow : {S : Type 0} (Puts : PutsRel S) (d : VP8Decoder) (io0 io : VP8Io) (h0 h : S) (r : Bool) → Type 0
+HandsRow {S} Puts d io0 io h0 h r =
+    let rows : ℕ = extra_rows d.filter_type in
+    let mb_y : ℕ = d.thread_ctx.mb_y in
+    let first : ℕ = rows_from rows mb_y in
+    let last : ℕ = rows_to rows mb_y d.br_mb_y io0.crop_bottom in
+    io0.crop_left ≡ 0 → io0.crop_top ≡ 0
+    → (last ≤ first → (r ≡ true) × (h ≡ h0) × (io ≡ io0))
+      × (first < last
+        → ((r ≡ false) × (d.alpha_data ≢ None) × (h ≡ h0) × (io ≡ io0))
+          ⊎ GivesRow Puts d io0 io h0 h r)
+
+-- `Puts`, and the alpha rows of the call are `a1`.
+abbrev pub WithRows : {S : Type 0} (Puts : PutsRel S) (a1 : Option (List ℕ)) → PutsRel S
+WithRows Puts a1 h io y u v a r h' = Puts h io y u v a r h' × (a ≡ a1)
+
+pub gives_map : {S : Type 0} (Puts Puts' : PutsRel S) (d : VP8Decoder) (io0 io : VP8Io) (h0 h : S) (r : Bool)
+    → ((y u v : List ℕ) (a : Option (List ℕ)) → Puts h0 io y u v a r h → Puts' h0 io y u v a r h)
+    → GivesRow Puts d io0 io h0 h r → GivesRow Puts' d io0 io h0 h r
+gives_map Puts Puts' d io0 io h0 h r f g = (g.0, g.1, g.2, g.3, (λ P inner holds. f _ _ _ g.0 (g.4 P inner holds)))
+
+pub without_rows : {S : Type 0} (Puts : PutsRel S) (d : VP8Decoder) (io0 io : VP8Io) (h0 h : S) (r : Bool) (a1 : Option (List ℕ))
+    → GivesRow (WithRows Puts a1) d io0 io h0 h r → GivesRow Puts d io0 io h0 h r
+without_rows Puts d io0 io h0 h r a1 g = gives_map (WithRows Puts a1) Puts d io0 io h0 h r (λ y u v a put. put.0) g
+
+-- The alpha rows of that call, where the decoder has an alpha chunk `dat`: `VP8DecompressAlphaRows` is called
+-- once, for the lines of the call; `RawRows` and `CodedRows` are its clauses (dec_vp8l/specs/Handed.antt). It
+-- gives nothing, and `io->put` is not called; or it gives the place `at` in the alpha plane, and `io->put` gets the
+-- plane from there on.
+abbrev pub AlphaRow : {S : Type 0} (Puts : PutsRel S) (d d' : VP8Decoder) (io0 io : VP8Io) (h0 h : S) (r : Bool) → Type 0
+AlphaRow {S} Puts d d' io0 io h0 h r =
+    let rows : ℕ = extra_rows d.filter_type in
+    let mb_y : ℕ = d.thread_ctx.mb_y in
+    let first : ℕ = rows_from rows mb_y in
+    let last : ℕ = rows_to rows mb_y d.br_mb_y io0.crop_bottom in
+    io0.crop_left ≡ 0 → io0.crop_top ≡ 0 → first < last → (dat : RefValue (List ℕ)) → d.alpha_data ≡ Some dat
+    → (place : Option ℕ)
+      × RawRows d.alpha dat.now io0 first (last - first) d'.alpha place
+      × CodedRows d.alpha dat.now io0 first (last - first) d'.alpha place
+      × (((place ≡ None) × (r ≡ false) × (h ≡ h0) × (io ≡ io0))
+        ⊎ ((at : ℕ) × (place ≡ Some at) × GivesRow (WithRows Puts (Some (drop at (plane_of d'.alpha)))) d io0 io h0 h r))
+
+-- `FiltersRow` gives the three functions.
+pub row_planes : (f_info : List VP8FInfo) (filter_type lo n mb_y id s us oy ou ov : ℕ) (y0 u0 v0 y' u' v' : List ℕ)
+    (P : ℕ → FilterParams) (inner : ℕ → Bool) → RowHolds f_info lo (lo + n) P inner
+    → FiltersRow f_info filter_type lo n mb_y id s us oy ou ov y0 u0 v0 y' u' v'
+    → (y' ≡ row_luma P inner filter_type lo n mb_y (oy + id * 16 * s) s y0)
+      × (u' ≡ row_chroma P inner filter_type lo n mb_y (ou + id * 8 * us) us u0)
+      × (v' ≡ row_chroma P inner filter_type lo n mb_y (ov + id * 8 * us) us v0)
+row_planes f_info filter_type lo n mb_y id s us oy ou ov y0 u0 v0 y' u' v' P inner holds port =
+    let ways : (filter_type ≡ 1) ⊎ (filter_type ≢ 1) = omega in
+    elim ways [
+      inl one ↦
+        let yes : eqb filter_type 1 ≡ true = grind (one) in
+        let p = (port P inner holds).0 one in
+        (p.0 ∙ simp (yes) refl, p.1 ∙ simp (yes) refl, p.2 ∙ simp (yes) refl)
+    | inr other ↦
+        let no : eqb filter_type 1 ≡ false = grind (other) in
+        let p = (port P inner holds).1 other in
+        (p.0 ∙ simp (no) refl, p.1 ∙ simp (no) refl, p.2 ∙ simp (no) refl)
+    ]
+
+-- A decided `if`.
+pub if_yes : {A : Type 0} (b : Bool) {x y : A} → b ≡ true → (if b then x else y) ≡ x
+if_yes true is = refl
+if_yes false is = absurd (grind (is))
+pub if_not : {A : Type 0} (b : Bool) {x y : A} → b ≡ false → (if b then x else y) ≡ y
+if_not true is = absurd (grind (is))
+if_not false is = refl
+
+-- `FiltersRow` as the two row functions.
+pub filtered_is : (f_info : List VP8FInfo) (ft lo n mb_y id s us oy ou ov : ℕ) (y0 u0 v0 y' u' v' : List ℕ)
+    → FiltersRow f_info ft lo n mb_y id s us oy ou ov y0 u0 v0 y' u' v'
+    → (P : ℕ → FilterParams) (inner : ℕ → Bool) → RowHolds f_info lo (lo + n) P inner
+    → (y' ≡ row_luma P inner ft lo n mb_y (oy + id * 16 * s) s y0)
+      × (u' ≡ row_chroma P inner ft lo n mb_y (ou + id * 8 * us) us u0)
+      × (v' ≡ row_chroma P inner ft lo n mb_y (ov + id * 8 * us) us v0)
+filtered_is f_info ft lo n mb_y id s us oy ou ov y0 u0 v0 y' u' v' f P inner holds =
+    let w = f P inner holds in
+    let pick : (b : Bool) → eqb ft 1 ≡ b
+          → (y' ≡ row_luma P inner ft lo n mb_y (oy + id * 16 * s) s y0)
+            × (u' ≡ row_chroma P inner ft lo n mb_y (ou + id * 8 * us) us u0)
+            × (v' ≡ row_chroma P inner ft lo n mb_y (ov + id * 8 * us) us v0)
+        = λ b is. (elim b as (λ b. eqb ft 1 ≡ b
+              → (y' ≡ row_luma P inner ft lo n mb_y (oy + id * 16 * s) s y0)
+                × (u' ≡ row_chroma P inner ft lo n mb_y (ou + id * 8 * us) us u0)
+                × (v' ≡ row_chroma P inner ft lo n mb_y (ov + id * 8 * us) us v0)) [
+            | true ↦ λ is. let one : ft ≡ 1 = grind (is) in
+                let r = w.0 one in
+                ( r.0 ∙ sym (if_yes _ is), r.1 ∙ sym (if_yes _ is)
+                , r.2 ∙ sym (if_yes _ is) )
+            | false ↦ λ is. let other : ft ≢ 1 = grind (is) in
+                let r = w.1 other in
+                ( r.0 ∙ sym (if_not _ is), r.1 ∙ sym (if_not _ is)
+                , r.2 ∙ sym (if_not _ is) ) ]) is in
+    pick (eqb ft 1) refl
+
+-- The relation at equal arguments.
+pub puts_same : {S : Type 0} (Puts : PutsRel S) (h0 h : S) {i1 i2 : VP8Io} {y1 y2 u1 u2 v1 v2 : List ℕ} {a1 a2 : Option (List ℕ)} {r1 r2 : Bool}
+    → i1 ≡ i2 → y1 ≡ y2 → u1 ≡ u2 → v1 ≡ v2 → a1 ≡ a2 → r1 ≡ r2 → Puts h0 i1 y1 u1 v1 a1 r1 h → Puts h0 i2 y2 u2 v2 a2 r2 h
+puts_same Puts h0 h ei ey eu ev ea er = transport (λ i. Puts h0 (ei i) (ey i) (eu i) (ev i) (ea i) (er i) h)
+
+-- Where a plane's rows start: `ysize` in front of the slot's first row, unless the row is the first.
+pub start_at : (first : Bool) (rows off s here size mine : ℕ) → size ≡ rows * s
+    → (first ≡ false → mine ≡ off - size + here) → (first ≡ true → mine ≡ off + here)
+    → mine ≡ off - (if first then 0 else rows) * s + here
+start_at true rows off s here size mine sz later at_top = at_top refl ∙ (let z : off + here ≡ off - 0 * s + here = omega in z)
+start_at false rows off s here size mine sz later at_top = later refl ∙ ap (λ z. off - z + here) sz
+pub start_half : (first : Bool) (rows off s here size mine : ℕ) → size ≡ (rows / 2) * s
+    → (first ≡ false → mine ≡ off - size + here) → (first ≡ true → mine ≡ off + here)
+    → mine ≡ off - ((if first then 0 else rows) / 2) * s + here
+start_half true rows off s here size mine sz later at_top = at_top refl ∙ (let z : off + here ≡ off - 0 * s + here = omega in z)
+start_half false rows off s here size mine sz later at_top = later refl ∙ ap (λ z. off - z + here) sz

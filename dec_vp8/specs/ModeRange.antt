@@ -1,0 +1,222 @@
+-- The specification's macroblock headers: what `modemv_process_row` can give. The modes are modes of the
+-- trees, the segment is below 4, and 0 without a segment map.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from native.List use get_or-set-ne, get_or-set_same, get_or-eq_default, get_or-replicate, length-append, length-set
+from std.Path use ap, subst, sym, ◌∙◌
+from RattleIntegers.Integer use ltb_ℤ, neg_ℤ, positive_part
+from Rattle.webp_spec_vp8.specs.Basics use bool_to_nat, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.BoolDecoder use
+    BoolDecoder, BoolM, bool_get, for_count_m, get, pure, read_tree, read_tree_go, spec_prims, ◌>>=◌
+from Rattle.webp_spec_vp8.specs.Header use EntropyHdr, SegmentHdr
+from Rattle.webp_spec_vp8.specs.ModeMV use
+    MbInfo, above_block_mode, decode_kf_mb_mode, left_block_mode, mb_info_zero, modemv_process_row, read_segment_id
+from Rattle.webp_spec_vp8.specs.Tables use b_mode_tree, kf_b_mode_probs, kf_uv_mode_probs, kf_y_mode_probs, kf_y_mode_tree, uv_mode_tree
+from Rattle.dec_vp8.specs.TokenLaws use bool_cases
+from Rattle.dec_vp8.specs.Modes use app_new, app_old, mb_header, mb_turn, mbs_at, row_is
+from Rattle.dec_vp8.specs.Proba use count_snoc
+from Rattle.dec_vp8.specs.Quant use below, below_at
+
+-- ---- Trees
+
+abbrev LeavesTo : (t : List ℤ) (B : ℕ) → Type 0
+LeavesTo t B = (i : ℕ) → positive_part (neg_ℤ (get_or t i (pos 0))) ≤ B
+
+go_small : (t : List ℤ) (probs : List ℕ) (off B : ℕ) → LeavesTo t B → (f i : ℕ) (d : BoolDecoder)
+    → (read_tree_go spec_prims t probs off f i d).0 ≤ B
+unfolding read_tree_go
+go_small t probs off B leaves zero i d = omega
+go_small t probs off B leaves (suc f) i d =
+    let r : Bool × BoolDecoder = get spec_prims (get_or probs (off + i / 2 ^ 1) 0) d in
+    let j : ℤ = get_or t (i + bool_to_nat r.0) (pos 0) in
+    elim (ltb_ℤ (pos 0) j) as
+      (λ b. ((if b then read_tree_go spec_prims t probs off f (positive_part j) else pure (positive_part (neg_ℤ j))) r.1).0 ≤ B) [
+      true ↦ go_small t probs off B leaves f (positive_part j) r.1
+    | false ↦ leaves (i + bool_to_nat r.0) ]
+
+leaves_by : (t : List ℤ) (B : ℕ) → ((i : ℕ) → i < length t → leb (positive_part (neg_ℤ (get_or t i (pos 0)))) B ≡ true) → LeavesTo t B
+leaves_by t B inside i =
+    let ways : (i < length t) ⊎ (length t ≤ i) = omega in
+    elim ways [
+      inl lt ↦ grind (inside i lt)
+    | inr out ↦ subst (λ z. positive_part (neg_ℤ z) ≤ B) (sym (get_or-eq_default t (pos 0) out)) omega
+    ]
+
+abbrev leaf_ok : (t : List ℤ) (B i : ℕ) → Bool
+leaf_ok t B i = leb (positive_part (neg_ℤ (get_or t i (pos 0)))) B
+
+y_leaves : LeavesTo kf_y_mode_tree 4
+unfolding kf_y_mode_tree below
+y_leaves = leaves_by kf_y_mode_tree 4 (λ i lt. below_at (leaf_ok kf_y_mode_tree 4) 8 i refl lt)
+
+uv_leaves : LeavesTo uv_mode_tree 3
+unfolding uv_mode_tree below
+uv_leaves = leaves_by uv_mode_tree 3 (λ i lt. below_at (leaf_ok uv_mode_tree 3) 6 i refl lt)
+
+b_leaves : LeavesTo b_mode_tree 9
+unfolding b_mode_tree below
+b_leaves = leaves_by b_mode_tree 9 (λ i lt. below_at (leaf_ok b_mode_tree 9) 18 i refl lt)
+
+tree_small : (t : List ℤ) (probs : List ℕ) (off B : ℕ) → LeavesTo t B → (d : BoolDecoder) → (read_tree spec_prims t probs off d).0 ≤ B
+unfolding read_tree
+tree_small t probs off B leaves d = go_small t probs off B leaves (length t) 0 d
+
+-- ---- A macroblock header
+
+-- The modes and the segment that a header can have.
+pub record InRange (upd : Bool) (m : MbInfo) : Type 0 where
+  pub y : m.y_mode ≤ 4
+  pub uv : m.uv_mode ≤ 3
+  pub segment : m.segment_id < 4
+  pub no_map : upd ≡ false → m.segment_id ≡ 0
+  pub modes : (k : ℕ) → k < 16 → get_or m.modes k 0 ≤ 9
+
+segment_small : (seg : SegmentHdr) (d : BoolDecoder) → (read_segment_id spec_prims seg d).0 < 4
+unfolding read_segment_id
+segment_small seg d =
+    let r : Bool × BoolDecoder = get spec_prims (get_or seg.tree_probs 0 0) d in
+    elim r.0 as
+      (λ b. ((if b then (get spec_prims (get_or seg.tree_probs 2 0) >>= λ c. pure (2 + bool_to_nat c))
+              else (get spec_prims (get_or seg.tree_probs 1 0) >>= λ c. pure (bool_to_nat c))) r.1).0 < 4) [
+      true ↦ up (get spec_prims (get_or seg.tree_probs 2 0) r.1).0
+    | false ↦ low (get spec_prims (get_or seg.tree_probs 1 0) r.1).0 ]
+  where
+    up : (c : Bool) → 2 + bool_to_nat c < 4
+    up true = omega
+    up false = omega
+    low : (c : Bool) → bool_to_nat c < 4
+    low true = omega
+    low false = omega
+
+set_small : (l : List ℕ) (i v : ℕ) → v ≤ 9 → ((k : ℕ) → k < 16 → get_or l k 0 ≤ 9) → (k : ℕ) → k < 16 → get_or (set l i v) k 0 ≤ 9
+set_small l i v low all k lt =
+    let ways : (i ≡ k) ⊎ (i ≢ k) = omega in
+    elim ways [
+      inr ne ↦ omega (get_or-set-ne l i k v 0 ne, all k lt)
+    | inl e ↦
+        let len : (i < length l) ⊎ (length l ≤ i) = omega in
+        elim len [
+          inl inside ↦ omega (ap (λ j. get_or (set l i v) j 0) (sym e) ∙ get_or-set_same l i v 0 inside, low)
+        | inr out ↦
+            (let far : length (set l i v) ≤ k = omega (length-set l i v, out, e) in
+             omega (get_or-eq_default (set l i v) 0 far))
+        ]
+    ]
+
+-- The sixteen modes of a `B_PRED` macroblock: `n` turns from `i` on.
+abbrev sub_body : (above left : MbInfo) → ℕ → List ℕ → BoolM (List ℕ)
+sub_body above left = λ i modes.
+    read_tree spec_prims b_mode_tree kf_b_mode_probs ((above_block_mode modes above i * 10 + left_block_mode modes left i) * 9)
+    >>= λ b. pure (set modes i b)
+
+subs_small : (above left : MbInfo) (n i : ℕ) (ms : List ℕ) (d : BoolDecoder)
+    → ((k : ℕ) → k < 16 → get_or ms k 0 ≤ 9) → (k : ℕ) → k < 16 → get_or (for_count_m n i ms (sub_body above left) d).0 k 0 ≤ 9
+unfolding for_count_m
+subs_small above left zero i ms d all = all
+subs_small above left (suc n) i ms d all =
+    let off : ℕ = (above_block_mode ms above i * 10 + left_block_mode ms left i) * 9 in
+    let r : ℕ × BoolDecoder = read_tree spec_prims b_mode_tree kf_b_mode_probs off d in
+    subs_small above left n (suc i) (set ms i r.0) r.1
+      (set_small ms i r.0 (tree_small b_mode_tree kf_b_mode_probs off 9 b_leaves d) all)
+
+-- The header after the segment and the flag: `prev` holds the segment.
+kf_range : (upd : Bool) (prev left above : MbInfo) (d : BoolDecoder) → prev.segment_id < 4 → (upd ≡ false → prev.segment_id ≡ 0)
+    → ((k : ℕ) → k < 16 → get_or prev.modes k 0 ≤ 9) → InRange upd (decode_kf_mb_mode spec_prims prev left above d).0
+unfolding decode_kf_mb_mode
+kf_range upd prev left above d small none zeros =
+    let r : ℕ × BoolDecoder = read_tree spec_prims kf_y_mode_tree kf_y_mode_probs 0 d in
+    let s : List ℕ × BoolDecoder =
+        (if eqb r.0 4 then for_count_m 16 0 prev.modes (sub_body above left) else pure prev.modes) r.1 in
+    let modes : (k : ℕ) → k < 16 → get_or s.0 k 0 ≤ 9 =
+        elim (eqb r.0 4) as
+          (λ b. (k : ℕ) → k < 16
+                → get_or ((if b then for_count_m 16 0 prev.modes (sub_body above left) else pure prev.modes) r.1).0 k 0 ≤ 9) [
+          true ↦ subs_small above left 16 0 prev.modes r.1 zeros
+        | false ↦ zeros ] in
+    record {
+      y = tree_small kf_y_mode_tree kf_y_mode_probs 0 4 y_leaves d;
+      uv = tree_small uv_mode_tree kf_uv_mode_probs 0 3 uv_leaves s.1;
+      segment = small; no_map = none; modes = modes;
+    }
+
+zero_modes : (k : ℕ) → k < 16 → get_or mb_info_zero.modes k 0 ≤ 9
+unfolding mb_info_zero
+zero_modes k lt = let z : ℕ = 0 in omega (get_or-replicate z z 16 lt)
+
+pub header_range : (seg : SegmentHdr) (ent : EntropyHdr) (left above : MbInfo) (d : BoolDecoder)
+    → InRange seg.update_map (mb_header seg ent left above d).0
+unfolding mb_info_zero
+header_range seg ent left above d =
+    elim seg.update_map as
+      (λ u. InRange u
+          (((if u then (read_segment_id spec_prims seg >>= λ id. pure (record mb_info_zero { segment_id = id })) else pure mb_info_zero) >>= λ this.
+            (if ent.coeff_skip_enabled then
+              (get spec_prims ent.coeff_skip_prob >>= λ skip. pure (record this { skip_coeff = skip }))
+             else pure this) >>= λ this.
+            decode_kf_mb_mode spec_prims (if not u then record this { segment_id = 0 } else this) left above) d).0) [
+      true ↦
+        (let r : ℕ × BoolDecoder = read_segment_id spec_prims seg d in
+         elim ent.coeff_skip_enabled as
+           (λ e. InRange true
+               (((if e then
+                   (get spec_prims ent.coeff_skip_prob >>= λ skip. pure (record mb_info_zero { segment_id = r.0; skip_coeff = skip }))
+                  else pure (record mb_info_zero { segment_id = r.0 })) >>= λ this.
+                 decode_kf_mb_mode spec_prims this left above) r.1).0) [
+           true ↦
+             (let g : Bool × BoolDecoder = get spec_prims ent.coeff_skip_prob r.1 in
+              kf_range true (record mb_info_zero { segment_id = r.0; skip_coeff = g.0 }) left above g.1 (segment_small seg d)
+                (λ f. absurd (grind (f))) zero_modes)
+         | false ↦
+             kf_range true (record mb_info_zero { segment_id = r.0 }) left above r.1 (segment_small seg d) (λ f. absurd (grind (f))) zero_modes ])
+    | false ↦
+        (elim ent.coeff_skip_enabled as
+           (λ e. InRange false
+               (((if e then
+                   (get spec_prims ent.coeff_skip_prob >>= λ skip. pure (record mb_info_zero { skip_coeff = skip }))
+                  else pure mb_info_zero) >>= λ this.
+                 decode_kf_mb_mode spec_prims (record this { segment_id = 0 }) left above) d).0) [
+           true ↦
+             (let g : Bool × BoolDecoder = get spec_prims ent.coeff_skip_prob d in
+              kf_range false (record mb_info_zero { segment_id = 0; skip_coeff = g.0 }) left above g.1 omega (λ f. refl) zero_modes)
+         | false ↦ kf_range false (record mb_info_zero { segment_id = 0 }) left above d omega (λ f. refl) zero_modes ])
+    ]
+
+-- ---- A row
+
+row_range : (seg : SegmentHdr) (ent : EntropyHdr) (above : List MbInfo) (n : ℕ) (d : BoolDecoder)
+    → (length (mbs_at seg ent above n d).0.0 ≡ n)
+      × ((c : ℕ) → c < n → InRange seg.update_map (get_or (mbs_at seg ent above n d).0.0 c mb_info_zero))
+unfolding for_count_m
+row_range seg ent above zero d = (refl, (λ c lt. absurd (omega (lt))))
+row_range seg ent above (suc n) d =
+    let ih = row_range seg ent above n d in
+    let st : (List MbInfo × MbInfo) × BoolDecoder = mbs_at seg ent above n d in
+    let this : MbInfo = (mb_header seg ent st.0.1 (get_or above (0 + n) mb_info_zero) st.1).0 in
+    subst (λ z. (length z.0.0 ≡ suc n) × ((c : ℕ) → c < suc n → InRange seg.update_map (get_or z.0.0 c mb_info_zero)))
+      (sym (count_snoc {S = List MbInfo × MbInfo} n 0 ([], mb_info_zero) (mb_turn seg ent above) d))
+      ( length-append st.0.0 [ this ] ∙ omega (ih.0)
+      , (λ c lt.
+          let ways : (c < n) ⊎ (c ≡ n) = omega (lt) in
+          elim ways [
+            inl old ↦ subst (InRange seg.update_map) (sym (app_old st.0.0 this mb_info_zero c (omega (old, ih.0)))) (ih.1 c old)
+          | inr now ↦
+              subst (InRange seg.update_map) (sym (app_new st.0.0 this mb_info_zero c (omega (now, ih.0))))
+                (header_range seg ent st.0.1 (get_or above (0 + n) mb_info_zero) st.1)
+          ]) )
+
+pub modes_range : (seg : SegmentHdr) (ent : EntropyHdr) (above : List MbInfo) (n : ℕ) (d : BoolDecoder)
+    → (length (modemv_process_row spec_prims seg ent above n d).0 ≡ n)
+      × ((c : ℕ) → c < n → InRange seg.update_map (get_or (modemv_process_row spec_prims seg ent above n d).0 c mb_info_zero))
+modes_range seg ent above n d =
+    let n_is : n - 0 ≡ n = omega in
+    subst (λ z. (length z.0 ≡ n) × ((c : ℕ) → c < n → InRange seg.update_map (get_or z.0 c mb_info_zero)))
+      (sym (row_is seg ent above n d))
+      (subst (λ m. (length (mbs_at seg ent above m d).0.0 ≡ n)
+                   × ((c : ℕ) → c < n → InRange seg.update_map (get_or (mbs_at seg ent above m d).0.0 c mb_info_zero)))
+        (sym n_is) (row_range seg ent above n d))

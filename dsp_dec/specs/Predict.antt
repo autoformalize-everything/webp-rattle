@@ -1,0 +1,482 @@
+-- The intra predictors (`TrueMotion`, `VE16_C`, `HE16_C`, `DC16_C` .. and the chroma ones) against the
+-- specification's `Predict`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.dsp_dec.specs.Filter use for_range_turns, px_of
+from Rattle.dsp_dec.specs.Idct use Bytes, turns_keep
+from native.List use get_or-set_same, set_of_length-le, get_or-set-ne
+from Rattle.dsp_dec.specs.Wht use turns
+from RattleIntegers.Integer use
+    difference, eqb_ℤ, floor_div, leb_ℤ, ltb_ℤ, modulo, neg_ℤ, negative_part, negsuc, positive_part
+from RattleIntegers.Proofs.Integer use eq_of_parts, integers
+from Rattle.webp_spec_vp8.specs.Basics use asr, for_count, for_range, to_nat, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.IdctAdd use clamp255, px, set_px
+from Rattle.webp_spec_vp8.specs.LoopFilter use saturate_uint8
+from Rattle.webp_spec_vp8.specs.Predict use predict_dc_nxn, predict_h_nxn, predict_tm_nxn, predict_v_nxn
+
+-- ---- `memset` and `memcpy` in a buffer
+
+abbrev pub fill_turn : (start v : ℕ) (i : ℕ) (b : List ℕ) → List ℕ
+fill_turn start v i b = set b (start + i) v
+
+-- `memset(dst + start, v, n)`.
+abbrev pub filled : (b : List ℕ) (start v n : ℕ) → List ℕ
+filled b start v n = turns n b (fill_turn start v)
+
+abbrev pub copy_turn : (to from : ℕ) (i : ℕ) (b : List ℕ) → List ℕ
+copy_turn to from i b = set b (to + i) (get_or b (from + i) 0)
+
+-- `memcpy(dst + to, dst + from, n)`, byte after byte.
+abbrev pub copied : (b : List ℕ) (to from n : ℕ) → List ℕ
+copied b to from n = turns n b (copy_turn to from)
+
+-- A byte written by the code is the specification's `set_px`.
+pub put_px : (b : List ℕ) (k k' v : ℕ) (w : ℤ) → k ≡ k' → pos v ≡ w → v < 256 → set b k v ≡ set_px b k' w
+put_px b k k' v w place value small =
+    let byte : v ≡ to_nat w % 256 = omega (ap to_nat value, small) in
+    λ j. set b (place j) (byte j)
+
+-- ---- The specification's predictors as `turns`
+
+abbrev pub tm_cell : (p : ℕ) (pp l : ℤ) (row : ℕ) (i : ℕ) (b : List ℕ) → List ℕ
+tm_cell p pp l row i b = set_px b (row + i) (clamp255 (l +ℤ px b (p - 32 + i) -ℤ pp))
+
+abbrev pub tm_row : (p n : ℕ) (pp : ℤ) (j : ℕ) (b : List ℕ) → List ℕ
+tm_row p n pp j b = turns n b (tm_cell p pp (px b (p + j * 32 - 1)) (p + j * 32))
+
+pub tm_is : (b : List ℕ) (p n : ℕ) → turns n b (tm_row p n (px b (p - 32 - 1))) ≡ predict_tm_nxn b p 32 n
+unfolding predict_tm_nxn
+tm_is b p n =
+    let pp = px b (p - 32 - 1) in
+    sym (for_range_turns n b _
+         ∙ (λ k. turns n b (λ j b. for_range_turns n b (tm_cell p pp (px b (p + j * 32 - 1)) (p + j * 32)) k)))
+
+-- `VP8kclip1` is `CLAMP_255`.
+pub clip_is_clamp : (x : ℤ) → saturate_uint8 x ≡ clamp255 x
+unfolding saturate_uint8 clamp255
+clip_is_clamp x = refl
+
+-- One cell of `TrueMotion`.
+pub tm_cell_is : (p : ℕ) (pp l : ℤ) (row i top : ℕ) (b : List ℕ) (t r : ℕ)
+    → top ≡ p - 32 → get_elem? b (top + i) ≡ Some t → pos r ≡ saturate_uint8 (pos t +ℤ l -ℤ pp) → r < 256
+    → set b (row + i) r ≡ tm_cell p pp l row i b
+tm_cell_is p pp l row i top b t r above read clipped small =
+    let place : top + i ≡ p - 32 + i = omega above in
+    let t_is : pos t ≡ px b (p - 32 + i) = px_of b (top + i) t read ∙ ap (px b) place in
+    let sum : pos t +ℤ l -ℤ pp ≡ l +ℤ pos t -ℤ pp = eq_of_parts _ _ (omega integers) in
+    put_px b (row + i) (row + i) r _ refl
+      (clipped ∙ ap saturate_uint8 sum ∙ clip_is_clamp _ ∙ (λ k. clamp255 (l +ℤ t_is k -ℤ pp))) small
+
+-- ---- Bytes
+
+pub set_bytes : (b : List ℕ) (j y : ℕ) → y < 256 → Bytes b → Bytes (set b j y)
+set_bytes b j y small bytes k =
+    let cases : (length b ≤ j) ⊎ ((j < length b) × (j ≡ k)) ⊎ (j ≢ k) = omega in
+    elim cases [
+      inl outside ↦ subst (λ l. get_or l k 0 < 256) (sym (set_of_length-le b j y outside)) (bytes k)
+    | inr rest ↦ elim rest [
+        inl here ↦
+          subst (λ n. get_or (set b j y) n 0 < 256) here.1
+            (subst (λ z. z < 256) (sym (get_or-set_same b j y 0 here.0)) small)
+      | inr other ↦ subst (λ z. z < 256) (sym (get_or-set-ne b j k y 0 other)) (bytes k)
+      ]
+    ]
+
+pub set_px_bytes : (b : List ℕ) (j : ℕ) (w : ℤ) → Bytes b → Bytes (set_px b j w)
+set_px_bytes b j w bytes = set_bytes b j (to_nat w % 256) omega bytes
+
+-- Two loops that agree turn by turn, wherever `P` holds, agree.
+pub turns_same : {S : Type 0} (P : S → Type 0) (f g : ℕ → S → S)
+    → ((i : ℕ) (s : S) → P s → f i s ≡ g i s) → ((i : ℕ) (s : S) → P s → P (f i s))
+    → (n : ℕ) (s : S) → P s → turns n s f ≡ turns n s g
+turns_same P f g same keeps zero s start = refl
+turns_same P f g same keeps (suc n) s start =
+    same n (turns n s f) (turns_keep P f keeps n s start) ∙ ap (g n) (turns_same P f g same keeps n s start)
+
+-- ---- Rows of one value (`HE16_C`, `Put16`), and the row above copied down (`VE16_C`)
+
+abbrev pub h_cell : (l : ℤ) (row : ℕ) (j : ℕ) (b : List ℕ) → List ℕ
+h_cell l row j b = set_px b (row + j) l
+
+abbrev pub h_row : (p n : ℕ) (i : ℕ) (b : List ℕ) → List ℕ
+h_row p n i b = turns n b (h_cell (px b (p - 1 + i * 32)) (p + i * 32))
+
+pub h_is : (b : List ℕ) (p n : ℕ) → turns n b (h_row p n) ≡ predict_h_nxn b p 32 n
+unfolding predict_h_nxn
+h_is b p n =
+    sym (for_range_turns n b _
+         ∙ (λ k. turns n b (λ i b. for_range_turns n b (h_cell (px b (p - 1 + i * 32)) (p + i * 32)) k)))
+
+pub h_row_bytes : (p n i : ℕ) (b : List ℕ) → Bytes b → Bytes (h_row p n i b)
+h_row_bytes p n i b bytes =
+    turns_keep Bytes (h_cell (px b (p - 1 + i * 32)) (p + i * 32))
+      (λ j t. set_px_bytes t (p + i * 32 + j) (px b (p - 1 + i * 32))) n b bytes
+
+pub h_bytes : (p n m : ℕ) (b : List ℕ) → Bytes b → Bytes (turns m b (h_row p n))
+h_bytes p n m b bytes = turns_keep Bytes (h_row p n) (h_row_bytes p n) m b bytes
+
+-- A `memset` of a row with a value `w`.
+pub fill_is_cells : (b : List ℕ) (row row' left n : ℕ) (w : ℤ) → row ≡ row' → pos left ≡ w → left < 256
+    → filled b row left n ≡ turns n b (h_cell w row')
+fill_is_cells b row row' left n w place value small =
+    let byte : left ≡ to_nat w % 256 = omega (ap to_nat value, small) in
+    λ k. turns n b (λ j t. set t (place k + j) (byte k))
+
+-- The row of `HE16_C`: `memset(dst, dst[-1], n)`.
+pub fill_is_h : (b : List ℕ) (p n i row left : ℕ) → Bytes b → row ≡ p + i * 32 → 1 ≤ row → 1 ≤ p + (1 - i)
+    → get_elem? b (row - 1) ≡ Some left → filled b row left n ≡ h_row p n i b
+fill_is_h b p n i row left bytes here room first read =
+    let place : row - 1 ≡ p - 1 + i * 32 = omega (here, room, first) in
+    let value : pos left ≡ px b (p - 1 + i * 32) = px_of b (row - 1) left read ∙ ap (px b) place in
+    let small : left < 256 = omega (bytes (row - 1), ap to_nat (px_of b (row - 1) left read)) in
+    fill_is_cells b row (p + i * 32) left n _ here value small
+
+abbrev pub v_cell : (p row : ℕ) (j : ℕ) (b : List ℕ) → List ℕ
+v_cell p row j b = set_px b (row + j) (px b (p - 32 + j))
+
+abbrev pub v_row : (p n : ℕ) (i : ℕ) (b : List ℕ) → List ℕ
+v_row p n i b = turns n b (v_cell p (p + i * 32))
+
+pub v_is : (b : List ℕ) (p n : ℕ) → turns n b (v_row p n) ≡ predict_v_nxn b p 32 n
+unfolding predict_v_nxn
+v_is b p n =
+    sym (for_range_turns n b _ ∙ (λ k. turns n b (λ i b. for_range_turns n b (v_cell p (p + i * 32)) k)))
+
+pub v_bytes : (p n m : ℕ) (b : List ℕ) → Bytes b → Bytes (turns m b (v_row p n))
+v_bytes p n m b bytes =
+    turns_keep Bytes (v_row p n)
+      (λ i s row.
+        turns_keep Bytes (v_cell p (p + i * 32)) (λ j t. set_px_bytes t (p + i * 32 + j) (px t (p - 32 + j))) n s
+          row)
+      m b bytes
+
+-- The row of `VE16_C`: `memcpy(dst + j * BPS, top, n)`.
+pub copy_is_v : (b : List ℕ) (p n i to from : ℕ) → Bytes b → to ≡ p + i * 32 → from ≡ p - 32
+    → copied b to from n ≡ v_row p n i b
+copy_is_v b p n i to from bytes here above =
+    turns_same Bytes (copy_turn to from) (v_cell p (p + i * 32))
+      (λ j t small.
+        let value : get_or t (from + j) 0 ≡ to_nat (px t (p - 32 + j)) % 256 =
+            omega (small (from + j), ap (λ z. get_or t (z + j) 0) above) in
+        λ k. set t (here k + j) (value k))
+      (λ j t small. set_bytes t (to + j) (get_or t (from + j) 0) (small (from + j)) small)
+      n b bytes
+
+-- ---- A block of one value (`Put16`, `Put8x8uv`) and the DC predictors
+
+-- `Put16(v, dst)`: `n` rows of `memset(dst + j * BPS, v, n)`; the value is cast to a byte.
+abbrev pub put_block : (b : List ℕ) (p n : ℕ) (v : ℤ) → List ℕ
+put_block b p n v = turns n b (λ i b. turns n b (h_cell v (p + i * 32)))
+
+-- The specification's sum of the left column and of the row above.
+abbrev pub dc_sum : (b : List ℕ) (p n : ℕ) → ℤ
+dc_sum b p n = turns n (pos 0) (λ i sum. sum +ℤ px b (p - 1 + i * 32) +ℤ px b (p - 32 + i))
+
+pub put_is : (b : List ℕ) (p n : ℕ) (dc : ℤ)
+    → put_block b p n dc ≡ (for_range 0 n b λ i b. for_range 0 n b λ j b. set_px b (p + i * 32 + j) dc)
+put_is b p n dc =
+    sym (for_range_turns n b _ ∙ (λ k. turns n b (λ i b. for_range_turns n b (h_cell dc (p + i * 32)) k)))
+
+pub dc16_is : (b : List ℕ) (p : ℕ) → put_block b p 16 (asr (dc_sum b p 16 +ℤ pos 16) 5) ≡ predict_dc_nxn b p 32 16
+unfolding predict_dc_nxn
+dc16_is b p =
+    let sum : (for_range 0 16 (pos 0) λ i sum. sum +ℤ px b (p - 1 + i * 32) +ℤ px b (p - 32 + i)) ≡ dc_sum b p 16 =
+        for_range_turns 16 (pos 0) _ in
+    sym ((λ k. for_range 0 16 b λ i b. for_range 0 16 b λ j b. set_px b (p + i * 32 + j) (asr (sum k +ℤ pos 16) 5))
+         ∙ sym (put_is b p 16 (asr (dc_sum b p 16 +ℤ pos 16) 5)))
+
+-- `(uint8_t)v`.
+abbrev pub low_byte : ℤ → ℕ
+low_byte v = modulo v 256
+
+abbrev pub byte_row : (p n y : ℕ) (i : ℕ) (b : List ℕ) → List ℕ
+byte_row p n y i b = filled b (p + i * 32) y n
+
+-- `Put16(v, dst)`, exactly: `n` rows of `memset(dst + j * BPS, (uint8_t)v, n)`.
+abbrev pub put_bytes : (b : List ℕ) (p n y : ℕ) → List ℕ
+put_bytes b p n y = turns n b (byte_row p n y)
+
+-- Where the value is not negative, the cast is the specification's `set_px`.
+pub put_bytes_is : (b : List ℕ) (p n : ℕ) (v : ℤ) (w : ℕ) → v ≡ pos w
+    → put_bytes b p n (low_byte v) ≡ put_block b p n v
+put_bytes_is b p n v w same =
+    let byte : low_byte v ≡ to_nat v % 256 =
+        ap low_byte same ∙ sym (ap (λ z. to_nat z % 256) same) in
+    λ k. turns n b (λ i b. turns n b (λ j t. set t (p + i * 32 + j) (byte k)))
+
+-- The sum is a natural number.
+abbrev pub dc_total : (b : List ℕ) (p n : ℕ) → ℕ
+dc_total b p n = turns n 0 (λ i sum. sum + get_or b (p - 1 + i * 32) 0 + get_or b (p - 32 + i) 0)
+
+pub dc_sum_is : (b : List ℕ) (p n : ℕ) → dc_sum b p n ≡ pos (dc_total b p n)
+dc_sum_is b p zero = refl
+dc_sum_is b p (suc n) = ap (λ z. z +ℤ px b (p - 1 + n * 32) +ℤ px b (p - 32 + n)) (dc_sum_is b p n)
+
+-- One turn of the sum of `DC16_C`: `DC += dst[-1 + j * BPS] + dst[j - BPS]`.
+pub dc_sum_next : (b : List ℕ) (p j m : ℕ) (start dc dc' : ℤ) (l a : ℕ)
+    → m ≡ j + 1 → 32 ≤ p → dc ≡ start +ℤ dc_sum b p j
+    → get_elem? b (p + j * 32 - 1) ≡ Some l → get_elem? b (p + j - 32) ≡ Some a → dc' ≡ dc +ℤ (pos l +ℤ pos a)
+    → dc' ≡ start +ℤ dc_sum b p m
+dc_sum_next b p j m start dc dc' l a next room so_far left above added =
+    let same : m ≡ suc j = omega next in
+    let i1 : p + j * 32 - 1 ≡ p - 1 + j * 32 = omega room in
+    let i2 : p + j - 32 ≡ p - 32 + j = omega room in
+    let e1 : pos l ≡ px b (p - 1 + j * 32) = px_of b _ l left ∙ ap (px b) i1 in
+    let e2 : pos a ≡ px b (p - 32 + j) = px_of b _ a above ∙ ap (px b) i2 in
+    let order : start +ℤ dc_sum b p j +ℤ (px b (p - 1 + j * 32) +ℤ px b (p - 32 + j))
+              ≡ start +ℤ (dc_sum b p j +ℤ px b (p - 1 + j * 32) +ℤ px b (p - 32 + j)) =
+        eq_of_parts _ _ (omega integers) in
+    added ∙ (λ k. so_far k +ℤ (e1 k +ℤ e2 k)) ∙ order ∙ ap (λ z. start +ℤ dc_sum b p z) (sym same)
+
+-- `DC16_C`: `Put16(DC >> 5, dst)` with `DC = 16 + sum`.
+pub dc16_put : (b : List ℕ) (p : ℕ) (dc : ℤ) → dc ≡ pos 16 +ℤ dc_sum b p 16
+    → ((w : ℕ) × (floor_div dc (2 ^ 5) ≡ pos w)) × (put_block b p 16 (floor_div dc (2 ^ 5)) ≡ predict_dc_nxn b p 32 16)
+dc16_put b p dc total =
+    let whole : dc ≡ pos (16 + dc_total b p 16) = total ∙ ap (λ z. pos 16 +ℤ z) (dc_sum_is b p 16) in
+    let order : dc ≡ dc_sum b p 16 +ℤ pos 16 = total ∙ eq_of_parts _ _ (omega integers) in
+    ( ((16 + dc_total b p 16) / 32, ap (λ z. floor_div z (2 ^ 5)) whole)
+    , ap (λ z. put_block b p 16 (floor_div z (2 ^ 5))) order ∙ dc16_is b p )
+
+-- ---- Chroma, and the DC predictors at the borders of the frame
+
+pub dc8_is : (b : List ℕ) (p : ℕ) → put_block b p 8 (asr (dc_sum b p 8 +ℤ pos 8) 4) ≡ predict_dc_nxn b p 32 8
+unfolding predict_dc_nxn
+dc8_is b p =
+    let sum : (for_range 0 8 (pos 0) λ i sum. sum +ℤ px b (p - 1 + i * 32) +ℤ px b (p - 32 + i)) ≡ dc_sum b p 8 =
+        for_range_turns 8 (pos 0) _ in
+    sym ((λ k. for_range 0 8 b λ i b. for_range 0 8 b λ j b. set_px b (p + i * 32 + j) (asr (sum k +ℤ pos 8) 4))
+         ∙ sym (put_is b p 8 (asr (dc_sum b p 8 +ℤ pos 8) 4)))
+
+-- `DC8uv_C`: `Put8x8uv(dc0 >> 4, dst)` with `dc0 = 8 + sum`.
+pub dc8_put : (b : List ℕ) (p : ℕ) (dc : ℤ) → dc ≡ pos 8 +ℤ dc_sum b p 8
+    → put_bytes b p 8 (low_byte (floor_div dc (2 ^ 4))) ≡ predict_dc_nxn b p 32 8
+dc8_put b p dc total =
+    let whole : dc ≡ pos (8 + dc_total b p 8) = total ∙ ap (λ z. pos 8 +ℤ z) (dc_sum_is b p 8) in
+    let order : dc ≡ dc_sum b p 8 +ℤ pos 8 = total ∙ eq_of_parts _ _ (omega integers) in
+    put_bytes_is b p 8 (floor_div dc (2 ^ 4)) ((8 + dc_total b p 8) / 16) (ap (λ z. floor_div z (2 ^ 4)) whole)
+    ∙ ap (λ z. put_block b p 8 (floor_div z (2 ^ 4))) order ∙ dc8_is b p
+
+-- The same with the two reads in the other order (`DC8uv_C`).
+pub dc_sum_next_swapped : (b : List ℕ) (p j m : ℕ) (start dc dc' : ℤ) (l a : ℕ)
+    → m ≡ j + 1 → 32 ≤ p → dc ≡ start +ℤ dc_sum b p j
+    → get_elem? b (p + j * 32 - 1) ≡ Some l → get_elem? b (p + j - 32) ≡ Some a → dc' ≡ dc +ℤ (pos a +ℤ pos l)
+    → dc' ≡ start +ℤ dc_sum b p m
+dc_sum_next_swapped b p j m start dc dc' l a next room so_far left above added =
+    let swap : dc +ℤ (pos a +ℤ pos l) ≡ dc +ℤ (pos l +ℤ pos a) = eq_of_parts _ _ (omega integers) in
+    dc_sum_next b p j m start dc dc' l a next room so_far left above (added ∙ swap)
+
+-- A byte is the specification's pixel value.
+pub put_byte_is : (b : List ℕ) (p n y : ℕ) → y < 256 → put_bytes b p n y ≡ put_block b p n (pos y)
+put_byte_is b p n y small =
+    let byte : y ≡ y % 256 = omega small in
+    λ k. turns n b (λ i b. turns n b (λ j t. set t (p + i * 32 + j) (byte k)))
+
+-- The sums that libwebp takes at a border of the frame: the left column alone, the row above alone.
+abbrev pub left_sum : (b : List ℕ) (p n : ℕ) → ℤ
+left_sum b p n = turns n (pos 0) (λ i sum. sum +ℤ px b (p - 1 + i * 32))
+
+abbrev pub top_sum : (b : List ℕ) (p n : ℕ) → ℤ
+top_sum b p n = turns n (pos 0) (λ i sum. sum +ℤ px b (p - 32 + i))
+
+pub left_sum_next : (b : List ℕ) (p j m : ℕ) (start dc dc' : ℤ) (l : ℕ)
+    → m ≡ j + 1 → 1 ≤ p + (1 - j) → 1 ≤ p + j * 32 → dc ≡ start +ℤ left_sum b p j
+    → get_elem? b (p + j * 32 - 1) ≡ Some l → dc' ≡ dc +ℤ pos l → dc' ≡ start +ℤ left_sum b p m
+left_sum_next b p j m start dc dc' l next first room so_far left added =
+    let same : m ≡ suc j = omega next in
+    let i1 : p + j * 32 - 1 ≡ p - 1 + j * 32 = omega (first, room) in
+    let e1 : pos l ≡ px b (p - 1 + j * 32) = px_of b _ l left ∙ ap (px b) i1 in
+    let order : start +ℤ left_sum b p j +ℤ px b (p - 1 + j * 32) ≡ start +ℤ (left_sum b p j +ℤ px b (p - 1 + j * 32)) =
+        eq_of_parts _ _ (omega integers) in
+    added ∙ (λ k. so_far k +ℤ e1 k) ∙ order ∙ ap (λ z. start +ℤ left_sum b p z) (sym same)
+
+pub top_sum_next : (b : List ℕ) (p j m : ℕ) (start dc dc' : ℤ) (a : ℕ)
+    → m ≡ j + 1 → 32 ≤ p → dc ≡ start +ℤ top_sum b p j
+    → get_elem? b (p + j - 32) ≡ Some a → dc' ≡ dc +ℤ pos a → dc' ≡ start +ℤ top_sum b p m
+top_sum_next b p j m start dc dc' a next room so_far above added =
+    let same : m ≡ suc j = omega next in
+    let i2 : p + j - 32 ≡ p - 32 + j = omega room in
+    let e2 : pos a ≡ px b (p - 32 + j) = px_of b _ a above ∙ ap (px b) i2 in
+    let order : start +ℤ top_sum b p j +ℤ px b (p - 32 + j) ≡ start +ℤ (top_sum b p j +ℤ px b (p - 32 + j)) =
+        eq_of_parts _ _ (omega integers) in
+    added ∙ (λ k. so_far k +ℤ e2 k) ∙ order ∙ ap (λ z. start +ℤ top_sum b p z) (sym same)
+
+pub left_sum_is : (b : List ℕ) (p n : ℕ)
+    → left_sum b p n ≡ pos (turns n 0 (λ i sum. sum + get_or b (p - 1 + i * 32) 0))
+left_sum_is b p zero = refl
+left_sum_is b p (suc n) = ap (λ z. z +ℤ px b (p - 1 + n * 32)) (left_sum_is b p n)
+
+pub top_sum_is : (b : List ℕ) (p n : ℕ) → top_sum b p n ≡ pos (turns n 0 (λ i sum. sum + get_or b (p - 32 + i) 0))
+top_sum_is b p zero = refl
+top_sum_is b p (suc n) = ap (λ z. z +ℤ px b (p - 32 + n)) (top_sum_is b p n)
+
+-- The hypothesis of the DC predictors without a left column or without a row above: the
+-- specification (dixie's `fixup_left`, `fixup_above`) has copied the one border into the other, so
+-- that the pixel above column `i` is the pixel left of row `i`.
+abbrev pub SameBorders : (b : List ℕ) (p n : ℕ) → Type 0
+SameBorders b p n = (i : ℕ) → i < n → px b (p - 32 + i) ≡ px b (p - 1 + i * 32)
+
+pub same_left : (b : List ℕ) (p N : ℕ) → SameBorders b p N → (n : ℕ) → n ≤ N
+    → dc_sum b p n ≡ pos 2 *ℤ left_sum b p n
+same_left b p N same zero inside = refl
+same_left b p N same (suc n) inside =
+    let double : pos 2 *ℤ left_sum b p n +ℤ px b (p - 1 + n * 32) +ℤ px b (p - 1 + n * 32)
+               ≡ pos 2 *ℤ (left_sum b p n +ℤ px b (p - 1 + n * 32)) = eq_of_parts _ _ (omega integers) in
+    (λ k. same_left b p N same n omega k +ℤ px b (p - 1 + n * 32) +ℤ same n omega k) ∙ double
+
+pub same_top : (b : List ℕ) (p N : ℕ) → SameBorders b p N → (n : ℕ) → n ≤ N
+    → dc_sum b p n ≡ pos 2 *ℤ top_sum b p n
+same_top b p N same zero inside = refl
+same_top b p N same (suc n) inside =
+    let double : pos 2 *ℤ top_sum b p n +ℤ px b (p - 32 + n) +ℤ px b (p - 32 + n)
+               ≡ pos 2 *ℤ (top_sum b p n +ℤ px b (p - 32 + n)) = eq_of_parts _ _ (omega integers) in
+    (λ k. same_top b p N same n omega k +ℤ sym (same n omega) k +ℤ px b (p - 32 + n)) ∙ double
+
+-- `(2 * s + 2 * r) >> (k + 1)` is `(r + s) >> k`.
+pub half_16 : (s : ℕ) → asr (pos 2 *ℤ pos s +ℤ pos 16) 5 ≡ asr (pos 8 +ℤ pos s) 4
+half_16 s = grind integers
+
+pub half_8 : (s : ℕ) → asr (pos 2 *ℤ pos s +ℤ pos 8) 4 ≡ asr (pos 4 +ℤ pos s) 3
+half_8 s = grind integers
+
+-- The hypothesis of the DC predictor in the first macroblock: the row above is 127 and the left
+-- column is 129, as the specification's `fixup_above` and `fixup_left` leave them.
+abbrev pub Borders : (b : List ℕ) (p n : ℕ) → Type 0
+Borders b p n = (i : ℕ) → i < n → (px b (p - 32 + i) ≡ pos 127) × (px b (p - 1 + i * 32) ≡ pos 129)
+
+pub borders_sum : (b : List ℕ) (p N : ℕ) → Borders b p N → (n : ℕ) → n ≤ N → dc_sum b p n ≡ pos (256 * n)
+borders_sum b p N borders zero inside = refl
+borders_sum b p N borders (suc n) inside =
+    let more : pos (256 * n) +ℤ pos 129 +ℤ pos 127 ≡ pos (256 * suc n) = ap pos omega in
+    (λ k. borders_sum b p N borders n omega k +ℤ (borders n omega).1 k +ℤ (borders n omega).0 k) ∙ more
+
+pub dc16_no_left : (b : List ℕ) (p : ℕ) → SameBorders b p 16
+    → put_block b p 16 (asr (pos 8 +ℤ left_sum b p 16) 4) ≡ predict_dc_nxn b p 32 16
+dc16_no_left b p same =
+    let s : ℕ = turns 16 0 (λ i sum. sum + get_or b (p - 1 + i * 32) 0) in
+    let sum : left_sum b p 16 ≡ pos s = left_sum_is b p 16 in
+    let value : asr (pos 8 +ℤ left_sum b p 16) 4 ≡ asr (dc_sum b p 16 +ℤ pos 16) 5 =
+        ap (λ z. asr (pos 8 +ℤ z) 4) sum ∙ sym (half_16 s)
+        ∙ ap (λ z. asr (pos 2 *ℤ z +ℤ pos 16) 5) (sym sum)
+        ∙ ap (λ z. asr (z +ℤ pos 16) 5) (sym (same_left b p 16 same 16 omega)) in
+    ap (put_block b p 16) value ∙ dc16_is b p
+
+pub dc16_no_top : (b : List ℕ) (p : ℕ) → SameBorders b p 16
+    → put_block b p 16 (asr (pos 8 +ℤ top_sum b p 16) 4) ≡ predict_dc_nxn b p 32 16
+dc16_no_top b p same =
+    let s : ℕ = turns 16 0 (λ i sum. sum + get_or b (p - 32 + i) 0) in
+    let sum : top_sum b p 16 ≡ pos s = top_sum_is b p 16 in
+    let value : asr (pos 8 +ℤ top_sum b p 16) 4 ≡ asr (dc_sum b p 16 +ℤ pos 16) 5 =
+        ap (λ z. asr (pos 8 +ℤ z) 4) sum ∙ sym (half_16 s)
+        ∙ ap (λ z. asr (pos 2 *ℤ z +ℤ pos 16) 5) (sym sum)
+        ∙ ap (λ z. asr (z +ℤ pos 16) 5) (sym (same_top b p 16 same 16 omega)) in
+    ap (put_block b p 16) value ∙ dc16_is b p
+
+pub dc8_no_left : (b : List ℕ) (p : ℕ) → SameBorders b p 8
+    → put_block b p 8 (asr (pos 4 +ℤ left_sum b p 8) 3) ≡ predict_dc_nxn b p 32 8
+dc8_no_left b p same =
+    let s : ℕ = turns 8 0 (λ i sum. sum + get_or b (p - 1 + i * 32) 0) in
+    let sum : left_sum b p 8 ≡ pos s = left_sum_is b p 8 in
+    let value : asr (pos 4 +ℤ left_sum b p 8) 3 ≡ asr (dc_sum b p 8 +ℤ pos 8) 4 =
+        ap (λ z. asr (pos 4 +ℤ z) 3) sum ∙ sym (half_8 s)
+        ∙ ap (λ z. asr (pos 2 *ℤ z +ℤ pos 8) 4) (sym sum)
+        ∙ ap (λ z. asr (z +ℤ pos 8) 4) (sym (same_left b p 8 same 8 omega)) in
+    ap (put_block b p 8) value ∙ dc8_is b p
+
+pub dc8_no_top : (b : List ℕ) (p : ℕ) → SameBorders b p 8
+    → put_block b p 8 (asr (pos 4 +ℤ top_sum b p 8) 3) ≡ predict_dc_nxn b p 32 8
+dc8_no_top b p same =
+    let s : ℕ = turns 8 0 (λ i sum. sum + get_or b (p - 32 + i) 0) in
+    let sum : top_sum b p 8 ≡ pos s = top_sum_is b p 8 in
+    let value : asr (pos 4 +ℤ top_sum b p 8) 3 ≡ asr (dc_sum b p 8 +ℤ pos 8) 4 =
+        ap (λ z. asr (pos 4 +ℤ z) 3) sum ∙ sym (half_8 s)
+        ∙ ap (λ z. asr (pos 2 *ℤ z +ℤ pos 8) 4) (sym sum)
+        ∙ ap (λ z. asr (z +ℤ pos 8) 4) (sym (same_top b p 8 same 8 omega)) in
+    ap (put_block b p 8) value ∙ dc8_is b p
+
+pub dc16_no_borders : (b : List ℕ) (p : ℕ) → Borders b p 16 → put_block b p 16 (pos 128) ≡ predict_dc_nxn b p 32 16
+dc16_no_borders b p borders =
+    let value : pos 128 ≡ asr (dc_sum b p 16 +ℤ pos 16) 5 =
+        sym (ap (λ z. asr (z +ℤ pos 16) 5) (borders_sum b p 16 borders 16 omega)) in
+    ap (put_block b p 16) value ∙ dc16_is b p
+
+pub dc8_no_borders : (b : List ℕ) (p : ℕ) → Borders b p 8 → put_block b p 8 (pos 128) ≡ predict_dc_nxn b p 32 8
+dc8_no_borders b p borders =
+    let value : pos 128 ≡ asr (dc_sum b p 8 +ℤ pos 8) 4 =
+        sym (ap (λ z. asr (z +ℤ pos 8) 4) (borders_sum b p 8 borders 8 omega)) in
+    ap (put_block b p 8) value ∙ dc8_is b p
+
+-- The sums are natural numbers.
+pub left_whole : (b : List ℕ) (p n start : ℕ) (dc : ℤ) → dc ≡ pos start +ℤ left_sum b p n → (s : ℕ) × (dc ≡ pos s)
+left_whole b p n start dc total =
+    ( start + turns n 0 (λ i sum. sum + get_or b (p - 1 + i * 32) 0)
+    , total ∙ ap (λ z. pos start +ℤ z) (left_sum_is b p n) )
+
+pub top_whole : (b : List ℕ) (p n start : ℕ) (dc : ℤ) → dc ≡ pos start +ℤ top_sum b p n → (s : ℕ) × (dc ≡ pos s)
+top_whole b p n start dc total =
+    ( start + turns n 0 (λ i sum. sum + get_or b (p - 32 + i) 0)
+    , total ∙ ap (λ z. pos start +ℤ z) (top_sum_is b p n) )
+
+-- `Put8x8uv((uint8_t)(dc0 >> 3), dst)` of a sum.
+pub put_shift3 : (b : List ℕ) (p n : ℕ) (dc : ℤ) (s : ℕ) → dc ≡ pos s
+    → put_bytes b p n (low_byte (floor_div dc (2 ^ 3))) ≡ put_block b p n (floor_div dc (2 ^ 3))
+put_shift3 b p n dc s whole = put_bytes_is b p n (floor_div dc (2 ^ 3)) (s / 8) (ap (λ z. floor_div z (2 ^ 3)) whole)
+
+-- An `int` counter that goes up (`for (j = 0; j < 8; ++j)`).
+pub count_up : (j j' : ℤ) → negative_part j ≡ 0 → j' ≡ j +ℤ pos 1
+    → (negative_part j' ≡ 0) × (positive_part j' ≡ positive_part j + 1)
+count_up (pos n) j' none next =
+    let parts : j' ≡ pos (n + 1) = next ∙ eq_of_parts _ _ (omega integers) in
+    (ap negative_part parts, ap positive_part parts)
+count_up (negsuc n) j' none next = absurd (omega none)
+
+-- ---- `DC4_C`
+
+pub dc4_is : (b : List ℕ) (p : ℕ) → put_block b p 4 (asr (dc_sum b p 4 +ℤ pos 4) 3) ≡ predict_dc_nxn b p 32 4
+unfolding predict_dc_nxn
+dc4_is b p =
+    let sum : (for_range 0 4 (pos 0) λ i sum. sum +ℤ px b (p - 1 + i * 32) +ℤ px b (p - 32 + i)) ≡ dc_sum b p 4 =
+        for_range_turns 4 (pos 0) _ in
+    sym ((λ k. for_range 0 4 b λ i b. for_range 0 4 b λ j b. set_px b (p + i * 32 + j) (asr (sum k +ℤ pos 4) 3))
+         ∙ sym (put_is b p 4 (asr (dc_sum b p 4 +ℤ pos 4) 3)))
+
+-- One turn of the sum of `DC4_C`, which is kept in a `uint32_t`.
+pub dc_total_next : (b : List ℕ) (p j m dc dc' l a : ℕ)
+    → m ≡ j + 1 → 32 ≤ p → dc ≡ 4 + dc_total b p j
+    → get_elem? b (p + j * 32 - 1) ≡ Some l → get_elem? b (p + j - 32) ≡ Some a → dc' ≡ dc + (a + l)
+    → dc' ≡ 4 + dc_total b p m
+dc_total_next b p j m dc dc' l a next room so_far left above added =
+    let same : m ≡ suc j = omega next in
+    let i1 : p + j * 32 - 1 ≡ p - 1 + j * 32 = omega room in
+    let i2 : p + j - 32 ≡ p - 32 + j = omega room in
+    let e1 : l ≡ get_or b (p - 1 + j * 32) 0 = omega (ap to_nat (px_of b _ l left ∙ ap (px b) i1)) in
+    let e2 : a ≡ get_or b (p - 32 + j) 0 = omega (ap to_nat (px_of b _ a above ∙ ap (px b) i2)) in
+    let more : dc' ≡ 4 + (dc_total b p j + get_or b (p - 1 + j * 32) 0 + get_or b (p - 32 + j) 0) =
+        omega (added, so_far, e1, e2) in
+    more ∙ ap (λ z. 4 + dc_total b p z) (sym same)
+
+-- `DC4_C`: four rows of `memset(dst + i * BPS, (uint8_t)(dc >> 3), 4)` with `dc = 4 + sum`.
+pub dc4_put : (b : List ℕ) (p dc shifted : ℕ) → dc ≡ 4 + dc_total b p 4 → shifted ≡ dc / 8
+    → put_bytes b p 4 (shifted % 256) ≡ predict_dc_nxn b p 32 4
+dc4_put b p dc shifted total half =
+    let t : ℕ = dc_total b p 4 in
+    let byte : shifted % 256 ≡ to_nat (asr (pos t +ℤ pos 4) 3) % 256 = omega (total, half) in
+    (λ k. turns 4 b (λ i b. turns 4 b (λ j u. set u (p + i * 32 + j) (byte k))))
+    ∙ ap (λ z. put_block b p 4 (asr (z +ℤ pos 4) 3)) (sym (dc_sum_is b p 4)) ∙ dc4_is b p
+
+-- ---- The 4x4 predictors' helpers
+
+-- `DST(x, y) = v`.
+abbrev pub put_at : (b : List ℕ) (k v : ℕ) → List ℕ
+put_at b k v = set b k v

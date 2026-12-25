@@ -1,0 +1,186 @@
+-- The steps of one turn of `ReconstructRow`'s main loop: from what the calls and inner loops say to
+-- `mb_work`, `stashed` and `moved` of `WorkBuffer.antt`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+from native.Bits use bit_and-two-pow-sub-one
+from native.List use drop-drop, set-set
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_other, at_set_same
+from Rattle.dec_vp8.specs.Residuals use some_same
+from Rattle.dsp_dec.specs.Ints use I16
+from Rattle.dec_vp8.specs.Blocks use CodesFit, checked_mode, zero_adds
+from Rattle.dec_vp8.specs.Codes use Shape, pk, pk_zero
+from Rattle.dec_vp8.specs.LoopRow use for_last
+from Rattle.dec_vp8.specs.WorkBuffer use code_fits, half_dc, no_ac_codes, no_edge, place, pred_at, pred_at_left, pred_at_plain, pred_at_top, residual, stashed
+from Rattle.dec_vp8.types use vp8i_dec-VP8TopSamples as VP8TopSamples
+from Rattle.dsp_dec.specs.Idct use
+    Bytes, ColumnsFit, FourDc, FourFit, OnlyDc, ShortsAt, at_drop, columns_drop, fits_drop, idct_columns_exact, shorts_drop
+from Rattle.dsp_dec.specs.Predict use Borders, left_sum, put_block, top_sum
+from Rattle.dsp_dec.specs.Wht use at
+from Rattle.webp_spec_vp8.specs.Basics use for_count, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.Predict use predict_dc_nxn, predict_h_nxn, predict_tm_nxn, predict_v_nxn
+
+-- One more turn of a fold.
+pub fold_next : {S : Type 0} (x x' : ℕ) (s now next : S) (f : ℕ → S → S) → now ≡ for_count x 0 s f → x' ≡ x + 1
+    → next ≡ f x now → next ≡ for_count x' 0 s f
+fold_next x x' s now next f is more turn =
+    let first : x ≡ 0 + x = omega in
+    let last : suc x ≡ x' = omega (more) in
+    turn ∙ ap (f x) is ∙ ap (λ k. f k (for_count x 0 s f)) first ∙ sym (for_last x 0 s f) ∙ ap (λ k. for_count k 0 s f) last
+
+-- ---- The residual when `bits` is 0: libwebp skips the loop
+
+same_turns : (n : ℕ) (b : List ℕ) (f : ℕ → List ℕ → List ℕ) → ((i : ℕ) → i < n → f i b ≡ b) → for_count n 0 b f ≡ b
+unfolding for_count
+same_turns zero b f same = refl
+same_turns (suc n) b f same =
+    for_last n 0 b f ∙ ap (f (0 + n)) (same_turns n b f (λ i lt. same i (omega (lt)))) ∙ same (0 + n) omega
+
+pub no_residual : (K : ℕ → ℕ) (C : List ℤ) (b : List ℕ) → pk K 0 16 ≡ 0
+    → ((j : ℕ) → j < 24 → Shape C j (K j)) → ShortsAt C → Bytes b → b ≡ for_count 16 0 b (residual C)
+no_residual K C b none shapes shorts bytes =
+    sym (same_turns 16 b (residual C)
+      (λ n lt.
+        let code : K n ≡ 0 = pk_zero K 0 16 none n omega (omega (lt)) in
+        let fits = subst (λ k. Shape C n k) code (shapes n (omega (lt))) in
+        let block = code_fits C n 0 fits in
+        sym (zero_adds (drop (n * 16) C) b (place n) (shorts_drop C (n * 16) shorts) bytes (block.1 omega) (block.2 refl))))
+
+-- ---- The chroma blocks
+
+only_dc_at : (C src : List ℤ) (a i m j k : ℕ) → src ≡ drop (a * 16) C → m ≡ i * 16 → j ≡ a + i → k ≤ 1 → Shape C j k
+    → OnlyDc (drop m src)
+only_dc_at C src a i m j k src_is m_is j_is low shape q some inside =
+    let e1 : at (drop m src) q ≡ at src (m + q) = at_drop m src q in
+    let e2 : at src (m + q) ≡ at C (a * 16 + (m + q)) = ap (λ l. at l (m + q)) src_is ∙ at_drop (a * 16) C (m + q) in
+    let e3 : a * 16 + (m + q) ≡ 16 * j + q = omega (m_is, j_is) in
+    e1 ∙ e2 ∙ ap (at C) e3 ∙ shape.2 low q inside (omega (some))
+
+dc_zero_at : (C src : List ℤ) (a i m j : ℕ) → src ≡ drop (a * 16) C → m ≡ i * 16 → j ≡ a + i → Shape C j 0
+    → at src m ≡ pos 0
+dc_zero_at C src a i m j src_is m_is j_is shape =
+    let e3 : a * 16 + m ≡ 16 * j = omega (m_is, j_is) in
+    ap (λ l. at l m) src_is ∙ at_drop (a * 16) C m ∙ ap (at C) e3 ∙ shape.3 refl
+
+pub uv_codes : (K : ℕ → ℕ) (C src : List ℤ) (a e bits : ℕ) → a + 4 ≤ 24 → bits ≡ pk K a 4 + 256 * e
+    → ((j : ℕ) → j < 24 → Shape C j (K j)) → src ≡ drop (a * 16) C → CodesFit bits src
+uv_codes K C src a e bits in_c bits_is shapes src_is =
+    let s0 = shapes (a + 0) (omega (in_c)) in
+    let s1 = shapes (a + 1) (omega (in_c)) in
+    let s2 = shapes (a + 2) (omega (in_c)) in
+    let s3 = shapes (a + 3) (omega (in_c)) in
+    let k0 : ℕ = K (a + 0) in
+    let k1 : ℕ = K (a + 1) in
+    let k2 : ℕ = K (a + 2) in
+    let k3 : ℕ = K (a + 3) in
+    let packed : pk K a 4 ≡ 4 * (4 * (4 * (4 * 0 + k0) + k1) + k2) + k3 = refl in
+    let whole : bits ≡ 4 * (4 * (4 * k0 + k1) + k2) + k3 + 256 * e = omega (bits_is, packed) in
+    let four : k0 ≤ 1 → k1 ≤ 1 → k2 ≤ 1 → k3 ≤ 1 → FourDc src =
+        λ l0 l1 l2 l3.
+          ( only_dc_at C src a 0 0 (a + 0) k0 src_is refl refl l0 s0, only_dc_at C src a 1 16 (a + 1) k1 src_is refl refl l1 s1
+          , only_dc_at C src a 2 32 (a + 2) k2 src_is refl refl l2 s2, only_dc_at C src a 3 48 (a + 3) k3 src_is refl refl l3 s3 ) in
+    ( (λ none.
+        let low = no_ac_codes k0 k1 k2 k3 e bits s0.0 s1.0 s2.0 s3.0 whole none in four low.0 low.1 low.2 low.3)
+    , (λ none.
+        let byte : bits % 256 ≡ 0 = sym (bit_and-two-pow-sub-one 8 bits) ∙ none in
+        let z0 : k0 ≡ 0 = omega (byte, whole, s0.0, s1.0, s2.0, s3.0) in
+        let z1 : k1 ≡ 0 = omega (byte, whole, s0.0, s1.0, s2.0, s3.0) in
+        let z2 : k2 ≡ 0 = omega (byte, whole, s0.0, s1.0, s2.0, s3.0) in
+        let z3 : k3 ≡ 0 = omega (byte, whole, s0.0, s1.0, s2.0, s3.0) in
+        ( four (omega (z0)) (omega (z1)) (omega (z2)) (omega (z3))
+        , dc_zero_at C src a 0 0 (a + 0) src_is refl refl (subst (λ k. Shape C (a + 0) k) z0 s0)
+        , dc_zero_at C src a 1 16 (a + 1) src_is refl refl (subst (λ k. Shape C (a + 1) k) z1 s1)
+        , dc_zero_at C src a 2 32 (a + 2) src_is refl refl (subst (λ k. Shape C (a + 2) k) z2 s2)
+        , dc_zero_at C src a 3 48 (a + 3) src_is refl refl (subst (λ k. Shape C (a + 3) k) z3 s3) )) )
+
+fits_at : (C src : List ℤ) (a i m : ℕ) → src ≡ drop (a * 16) C → m ≡ i * 16 → ColumnsFit C ((a + i) * 16) → ColumnsFit src m
+fits_at C src a i m src_is m_is fits k inside =
+    let there : drop ((a + i) * 16) C ≡ drop m src =
+        ap (λ z. drop z C) (omega (m_is)) ∙ sym (drop-drop m (a * 16) C) ∙ ap (drop m) (sym src_is) in
+    let same : idct_columns_exact (drop ((a + i) * 16) C) 0 ≡ idct_columns_exact src m =
+        ap (λ l. idct_columns_exact l 0) there ∙ sym (columns_drop src m) in
+    subst (λ l. I16 (at l k)) same (fits_drop C ((a + i) * 16) fits k inside)
+
+pub uv_fits : (C src : List ℤ) (a : ℕ) → a + 4 ≤ 24 → ((j : ℕ) → j < 24 → ColumnsFit C (j * 16)) → src ≡ drop (a * 16) C
+    → FourFit src 0
+uv_fits C src a in_c fits src_is =
+    ( fits_at C src a 0 0 src_is refl (fits (a + 0) (omega (in_c))), fits_at C src a 1 16 src_is refl (fits (a + 1) (omega (in_c)))
+    , fits_at C src a 2 32 src_is refl (fits (a + 2) (omega (in_c))), fits_at C src a 3 48 src_is refl (fits (a + 3) (omega (in_c))) )
+
+-- ---- The predictors of whole planes, by their clauses
+
+pub pred_at_is : (n mb_x mb_y mode got : ℕ) (b b' : List ℕ) (p : ℕ) → mode ≤ 3
+    → got ≡ checked_mode mb_x mb_y mode
+    → (got ≡ 0 → b' ≡ predict_dc_nxn b p 32 n) → (got ≡ 1 → b' ≡ predict_tm_nxn b p 32 n)
+    → (got ≡ 2 → b' ≡ predict_v_nxn b p 32 n) → (got ≡ 3 → b' ≡ predict_h_nxn b p 32 n)
+    → (got ≡ 4 → b' ≡ put_block b p n (half_dc n (left_sum b p n)))
+    → (got ≡ 5 → b' ≡ put_block b p n (half_dc n (top_sum b p n)))
+    → (got ≡ 6 → Borders b p n → b' ≡ predict_dc_nxn b p 32 n)
+    → (mb_x ≡ 0 → mb_y ≡ 0 → Borders b p n)
+    → b' ≡ pred_at mb_x mb_y mode b p n
+pred_at_is n mb_x mb_y zero got b b' p small got_is c0 c1 c2 c3 c4 c5 c6 corner =
+    let ways : (mb_x ≡ 0) ⊎ (mb_x ≢ 0) = omega in
+    let ways' : (mb_y ≡ 0) ⊎ (mb_y ≢ 0) = omega in
+    elim ways [
+      inl x0 ↦ elim ways' [
+        inl y0 ↦
+          (let six : got ≡ 6 = got_is ∙ (λ i. checked_mode (x0 i) (y0 i) 0) in
+           c6 six (corner x0 y0) ∙ sym (pred_at_plain mb_x mb_y 0 b p n (no_edge mb_x mb_y 0 (λ _. ((λ _. y0), (λ _. x0))))))
+      | inr y1 ↦ (let five : got ≡ 5 = got_is ∙ grind (x0, y1) in c5 five ∙ sym (pred_at_top mb_x mb_y 0 b p n x0 y1 refl))
+      ]
+    | inr x1 ↦ elim ways' [
+        inl y0 ↦ (let four : got ≡ 4 = got_is ∙ grind (x1, y0) in c4 four ∙ sym (pred_at_left mb_x mb_y 0 b p n x1 y0 refl))
+      | inr y1 ↦
+          (let none : got ≡ 0 = got_is ∙ grind (x1, y1) in
+           c0 none ∙ sym (pred_at_plain mb_x mb_y 0 b p n (no_edge mb_x mb_y 0 (λ _. ((λ e. absurd (x1 e)), (λ e. absurd (y1 e)))))))
+      ]
+    ]
+pred_at_is n mb_x mb_y (suc zero) got b b' p small got_is c0 c1 c2 c3 c4 c5 c6 corner =
+    c1 got_is ∙ sym (pred_at_plain mb_x mb_y 1 b p n (no_edge mb_x mb_y 1 (λ e. absurd (omega only e))))
+pred_at_is n mb_x mb_y (suc (suc zero)) got b b' p small got_is c0 c1 c2 c3 c4 c5 c6 corner =
+    c2 got_is ∙ sym (pred_at_plain mb_x mb_y 2 b p n (no_edge mb_x mb_y 2 (λ e. absurd (omega only e))))
+pred_at_is n mb_x mb_y (suc (suc (suc zero))) got b b' p small got_is c0 c1 c2 c3 c4 c5 c6 corner =
+    c3 got_is ∙ sym (pred_at_plain mb_x mb_y 3 b p n (no_edge mb_x mb_y 3 (λ e. absurd (omega only e))))
+pred_at_is n mb_x mb_y (suc (suc (suc (suc m)))) got b b' p small got_is c0 c1 c2 c3 c4 c5 c6 corner = absurd (omega only small)
+
+-- ---- The top samples
+
+-- The entries from `x` on are still those of the row before.
+pub tops_kept : (x mb_y mb_h : ℕ) (W : ℕ → List ℕ) (top : ℕ → VP8TopSamples) (t0 : List VP8TopSamples) (k : ℕ) → x ≤ k
+    → get_elem? (for_count x 0 t0 (λ x t. stashed mb_y mb_h (W x) x (top x) t)) k ≡ get_elem? t0 k
+unfolding for_count
+tops_kept zero mb_y mb_h W top t0 k le = refl
+tops_kept (suc x) mb_y mb_h W top t0 k le =
+    let before : List VP8TopSamples = for_count x 0 t0 (λ x t. stashed mb_y mb_h (W x) x (top x) t) in
+    let one : (go : Bool) (v : VP8TopSamples) → get_elem? (if go then set before (0 + x) v else before) k ≡ get_elem? before k =
+        λ go v. elim go as (λ go. get_elem? (if go then set before (0 + x) v else before) k ≡ get_elem? before k) [
+          true ↦ at_set_other before (0 + x) k v (λ e. omega (le, e)) | false ↦ refl ] in
+    ap (λ l. get_elem? l k) (for_last x 0 t0 (λ x t. stashed mb_y mb_h (W x) x (top x) t))
+    ∙ one (ltb mb_y (mb_h - 1)) _ ∙ tops_kept x mb_y mb_h W top t0 k (omega (le))
+
+-- The three fields stored one after the other.
+pub stored_three : (l0 l1 l2 l3 : List VP8TopSamples) (x : ℕ) (t e1 e2 e3 : VP8TopSamples) (y u v : List ℕ)
+    → get_elem? l0 x ≡ Some t → get_elem? l0 x ≡ Some e1
+    → l1 ≡ set l0 x (record { y = y; u = e1.u; v = e1.v }) → get_elem? l1 x ≡ Some e2
+    → l2 ≡ set l1 x (record { y = e2.y; u = u; v = e2.v }) → get_elem? l2 x ≡ Some e3
+    → l3 ≡ set l2 x (record { y = e3.y; u = e3.u; v = v })
+    → (e1 ≡ t) × (e2.u ≡ t.u) × (e3.v ≡ t.v) × (l3 ≡ set l0 x (record { y = y; u = u; v = v }))
+stored_three l0 l1 l2 l3 x t e1 e2 e3 y u v at_t at_1 is1 at_2 is2 at_3 is3 =
+    let a : e1 ≡ t = some_same (get_elem? l0 x) e1 t at_1 at_t in
+    let inside : x < length l0 = at_bound l0 x at_t in
+    let b : e2 ≡ record { y = y; u = e1.u; v = e1.v } =
+        some_same (get_elem? l1 x) e2 _ at_2 (ap (λ l. get_elem? l x) is1 ∙ at_set_same l0 x _ inside) in
+    let c : e3 ≡ record { y = e2.y; u = u; v = e2.v } =
+        some_same (get_elem? l2 x) e3 _ at_3 (ap (λ l. get_elem? l x) is2 ∙ at_set_same l1 x _ (at_bound l1 x at_2)) in
+    ( a, ap (λ r. r.u) b ∙ ap (λ r. r.u) a, ap (λ r. r.v) c ∙ ap (λ r. r.v) b ∙ ap (λ r. r.v) a
+    , is3
+      ∙ ap (λ r. set l2 x (record { y = r.y; u = r.u; v = v })) c
+      ∙ ap (λ l. set l x (record { y = e2.y; u = u; v = v })) is2 ∙ set-set l1 x _ _
+      ∙ ap (λ r. set l1 x (record { y = r.y; u = u; v = v })) b
+      ∙ ap (λ l. set l x (record { y = y; u = u; v = v })) is1 ∙ set-set l0 x _ _ )

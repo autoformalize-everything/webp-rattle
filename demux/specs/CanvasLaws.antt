@@ -1,0 +1,428 @@
+-- Laws of the canvas helpers (`Canvas.antt`): the library's facts about `buf[a..b].fill(0)` and
+-- `copy_from_slice` as the models, the models byte by byte, and `ZeroFillFrameRect` as the
+-- specification's `dispose_frame`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_copies
+from Rattle.core.specs.Traits.Clone use AreClones, Equal, or_itself
+from Rattle.demux.specs.Blend use turns
+from Rattle.demux.specs.BlendLaws use turns_snoc
+from Rattle.demux.specs.Canvas use
+    Apart, BlendRange, Disposes, Meet, RangeMeans, blank, copied, full, zero_rect, zero_row, zeroed
+from Rattle.demux.specs.Rows use cond_all
+from Rattle.webp_spec.specs.Anim use dispose_frame, in_rect
+from Rattle.webp_spec.specs.Container use FrameInfo
+from Rattle.webp_spec.specs.Core use of_fn, range_from
+from native.Bool use leb-eq-false_iff, leb-eq-true_iff, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use
+    drop_of_length-le, ext_get_or, get_or-append, get_or-append_right, get_or-drop, get_or-replicate,
+    get_or-take, length-append, length-drop, length-replicate, length-take_of_le, take_of_length-le
+from native.Nat use add-mul, div-add-mod, div-eq_of_lt-le, mod-lt, mul-le-mul_right, mul_assoc, mul_comm
+from std.Bool use false≢true
+from std.List use append-nil, map
+
+-- ---- `memset` and `memcpy`
+
+-- `buf[start..end].fill(0)`, from the facts that the library gives: the range fits, the part
+-- lent is `buf[start..end]` and is put back, and the part is filled.
+pub zero_filled : (old new part_old part_new : List ℕ) (start end : ℕ)
+    → (start ≤ end) × (end ≤ length old)
+    → part_old ≡ drop start (take end old)
+    → new ≡ (take start (take end old) ++ part_new) ++ drop end old
+    → AreClones (or_itself Equal) (replicate (length part_old) 0) part_new
+    → new ≡ zeroed old start (end - start)
+zero_filled old new part_old part_new start end fits lent back fill =
+    let l1 : length (take end old) ≡ end = length-take_of_le end old fits.1 in
+    let l2 : length part_old ≡ end - start = ap (λ l. length l) lent ∙ length-drop start (take end old) ∙ omega (l1) in
+    let p : part_new ≡ replicate (end - start) 0 =
+        equal_copies (replicate (length part_old) 0) part_new fill ∙ ap (λ n. replicate n 0) l2 in
+    let same : end ≡ start + (end - start) = omega (fits.0) in
+    back ∙ ap (λ t. (take start (take end old) ++ t) ++ drop end old) p
+    ∙ ap (λ e. (take start (take e old) ++ replicate (end - start) 0) ++ drop e old) same
+
+pub zeroed_length : (b : List ℕ) (start n : ℕ) → start + n ≤ length b → length (zeroed b start n) ≡ length b
+zeroed_length b start n fits =
+    let l1 : length (take (start + n) b) ≡ start + n = length-take_of_le (start + n) b fits in
+    let l2 : length (take start (take (start + n) b)) ≡ start =
+        length-take_of_le start (take (start + n) b) (omega (l1)) in
+    let l3 : length (replicate n 0) ≡ n = length-replicate {A = ℕ} n 0 in
+    let l4 : length (drop (start + n) b) ≡ length b - (start + n) = length-drop (start + n) b in
+    let a1 = length-append (take start (take (start + n) b) ++ replicate n 0) (drop (start + n) b) in
+    let a2 = length-append (take start (take (start + n) b)) (replicate n 0) in
+    omega (l2, l3, l4, a1, a2, fits)
+
+front_length : (b : List ℕ) (start n : ℕ) → start + n ≤ length b
+    → (length (take start (take (start + n) b)) ≡ start)
+      × (length (take start (take (start + n) b) ++ replicate n 0) ≡ start + n)
+front_length b start n fits =
+    let l1 : length (take (start + n) b) ≡ start + n = length-take_of_le (start + n) b fits in
+    let l2 : length (take start (take (start + n) b)) ≡ start =
+        length-take_of_le start (take (start + n) b) (omega (l1)) in
+    let l3 : length (replicate n 0) ≡ n = length-replicate {A = ℕ} n 0 in
+    let a2 = length-append (take start (take (start + n) b)) (replicate n 0) in
+    (l2, omega (l2, l3, a2))
+
+pub zeroed_in : (b : List ℕ) (start n k : ℕ) → start + n ≤ length b → start ≤ k → k < start + n
+    → get_or (zeroed b start n) k 0 ≡ 0
+zeroed_in b start n k fits lo hi =
+    let front = take start (take (start + n) b) in
+    let fl = front_length b start n fits in
+    get_or-append (front ++ replicate n 0) (drop (start + n) b) 0 k (omega (fl.1, hi))
+    ∙ get_or-append_right front (replicate n 0) 0 k (omega (fl.0, lo))
+    ∙ get_or-replicate 0 0 {i = k - length front} n (omega (fl.0, lo, hi))
+
+pub zeroed_out : (b : List ℕ) (start n k : ℕ) → start + n ≤ length b → (k < start) ⊎ (start + n ≤ k)
+    → get_or (zeroed b start n) k 0 ≡ get_or b k 0
+zeroed_out b start n k fits which =
+    let front = take start (take (start + n) b) in
+    let fl = front_length b start n fits in
+    elim which [
+      inl before ↦
+        get_or-append (front ++ replicate n 0) (drop (start + n) b) 0 k (omega (fl.1, before))
+        ∙ get_or-append front (replicate n 0) 0 k (omega (fl.0, before))
+        ∙ get_or-take start (take (start + n) b) k 0 before
+        ∙ get_or-take (start + n) b k 0 (omega (before))
+    | inr after ↦
+        let index : (start + n) + (k - length (front ++ replicate n 0)) ≡ k = omega (fl.1, after) in
+        get_or-append_right (front ++ replicate n 0) (drop (start + n) b) 0 k (omega (fl.1, after))
+        ∙ get_or-drop (start + n) b (k - length (front ++ replicate n 0)) 0
+        ∙ ap (λ t. get_or b t 0) index
+    ]
+
+-- A whole canvas zeroed is the specification's blank canvas.
+pub zeroed_all : (b : List ℕ) (n : ℕ) → length b ≡ n → zeroed b 0 n ≡ replicate n 0
+zeroed_all b n len =
+    let none : drop (0 + n) b ≡ [] = drop_of_length-le b {i = 0 + n} (omega (len)) in
+    ap (λ t. replicate n 0 ++ t) none ∙ append-nil (replicate n 0)
+
+-- `dst[0..n].copy_from_slice(&src[0..n])`, from the library's facts.
+pub copy_filled : (src old new part_new source : List ℕ) (n : ℕ)
+    → new ≡ (take 0 (take n old) ++ part_new) ++ drop n old
+    → part_new ≡ source → source ≡ drop 0 (take n src)
+    → new ≡ copied src old n
+copy_filled src old new part_new source n back copy lent =
+    back ∙ ap (λ t. t ++ drop n old) (copy ∙ lent)
+
+-- A whole canvas copied is the source.
+pub copied_all : (src dst : List ℕ) (n : ℕ) → length src ≡ n → length dst ≡ n → copied src dst n ≡ src
+copied_all src dst n ls ld =
+    let a : take n src ≡ src = take_of_length-le src {i = n} (omega (ls)) in
+    let b : drop n dst ≡ [] = drop_of_length-le dst {i = n} (omega (ld)) in
+    (λ j. a j ++ b j) ∙ append-nil src
+
+-- ---- `ZeroFillFrameRect`, row by row
+
+pub rect_snoc : (buf : List ℕ) (stride x y w h : ℕ)
+    → zero_rect buf stride x y w (suc h) ≡ zero_row stride x y w h (zero_rect buf stride x y w h)
+rect_snoc buf stride x y w h =
+    let z : 0 + h ≡ h = omega in
+    turns_snoc h 0 (zero_row stride x y w) buf
+    ∙ ap (λ j. zero_row stride x y w j (zero_rect buf stride x y w h)) z
+
+-- Lean `row_iff`, in its two directions: the pixels of row `r` and columns `[x, x + w)` are the
+-- range that starts at `r * W + x`.
+pub row_of_range : (W x w r q : ℕ) → 1 ≤ W → x + w ≤ W → r * W + x ≤ q → q < r * W + x + w
+    → (q / W ≡ r) × (x ≤ q % W) × (q % W < x + w)
+row_of_range W x w r q hW hx lo hi =
+    let dm : W * (q / W) + q % W ≡ q = div-add-mod q W in
+    let m : q % W < W = mod-lt q {m = W} (omega (hW)) in
+    let next : (r + 1) * W ≡ r * W + 1 * W = add-mul r 1 W in
+    let row : q / W ≡ r = div-eq_of_lt-le {k = r} W {m = q} (omega (lo)) (omega (hi, hx, next)) in
+    let dm' : r * W + q % W ≡ q = ap (λ t. t + q % W) (mul_comm r W ∙ ap (λ t. W * t) (sym row)) ∙ dm in
+    (row, omega (dm', lo), omega (dm', hi))
+
+pub range_of_row : (W x w r q : ℕ) → q / W ≡ r → x ≤ q % W → q % W < x + w
+    → (r * W + x ≤ q) × (q < r * W + x + w)
+range_of_row W x w r q row lo hi =
+    let dm : W * (q / W) + q % W ≡ q = div-add-mod q W in
+    let dm' : r * W + q % W ≡ q = ap (λ t. t + q % W) (mul_comm r W ∙ ap (λ t. W * t) (sym row)) ∙ dm in
+    (omega (dm', lo), omega (dm', hi))
+
+-- Where row `h` of the rectangle starts, in bytes.
+row_start : (W x y h : ℕ) → y * (W * 4) + x * 4 + h * (W * 4) ≡ 4 * ((y + h) * W + x)
+row_start W x y h =
+    let e1 : y * W * 4 ≡ y * (W * 4) = mul_assoc y W 4 in
+    let e2 : h * W * 4 ≡ h * (W * 4) = mul_assoc h W 4 in
+    let e3 : (y + h) * W ≡ y * W + h * W = add-mul y h W in
+    omega (e1, e2, e3)
+
+row_in_range : (W x y w h k : ℕ) → k / 4 / W ≡ y + h → x ≤ k / 4 % W → k / 4 % W < x + w
+    → (y * (W * 4) + x * 4 + h * (W * 4) ≤ k) × (k < y * (W * 4) + x * 4 + h * (W * 4) + w * 4)
+row_in_range W x y w h k row lo hi =
+    let r = range_of_row W x w (y + h) (k / 4) row lo hi in
+    let s = row_start W x y h in
+    (omega (r.0, s), omega (r.1, s))
+
+row_out_range : (W x y w h k : ℕ) → 1 ≤ W → x + w ≤ W
+    → (k / 4 / W ≢ y + h) ⊎ ((k / 4 % W < x) ⊎ (x + w ≤ k / 4 % W))
+    → (k < y * (W * 4) + x * 4 + h * (W * 4)) ⊎ (y * (W * 4) + x * 4 + h * (W * 4) + w * 4 ≤ k)
+row_out_range W x y w h k hW hx out =
+    let s = row_start W x y h in
+    let c1 : (k < y * (W * 4) + x * 4 + h * (W * 4)) ⊎ (y * (W * 4) + x * 4 + h * (W * 4) ≤ k) = omega in
+    elim c1 [
+      inl before ↦ inl before
+    | inr from ↦
+        let c2 : (y * (W * 4) + x * 4 + h * (W * 4) + w * 4 ≤ k) ⊎ (k < y * (W * 4) + x * 4 + h * (W * 4) + w * 4) =
+            omega in
+        elim c2 [
+          inl after ↦ inr after
+        | inr inside ↦
+            let r = row_of_range W x w (y + h) (k / 4) hW hx (omega (from, s)) (omega (inside, s)) in
+            elim out [
+              inl other ↦ absurd (other r.0)
+            | inr cols ↦ elim cols [ inl left ↦ absurd (omega (left, r.1)) | inr right ↦ absurd (omega (right, r.2)) ]
+            ]
+        ]
+    ]
+
+rows_fit : (W y h n : ℕ) → (y + suc h) * W * 4 ≤ n → ((y + h) * W * 4 ≤ n) × ((y + h) * W * 4 + W * 4 ≤ n)
+rows_fit W y h n fits =
+    let e0 : y + suc h ≡ (y + h) + 1 = omega in
+    let e1 : (y + suc h) * W ≡ (y + h) * W + 1 * W = ap (λ t. t * W) e0 ∙ add-mul (y + h) 1 W in
+    (omega (e1, fits), omega (e1, fits))
+
+-- Byte `k` is in the rectangle of columns `[x, x + w)` and rows `[y, y + h)`, or not.
+abbrev pub InRows : (W x y w h k : ℕ) → Type 0
+InRows W x y w h k = (y ≤ k / 4 / W) × (k / 4 / W < y + h) × (x ≤ k / 4 % W) × (k / 4 % W < x + w)
+
+abbrev pub OutRows : (W x y w h k : ℕ) → Type 0
+OutRows W x y w h k = (k / 4 / W < y) ⊎ ((y + h ≤ k / 4 / W) ⊎ ((k / 4 % W < x) ⊎ (x + w ≤ k / 4 % W)))
+
+-- Lean `rectLoop_spec`, for the zero fill: the rows `[y, y + h)` of the columns `[x, x + w)` are
+-- 0, the other bytes as before.
+pub rect_rows : (buf : List ℕ) (W x y w : ℕ) → 1 ≤ W → x + w ≤ W → (h : ℕ) → (y + h) * W * 4 ≤ length buf
+    → (length (zero_rect buf (W * 4) x y w h) ≡ length buf)
+      × ((k : ℕ) → InRows W x y w h k → get_or (zero_rect buf (W * 4) x y w h) k 0 ≡ 0)
+      × ((k : ℕ) → OutRows W x y w h k → get_or (zero_rect buf (W * 4) x y w h) k 0 ≡ get_or buf k 0)
+unfolding turns
+rect_rows buf W x y w hW hx zero fits = (refl, (λ k i. absurd (omega (i.0, i.1))), (λ k o. refl))
+rect_rows buf W x y w hW hx (suc h) fits =
+    let prev = zero_rect buf (W * 4) x y w h in
+    let rf = rows_fit W y h (length buf) fits in
+    let ih = rect_rows buf W x y w hW hx h rf.0 in
+    let s = y * (W * 4) + x * 4 + h * (W * 4) in
+    let snoc : zero_rect buf (W * 4) x y w (suc h) ≡ zeroed prev s (w * 4) = rect_snoc buf (W * 4) x y w h in
+    let room : s + w * 4 ≤ length prev = omega (row_start W x y h, hx, rf.1, ih.0) in
+    ( ap (λ l. length l) snoc ∙ zeroed_length prev s (w * 4) room ∙ ih.0
+    , (λ k i.
+        let cases : (k / 4 / W ≡ y + h) ⊎ (k / 4 / W < y + h) = omega (i.1) in
+        ap (λ l. get_or l k 0) snoc
+        ∙ elim cases [
+            inl last ↦
+              let r = row_in_range W x y w h k last i.2 i.3 in
+              zeroed_in prev s (w * 4) k room r.0 r.1
+          | inr before ↦
+              zeroed_out prev s (w * 4) k room
+                (row_out_range W x y w h k hW hx (inl (λ e. absurd (omega (e, before)))))
+              ∙ ih.1 k (i.0, before, i.2, i.3)
+          ])
+    , (λ k o.
+        ap (λ l. get_or l k 0) snoc
+        ∙ zeroed_out prev s (w * 4) k room
+            (row_out_range W x y w h k hW hx
+              (elim o [
+                inl above ↦ inl (λ e. absurd (omega (e, above)))
+              | inr rest ↦
+                  elim rest [ inl below ↦ inl (λ e. absurd (omega (e, below))) | inr cols ↦ inr cols ]
+              ]))
+        ∙ ih.2 k
+            (elim o [
+              inl above ↦ inl above
+            | inr rest ↦ elim rest [ inl below ↦ inr (inl (omega (below))) | inr cols ↦ inr (inr cols) ]
+            ])) )
+
+-- ---- The specification's `dispose_frame`, byte by byte
+
+-- (As `of_fn_at` of `dsp_lossless/specs/AlphaLaws.antt`.)
+pub of_fn_at : (f : ℕ → ℕ) (n lo i : ℕ) → i < n → get_or (map f (range_from lo n)) i 0 ≡ f (lo + i)
+of_fn_at f zero lo i lt = absurd (omega (lt))
+of_fn_at f (suc n) lo zero lt =
+    let e : lo ≡ lo + 0 = omega in
+    ap f e
+of_fn_at f (suc n) lo (suc i) lt =
+    let e : suc lo + i ≡ lo + suc i = omega in
+    of_fn_at f n (suc lo) i (omega (lt)) ∙ ap f e
+
+pub of_fn_length : (f : ℕ → ℕ) (n lo : ℕ) → length (map f (range_from lo n)) ≡ n
+of_fn_length f zero lo = refl
+of_fn_length f (suc n) lo = omega (of_fn_length f n (suc lo))
+
+-- Lean `spec_disposeFrame_size`.
+pub dispose_length : (W : ℕ) (canvas : List ℕ) (f : FrameInfo) → length (dispose_frame W canvas f) ≡ length canvas
+unfolding dispose_frame
+dispose_length W canvas f =
+    of_fn_length (λ k. cond (in_rect f (k / 4 % W) (k / 4 / W)) 0 (get_or canvas k 0)) (length canvas) 0
+
+-- Lean `spec_disposeFrame_byte`.
+pub dispose_byte : (W : ℕ) (canvas : List ℕ) (f : FrameInfo) (k : ℕ) → k < length canvas
+    → get_or (dispose_frame W canvas f) k 0 ≡ cond (in_rect f (k / 4 % W) (k / 4 / W)) 0 (get_or canvas k 0)
+unfolding dispose_frame
+dispose_byte W canvas f k lt =
+    let z : 0 + k ≡ k = omega in
+    of_fn_at (λ j. cond (in_rect f (j / 4 % W) (j / 4 / W)) 0 (get_or canvas j 0)) (length canvas) 0 k lt
+    ∙ ap (λ j. cond (in_rect f (j / 4 % W) (j / 4 / W)) 0 (get_or canvas j 0)) z
+
+and_true : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+and_true true b e = (refl, e)
+and_true false b e = absurd (false≢true e)
+
+and_false : (a b : Bool) → (a && b) ≡ false → (a ≡ false) ⊎ (b ≡ false)
+and_false true b e = inr e
+and_false false b e = inl refl
+
+-- The test `in_rect`, as inequalities.
+pub in_rect_true : (f : FrameInfo) (cx cy : ℕ) → in_rect f cx cy ≡ true
+    → (f.x ≤ cx) × (cx < f.x + f.width) × (f.y ≤ cy) × (cy < f.y + f.height)
+in_rect_true f cx cy e =
+    let a3 = and_true (leb f.x cx && ltb cx (f.x + f.width) && leb f.y cy) (ltb cy (f.y + f.height)) e in
+    let a2 = and_true (leb f.x cx && ltb cx (f.x + f.width)) (leb f.y cy) a3.0 in
+    let a1 = and_true (leb f.x cx) (ltb cx (f.x + f.width)) a2.0 in
+    ( (leb-eq-true_iff f.x cx).0 a1.0, (ltb-eq-true_iff cx (f.x + f.width)).0 a1.1
+    , (leb-eq-true_iff f.y cy).0 a2.1, (ltb-eq-true_iff cy (f.y + f.height)).0 a3.1 )
+
+pub in_rect_false : (f : FrameInfo) (cx cy : ℕ) → in_rect f cx cy ≡ false
+    → (cy < f.y) ⊎ ((f.y + f.height ≤ cy) ⊎ ((cx < f.x) ⊎ (f.x + f.width ≤ cx)))
+in_rect_false f cx cy e =
+    elim (and_false (leb f.x cx && ltb cx (f.x + f.width) && leb f.y cy) (ltb cy (f.y + f.height)) e) [
+      inl e3 ↦
+        elim (and_false (leb f.x cx && ltb cx (f.x + f.width)) (leb f.y cy) e3) [
+          inl e2 ↦
+            elim (and_false (leb f.x cx) (ltb cx (f.x + f.width)) e2) [
+              inl e1 ↦ inr (inr (inl ((leb-eq-false_iff f.x cx).0 e1)))
+            | inr e1 ↦ inr (inr (inr ((ltb-eq-false_iff cx (f.x + f.width)).0 e1)))
+            ]
+        | inr e2 ↦ inl ((leb-eq-false_iff f.y cy).0 e2)
+        ]
+    | inr e3 ↦ inr (inl ((ltb-eq-false_iff cy (f.y + f.height)).0 e3))
+    ]
+
+-- ---- `ZeroFillFrameRect` is `dispose_frame`
+
+pub rect_disposes : (old new : List ℕ) (stride x y w h : ℕ) → new ≡ zero_rect old stride x y w h
+    → Disposes old stride x y w h new
+rect_disposes old new stride x y w h e W H f hW es len fx fy fw fh inx iny =
+    let rows : (y + h) * W ≤ H * W = mul-le-mul_right W (omega (fy, fh, iny)) in
+    let area : W * H ≡ H * W = mul_comm W H in
+    let rr = rect_rows old W x y w hW (omega (fx, fw, inx)) h (omega (rows, area, len)) in
+    let z = zero_rect old (W * 4) x y w h in
+    let same : new ≡ z = e ∙ ap (λ s. zero_rect old s x y w h) es in
+    same
+    ∙ ext_get_or 0 z (dispose_frame W old f) (rr.0 ∙ sym (dispose_length W old f))
+        (λ k lt.
+          sym
+            (dispose_byte W old f k (omega (lt, rr.0))
+              ∙ cond_all (in_rect f (k / 4 % W) (k / 4 / W)) (λ v. v) 0 (get_or old k 0) (get_or z k 0)
+                  (λ inside.
+                    let i = in_rect_true f (k / 4 % W) (k / 4 / W) inside in
+                    sym (rr.1 k (omega (i.2, fy), omega (i.3, fy, fh), omega (i.0, fx), omega (i.1, fx, fw))))
+                  (λ outside.
+                    sym
+                      (rr.2 k
+                        (elim (in_rect_false f (k / 4 % W) (k / 4 / W) outside) [
+                          inl a ↦ inl (omega (a, fy))
+                        | inr r1 ↦
+                            elim r1 [
+                              inl b ↦ inr (inl (omega (b, fy, fh)))
+                            | inr r2 ↦
+                                elim r2 [
+                                  inl c ↦ inr (inr (inl (omega (c, fx))))
+                                | inr d ↦ inr (inr (inr (omega (d, fx, fw))))
+                                ]
+                            ]
+                        ])))))
+
+-- ---- `FindBlendRangeAtRow`
+
+apart_or_meet : (sx sw dx dy dw dh y : ℕ) → Apart sx sw dx dy dw dh y ⊎ Meet sx sw dx dy dw dh y
+apart_or_meet sx sw dx dy dw dh y =
+    let c1 : (y < dy) ⊎ (dy ≤ y) = omega in
+    let c2 : (dy + dh ≤ y) ⊎ (y < dy + dh) = omega in
+    let c3 : (dx + dw ≤ sx) ⊎ (sx < dx + dw) = omega in
+    let c4 : (sx + sw ≤ dx) ⊎ (dx < sx + sw) = omega in
+    elim c1 [
+      inl a ↦ inl (inl a)
+    | inr na ↦
+        elim c2 [
+          inl b ↦ inl (inr (inl b))
+        | inr nb ↦
+            elim c3 [
+              inl c ↦ inl (inr (inr (inl c)))
+            | inr nc ↦ elim c4 [ inl d ↦ inl (inr (inr (inr d))) | inr nd ↦ inr (na, nb, nc, nd) ]
+            ]
+        ]
+    ]
+
+pub range_means : (sx sw dx dy dw dh y l1 w1 l2 w2 : ℕ) → BlendRange sx sw dx dy dw dh y l1 w1 l2 w2
+    → RangeMeans sx sw dx dy dw dh y l1 w1 l2 w2
+range_means sx sw dx dy dw dh y l1 w1 l2 w2 br c =
+    elim (apart_or_meet sx sw dx dy dw dh y) [
+      inl apart ↦
+        let e = br.0 apart in
+        ( (λ r.
+            elim r [
+              inl r1 ↦
+                ( omega (r1.0, e.0), omega (r1.1, e.0, e.1)
+                , elim apart [
+                    inl a ↦ inr (inr (inl a))
+                  | inr a1 ↦
+                      elim a1 [
+                        inl b ↦ inr (inr (inr b))
+                      | inr a2 ↦
+                          elim a2 [
+                            inl right ↦ inr (inl (omega (right, r1.0, e.0)))
+                          | inr left ↦ inl (omega (left, r1.1, e.0, e.1))
+                          ]
+                      ]
+                  ] )
+            | inr r2 ↦ absurd (omega (r2.0, r2.1, e.2, e.3))
+            ])
+        , (λ lo hi out. inl (omega (lo, e.0), omega (hi, e.0, e.1))) )
+    | inr meet ↦
+        let m = br.1 meet in
+        let s1 : (sx < dx) ⊎ (dx ≤ sx) = omega in
+        let s2 : (dx + dw < sx + sw) ⊎ (sx + sw ≤ dx + dw) = omega in
+        ( (λ r.
+            elim r [
+              inl r1 ↦
+                elim s1 [
+                  inl lt ↦
+                    let e = m.0 lt in
+                    ( omega (r1.0, e.0), omega (r1.1, e.0, e.1, lt, meet.3)
+                    , inl (omega (r1.1, e.0, e.1, lt)) )
+                | inr ge ↦ let e = m.1 ge in absurd (omega (r1.0, r1.1, e.0, e.1))
+                ]
+            | inr r2 ↦
+                elim s2 [
+                  inl lt ↦
+                    let e = m.2 lt in
+                    ( omega (r2.0, e.0, meet.2), omega (r2.1, e.0, e.1, lt)
+                    , inr (inl (omega (r2.0, e.0))) )
+                | inr ge ↦ let e = m.3 ge in absurd (omega (r2.0, r2.1, e.0, e.1))
+                ]
+            ])
+        , (λ lo hi out.
+            elim out [
+              inl left ↦
+                elim s1 [
+                  inl lt ↦ let e = m.0 lt in inl (omega (lo, e.0), omega (left, e.0, e.1, lt))
+                | inr ge ↦ absurd (omega (ge, lo, left))
+                ]
+            | inr o1 ↦
+                elim o1 [
+                  inl right ↦
+                    elim s2 [
+                      inl lt ↦ let e = m.2 lt in inr (omega (right, e.0), omega (hi, e.0, e.1, lt))
+                    | inr ge ↦ absurd (omega (ge, hi, right))
+                    ]
+                | inr o2 ↦
+                    elim o2 [ inl above ↦ absurd (omega (above, meet.0)) | inr below ↦ absurd (omega (below, meet.1)) ]
+                ]
+            ]) )
+    ]

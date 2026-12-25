@@ -1,0 +1,405 @@
+-- Tests of specs/Container.antt and of the FourCCs of specs/Bits.antt.
+-- Written by runs_tmp/S1/gen_container.py, which runs the Lean (`lake env lean --run`) and prints
+-- its values here. `Demux` is a relation, so its tests are derivations: for each file below the
+-- Lean parser `WebP.Container.demux` (proved there to give `L` exactly when `Demux d L`) finds
+-- the layout `layout_NAME`, and `demux_NAME` derives `Demux NAME layout_NAME` along the grammar.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], false, refl, true, ℕ, ◌≡◌, ◌∷◌
+from Rattle.webp_spec.specs.Bits use
+    ALPH, ANIM, ANMF, EXIF, ICCP, RIFF, VP8, VP8L, VP8X, WEBP, XMP, le
+from Rattle.webp_spec.specs.Container use
+    Chunk, ChunkSeq, Demux, FrameData, FrameInfo, Frames, Layout, RiffFile, VP8XInfo,
+    VP8XInfo-alpha, VP8XInfo-animation, anmf_info, frame_sub_ok, is_bitstream, is_frame_data,
+    is_known, is_recon, is_still_recon, vp8x_info
+from Rattle.webp_spec.specs.Core use range
+from Rattle.webp_spec.crate.proofs.SpecUnique use RiffFile-unique
+from Rattle.webp_spec.specs.Core use filter
+from std.List use cons-ne-nil, head-eq_of_cons-eq, map, tail-eq_of_cons-eq
+from std.Option use none-ne-some, some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- a chunk: `tag off size`
+abbrev pub mk_chunk : ℕ → ℕ → ℕ → Chunk
+mk_chunk tag off size = record { tag = tag; off = off; size = size }
+
+-- `flags canvas_width canvas_height`
+abbrev pub mk_vp8x : ℕ → ℕ → ℕ → VP8XInfo
+mk_vp8x flags w h = record { flags = flags; canvas_width = w; canvas_height = h }
+
+-- `x y width height duration blend dispose alph bits`
+abbrev pub mk_frame : ℕ → ℕ → ℕ → ℕ → ℕ → Bool → Bool → Option Chunk → Chunk → FrameInfo
+mk_frame x y w h dur blend dispose alph bits =
+    record {
+      x = x; y = y; width = w; height = h; duration = dur; blend = blend; dispose = dispose;
+      alph = alph; bits = bits }
+
+-- The two shapes of a frame's image data.
+pub frame_data_none : (bits : Chunk) → is_bitstream bits.tag ≡ true → FrameData [ bits ] None bits
+frame_data_none bits h = (refl, (λ a e. absurd (none-ne-some a e)), h)
+
+pub frame_data_some :
+    (a bits : Chunk) → a.tag ≡ ALPH → is_bitstream bits.tag ≡ true → FrameData [ a, bits ] (Some a) bits
+frame_data_some a bits ha hb = (refl, (λ a' e. subst (λ c. c.tag ≡ ALPH) (some-injective a a' e) ha), hb)
+
+abbrev tags : List ℕ
+tags = [ RIFF, WEBP, VP8, VP8L, VP8X, ANIM, ANMF, ALPH, ICCP, EXIF, XMP, 0, 0x64636261 ]
+
+-- a simple lossless file: 'VP8L', an unknown chunk of odd size with its padding, and two bytes after the end
+abbrev pub f_lossless : List ℕ
+f_lossless =
+    [ 82, 73, 70, 70, 42, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 76, 18, 0, 0, 0, 47, 1, 64, 0, 16,
+    197, 65, 32, 15, 1, 120, 24, 208, 255, 253, 7, 222, 33, 97, 98, 99, 100, 3, 0, 0, 0, 120, 121,
+    122, 0, 1, 2 ]
+
+-- a simple lossy file: one 'VP8 ' chunk
+abbrev pub f_lossy : List ℕ
+f_lossy =
+    [ 82, 73, 70, 70, 22, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 32, 10, 0, 0, 0, 2, 1, 1, 2, 3, 255,
+    4, 5, 6, 255 ]
+
+-- an extended still image: 'VP8X', 'ICCP', an 'ANIM' chunk (ignored: the animation flag is clear), 'EXIF', 'ALPH', 'VP8 ', 'XMP '
+abbrev pub f_still_alpha : List ℕ
+f_still_alpha =
+    [ 82, 73, 70, 70, 132, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 88, 10, 0, 0, 0, 16, 0, 0, 0, 2, 0,
+    0, 2, 0, 0, 73, 67, 67, 80, 3, 0, 0, 0, 105, 99, 99, 0, 65, 78, 73, 77, 6, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 69, 88, 73, 70, 2, 0, 0, 0, 101, 120, 65, 76, 80, 72, 10, 0, 0, 0, 4, 250, 10, 3, 255, 128,
+    7, 100, 200, 90, 86, 80, 56, 32, 38, 0, 0, 0, 3, 3, 7, 36, 65, 94, 123, 152, 181, 210, 239, 12,
+    41, 70, 99, 128, 157, 186, 215, 244, 17, 46, 75, 104, 133, 162, 191, 220, 249, 22, 51, 80, 109,
+    138, 167, 196, 225, 254, 88, 77, 80, 32, 1, 0, 0, 0, 120, 0 ]
+
+-- an extended still image with 'VP8L'; the 'ALPH' chunk beside it is part of the layout
+abbrev pub f_still_lossless : List ℕ
+f_still_lossless =
+    [ 82, 73, 70, 70, 58, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 88, 10, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0,
+    1, 0, 0, 65, 76, 80, 72, 1, 0, 0, 0, 7, 0, 86, 80, 56, 76, 18, 0, 0, 0, 47, 1, 64, 0, 16, 197,
+    65, 32, 15, 1, 120, 24, 208, 255, 253, 7, 222, 33 ]
+
+-- an animation: 'VP8X', two 'ICCP', 'ANIM', three 'ANMF' with an unknown chunk between them; the second frame has an unknown subchunk, 'ALPH' and 'VP8 '
+abbrev pub f_anim : List ℕ
+f_anim =
+    [ 82, 73, 70, 70, 252, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 88, 10, 0, 0, 0, 18, 0, 0, 0, 1, 0,
+    0, 1, 0, 0, 73, 67, 67, 80, 1, 0, 0, 0, 97, 0, 73, 67, 67, 80, 2, 0, 0, 0, 98, 99, 65, 78, 73,
+    77, 6, 0, 0, 0, 68, 51, 34, 17, 3, 0, 65, 78, 77, 70, 60, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1,
+    0, 0, 100, 0, 0, 1, 86, 80, 56, 76, 36, 0, 0, 0, 47, 1, 64, 0, 0, 16, 16, 34, 198, 246, 255, 66,
+    55, 4, 132, 136, 255, 203, 122, 149, 128, 16, 177, 169, 255, 223, 18, 16, 34, 166, 247, 188, 168,
+    250, 135, 42, 117, 110, 107, 110, 5, 0, 0, 0, 49, 50, 51, 52, 53, 0, 65, 78, 77, 70, 56, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 50, 0, 0, 0, 122, 122, 122, 122, 1, 0, 0, 0, 113, 0, 65, 76,
+    80, 72, 3, 0, 0, 0, 0, 128, 255, 0, 86, 80, 56, 32, 10, 0, 0, 0, 1, 2, 200, 100, 50, 255, 10, 20,
+    30, 255, 65, 78, 77, 70, 42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 112, 17, 1, 2, 86, 80,
+    56, 76, 17, 0, 0, 0, 47, 1, 0, 0, 0, 184, 72, 213, 35, 136, 62, 99, 118, 32, 224, 128, 7, 0 ]
+
+-- a well-formed file whose bitstream is 2 x 2 on a canvas of 4 x 4
+abbrev pub f_canvas_mismatch : List ℕ
+f_canvas_mismatch =
+    [ 82, 73, 70, 70, 48, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 88, 10, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0,
+    3, 0, 0, 86, 80, 56, 76, 18, 0, 0, 0, 47, 1, 64, 0, 16, 197, 65, 32, 15, 1, 120, 24, 208, 255,
+    253, 7, 222, 33 ]
+
+-- a well-formed animation whose frame of 2 x 2 holds a bitstream of 1 x 2
+abbrev pub f_frame_mismatch : List ℕ
+f_frame_mismatch =
+    [ 82, 73, 70, 70, 84, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 88, 10, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0,
+    1, 0, 0, 65, 78, 73, 77, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 65, 78, 77, 70, 40, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 0, 86, 80, 56, 76, 15, 0, 0, 0, 47, 0, 64, 0, 0, 184, 64, 193,
+    18, 124, 192, 96, 254, 3, 15, 0 ]
+
+-- a simple lossless file whose header says that alpha is not used
+abbrev pub f_lossless_opaque : List ℕ
+f_lossless_opaque =
+    [ 82, 73, 70, 70, 30, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 76, 17, 0, 0, 0, 47, 1, 0, 0, 0, 184,
+    72, 213, 35, 136, 62, 99, 118, 32, 224, 128, 7, 0 ]
+
+abbrev pub f_bad_magic : List ℕ
+f_bad_magic =
+    [ 82, 73, 70, 88, 30, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 76, 18, 0, 0, 0, 47, 1, 64, 0, 16,
+    197, 65, 32, 15, 1, 120, 24, 208, 255, 253, 7, 222, 33 ]
+
+abbrev pub f_two_bitstreams : List ℕ
+f_two_bitstreams =
+    [ 82, 73, 70, 70, 44, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 76, 18, 0, 0, 0, 47, 1, 64, 0, 16,
+    197, 65, 32, 15, 1, 120, 24, 208, 255, 253, 7, 222, 33, 86, 80, 56, 32, 6, 0, 0, 0, 1, 1, 1, 2,
+    3, 255 ]
+
+pub fourcc_values :
+    [ RIFF, WEBP, VP8, VP8L, VP8X, ANIM, ANMF, ALPH, ICCP, EXIF, XMP ] ≡
+      [ 1179011410, 1346520407, 540561494, 1278758998, 1480085590, 1296649793, 1179471425,
+      1213221953, 1346585417, 1179211845, 542133592 ]
+unfolding le
+fourcc_values = refl
+
+-- over the eleven FourCCs, 0 and "abcd"
+pub is_bitstream_tags :
+    map is_bitstream tags ≡
+      [ false, false, true, true, false, false, false, false, false, false, false, false, false ]
+unfolding le
+is_bitstream_tags = refl
+
+pub is_known_tags :
+    map is_known tags ≡
+      [ false, false, true, true, true, true, true, true, true, true, true, false, false ]
+unfolding le
+is_known_tags = refl
+
+pub is_recon_tags :
+    map (λ t. is_recon (mk_chunk t 0 0)) tags ≡
+      [ false, false, true, true, true, true, true, true, true, false, false, false, false ]
+unfolding le
+is_recon_tags = refl
+
+pub is_still_recon_tags :
+    map (λ t. is_still_recon (mk_chunk t 0 0)) tags ≡
+      [ false, false, true, true, true, false, true, true, true, false, false, false, false ]
+unfolding le
+is_still_recon_tags = refl
+
+pub is_frame_data_tags :
+    map (λ t. is_frame_data (mk_chunk t 0 0)) tags ≡
+      [ false, false, true, true, false, false, false, true, false, false, false, false, false ]
+unfolding le
+is_frame_data_tags = refl
+
+pub frame_sub_ok_tags :
+    map (λ t. frame_sub_ok (mk_chunk t 0 0)) tags ≡
+      [ true, true, true, true, false, false, false, true, false, false, false, true, true ]
+unfolding le
+frame_sub_ok_tags = refl
+
+-- the flags and the canvas size, minus one in 24 bits each; past the end of the file every byte reads as 0
+pub vp8x_info_values :
+    [ vp8x_info f_still_alpha (mk_chunk VP8X 20 10), vp8x_info f_anim (mk_chunk VP8X 20 10), vp8x_info f_anim (mk_chunk VP8X 1000 10), vp8x_info f_lossy (mk_chunk 0 0 0) ] ≡
+      [ mk_vp8x 16 3 3, mk_vp8x 18 2 2, mk_vp8x 0 1 1, mk_vp8x 82 23 4544257 ]
+unfolding le
+vp8x_info_values = refl
+
+pub vp8x_animation_flags :
+    map (λ f. VP8XInfo-animation (mk_vp8x f 1 1)) (range 20) ≡
+      [ false, false, true, true, false, false, true, true, false, false, true, true, false, false,
+      true, true, false, false, true, true ]
+unfolding le
+vp8x_animation_flags = refl
+
+pub vp8x_alpha_flags :
+    map (λ f. VP8XInfo-alpha (mk_vp8x f 1 1)) (range 36) ≡
+      [ false, false, false, false, false, false, false, false, false, false, false, false, false,
+      false, false, false, true, true, true, true, true, true, true, true, true, true, true, true,
+      true, true, true, true, false, false, false, false ]
+unfolding le
+vp8x_alpha_flags = refl
+
+-- the header fields of the three 'ANMF' chunks of f_anim, and of 16 bytes that are no frame header
+pub anmf_info_values :
+    [ anmf_info f_anim (mk_chunk 1179471425 72 60) None (mk_chunk 1 2 3), anmf_info f_anim (mk_chunk 1179471425 154 56) None (mk_chunk 1 2 3), anmf_info f_anim (mk_chunk 1179471425 218 42) None (mk_chunk 1 2 3), anmf_info f_anim (mk_chunk 0 21 0) (Some (mk_chunk 4 5 6)) (mk_chunk 1 2 3) ] ≡
+      [ mk_frame 0 0 2 2 100 true true None (mk_chunk 1 2 3),
+      mk_frame 0 0 1 2 50 true false None (mk_chunk 1 2 3),
+      mk_frame 0 0 2 1 70000 false false None (mk_chunk 1 2 3),
+      mk_frame 0 2 2 4408138 336 true false (Some (mk_chunk 4 5 6)) (mk_chunk 1 2 3) ]
+unfolding le
+anmf_info_values = refl
+
+abbrev pub layout_f_lossless : Layout
+layout_f_lossless =
+    (Layout.still None None (mk_chunk 1278758998 20 18))
+
+pub demux_f_lossless : Demux f_lossless layout_f_lossless
+unfolding le
+demux_f_lossless =
+    Demux.simple (mk_chunk 1278758998 20 18) [ mk_chunk 1684234849 46 3 ]
+      (record { riff = refl; webp = refl; size_max = omega; fits = omega;
+      chunks =
+        ChunkSeq.cons 12 50 [ mk_chunk 1684234849 46 3 ]
+        (ChunkSeq.cons 38 50 []
+        (ChunkSeq.nil 50)) })
+      refl refl
+
+abbrev pub layout_f_lossy : Layout
+layout_f_lossy =
+    (Layout.still None None (mk_chunk 540561494 20 10))
+
+pub demux_f_lossy : Demux f_lossy layout_f_lossy
+unfolding le
+demux_f_lossy =
+    Demux.simple (mk_chunk 540561494 20 10) []
+      (record { riff = refl; webp = refl; size_max = omega; fits = omega;
+      chunks =
+        ChunkSeq.cons 12 30 []
+        (ChunkSeq.nil 30) })
+      refl refl
+
+abbrev pub layout_f_still_alpha : Layout
+layout_f_still_alpha =
+    (Layout.still (Some (mk_vp8x 16 3 3)) (Some (mk_chunk 1213221953 74 10)) (mk_chunk 540561494 92 38))
+
+pub demux_f_still_alpha : Demux f_still_alpha layout_f_still_alpha
+unfolding le
+demux_f_still_alpha =
+    Demux.still (mk_chunk 1480085590 20 10) [ mk_chunk 1346585417 38 3, mk_chunk 1296649793 50 6, mk_chunk 1179211845 64 2, mk_chunk 1213221953 74 10, mk_chunk 540561494 92 38, mk_chunk 542133592 138 1 ] [ mk_chunk 1346585417 38 3 ] (Some (mk_chunk 1213221953 74 10)) (mk_chunk 540561494 92 38)
+      (record { riff = refl; webp = refl; size_max = omega; fits = omega;
+      chunks =
+        ChunkSeq.cons 12 140 [ mk_chunk 1346585417 38 3, mk_chunk 1296649793 50 6, mk_chunk 1179211845 64 2, mk_chunk 1213221953 74 10, mk_chunk 540561494 92 38, mk_chunk 542133592 138 1 ]
+        (ChunkSeq.cons 30 140 [ mk_chunk 1296649793 50 6, mk_chunk 1179211845 64 2, mk_chunk 1213221953 74 10, mk_chunk 540561494 92 38, mk_chunk 542133592 138 1 ]
+        (ChunkSeq.cons 42 140 [ mk_chunk 1179211845 64 2, mk_chunk 1213221953 74 10, mk_chunk 540561494 92 38, mk_chunk 542133592 138 1 ]
+        (ChunkSeq.cons 56 140 [ mk_chunk 1213221953 74 10, mk_chunk 540561494 92 38, mk_chunk 542133592 138 1 ]
+        (ChunkSeq.cons 66 140 [ mk_chunk 540561494 92 38, mk_chunk 542133592 138 1 ]
+        (ChunkSeq.cons 84 140 [ mk_chunk 542133592 138 1 ]
+        (ChunkSeq.cons 130 140 []
+        (ChunkSeq.nil 140))))))) })
+      refl omega omega refl refl (refl, tt)
+      (frame_data_some (mk_chunk 1213221953 74 10) (mk_chunk 540561494 92 38) refl refl)
+
+abbrev pub layout_f_still_lossless : Layout
+layout_f_still_lossless =
+    (Layout.still (Some (mk_vp8x 0 2 2)) (Some (mk_chunk 1213221953 38 1)) (mk_chunk 1278758998 48 18))
+
+pub demux_f_still_lossless : Demux f_still_lossless layout_f_still_lossless
+unfolding le
+demux_f_still_lossless =
+    Demux.still (mk_chunk 1480085590 20 10) [ mk_chunk 1213221953 38 1, mk_chunk 1278758998 48 18 ] [] (Some (mk_chunk 1213221953 38 1)) (mk_chunk 1278758998 48 18)
+      (record { riff = refl; webp = refl; size_max = omega; fits = omega;
+      chunks =
+        ChunkSeq.cons 12 66 [ mk_chunk 1213221953 38 1, mk_chunk 1278758998 48 18 ]
+        (ChunkSeq.cons 30 66 [ mk_chunk 1278758998 48 18 ]
+        (ChunkSeq.cons 40 66 []
+        (ChunkSeq.nil 66))) })
+      refl omega omega refl refl tt
+      (frame_data_some (mk_chunk 1213221953 38 1) (mk_chunk 1278758998 48 18) refl refl)
+
+abbrev pub layout_f_anim : Layout
+layout_f_anim =
+    (Layout.animated (mk_vp8x 18 2 2) 287454020 3 [ mk_frame 0 0 2 2 100 true true None (mk_chunk 1278758998 96 36), mk_frame 0 0 1 2 50 true false (Some (mk_chunk 1213221953 188 3)) (mk_chunk 540561494 200 10), mk_frame 0 0 2 1 70000 false false None (mk_chunk 1278758998 242 17) ])
+
+pub demux_f_anim : Demux f_anim layout_f_anim
+unfolding le
+demux_f_anim =
+    Demux.animated (mk_chunk 1480085590 20 10) [ mk_chunk 1346585417 38 1, mk_chunk 1346585417 48 2, mk_chunk 1296649793 58 6, mk_chunk 1179471425 72 60, mk_chunk 1852534389 140 5, mk_chunk 1179471425 154 56, mk_chunk 1179471425 218 42 ] [ mk_chunk 1346585417 38 1, mk_chunk 1346585417 48 2 ] (mk_chunk 1296649793 58 6) [ mk_chunk 1179471425 72 60, mk_chunk 1179471425 154 56, mk_chunk 1179471425 218 42 ]
+      [ mk_frame 0 0 2 2 100 true true None (mk_chunk 1278758998 96 36), mk_frame 0 0 1 2 50 true false (Some (mk_chunk 1213221953 188 3)) (mk_chunk 540561494 200 10), mk_frame 0 0 2 1 70000 false false None (mk_chunk 1278758998 242 17) ]
+      (record { riff = refl; webp = refl; size_max = omega; fits = omega;
+      chunks =
+        ChunkSeq.cons 12 260 [ mk_chunk 1346585417 38 1, mk_chunk 1346585417 48 2, mk_chunk 1296649793 58 6, mk_chunk 1179471425 72 60, mk_chunk 1852534389 140 5, mk_chunk 1179471425 154 56, mk_chunk 1179471425 218 42 ]
+        (ChunkSeq.cons 30 260 [ mk_chunk 1346585417 48 2, mk_chunk 1296649793 58 6, mk_chunk 1179471425 72 60, mk_chunk 1852534389 140 5, mk_chunk 1179471425 154 56, mk_chunk 1179471425 218 42 ]
+        (ChunkSeq.cons 40 260 [ mk_chunk 1296649793 58 6, mk_chunk 1179471425 72 60, mk_chunk 1852534389 140 5, mk_chunk 1179471425 154 56, mk_chunk 1179471425 218 42 ]
+        (ChunkSeq.cons 50 260 [ mk_chunk 1179471425 72 60, mk_chunk 1852534389 140 5, mk_chunk 1179471425 154 56, mk_chunk 1179471425 218 42 ]
+        (ChunkSeq.cons 64 260 [ mk_chunk 1852534389 140 5, mk_chunk 1179471425 154 56, mk_chunk 1179471425 218 42 ]
+        (ChunkSeq.cons 132 260 [ mk_chunk 1179471425 154 56, mk_chunk 1179471425 218 42 ]
+        (ChunkSeq.cons 146 260 [ mk_chunk 1179471425 218 42 ]
+        (ChunkSeq.cons 210 260 []
+        (ChunkSeq.nil 260)))))))) })
+      refl omega omega refl refl (refl, (refl, tt)) refl omega (cons-ne-nil _ _)
+      (Frames.cons (mk_chunk 1179471425 72 60)
+        (mk_frame 0 0 2 2 100 true true None (mk_chunk 1278758998 96 36))
+        [ mk_chunk 1179471425 154 56, mk_chunk 1179471425 218 42 ] [ mk_frame 0 0 1 2 50 true false (Some (mk_chunk 1213221953 188 3)) (mk_chunk 540561494 200 10), mk_frame 0 0 2 1 70000 false false None (mk_chunk 1278758998 242 17) ]
+        (refl, omega,
+          ([ mk_chunk 1278758998 96 36 ],
+            ChunkSeq.cons 88 132 []
+            (ChunkSeq.nil 132),
+            refl, frame_data_none (mk_chunk 1278758998 96 36) refl, refl))
+       (Frames.cons (mk_chunk 1179471425 154 56)
+        (mk_frame 0 0 1 2 50 true false (Some (mk_chunk 1213221953 188 3)) (mk_chunk 540561494 200 10))
+        [ mk_chunk 1179471425 218 42 ] [ mk_frame 0 0 2 1 70000 false false None (mk_chunk 1278758998 242 17) ]
+        (refl, omega,
+          ([ mk_chunk 2054847098 178 1, mk_chunk 1213221953 188 3, mk_chunk 540561494 200 10 ],
+            ChunkSeq.cons 170 210 [ mk_chunk 1213221953 188 3, mk_chunk 540561494 200 10 ]
+            (ChunkSeq.cons 180 210 [ mk_chunk 540561494 200 10 ]
+            (ChunkSeq.cons 192 210 []
+            (ChunkSeq.nil 210))),
+            refl, frame_data_some (mk_chunk 1213221953 188 3) (mk_chunk 540561494 200 10) refl refl, refl))
+       (Frames.cons (mk_chunk 1179471425 218 42)
+        (mk_frame 0 0 2 1 70000 false false None (mk_chunk 1278758998 242 17))
+        [] []
+        (refl, omega,
+          ([ mk_chunk 1278758998 242 17 ],
+            ChunkSeq.cons 234 260 []
+            (ChunkSeq.nil 260),
+            refl, frame_data_none (mk_chunk 1278758998 242 17) refl, refl))
+       (Frames.nil))))
+      ((omega, omega), ((omega, omega), ((omega, omega), tt)))
+
+abbrev pub layout_f_canvas_mismatch : Layout
+layout_f_canvas_mismatch =
+    (Layout.still (Some (mk_vp8x 0 4 4)) None (mk_chunk 1278758998 38 18))
+
+pub demux_f_canvas_mismatch : Demux f_canvas_mismatch layout_f_canvas_mismatch
+unfolding le
+demux_f_canvas_mismatch =
+    Demux.still (mk_chunk 1480085590 20 10) [ mk_chunk 1278758998 38 18 ] [] None (mk_chunk 1278758998 38 18)
+      (record { riff = refl; webp = refl; size_max = omega; fits = omega;
+      chunks =
+        ChunkSeq.cons 12 56 [ mk_chunk 1278758998 38 18 ]
+        (ChunkSeq.cons 30 56 []
+        (ChunkSeq.nil 56)) })
+      refl omega omega refl refl tt
+      (frame_data_none (mk_chunk 1278758998 38 18) refl)
+
+abbrev pub layout_f_frame_mismatch : Layout
+layout_f_frame_mismatch =
+    (Layout.animated (mk_vp8x 2 2 2) 0 0 [ mk_frame 0 0 2 2 1 true false None (mk_chunk 1278758998 76 15) ])
+
+pub demux_f_frame_mismatch : Demux f_frame_mismatch layout_f_frame_mismatch
+unfolding le
+demux_f_frame_mismatch =
+    Demux.animated (mk_chunk 1480085590 20 10) [ mk_chunk 1296649793 38 6, mk_chunk 1179471425 52 40 ] [] (mk_chunk 1296649793 38 6) [ mk_chunk 1179471425 52 40 ]
+      [ mk_frame 0 0 2 2 1 true false None (mk_chunk 1278758998 76 15) ]
+      (record { riff = refl; webp = refl; size_max = omega; fits = omega;
+      chunks =
+        ChunkSeq.cons 12 92 [ mk_chunk 1296649793 38 6, mk_chunk 1179471425 52 40 ]
+        (ChunkSeq.cons 30 92 [ mk_chunk 1179471425 52 40 ]
+        (ChunkSeq.cons 44 92 []
+        (ChunkSeq.nil 92))) })
+      refl omega omega refl refl tt refl omega (cons-ne-nil _ _)
+      (Frames.cons (mk_chunk 1179471425 52 40)
+        (mk_frame 0 0 2 2 1 true false None (mk_chunk 1278758998 76 15))
+        [] []
+        (refl, omega,
+          ([ mk_chunk 1278758998 76 15 ],
+            ChunkSeq.cons 68 92 []
+            (ChunkSeq.nil 92),
+            refl, frame_data_none (mk_chunk 1278758998 76 15) refl, refl))
+       (Frames.nil))
+      ((omega, omega), tt)
+
+abbrev pub layout_f_lossless_opaque : Layout
+layout_f_lossless_opaque =
+    (Layout.still None None (mk_chunk 1278758998 20 17))
+
+pub demux_f_lossless_opaque : Demux f_lossless_opaque layout_f_lossless_opaque
+unfolding le
+demux_f_lossless_opaque =
+    Demux.simple (mk_chunk 1278758998 20 17) []
+      (record { riff = refl; webp = refl; size_max = omega; fits = omega;
+      chunks =
+        ChunkSeq.cons 12 38 []
+        (ChunkSeq.nil 38) })
+      refl refl
+
+-- No layout: the file does not begin with "RIFF" (the Lean parser refuses it).
+pub no_demux_f_bad_magic : (L : Layout) → Demux f_bad_magic L → ⊥
+unfolding le
+no_demux_f_bad_magic _ (Demux.simple c rest file _ _) = absurd (omega file.riff)
+no_demux_f_bad_magic _ (Demux.still x rest iccps alph bits file _ _ _ _ _ _ _) = absurd (omega file.riff)
+no_demux_f_bad_magic _ (Demux.animated x rest iccps a anmfs frames file _ _ _ _ _ _ _ _ _ _ _) =
+    absurd (omega file.riff)
+
+-- No layout: a simple file with a second bitstream chunk (the Lean parser refuses it). The file
+-- has one chunk list (`RiffFile-unique`), and no rule of the grammar takes it: `simple` wants no
+-- reconstruction chunk after the first, the two others want 'VP8X' first.
+chunks_f_two_bitstreams : RiffFile f_two_bitstreams [ mk_chunk 1278758998 20 18, mk_chunk 540561494 46 6 ]
+unfolding le
+chunks_f_two_bitstreams =
+    record { riff = refl; webp = refl; size_max = omega; fits = omega;
+      chunks =
+        ChunkSeq.cons 12 52 [ mk_chunk 540561494 46 6 ]
+        (ChunkSeq.cons 38 52 []
+        (ChunkSeq.nil 52)) }
+
+pub no_demux_f_two_bitstreams : (L : Layout) → Demux f_two_bitstreams L → ⊥
+no_demux_f_two_bitstreams _ (Demux.simple c rest file _ no_recon) =
+    let same = RiffFile-unique file chunks_f_two_bitstreams in
+    cons-ne-nil (mk_chunk 540561494 46 6) []
+      (sym (ap (λ r. filter is_recon r) (tail-eq_of_cons-eq same)) ∙ no_recon)
+no_demux_f_two_bitstreams _ (Demux.still x rest iccps alph bits file is_vp8x _ _ _ _ _ _) =
+    let same = RiffFile-unique file chunks_f_two_bitstreams in
+    absurd (omega (sym (ap (λ k. k.tag) (head-eq_of_cons-eq same)) ∙ is_vp8x))
+no_demux_f_two_bitstreams _ (Demux.animated x rest iccps a anmfs frames file is_vp8x _ _ _ _ _ _ _ _ _ _) =
+    let same = RiffFile-unique file chunks_f_two_bitstreams in
+    absurd (omega (sym (ap (λ k. k.tag) (head-eq_of_cons-eq same)) ∙ is_vp8x))

@@ -1,0 +1,87 @@
+-- The timestamps of `webp_anim_decoder_get_next` (`WebPAnimDecoderGetNext`): the running sum of the
+-- frames' durations, in the C's arithmetic (added as `uint32_t`, converted to `int`).
+
+from Rattle.demux.specs.Animation use AllShown, shown_at
+from Rattle.demux.specs.Run use Call, Run
+from Rattle.demux.types use anim_decode-WebPAnimDecoder as Decoder, demux-Frame as Frame
+from Rattle.webp_spec.specs.Container use FrameInfo
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    List, None, Option, Some, [], length, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌
+from RattleLanguage.Operators use wrap
+from RattleIntegers.Integer use modulo
+from RattleLanguage.Proofs.Value use from_bits-to_bits
+from RattleLanguage.Syntax use i32
+from native.List use get_elem?
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- `(int)((uint32_t)t + (uint32_t)duration)`.
+abbrev pub next_timestamp : (t : ℤ) (duration : ℕ) → ℤ
+next_timestamp t duration = wrap i32 (pos ((modulo t (2 ^ 32) + duration % 2 ^ 32) % 2 ^ 32))
+
+-- One of the frames, with number `n` unless `n = 0` (the last frame), has this duration.
+abbrev pub IterLasts : (frames : List Frame) (n duration : ℕ) → Type 0
+IterLasts frames n duration =
+    (i : ℕ) × (fr : Frame) × (get_elem? frames i ≡ Some fr) × (n ≢ 0 → fr.frame_num ≡ n) × (duration ≡ fr.duration)
+
+-- A successful call returns the timestamp that it keeps: the one before plus the duration of the
+-- frame that was next.
+abbrev pub TimeStep : (old new : Decoder) (ts : ℤ) → Type 0
+TimeStep old new ts =
+    (ts ≡ new.prev_frame_timestamp)
+    × ((duration : ℕ) × IterLasts old.demux.frames old.next_frame duration
+        × (new.prev_frame_timestamp ≡ next_timestamp old.prev_frame_timestamp duration))
+
+-- Without overflow it is the sum.
+pub next_small : (t duration : ℕ) → t + duration < 2 ^ 31 → next_timestamp (pos t) duration ≡ pos (t + duration)
+next_small t duration small =
+    let sum : (t % 2 ^ 32 + duration % 2 ^ 32) % 2 ^ 32 ≡ t + duration = omega (small) in
+    ap (λ n. wrap i32 (pos n)) sum ∙ from_bits-to_bits i32 (pos (t + duration)) grind
+
+-- The timestamps of a list of frames, from `t` on.
+abbrev pub stamps : ℤ → List FrameInfo → List ℤ
+stamps t [] = []
+stamps t (f ∷ fs) = next_timestamp t f.duration ∷ stamps (next_timestamp t f.duration) fs
+
+abbrev pub timestamps : List Decoder → List ℤ
+timestamps [] = []
+timestamps (d ∷ rest) = d.prev_frame_timestamp ∷ timestamps rest
+
+-- The clause `time` of each call of a run.
+abbrev pub RunTimes : (d : Decoder) (after : List Decoder) → Type 0
+RunTimes d [] = ⊤
+RunTimes d (next ∷ rest) = TimeStep d next next.prev_frame_timestamp × RunTimes next rest
+
+-- The port's frame with number `n + j` lasts as long as `frames[j]`.
+abbrev Last : (port : List Frame) (n : ℕ) (frames : List FrameInfo) → Type 0
+Last port n frames =
+    (i j : ℕ) (fr : Frame) (f : FrameInfo) → get_elem? port i ≡ Some fr → fr.frame_num ≡ n + j
+    → get_elem? frames j ≡ Some f → fr.duration ≡ f.duration
+
+times_go : (d : Decoder) (after : List Decoder) (frames : List FrameInfo) → 1 ≤ d.next_frame
+    → Last d.demux.frames d.next_frame frames → length after ≤ length frames → Run d after → RunTimes d after
+    → timestamps after ≡ take (length after) (stamps d.prev_frame_timestamp frames)
+times_go d [] frames some last few run times = refl
+times_go d (next ∷ rest) [] some last few run times = absurd (omega (few))
+times_go d (next ∷ rest) (f ∷ frames) some last few run times =
+    let c = run.0 in
+    let l = times.0.1.1 in
+    let num = l.3 (λ z. absurd (omega (z, some))) in
+    let lasts : times.0.1.0 ≡ f.duration = l.4 ∙ last l.0 0 l.1 f l.2 (omega (num)) refl in
+    let now : next.prev_frame_timestamp ≡ next_timestamp d.prev_frame_timestamp f.duration =
+        times.0.1.2 ∙ ap (next_timestamp d.prev_frame_timestamp) lasts in
+    let more : Last next.demux.frames next.next_frame frames =
+        λ i j fr g at n e.
+          last i (suc j) fr g (ap (λ z. get_elem? z.frames i) (sym c.4) ∙ at) (omega (n, c.3)) e in
+    let tail = times_go next rest frames (omega (c.3)) more (omega (few)) run.1 times.1 in
+    λ j. now j ∷ (tail ∙ ap (λ t. take (length rest) (stamps t frames)) now) j
+
+-- **The timestamps of a run**: from a decoder that is ready for the first frame of the animation
+-- `d` (its demuxer shows the frames), `n` successful calls return the first `n` sums of durations.
+pub run_timestamps : {d : List ℕ} (dec : Decoder) (after : List Decoder) (frames : List FrameInfo)
+    → dec.next_frame ≡ 1 → AllShown d 1 dec.demux.frames frames → length after ≤ length frames → Run dec after
+    → RunTimes dec after → timestamps after ≡ take (length after) (stamps dec.prev_frame_timestamp frames)
+run_timestamps {d} dec after frames first shown few run times =
+    times_go dec after frames (omega (first))
+      (λ i j fr f at num e. (shown_at d 1 dec.demux.frames frames i j fr f shown at (omega (num, first)) e).0.2) few run
+      times

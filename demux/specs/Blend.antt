@@ -1,0 +1,102 @@
+-- libwebp's `BlendPixelNonPremult` (src/demux/anim_decode.c) as a pure function: its own integer
+-- formula, not the specification's. The `exact` clauses of `src/anim_decode.rt` say that the
+-- port computes this on every input.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Channel `i` of a pixel held in a `uint32_t` that was read from four RGBA bytes on a
+-- little-endian machine: 0 is red, 3 is alpha.
+abbrev pub chan : (p i : ℕ) → ℕ
+chan p i = p / 2 ^ (i * 8) % 256
+
+-- The `uint32_t` of four channels.
+abbrev pub pack : (r g b a : ℕ) → ℕ
+pack r g b a = r + 256 * g + 65536 * b + 16777216 * a
+
+-- `BlendChannelNonPremult` on two channel values: `(src * src_a + dst * dst_a) * scale >> 24`,
+-- cut to a `uint8_t`.
+abbrev pub lib_scaled : (s_c s_a d_c d_a scale : ℕ) → ℕ
+lib_scaled s_c s_a d_c d_a scale = (s_c * s_a + d_c * d_a) * scale / 16777216 % 256
+
+-- `dst_factor_a = (dst_a * (256 - src_a)) >> 8`.
+abbrev pub dst_factor : (s_a d_a : ℕ) → ℕ
+dst_factor s_a d_a = d_a * (256 - s_a) / 256
+
+-- `blend_a = src_a + dst_factor_a`.
+abbrev pub lib_alpha : (s_a d_a : ℕ) → ℕ
+lib_alpha s_a d_a = s_a + dst_factor s_a d_a
+
+-- `scale = (1UL << 24) / blend_a`.
+abbrev pub lib_scale : (s_a d_a : ℕ) → ℕ
+lib_scale s_a d_a = 16777216 / lib_alpha s_a d_a
+
+-- A colour channel of the blend: `(src * src_a + dst * dst_factor_a) * scale >> 24`.
+abbrev pub lib_channel : (s_c s_a d_c d_a : ℕ) → ℕ
+lib_channel s_c s_a d_c d_a = (s_c * s_a + d_c * dst_factor s_a d_a) * lib_scale s_a d_a / 16777216
+
+-- `BlendPixelNonPremult(src, dst)`: the destination when the source's alpha is 0, else the four
+-- blended channels.
+abbrev pub blend_pixel : (src dst : ℕ) → ℕ
+blend_pixel src dst =
+    cond (eqb (chan src 3) 0) dst
+      (pack (lib_channel (chan src 0) (chan src 3) (chan dst 0) (chan dst 3))
+        (lib_channel (chan src 1) (chan src 3) (chan dst 1) (chan dst 3))
+        (lib_channel (chan src 2) (chan src 3) (chan dst 2) (chan dst 3))
+        (lib_alpha (chan src 3) (chan dst 3)))
+
+-- Pixel `i` of a canvas of RGBA bytes, as `*(uint32_t*)(canvas + 4 * i)` reads it.
+abbrev pub pixel_at : (canvas : List ℕ) (i : ℕ) → ℕ
+pixel_at canvas i =
+    pack (get_or canvas (i * 4) 0) (get_or canvas (i * 4 + 1) 0) (get_or canvas (i * 4 + 2) 0)
+      (get_or canvas (i * 4 + 3) 0)
+
+-- The canvas after `*(uint32_t*)(canvas + 4 * i) = p`.
+abbrev pub put_px : (canvas : List ℕ) (i p : ℕ) → List ℕ
+put_px canvas i p =
+    set (set (set (set canvas (i * 4) (chan p 0)) (i * 4 + 1) (chan p 1)) (i * 4 + 2) (chan p 2)) (i * 4 + 3)
+      (chan p 3)
+
+-- `n` turns of `s := f j s`, for `j = i, i + 1, ..`.
+unfoldable pub turns : {S : Type 0} → (n i : ℕ) → (ℕ → S → S) → S → S
+turns zero i f s = s
+turns (suc n) i f s = turns n (suc i) f (f i s)
+
+-- One turn of `BlendPixelRowNonPremult`: pixel `off + i` of the canvas `src` is left alone when
+-- its alpha is 0xff, and else becomes its blend over the same pixel of `dst`.
+abbrev pub blend_step : (dst : List ℕ) (off : ℕ) (i : ℕ) (src : List ℕ) → List ℕ
+blend_step dst off i src =
+    cond (eqb (chan (pixel_at src (off + i)) 3) 255) src
+      (put_px src (off + i) (blend_pixel (pixel_at src (off + i)) (pixel_at dst (off + i))))
+
+-- `BlendPixelRowNonPremult(src + off, dst + off, n)`.
+abbrev pub blend_row : (src dst : List ℕ) (off n : ℕ) → List ℕ
+blend_row src dst off n = turns n 0 (blend_step dst off) src
+
+-- ---- A row, byte by byte
+
+-- Channel `c` of a pixel after its turn of the row loop, from its channel `sc` and alpha `sa`
+-- before and the channel `dc` and alpha `da` of the same pixel of `dst` (for `c = 3` the channels
+-- are the alphas): untouched when the alpha is 0xff, the destination's when it is 0, else
+-- libwebp's formula.
+abbrev pub lib_out : (c sc sa dc da : ℕ) → ℕ
+lib_out c sc sa dc da =
+    cond (eqb sa 255) sc (cond (eqb sa 0) dc (cond (eqb c 3) (lib_alpha sa da) (lib_channel sc sa dc da)))
+
+-- What `BlendPixelRowNonPremult` leaves, byte by byte: the pixels `off .. off + n - 1` are
+-- `lib_out` of the bytes before, every other byte is as before. (The third part needs the row to
+-- lie in the canvas; where it does not, the port stops at an index.)
+abbrev pub RowBytes : (old dst : List ℕ) (off n : ℕ) (new : List ℕ) → Type 0
+RowBytes old dst off n new =
+    (length new ≡ length old)
+    × ((k : ℕ) → (k < off * 4) ⊎ ((off + n) * 4 ≤ k) → get_or new k 0 ≡ get_or old k 0)
+    × ((off + n) * 4 ≤ length old → (i c : ℕ) → i < n → c < 4
+        → get_or new ((off + i) * 4 + c) 0
+          ≡ lib_out c (get_or old ((off + i) * 4 + c) 0) (get_or old ((off + i) * 4 + 3) 0)
+              (get_or dst ((off + i) * 4 + c) 0) (get_or dst ((off + i) * 4 + 3) 0))

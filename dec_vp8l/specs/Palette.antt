@@ -1,0 +1,311 @@
+-- `ExpandColorMap` against the specification's `delta_decode_palette` (P14; notes/P14.md, B). The C
+-- adds byte by byte; the specification adds the four channels of a pixel.
+
+from Rattle.dsp_lossless.specs.PixelLaws use argb_sum
+from Rattle.dsp_lossless.specs.Scan use for_range_inv
+from Rattle.dsp_lossless.types use lossless-VP8LTransform as PortTransform
+from Rattle.webp_spec.specs.Core use for_range
+from Rattle.webp_spec.specs.Lossless use add_pixels, argb, ch_a, ch_b, ch_g, ch_r, delta_decode_palette, width_bits
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from native.Bits use
+    bit_and-two-pow-sub-one, bit_not, digit_laws, eq_of_test_bit-eq, test_bit, test_bit-two-pow-sub-one, two-pow-lt-two-pow
+from native.List use
+    ext_get_or, get_elem?, get_elem?-eq-get_or, get_or, get_or-append, get_or-append_right, get_or-eq_default, get_or-set-ne, get_or-set_same,
+    length-append, length-replicate, length-set, replicate, set
+from native.Nat use mod-lt, zero-div
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, Some, [], bit_and, bit_or, inl, inr, length, ltb, refl, true, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- The specification's palette, entry by entry
+
+abbrev pub PaletteUpTo : (raw : List ℕ) (i : ℕ) (out : List ℕ) → Type 0
+PaletteUpTo raw i out =
+    (length out ≡ length raw) × (get_or out 0 0 ≡ get_or raw 0 0)
+    × ((k : ℕ) → 1 ≤ k → k < i → get_or out k 0 ≡ add_pixels (get_or raw k 0) (get_or out (k - 1) 0))
+    × ((k : ℕ) → i ≤ k → get_or out k 0 ≡ get_or raw k 0)
+
+decoded_next : (raw : List ℕ) (i : ℕ) (out : List ℕ) → 1 ≤ i → i < length raw → PaletteUpTo raw i out
+    → PaletteUpTo raw (i + 1) (set out i (add_pixels (get_or out i 0) (get_or out (i - 1) 0)))
+decoded_next raw i out some lt at =
+    let v = add_pixels (get_or out i 0) (get_or out (i - 1) 0) in
+    let inside : i < length out = omega (lt, at.0) in
+    let other : (k : ℕ) → k ≢ i → get_or (set out i v) k 0 ≡ get_or out k 0 = λ k ne. get_or-set-ne out i k v 0 (λ e. ne (sym e)) in
+    ( length-set out i v ∙ at.0, other 0 (omega (some)) ∙ at.1
+    , λ k ge below.
+        let cases : (k < i) ⊎ (k ≡ i) = omega (below) in
+        elim cases [
+          inl before ↦
+            other k (omega (before)) ∙ at.2 k ge before
+            ∙ ap (λ x. add_pixels (get_or raw k 0) x) (sym (other (k - 1) (omega (before))))
+        | inr here ↦
+            ap (λ j. get_or (set out i v) j 0) here ∙ get_or-set_same out i v 0 inside
+            ∙ ap (λ x. add_pixels x (get_or out (i - 1) 0)) (at.3 i omega)
+            ∙ ap (λ x. add_pixels (get_or raw i 0) x) (sym (other (i - 1) (omega (some))))
+            ∙ ap (λ j. add_pixels (get_or raw j 0) (get_or (set out i v) (j - 1) 0)) (sym here)
+        ]
+    , λ k ge. other k (omega (ge)) ∙ at.3 k (omega (ge)) )
+
+pub palette_is : (raw : List ℕ) → 1 ≤ length raw → PaletteUpTo raw (length raw) (delta_decode_palette raw)
+unfolding delta_decode_palette
+palette_is raw some =
+    let whole : 1 + (length raw - 1) ≡ length raw = omega (some) in
+    subst (λ n. PaletteUpTo raw n (delta_decode_palette raw)) whole
+      (for_range_inv (λ i out. PaletteUpTo raw i out) (length raw - 1) 1
+        (λ i out. set out i (add_pixels (get_or out i 0) (get_or out (i - 1) 0))) raw
+        (refl, refl, λ k ge lt. absurd (omega (ge, lt)), λ k ge. refl)
+        (λ i out ge lt at. decoded_next raw i out ge (omega (lt, some)) at))
+
+-- ---- Bytes of pixels
+
+abbrev pub byte : (v t : ℕ) → ℕ
+byte v t = v / 2 ^ (8 * t) % 256
+
+-- Byte `i` of a list of pixels, as `(uint8_t*)map` has them.
+abbrev pub map_byte : List ℕ → ℕ → ℕ
+map_byte m i = byte (get_or m (i / 4) 0) (i % 4)
+
+-- `add_pixels` adds byte by byte.
+pub byte_add : (a b t : ℕ) → t < 4 → byte (add_pixels a b) t ≡ (byte a t + byte b t) % 256
+byte_add a b t lt =
+    let A : ch_a a + ch_a b ≡ a / 2 ^ 24 % 256 + b / 2 ^ 24 % 256 =
+        omega (bit_and-two-pow-sub-one 8 (a / 2 ^ 24), bit_and-two-pow-sub-one 8 (b / 2 ^ 24)) in
+    let R : ch_r a + ch_r b ≡ a / 2 ^ 16 % 256 + b / 2 ^ 16 % 256 =
+        omega (bit_and-two-pow-sub-one 8 (a / 2 ^ 16), bit_and-two-pow-sub-one 8 (b / 2 ^ 16)) in
+    let G : ch_g a + ch_g b ≡ a / 2 ^ 8 % 256 + b / 2 ^ 8 % 256 =
+        omega (bit_and-two-pow-sub-one 8 (a / 2 ^ 8), bit_and-two-pow-sub-one 8 (b / 2 ^ 8)) in
+    let B : ch_b a + ch_b b ≡ a % 256 + b % 256 =
+        omega (bit_and-two-pow-sub-one 8 a, bit_and-two-pow-sub-one 8 b) in
+    let S = argb_sum (ch_a a + ch_a b) (ch_r a + ch_r b) (ch_g a + ch_g b) (ch_b a + ch_b b) in
+    let cases : (t ≡ 0) ⊎ ((t ≡ 1) ⊎ ((t ≡ 2) ⊎ (t ≡ 3))) = omega (lt) in
+    let P : ℕ → Type 0 = λ t. byte (add_pixels a b) t ≡ (byte a t + byte b t) % 256 in
+    let p0 : P 0 = omega (S, A, R, G, B) in
+    let p1 : P 1 = omega (S, A, R, G, B) in
+    let p2 : P 2 = omega (S, A, R, G, B) in
+    let p3 : P 3 = omega (S, A, R, G, B) in
+    elim cases [
+      inl e ↦ subst P (sym e) p0
+    | inr r ↦ elim r [ inl e ↦ subst P (sym e) p1 | inr s ↦ elim s [ inl e ↦ subst P (sym e) p2 | inr e ↦ subst P (sym e) p3 ] ]
+    ]
+
+pub add_small : (a b : ℕ) → add_pixels a b < 2 ^ 32
+add_small a b =
+    let m : (x : ℕ) → x % 256 < 256 = λ x. mod-lt x omega in
+    omega (argb_sum (ch_a a + ch_a b) (ch_r a + ch_r b) (ch_g a + ch_g b) (ch_b a + ch_b b), m (ch_a a + ch_a b),
+      m (ch_r a + ch_r b), m (ch_g a + ch_g b), m (ch_b a + ch_b b))
+
+-- Four bytes are a pixel.
+pub bytes_all : (a b : ℕ) → a < 2 ^ 32 → b < 2 ^ 32 → ((t : ℕ) → t < 4 → byte a t ≡ byte b t) → a ≡ b
+bytes_all a b la lb each =
+    let e0 : a % 256 ≡ b % 256 = omega (each 0 omega) in
+    let e1 : a / 2 ^ 8 % 256 ≡ b / 2 ^ 8 % 256 = each 1 omega in
+    let e2 : a / 2 ^ 16 % 256 ≡ b / 2 ^ 16 % 256 = each 2 omega in
+    let e3 : a / 2 ^ 24 % 256 ≡ b / 2 ^ 24 % 256 = each 3 omega in
+    omega (la, lb, e0, e1, e2, e3)
+
+-- ---- The color map of the decoder: the palette, then zeros up to every index that a pixel can hold
+
+unfoldable pub expanded : (raw : List ℕ) (bits : ℕ) → List ℕ
+expanded raw bits = delta_decode_palette raw ++ replicate (2 ^ (8 / 2 ^ bits) - length raw) 0
+
+pub expanded_low : (raw : List ℕ) (bits k : ℕ) → 1 ≤ length raw → k < length raw
+    → get_or (expanded raw bits) k 0 ≡ get_or (delta_decode_palette raw) k 0
+unfolding expanded
+expanded_low raw bits k some lt =
+    get_or-append (delta_decode_palette raw) _ 0 k (omega (lt, (palette_is raw some).0))
+
+zeros_at : (n k : ℕ) → ◌≡◌ {A = ℕ} (get_or (replicate n 0) k 0) 0
+unfolding replicate
+zeros_at zero k = refl
+zeros_at (suc n) zero = refl
+zeros_at (suc n) (suc k) = zeros_at n k
+
+pub expanded_high : (raw : List ℕ) (bits k : ℕ) → 1 ≤ length raw → length raw ≤ k → get_or (expanded raw bits) k 0 ≡ 0
+unfolding expanded
+expanded_high raw bits k some ge =
+    get_or-append_right (delta_decode_palette raw) _ 0 k (omega (ge, (palette_is raw some).0)) ∙ zeros_at _ _
+
+pub expanded_length : (raw : List ℕ) (bits : ℕ) → 1 ≤ length raw → length raw ≤ 2 ^ (8 / 2 ^ bits)
+    → length (expanded raw bits) ≡ 2 ^ (8 / 2 ^ bits)
+unfolding expanded
+expanded_length raw bits some fits =
+    let n = 2 ^ (8 / 2 ^ bits) - length raw in
+    let z : List ℕ = replicate n 0 in
+    let zl : length z ≡ n = length-replicate n 0 in
+    omega (length-append (delta_decode_palette raw) z, (palette_is raw some).0, zl, fits)
+
+pub expanded_small : (raw : List ℕ) (bits k : ℕ) → 1 ≤ length raw → get_or raw 0 0 < 2 ^ 32
+    → get_or (expanded raw bits) k 0 < 2 ^ 32
+expanded_small raw bits k some small =
+    let cases : (k ≡ 0) ⊎ (((1 ≤ k) × (k < length raw)) ⊎ (length raw ≤ k)) = omega in
+    let P = palette_is raw some in
+    elim cases [
+      inl e ↦
+        (let v = ap (λ j. get_or (expanded raw bits) j 0) e ∙ expanded_low raw bits 0 some (omega (some)) ∙ P.1 in
+         omega (v, small))
+    | inr r ↦
+        elim r [
+          inl mid ↦ omega (expanded_low raw bits k some mid.1 ∙ P.2 k mid.0 mid.1, add_small (get_or raw k 0) (get_or (delta_decode_palette raw) (k - 1) 0))
+        | inr high ↦ omega (expanded_high raw bits k some high)
+        ]
+    ]
+
+-- ---- The two loops: the first `i` bytes are right
+
+abbrev pub MapLoop : (raw : List ℕ) (bits size : ℕ) (new : List ℕ) (i : ℕ) → Type 0
+MapLoop raw bits size new i =
+    (length new ≡ size) × (4 ≤ i) × ((k : ℕ) → k < i → map_byte new k ≡ map_byte (expanded raw bits) k)
+
+-- `color_map_byte` and `set_color_map_byte`.
+abbrev pub ByteSet : (old new : List ℕ) (i v : ℕ) → Type 0
+ByteSet old new i v =
+    (length new ≡ length old) × (i / 4 < length old) × (map_byte new i ≡ v % 256)
+    × ((k : ℕ) → k ≢ i → map_byte new k ≡ map_byte old k)
+
+pub map_start : (raw : List ℕ) (bits size : ℕ) (zeros new : List ℕ) (v : ℕ) → 1 ≤ length raw → length zeros ≡ size
+    → 0 < size → v ≡ get_or raw 0 0 → new ≡ set zeros 0 v → MapLoop raw bits size new 4
+map_start raw bits size zeros new v some len room v_is new_is =
+    let word : get_or new 0 0 ≡ get_or (expanded raw bits) 0 0 =
+        ap (λ l. get_or l 0 0) new_is ∙ get_or-set_same zeros 0 v 0 (omega (len, room)) ∙ v_is
+        ∙ sym (palette_is raw some).1 ∙ sym (expanded_low raw bits 0 some (omega (some))) in
+    ( ap length new_is ∙ length-set zeros 0 v ∙ len, omega
+    , λ k lt.
+        let z : k / 4 ≡ 0 = omega (lt) in
+        ap (λ j. byte (get_or new j 0) (k % 4)) z ∙ ap (λ x. byte x (k % 4)) word
+        ∙ ap (λ j. byte (get_or (expanded raw bits) j 0) (k % 4)) (sym z) )
+
+map_next : (raw : List ℕ) (bits size i i' v : ℕ) (new new' : List ℕ) → MapLoop raw bits size new i → ByteSet new new' i v
+    → v % 256 ≡ map_byte (expanded raw bits) i → i' ≡ i + 1 → MapLoop raw bits size new' i'
+map_next raw bits size i i' v new new' at wrote v_is next =
+    ( wrote.0 ∙ at.0, omega (at.1, next)
+    , λ k lt.
+        let cases : (k < i) ⊎ (k ≡ i) = omega (lt, next) in
+        elim cases [
+          inl before ↦ wrote.3 k (omega (before)) ∙ at.2 k before
+        | inr here ↦
+            ap (λ j. map_byte new' j) here ∙ wrote.2 ∙ v_is ∙ ap (λ j. map_byte (expanded raw bits) j) (sym here)
+        ] )
+
+-- `(data[i] + new_data[i - 4]) & 0xff`.
+pub map_sum : (raw : List ℕ) (bits size i i' v : ℕ) (new new' : List ℕ) → MapLoop raw bits size new i
+    → i < 4 * length raw → v ≡ bit_and (map_byte raw i + map_byte new (i - 4)) 255 → ByteSet new new' i v → i' ≡ i + 1
+    → MapLoop raw bits size new' i'
+map_sum raw bits size i i' v new new' at lt v_is wrote next =
+    let j = i / 4 in
+    let t = i % 4 in
+    let some : 1 ≤ length raw = omega (lt) in
+    let in_j : j < length raw = omega (lt) in
+    let one_j : 1 ≤ j = omega (at.1) in
+    let j_back : (i - 4) / 4 ≡ j - 1 = omega (at.1) in
+    let t_back : (i - 4) % 4 ≡ t = omega (at.1) in
+    let P = palette_is raw some in
+    let E = expanded raw bits in
+    let above : map_byte E (i - 4) ≡ byte (get_or (delta_decode_palette raw) (j - 1) 0) t =
+        ap (λ x. byte (get_or E x 0) ((i - 4) % 4)) j_back ∙ ap (λ x. byte (get_or E (j - 1) 0) x) t_back
+        ∙ ap (λ x. byte x t) (expanded_low raw bits (j - 1) some (omega (in_j))) in
+    let here : map_byte E i ≡ (map_byte raw i + map_byte E (i - 4)) % 256 =
+        ap (λ x. byte x t) (expanded_low raw bits j some in_j ∙ P.2 j one_j in_j)
+        ∙ byte_add (get_or raw j 0) (get_or (delta_decode_palette raw) (j - 1) 0) t (mod-lt i omega)
+        ∙ ap (λ x. (map_byte raw i + x) % 256) (sym above) in
+    let sum : v ≡ (map_byte raw i + map_byte E (i - 4)) % 256 =
+        v_is ∙ bit_and-two-pow-sub-one 8 _ ∙ ap (λ x. (map_byte raw i + x) % 256) (at.2 (i - 4) (omega (at.1))) in
+    map_next raw bits size i i' v new new' at wrote (omega (sum, here)) next
+
+zero_byte : (t : ℕ) → byte 0 t ≡ 0
+zero_byte t = ap (λ x. x % 256) (zero-div (2 ^ (8 * t)))
+
+-- The black tail.
+pub map_tail : (raw : List ℕ) (bits size i i' : ℕ) (new new' : List ℕ) → MapLoop raw bits size new i → 1 ≤ length raw
+    → 4 * length raw ≤ i → ByteSet new new' i 0 → i' ≡ i + 1 → MapLoop raw bits size new' i'
+map_tail raw bits size i i' new new' at some ge wrote next =
+    let high : get_or (expanded raw bits) (i / 4) 0 ≡ 0 = expanded_high raw bits (i / 4) some (omega (ge)) in
+    let none : byte 0 (i % 4) ≡ 0 = omega (zero_byte (i % 4)) in
+    map_next raw bits size i i' 0 new new' at wrote (sym (ap (λ x. byte x (i % 4)) high ∙ none)) next
+
+pub map_done : (raw : List ℕ) (bits size i : ℕ) (new : List ℕ) → MapLoop raw bits size new i → 1 ≤ length raw
+    → length raw ≤ size → size ≡ 2 ^ (8 / 2 ^ bits) → 4 * size ≤ i → get_or raw 0 0 < 2 ^ 32
+    → ((k : ℕ) → k < size → get_or new k 0 < 2 ^ 32) → new ≡ expanded raw bits
+map_done raw bits size i new at some fits size_is over first small =
+    let E = expanded raw bits in
+    let len : length new ≡ length E = at.0 ∙ size_is ∙ sym (expanded_length raw bits some (omega (fits, size_is))) in
+    ext_get_or 0 new E len (λ k lt.
+      let in_k : k < size = omega (lt, at.0) in
+      bytes_all (get_or new k 0) (get_or E k 0) (small k in_k) (expanded_small raw bits k some first)
+        (λ t lt4.
+          let j_is : (4 * k + t) / 4 ≡ k = omega (lt4) in
+          let t_is : (4 * k + t) % 4 ≡ t = omega (lt4) in
+          let both : (l : List ℕ) → map_byte l (4 * k + t) ≡ byte (get_or l k 0) t = λ l.
+              ap (λ x. byte (get_or l x 0) ((4 * k + t) % 4)) j_is ∙ ap (λ x. byte (get_or l k 0) x) t_is in
+          sym (both new) ∙ at.2 (4 * k + t) (omega (in_k, over, lt4)) ∙ both E))
+
+-- `bits` is the specification's: the palette fits in the indices.
+pub palette_fits : (n : ℕ) → n ≤ 256 → n ≤ 2 ^ (8 / 2 ^ width_bits n)
+palette_fits n small = grind
+
+-- `ExpandColorMap`, for a palette that its indices can hold (the hypotheses hold for every palette of
+-- `ReadTransform`: `palette_fits`).
+abbrev pub MapExpanded : ℕ → PortTransform → PortTransform → Bool → Type 0
+MapExpanded num old new result =
+    1 ≤ num → num ≡ length old.«data» → num ≤ 2 ^ (8 / 2 ^ old.bits)
+    → (result ≡ true) × (new ≡ record old { «data» = expanded old.«data» old.bits })
+
+-- ---- `set_color_map_byte`, digit by digit
+
+ones : (j : ℕ) → test_bit 255 j ≡ ltb j 8
+ones j = test_bit-two-pow-sub-one 8 j
+
+ruleset byte_laws = (digit_laws, ones)
+
+-- `(w & !(0xff << s)) | ((v & 0xff) << s)`.
+abbrev put_byte : (w v s : ℕ) → ℕ
+put_byte w v s = bit_or (bit_and w (bit_not 32 (255 * 2 ^ s))) (bit_and v 255 * 2 ^ s % 2 ^ 32)
+
+put_here : (w v t : ℕ) → t < 4 → put_byte w v (8 * t) / 2 ^ (8 * t) % 2 ^ 8 ≡ v % 2 ^ 8
+put_here w v t lt = eq_of_test_bit-eq _ _ (λ j. simp byte_laws grind_qf)
+
+put_other : (w v t u : ℕ) → t < 4 → u < 4 → u ≢ t
+    → put_byte w v (8 * t) / 2 ^ (8 * u) % 2 ^ 8 ≡ w / 2 ^ (8 * u) % 2 ^ 8
+put_other w v t u lt lu ne = eq_of_test_bit-eq _ _ (λ j. simp byte_laws grind_qf)
+
+pub byte_set : (old new : List ℕ) (i v s w : ℕ) → get_elem? old (i / 4) ≡ Some w → s ≡ 8 * (i % 4)
+    → new ≡ set old (i / 4)
+        (bit_or (bit_and w (2 ^ 32 - 1 - 255 * 2 ^ s % 2 ^ 32)) (bit_and v 255 * 2 ^ s % 2 ^ 32))
+    → ByteSet old new i v
+byte_set old new i v s w at s_is new_is =
+    let j = i / 4 in
+    let t = i % 4 in
+    let inside : j < length old = at_bound old j at in
+    let W = put_byte w v (8 * t) in
+    let is : new ≡ set old j W = new_is ∙ ap (λ x. set old j (put_byte w v x)) s_is in
+    let w_is : get_or old j 0 ≡ w = cc (sym (get_elem?-eq-get_or old 0 inside) ∙ at) in
+    let word : get_or new j 0 ≡ W = ap (λ l. get_or l j 0) is ∙ get_or-set_same old j W 0 inside in
+    ( ap length is ∙ length-set old j W, inside
+    , ap (λ x. byte x t) word ∙ put_here w v t (mod-lt i omega)
+    , λ k ne.
+        let cases : (k / 4 ≡ j) ⊎ (k / 4 ≢ j) =
+            (let three : (k / 4 ≡ j) ⊎ ((k / 4 < j) ⊎ (j < k / 4)) = omega in
+             elim three [ inl e ↦ inl e | inr r ↦ inr (λ e. elim r [ inl a ↦ omega (a, e) | inr b ↦ omega (b, e) ]) ]) in
+        elim cases [
+          inl same ↦
+            let other : k % 4 ≢ t = λ e. ne (omega (e, same)) in
+            ap (λ x. byte (get_or new x 0) (k % 4)) same ∙ ap (λ x. byte x (k % 4)) word
+            ∙ put_other w v t (k % 4) (mod-lt i omega) (mod-lt k omega) other
+            ∙ ap (λ x. byte x (k % 4)) (sym w_is) ∙ ap (λ x. byte (get_or old x 0) (k % 4)) (sym same)
+        | inr apart ↦
+            ap (λ x. byte x (k % 4))
+              (ap (λ l. get_or l (k / 4) 0) is ∙ get_or-set-ne old j (k / 4) W 0 (λ e. apart (sym e)))
+        ] )
+
+pub byte_read : (m : List ℕ) (i v : ℕ) → get_elem? m (i / 4) ≡ Some v
+    → bit_and (v / 2 ^ (8 * (i % 4))) 255 ≡ map_byte m i
+byte_read m i v at =
+    let v_is : get_or m (i / 4) 0 ≡ v = cc (sym (get_elem?-eq-get_or m 0 (at_bound m (i / 4) at)) ∙ at) in
+    bit_and-two-pow-sub-one 8 _ ∙ ap (λ x. byte x (i % 4)) (sym v_is)
+
+-- `1 << (8 >> bits)`.
+pub expanded_size : (e space : ℕ) → e ≤ 8 → space ≡ 2 ^ 64 → 1 * 2 ^ (e % 2 ^ 64) % space ≡ 2 ^ e
+expanded_size e space le space_is =
+    let pow : 2 ^ e < 2 ^ 9 = two-pow-lt-two-pow e 9 omega in
+    let same : e % 2 ^ 64 ≡ e = omega (le) in
+    ap (λ x. 1 * 2 ^ x % space) same ∙ ap (λ s. 1 * 2 ^ e % s) space_is ∙ omega (pow)

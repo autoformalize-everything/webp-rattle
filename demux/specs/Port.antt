@@ -1,0 +1,198 @@
+-- **The decoder of this module, run on the bytes of a WebP file, gives the pixels that the WebP specification says it has.**
+-- That is `port_decodes`, at the end of this file, for every kind of file: still images and animations, lossless ('VP8L'),
+-- lossy ('VP8 '), and lossy with an alpha channel ('ALPH' and 'VP8 ').
+--
+-- The two sides
+--
+-- * The specification is a program, written from RFC 9649 (the container, 'VP8L', 'ALPH', the canvas of an animation) and RFC 6386
+--   (VP8): spec/ and spec_vp8/. `Decodes lossy d out` says that the file with the bytes `d` is well formed and that its image is
+--   `out`: width, height, and for each frame a list of RGBA bytes. An animation has one entry for each frame, the whole canvas
+--   as it is to be shown then, after disposal and blending.
+-- * The port is libwebp's decoder, written again in Rattle: dec_vp8, dec_vp8l, dec_webp and this crate. Two of its functions
+--   are at issue. `webp_decode_rgba(d)` decodes a still image; `webp_anim_decoder_new(d)` opens an animation, and each call of
+--   `webp_anim_decoder_get_next` gives the next canvas, or `None`.
+--
+-- What is proved (the names are those of this file)
+--
+-- 1. `port_decodes`. Suppose the specification decodes `d` to `out` IN LIBWEBP'S MODE, and `d` meets the conditions below. Then
+--    * for a still image, `webp_decode_rgba(d)` returns `Ok`, and the buffer has exactly the width, the height and the RGBA bytes of
+--      `out` (`StillShows`);
+--    * for an animation, `webp_anim_decoder_new(d)` returns a decoder; however often `webp_anim_decoder_get_next` is then called, the
+--      calls show the canvases of `out`, in order and none missing, and then `None` (`AnimShows`).
+--    There is no "or else": the port does not give another picture, and it does not give an error. But, as every contract here, this
+--    speaks of calls that return: see the first point of "What is NOT proved".
+-- 2. `port_decodes_lossless`. The same if all images of the file are lossless. The last condition below is then empty.
+-- 3. `port_decodes_exact`. The same for the specification itself, without libwebp's mode, if the file is `QuirkFree`.
+--
+-- Libwebp's mode: where libwebp reads a valid file in another way than the RFCs, the port does as libwebp does. The specification
+-- has an option for each such place; "in libwebp's mode" is with these options on (`libwebp_quirks`). They are the rounding of
+-- the alpha blending and the choice of the frames that are drawn without blending (animations only), which inner edges of a
+-- macroblock the loop filter skips (VP8), and what is reported as `has_alpha` (which the theorems do not speak of).
+-- `QuirkFree` (Exact.antt) are the files for which the options make no difference: no macroblock where the two rules for the inner
+-- edges differ, and in an animation only frames that do not blend or are opaque.
+--
+-- The conditions, each on the bytes of the file alone. The files left out are ones on which libwebp and the RFCs disagree, most
+-- of them damaged or made by hand; the numbers are those of ../FINDINGS.md, where they are described.
+--
+-- * `Vp8xTen` (11): a 'VP8X' chunk, if there is one, has its ten bytes and no more.
+-- * `ContainerPasses`, for an animation only: no reserved bit of the 'VP8X' flags is set (17), and each 'ANMF' chunk starts with its
+--   image chunks, not with an unknown chunk (18).
+-- * `ChunksPass`, for lossy images only: `LossyPasses` (dec_webp/specs/StillPixels.antt), which has two parts.
+--   `StreamPasses`, for each 'VP8 ' chunk. The numbers are those of the table "libwebp vs RFC 6386" in FINDINGS.md:
+--     - no partition ends before the decoder is done with it (1, 2). Files whose compressed data are cut short are left out here;
+--     - no partition of two bytes or more starts with the byte 255, and the last one is not empty (3, 4);
+--     - where segments are switched on their data are there (6), filter levels are in range before the deltas are added (7), no
+--       segment has the quantizer index -1 in a header without quantizer deltas (8), and coefficients are small enough for 16 bits
+--       in the inverse transform (9, 10).
+--   `AlphaPlain`, for each 'ALPH' chunk: in its first byte the two reserved bits are 0 and the preprocessing is 0 or 1 (10).
+--
+-- Files that meet all of this are in PortWitness.antt, one of each kind, with the theorems applied to them.
+--
+-- What is NOT proved
+--
+-- * That the calls return. A contract says what is true when a function returns; none of the port's functions is marked
+--   `#[never_panics]` or `#[total]`. So it is not proved that the port does not stop with a panic (an index out of range, an
+--   overflow, no memory) or run forever on a file. What is proved for every input is that it has no undefined behaviour.
+--   In the tests (PROOFS-STATUS.md) no file made it panic or hang.
+-- * Nothing is said of a file that the specification refuses. (The port may decode it, as libwebp may, or give an error.)
+-- * Nothing is said of a file outside the conditions. The port is written to do there what libwebp does, but for the four choices
+--   listed in PROOFS-STATUS.md ("Where the port follows the specification and not libwebp"); that is tested, not proved.
+--   (`StreamLasts` is slightly stricter than libwebp's own test for a partition that ends too early: dec_vp8/specs/Lasts.antt.)
+-- * Nothing is said of a still image given to `webp_anim_decoder_new`. (libwebp ignores its 'ALPH' chunk there if the alpha flag of
+--   'VP8X' is 0; FINDINGS.md, 7.) The alpha flag makes no difference to what is proved.
+-- * The times at which frames are shown, the loop count, the background colour and `has_alpha` are not in the conclusion.
+-- * `PortRuns` stands for the two functions: it holds what their contracts say of their results. The contracts themselves are
+--   proved of the code, each in its crate. That the compiled program does what the code says, and that the specification says what
+--   the RFCs say, are not theorems here.
+-- * How much memory and time the port takes is not spoken of.
+--
+-- `webp_decode` into a buffer of the caller, with any stride: `still_shown` (dec_webp/specs/StillPixels.antt).
+
+from Rattle.dec_common.types use VP8StatusCode, WebPDecBuffer
+from Rattle.dec_webp.specs.Headers use Vp8xTen
+from Rattle.dec_webp.specs.StillFile use DecodesRgba
+from Rattle.dec_webp.specs.StillPixels use LossyPasses, rgba_buffer, rgba_shown
+from Rattle.demux.specs.Called use PaintsRgba
+from Rattle.demux.specs.Ends use EndStep, NewPasses, decodes_accepted, last_of
+from Rattle.demux.specs.Exact use QuirkFree, exact_is_lib
+from Rattle.demux.specs.Mixed use FramesPass, mixed_animation
+from Rattle.demux.specs.Opened use AllPacked, NoReservedFlags
+from Rattle.demux.specs.Played use AllLossless, PlaysAll, lossless_file_plays
+from Rattle.demux.specs.Run use Ready, Run
+from Rattle.demux.specs.Shows use DecoderShows, decoded_frames
+from Rattle.demux.types use anim_decode-WebPAnimDecoder as Decoder
+from Rattle.webp_spec.specs.AnimQuirks use libwebp_quirks
+from Rattle.webp_spec.specs.Bits use VP8L
+from Rattle.webp_spec.specs.Container use Demux, FrameInfo, Layout
+from Rattle.webp_spec.specs.Decode use Decodes, Output
+from Rattle.webp_spec.specs.DecodeQuirks use Decodes_with, decode_layout_with, lib_features_alpha
+from Rattle.webp_spec_vp8.specs.Quirks use lossy_with
+use Rattle.webp_spec_vp8.specs.Quirks
+from Rattle.webp_spec_vp8.specs.VP8 use lossy
+from RattleGenerated.Prelude use
+    Bool, List, None, Ok, Option, Result, Some, [], eqb, false, inl, inr, true, ℕ, ℤ, ⊤, ◌∷◌, ◌≡◌, ◌⊎◌
+from std.Bool use false≢true
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- What is asked of the file
+
+-- The container: nothing more for a still image.
+abbrev pub ContainerPasses : List ℕ → Layout → Type 0
+ContainerPasses d (Layout.still vp8x alph bits) = ⊤
+ContainerPasses d (Layout.animated x bg loops frames) = NoReservedFlags x × AllPacked d
+
+-- The image chunks: nothing for a lossless one.
+abbrev pub ChunksPass : List ℕ → Layout → Type 0
+ChunksPass d (Layout.still vp8x alph bits) = LossyPasses d alph bits
+ChunksPass d (Layout.animated x bg loops frames) = FramesPass d frames
+
+-- All image chunks are lossless.
+abbrev pub OnlyLossless : Layout → Type 0
+OnlyLossless (Layout.still vp8x alph bits) = eqb bits.tag VP8L ≡ true
+OnlyLossless (Layout.animated x bg loops frames) = AllLossless frames
+
+-- ---- The port's two entry points on the file, with their contracts
+
+-- `still` is what `webp_decode_rgba` returned for the file, and `made` what `webp_anim_decoder_new` returned. The fields are the clauses
+-- of the two functions (`calls` of the first; `passes`, `ready`, `shows` and `target` of the second), so for the
+-- results of the program there is such a record for every `d`.
+pub record PortRuns (d : List ℕ) (still : Result WebPDecBuffer VP8StatusCode) (made : Option Decoder) : Type 0 where
+  pub calls : DecodesRgba d still
+  pub passes : NewPasses d made
+  pub ready : (dec : Decoder) → made ≡ Some dec → Ready dec
+  pub shows : (dec : Decoder) → made ≡ Some dec → DecoderShows d dec
+  pub target : (dec : Decoder) → made ≡ Some dec → PaintsRgba dec.config
+
+-- ---- The conclusion
+
+-- The one image of `out` is in the result.
+abbrev pub StillShows : Output → Result WebPDecBuffer VP8StatusCode → Type 0
+StillShows out still =
+    (rgba : List ℕ) × (out.frames ≡ [ (0, rgba) ]) × (still ≡ Ok (rgba_buffer out.width out.height rgba))
+
+-- `webp_anim_decoder_new` gave a decoder, and every run of calls on it shows the canvases of `out` (`PlaysAll`, Played.antt).
+abbrev pub AnimShows : (out : Output) (frames : List FrameInfo) (made : Option Decoder) → Type 0
+AnimShows out frames made =
+    (d0 : Decoder) × (made ≡ Some d0)
+    × ((after : List Decoder) (run : Run d0 after) (new : Decoder) (result : Option ℤ) → EndStep (last_of d0 after) new result
+       → PlaysAll out frames d0 after new result)
+
+-- The conclusion of the three theorems.
+abbrev pub PortShows : (out : Output) (L : Layout) (still : Result WebPDecBuffer VP8StatusCode) (made : Option Decoder) → Type 0
+PortShows out (Layout.still vp8x alph bits) still made = StillShows out still
+PortShows out (Layout.animated x bg loops frames) still made = AnimShows out frames made
+
+-- ---- **The theorems**
+
+by_layout : (d : List ℕ) (out : Output) (L : Layout) → Demux d L
+    → decode_layout_with libwebp_quirks (lossy_with Quirks.libwebp_quirks) d L ≡ Some out
+    → Vp8xTen d → ContainerPasses d L → ChunksPass d L
+    → (still : Result WebPDecBuffer VP8StatusCode) (made : Option Decoder) → PortRuns d still made → PortShows out L still made
+by_layout d out (Layout.still vp8x alph bits) dem h ten box chunks still made port =
+    rgba_shown d still port.calls libwebp_quirks vp8x alph bits out dem ten h chunks
+by_layout d out (Layout.animated x bg loops frames) dem h ten box chunks still made port =
+    let ran = decoded_frames Quirks.libwebp_quirks {x = x} {bg = bg} {loops = loops} {frames = frames} {out = out} h in
+    let n = port.passes x bg loops frames dem ten (decodes_accepted Quirks.libwebp_quirks dem ran.1 box.0 box.1) in
+    ( n.0, n.1
+    , mixed_animation {out = out} dem h chunks n.0 (port.ready n.0 n.1) (port.shows n.0 n.1) (port.target n.0 n.1) )
+
+-- **A file that the specification decodes in libwebp's mode is decoded by the port to the same pixels.** `dec.0` is the file's layout.
+pub port_decodes : {d : List ℕ} {out : Output}
+    → (dec : Decodes_with libwebp_quirks (lossy_with Quirks.libwebp_quirks) d out)
+    → Vp8xTen d → ContainerPasses d dec.0 → ChunksPass d dec.0
+    → (still : Result WebPDecBuffer VP8StatusCode) (made : Option Decoder) → PortRuns d still made
+    → PortShows out dec.0 still made
+port_decodes {d} {out} dec ten box chunks still made port =
+    by_layout d out dec.0 dec.1 dec.2 ten box chunks still made port
+
+-- **Lossless files**: nothing is asked of the image chunks.
+pub port_decodes_lossless : {d : List ℕ} {out : Output}
+    → (dec : Decodes_with libwebp_quirks (lossy_with Quirks.libwebp_quirks) d out)
+    → Vp8xTen d → ContainerPasses d dec.0 → OnlyLossless dec.0
+    → (still : Result WebPDecBuffer VP8StatusCode) (made : Option Decoder) → PortRuns d still made
+    → PortShows out dec.0 still made
+port_decodes_lossless {d} {out} dec ten box less still made port = go dec.0 dec.1 dec.2 box less
+  where
+    go : (L : Layout) → Demux d L → decode_layout_with libwebp_quirks (lossy_with Quirks.libwebp_quirks) d L ≡ Some out
+        → ContainerPasses d L → OnlyLossless L → PortShows out L still made
+    go (Layout.still vp8x alph bits) dem h box less =
+        rgba_shown d still port.calls libwebp_quirks vp8x alph bits out dem ten h (λ lossy_. absurd (false≢true (sym lossy_ ∙ less)))
+    go (Layout.animated x bg loops frames) dem h box less =
+        lossless_file_plays Quirks.libwebp_quirks {out = out} dem h ten box.0 box.1 less made port.passes port.ready port.shows port.target
+
+same_shown : (out : Output) (a : Bool) (L : Layout) (still : Result WebPDecBuffer VP8StatusCode) (made : Option Decoder)
+    → PortShows (record out { has_alpha = a }) L still made → PortShows out L still made
+same_shown out a (Layout.still vp8x alph bits) still made h = h
+same_shown out a (Layout.animated x bg loops frames) still made h = h
+
+-- **Against the specification itself**, RFC 9649 with RFC 6386: the same conclusion if none of libwebp's options matters for the file
+-- (`QuirkFree`, Exact.antt): no macroblock whose inner edges libwebp filters in another way (VP8 table, 11), and in an animation only
+-- frames that do not blend or are opaque (12, 16). `has_alpha` is not in the conclusion, and nothing is asked for it (14).
+pub port_decodes_exact : {d : List ℕ} {out : Output} → (dec : Decodes lossy d out) → QuirkFree d dec.0
+    → Vp8xTen d → ContainerPasses d dec.0 → ChunksPass d dec.0
+    → (still : Result WebPDecBuffer VP8StatusCode) (made : Option Decoder) → PortRuns d still made
+    → PortShows out dec.0 still made
+port_decodes_exact {d} {out} dec free ten box chunks still made port =
+    same_shown out (lib_features_alpha d dec.0) dec.0 still made
+      (by_layout d (record out { has_alpha = lib_features_alpha d dec.0 }) dec.0 dec.1 (exact_is_lib dec.0 dec.1 dec.2 free) ten box chunks
+        still made port)

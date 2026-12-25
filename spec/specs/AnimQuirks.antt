@@ -1,0 +1,213 @@
+-- Canvas assembly under "quirks": options that make the specification describe what one
+-- particular decoder computes on VALID files, where that decoder is known to differ from
+-- `Anim.antt`.
+--
+-- NOTHING IN THIS FILE IS FROM THE WEBP SPECIFICATION TEXT (RFC 9649), and it has no counterpart
+-- in webp-lean. The default (`no_quirks`) is `Anim.compose`, the exact formula of §2.7.1.1,
+-- rounded; `compose_with_exact` (proofs/QuirksFacts.antt) proves that for every input. Every
+-- other definition below models libwebp's `WebPAnimDecoder` (src/demux/anim_decode.c, with
+-- `MODE_RGBA`, which is what `WebPAnimDecoderOptionsInit` gives), and its comment names the C
+-- function and the item of ../FINDINGS.md that it reproduces.
+--
+-- What libwebp does differently on a well-formed animation (`WebPAnimDecoderGetNext`):
+-- * a KEY FRAME (`IsKeyFrame`) is drawn on a cleared canvas with its pixels stored as they are:
+--   no disposal of the previous frame is looked at, and nothing is blended, so a pixel of alpha 0
+--   keeps its colour (FINDINGS "Animated: blending") and a frame whose bitstream says "no
+--   alpha" is not blended even where its pixels are translucent (FINDINGS 12);
+-- * any other frame is stored on the previous canvas after its disposal, and then, if it blends,
+--   blended by an integer approximation of the formula (`BlendPixelNonPremult`), only at pixels
+--   whose alpha is below 255, and, when the previous frame was disposed to the background, only
+--   outside the previous frame's rectangle (`FindBlendRangeAtRow`); inside it the pixels stay
+--   as stored.
+--
+-- The definitions are written like `Anim.render_frame`: pointwise over the canvas bytes, not as
+-- the C's loops. The crate `demux` proves the loops against them.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], eqb, false, length, not, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌,
+    ◌/◌, ◌^◌, ◌||◌, ◌∷◌
+from Rattle.webp_spec.specs.Anim use dispose_frame, in_rect, render_frame
+from Rattle.webp_spec.specs.Bits use byte
+from Rattle.webp_spec.specs.Container use FrameInfo
+from Rattle.webp_spec.specs.Core use of_fn, if◌then◌else◌
+from native.List use replicate
+
+-- ---- The option
+
+-- How a frame is put on the canvas.
+-- `exact`: RFC 9649 §2.7.1.1, as `Anim.render_frame` has it (the specification).
+-- `libwebp`: as libwebp's `WebPAnimDecoderGetNext` does it (NOT the specification).
+pub data Blending : Type 0 where
+  exact : Blending
+  libwebp : Blending
+
+-- Which `has_alpha` is reported for a file.
+-- `exact`: as `Decode.decode_layout` has it (the specification): the alpha flag of 'VP8X' for an
+-- extended file, the `alpha_is_used` bit for a simple lossless one, false for a simple lossy one.
+-- `libwebp`: as libwebp's `WebPGetFeatures` reports it (`lib_features_alpha` of
+-- DecodeQuirks.antt). NOT from RFC 9649.
+-- No canvas depends on it: nothing in this file reads it.
+pub data AlphaReport : Type 0 where
+  exact : AlphaReport
+  libwebp : AlphaReport
+
+-- The quirks. A record, so that a further quirk is a further field and no signature changes.
+pub record Quirks : Type 0 where
+  pub blending : Blending
+  pub alpha_flag : AlphaReport
+
+-- The specification itself.
+abbrev pub no_quirks : Quirks
+no_quirks = record { blending = Blending.exact; alpha_flag = AlphaReport.exact }
+
+-- The specification with libwebp's animation compositor in place of §2.7.1.1's, and with the
+-- `has_alpha` that libwebp reports.
+abbrev pub libwebp_quirks : Quirks
+libwebp_quirks = record { blending = Blending.libwebp; alpha_flag = AlphaReport.libwebp }
+
+-- ---- libwebp's blend of one pixel (NOT the specification's `blend_alpha`, `blend_color`)
+
+-- libwebp `BlendPixelNonPremult`: `dst_factor_a = (dst_a * (256 - src_a)) >> 8`, its
+-- "approximate integer arithmetic for the actual formula: dst_factor_a = (dst_a * (255 - src_a))
+-- / 255". (FINDINGS "Animated: blending".)
+abbrev pub lib_dst_factor : ℕ → ℕ → ℕ
+lib_dst_factor s_a d_a = d_a * (256 - s_a) / 256
+
+-- libwebp `BlendPixelNonPremult`: `blend_a = src_a + dst_factor_a`, where the specification has
+-- `blend_alpha`. Within 1 of it; not always equal (alpha 1 over alpha 1: 1 here, 2 there).
+-- (FINDINGS "Animated: blending".)
+unfoldable pub lib_blend_alpha : ℕ → ℕ → ℕ
+lib_blend_alpha s_a d_a = s_a + lib_dst_factor s_a d_a
+
+-- libwebp `BlendPixelNonPremult` with `BlendChannelNonPremult`: `scale = (1UL << 24) / blend_a`
+-- and a colour channel `(src * src_a + dst * dst_factor_a) * scale >> 24`, where the
+-- specification has `blend_color`. Called only for `1 ≤ src_a ≤ 254`, where `blend_a` is not 0,
+-- the product is below 2 ^ 32 and the result is below 256 (the C's asserts). Up to 127 away from
+-- the specification's value at low alphas. (FINDINGS "Animated: blending".)
+unfoldable pub lib_blend_color : ℕ → ℕ → ℕ → ℕ → ℕ
+lib_blend_color s_c s_a d_c d_a =
+    (s_c * s_a + d_c * lib_dst_factor s_a d_a) * (2 ^ 24 / lib_blend_alpha s_a d_a) / 2 ^ 24
+
+-- libwebp `BlendPixelRowNonPremult` with `BlendPixelNonPremult`, for channel `c` (3 is alpha) of
+-- one pixel: `s_c`, `s_a` are the channel and the alpha of the frame's pixel, `d_c`, `d_a` those
+-- of the canvas below it. The row loop leaves a pixel of alpha 255 alone (`src_alpha != 0xff`),
+-- `BlendPixelNonPremult` returns the canvas's pixel for alpha 0 (`src_a == 0`), and otherwise
+-- the integer blend. (FINDINGS "Animated: blending".)
+unfoldable pub lib_blend_byte : (c s_c s_a d_c d_a : ℕ) → ℕ
+lib_blend_byte c s_c s_a d_c d_a =
+    if eqb s_a 255 then s_c
+    else if eqb s_a 0 then d_c
+    else if eqb c 3 then lib_blend_alpha s_a d_a
+    else lib_blend_color s_c s_a d_c d_a
+
+-- ---- libwebp's key frames (the specification has none)
+
+-- libwebp `IsFullFrame`: the frame has the canvas's width and height. (Its offsets are not
+-- looked at; in a well-formed animation they are then 0.)
+abbrev pub lib_covers : (W H : ℕ) → FrameInfo → Bool
+lib_covers W H f = eqb f.width W && eqb f.height H
+
+-- libwebp `IsKeyFrame(curr, prev, prev_frame_was_key_frame, canvas_width, canvas_height)`: the
+-- first frame (`curr->frame_num == 1`: there is no previous frame); or a frame that covers the
+-- canvas and either "has no alpha" or does not blend; or the previous frame is disposed to the
+-- background and either covers the canvas or was itself a key frame.
+-- `has_alpha` is libwebp's flag of the frame (`lib_has_alpha` of DecodeQuirks.antt), not a
+-- property of its pixels: that is FINDINGS 12.
+unfoldable pub lib_key_frame :
+    (W H : ℕ) (prev : Option FrameInfo) (prev_key : Bool) (f : FrameInfo) (has_alpha : Bool) → Bool
+lib_key_frame W H None prev_key f has_alpha = true
+lib_key_frame W H (Some p) prev_key f has_alpha =
+    ((not has_alpha || not f.blend) && lib_covers W H f) || (p.dispose && (lib_covers W H p || prev_key))
+
+-- libwebp `FindBlendRangeAtRow`, as the test it stands for in `WebPAnimDecoderGetNext`: canvas
+-- pixel `(x, y)` "belongs to prevRect", the rectangle that the previous frame's disposal to the
+-- background has cleared. Such a pixel of a blended frame is NOT blended ("blend it with: fully
+-- transparent pixel if it belongs to prevRect <-- No-op"): it stays as stored, where the
+-- specification blends it with transparent black.
+abbrev pub lib_cleared : Option FrameInfo → ℕ → ℕ → Bool
+lib_cleared None x y = false
+lib_cleared (Some p) x y = p.dispose && in_rect p x y
+
+-- ---- One frame
+
+-- §2.7.2 "Before rendering each frame, the previous frame's Disposal method is applied": the
+-- canvas `compose_go` renders on. In libwebp it is the buffer `prev_frame_disposed` (`CopyCanvas`
+-- then `ZeroFillFrameRect` at the end of `WebPAnimDecoderGetNext`).
+abbrev pub disposed_canvas : (W : ℕ) (canvas : List ℕ) (prev : Option FrameInfo) → List ℕ
+disposed_canvas W canvas None = canvas
+disposed_canvas W canvas (Some p) = if p.dispose then dispose_frame W canvas p else canvas
+
+-- libwebp `WebPAnimDecoderGetNext`, from "Initialize" to the blending loops: the canvas shown
+-- for frame `f` with decoded RGBA pixels `img`, given the previous canvas after its disposal
+-- (`disposed`), the previous frame and whether `f` is a key frame.
+-- * Outside the frame's rectangle: transparent black for a key frame (`ZeroFillCanvas`), else
+--   the disposed previous canvas (`CopyCanvas(dec->prev_frame_disposed, dec->curr_frame, ..)`).
+-- * Inside it the frame's pixel is stored (`WebPDecode` into the canvas), and blended over the
+--   disposed previous canvas only if the frame is no key frame, blends
+--   (`iter.blend_method == WEBP_MUX_BLEND && !is_key_frame`), and the pixel is not in the
+--   rectangle that the previous frame's disposal cleared (`lib_cleared`).
+-- (FINDINGS 12 and "Animated: blending". Compare `Anim.render_frame`.)
+unfoldable pub lib_render_frame :
+    (W : ℕ) (disposed : List ℕ) (prev : Option FrameInfo) (key : Bool) (f : FrameInfo) (img : List ℕ)
+    → List ℕ
+lib_render_frame W disposed prev key f img =
+    of_fn (length disposed)
+      (λ k.
+        let p = k / 4 in
+        let c = k % 4 in
+        let x = p % W in
+        let y = p / W in
+        if in_rect f x y then
+          (let q = (y - f.y) * f.width + (x - f.x) in
+           let s : ℕ → ℕ = λ ch. byte img (4 * q + ch) % 256 in
+           let t : ℕ → ℕ = λ ch. byte disposed (4 * p + ch) in
+           if not key && f.blend && not (lib_cleared prev x y) then
+             lib_blend_byte c (s c) (s 3) (t c) (t 3)
+           else s c)
+        else if key then 0 else byte disposed k)
+
+-- A frame on the disposed previous canvas, by the chosen method. `prev` and `key` are read by
+-- the libwebp method only.
+abbrev pub render_with :
+    Blending → (W : ℕ) (disposed : List ℕ) (prev : Option FrameInfo) (key : Bool) (f : FrameInfo)
+    (img : List ℕ) → List ℕ
+render_with Blending.exact W disposed prev key f img = render_frame W disposed f img
+render_with Blending.libwebp W disposed prev key f img = lib_render_frame W disposed prev key f img
+
+-- One step of the composition: the canvas shown after frame `f`, from the canvas shown before
+-- it (`canvas`), the previous frame (`None` before the first) and libwebp's flag
+-- `prev_frame_was_keyframe`. With `no_quirks` it is the step of `Anim.compose_go`.
+abbrev pub step_with :
+    Quirks → (W H : ℕ) (canvas : List ℕ) (prev : Option FrameInfo) (prev_key : Bool) (f : FrameInfo)
+    (has_alpha : Bool) (img : List ℕ) → List ℕ
+step_with q W H canvas prev prev_key f has_alpha img =
+    render_with q.blending W (disposed_canvas W canvas prev) prev (lib_key_frame W H prev prev_key f has_alpha)
+      f img
+
+-- ---- All frames
+
+-- `Anim.compose_go` under quirks. Besides the canvas and the previous frame it carries libwebp's
+-- `dec->prev_frame_was_keyframe`, and it takes libwebp's `has_alpha` flag of a frame as a
+-- function (`lib_has_alpha d` of DecodeQuirks.antt computes it from the file).
+unfoldable pub compose_go_with :
+    Quirks → (FrameInfo → Bool) → (W H : ℕ) (canvas : List ℕ) (prev : Option FrameInfo) (prev_key : Bool)
+    → List (FrameInfo × List ℕ) → List (List ℕ)
+compose_go_with q has_alpha W H canvas prev prev_key [] = []
+compose_go_with q has_alpha W H canvas prev prev_key (frame ∷ rest) =
+    let key = lib_key_frame W H prev prev_key frame.0 (has_alpha frame.0) in
+    let shown = step_with q W H canvas prev prev_key frame.0 (has_alpha frame.0) frame.1 in
+    shown ∷ compose_go_with q has_alpha W H shown (Some frame.0) key rest
+
+-- `Anim.compose` under quirks: the canvas shown after each frame, for one loop iteration.
+-- With `no_quirks` it is `Anim.compose` (`compose_with_exact`); with `libwebp_quirks` it is the
+-- sequence of canvases that `WebPAnimDecoderGetNext` returns after `WebPAnimDecoderReset`
+-- (`prev_frame_was_keyframe = 0`, `next_frame = 1`, both canvases zero from `WebPSafeCalloc`).
+unfoldable pub compose_with :
+    Quirks → (FrameInfo → Bool) → (W H : ℕ) → List (FrameInfo × List ℕ) → List (List ℕ)
+compose_with q has_alpha W H frames =
+    compose_go_with q has_alpha W H (replicate (W * H * 4) 0) None false frames
+
+pub unfolding anim_quirks_defs =
+    (lib_blend_alpha, lib_blend_color, lib_blend_byte, lib_key_frame, lib_render_frame, compose_go_with,
+     compose_with)

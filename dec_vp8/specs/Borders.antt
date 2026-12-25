@@ -1,0 +1,266 @@
+-- The borders of a macroblock in the work buffer, byte by byte: what `rotated` and `topped`
+-- (WorkBuffer.antt) bring to the row above and the column to the left.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+from native.List use length-set
+from Rattle.dec_vp8.specs.Blocks use copied_from, copied_in, filled
+from Rattle.dec_vp8.specs.Corner use filled_in, filled_length, filled_out, loop_hit, loop_length, loop_miss, set_in, set_out, set_stays
+from Rattle.dec_vp8.specs.LoopRow use for_last
+from Rattle.dec_vp8.specs.Window use bytes_set, for_two0
+from Rattle.dec_vp8.specs.WorkBuffer use rotate_uv, rotate_y, rotated, topped
+from Rattle.dsp_dec.specs.Idct use Bytes
+from Rattle.webp_spec_vp8.specs.Basics use for_count, if◌then◌else◌
+
+-- ---- Loops
+
+-- A property that every turn keeps.
+pub loop_keeps : (R : List ℕ → Type 0) (n : ℕ) (b : List ℕ) (f : ℕ → List ℕ → List ℕ)
+    → ((j : ℕ) (b : List ℕ) → R b → R (f j b)) → R b → R (for_count n 0 b f)
+unfolding for_count
+loop_keeps R zero b f keep r = r
+loop_keeps R (suc n) b f keep r =
+    subst R (sym (for_last n 0 b f)) (keep (0 + n) (for_count n 0 b f) (loop_keeps R n b f keep r))
+
+-- A byte that one turn (`t`) takes from `src`, and no other turn writes; `src` is never written.
+pub loop_move : (n t k src : ℕ) (b : List ℕ) (f : ℕ → List ℕ → List ℕ) → ((j : ℕ) (b : List ℕ) → length (f j b) ≡ length b)
+    → ((j : ℕ) (b : List ℕ) → j < n → j ≢ t → get_or (f j b) k 0 ≡ get_or b k 0)
+    → ((j : ℕ) (b : List ℕ) → j < n → get_or (f j b) src 0 ≡ get_or b src 0)
+    → ((b : List ℕ) → k < length b → get_or (f t b) k 0 ≡ get_or b src 0) → t < n → k < length b
+    → get_or (for_count n 0 b f) k 0 ≡ get_or b src 0
+unfolding for_count
+loop_move zero t k src b f len miss keep hit lt inside = absurd (omega (lt))
+loop_move (suc n) t k src b f len miss keep hit lt inside =
+    let before : List ℕ = for_count n 0 b f in
+    let there : k < length before = omega (inside, loop_length n b f len) in
+    let ways : (t ≡ 0 + n) ⊎ (t < n) = omega (lt) in
+    ap (λ l. get_or l k 0) (for_last n 0 b f)
+    ∙ elim ways [
+        inl last ↦
+          ap (λ j. get_or (f j before) k 0) (sym last) ∙ hit before there
+          ∙ loop_miss n src b f (λ j b lj. keep j b (omega (lj)))
+      | inr early ↦
+          miss (0 + n) before omega (λ e. omega (e, early))
+          ∙ loop_move n t k src b f len (λ j b lj. miss j b (omega (lj))) (λ j b lj. keep j b (omega (lj))) hit early inside
+      ]
+
+pub copied_in_length : (n dst src : ℕ) (b : List ℕ) → length (copied_in n dst src b) ≡ length b
+copied_in_length n dst src b =
+    loop_length n b (λ i b. set b (dst + i) (get_or b (src + i) 0)) (λ j b. length-set b (dst + j) (get_or b (src + j) 0))
+
+pub copied_in_out : (n dst src k : ℕ) (b : List ℕ) → (k < dst) ⊎ (dst + n ≤ k) → get_or (copied_in n dst src b) k 0 ≡ get_or b k 0
+copied_in_out n dst src k b away =
+    loop_miss n k b (λ i b. set b (dst + i) (get_or b (src + i) 0))
+      (λ j b lt. set_out b (dst + j) k (get_or b (src + j) 0) (λ e. omega (away, lt, e)))
+
+pub copied_in_at : (n dst src i k q : ℕ) (b : List ℕ) → i < n → k ≡ dst + i → q ≡ src + i → (dst + n ≤ src) ⊎ (src + n ≤ dst)
+    → k < length b → get_or (copied_in n dst src b) k 0 ≡ get_or b q 0
+copied_in_at n dst src i k q b lt k_is q_is apart inside =
+    loop_move n i k q b (λ i b. set b (dst + i) (get_or b (src + i) 0)) (λ j b. length-set b (dst + j) (get_or b (src + j) 0))
+      (λ j b lj ne. set_out b (dst + j) k (get_or b (src + j) 0) (λ e. ne (omega (e, k_is))))
+      (λ j b lj. set_out b (dst + j) q (get_or b (src + j) 0) (λ e. omega (e, q_is, apart, lj, lt)))
+      (λ b there. set_in b (dst + i) k (get_or b (src + i) 0) (sym k_is) there ∙ ap (λ z. get_or b z 0) (sym q_is)) lt inside
+
+pub copied_in_bytes : (n dst src : ℕ) (b : List ℕ) → Bytes b → Bytes (copied_in n dst src b)
+copied_in_bytes n dst src b bytes =
+    loop_keeps Bytes n b (λ i b. set b (dst + i) (get_or b (src + i) 0))
+      (λ j b h. bytes_set b (dst + j) (get_or b (src + j) 0) (h (src + j)) h) bytes
+
+pub copied_from_length : (n off src_off : ℕ) (b src : List ℕ) → length (copied_from n b off src src_off) ≡ length b
+copied_from_length n off src_off b src =
+    loop_length n b (λ i b. set b (off + i) (get_or src (src_off + i) 0)) (λ j b. length-set b (off + j) (get_or src (src_off + j) 0))
+
+pub copied_from_out : (n off src_off k : ℕ) (b src : List ℕ) → (k < off) ⊎ (off + n ≤ k)
+    → get_or (copied_from n b off src src_off) k 0 ≡ get_or b k 0
+copied_from_out n off src_off k b src away =
+    loop_miss n k b (λ i b. set b (off + i) (get_or src (src_off + i) 0))
+      (λ j b lt. set_out b (off + j) k (get_or src (src_off + j) 0) (λ e. omega (away, lt, e)))
+
+pub copied_from_at : (n off src_off i k q : ℕ) (b src : List ℕ) → i < n → k ≡ off + i → q ≡ src_off + i → k < length b
+    → get_or (copied_from n b off src src_off) k 0 ≡ get_or src q 0
+copied_from_at n off src_off i k q b src lt k_is q_is inside =
+    loop_hit n k (get_or src (src_off + i) 0) i b (λ i b. set b (off + i) (get_or src (src_off + i) 0))
+      (λ j b. length-set b (off + j) (get_or src (src_off + j) 0))
+      (λ j b there is.
+        let ways : (j ≡ i) ⊎ (j ≢ i) = omega in
+        elim ways [
+          inl e ↦ set_in b (off + j) k (get_or src (src_off + j) 0) (omega (e, k_is)) there ∙ ap (λ j. get_or src (src_off + j) 0) e
+        | inr ne ↦ set_out b (off + j) k (get_or src (src_off + j) 0) (λ e. ne (omega (e, k_is))) ∙ is
+        ])
+      (λ b there. set_in b (off + i) k (get_or src (src_off + i) 0) (sym k_is) there) lt inside
+    ∙ ap (λ z. get_or src z 0) (sym q_is)
+
+pub copied_from_bytes : (n off src_off : ℕ) (b src : List ℕ) → Bytes src → Bytes b → Bytes (copied_from n b off src src_off)
+copied_from_bytes n off src_off b src from_ bytes =
+    loop_keeps Bytes n b (λ i b. set b (off + i) (get_or src (src_off + i) 0))
+      (λ j b h. bytes_set b (off + j) (get_or src (src_off + j) 0) (from_ (src_off + j)) h) bytes
+
+-- ---- The left samples
+
+rot_y_len : (j : ℕ) (b : List ℕ) → length (rotate_y j b) ≡ length b
+rot_y_len j b = copied_in_length 4 (40 - 32 + j * 32 - 4) (40 - 32 + j * 32 + 12) b
+
+rot_uv_len : (j : ℕ) (b : List ℕ) → length (rotate_uv j b) ≡ length b
+rot_uv_len j b =
+    copied_in_length 4 (600 - 32 + j * 32 - 4) (600 - 32 + j * 32 + 4) (copied_in 4 (584 - 32 + j * 32 - 4) (584 - 32 + j * 32 + 4) b)
+    ∙ copied_in_length 4 (584 - 32 + j * 32 - 4) (584 - 32 + j * 32 + 4) b
+
+-- Columns 4 .. 7 of the first seventeen rows are written, from columns 20 .. 23.
+rot_y_out : (j k : ℕ) (b : List ℕ) → j < 17 → (8 ≤ k % 32) ⊎ (544 ≤ k) → get_or (rotate_y j b) k 0 ≡ get_or b k 0
+rot_y_out j k b lt out =
+    copied_in_out 4 (40 - 32 + j * 32 - 4) (40 - 32 + j * 32 + 12) k b (omega (lt, out))
+
+rot_uv_out : (j k : ℕ) (b : List ℕ) → j < 9 → (k < 544) ⊎ ((8 ≤ k % 32) × (k % 32 < 16)) ⊎ (24 ≤ k % 32)
+    → get_or (rotate_uv j b) k 0 ≡ get_or b k 0
+rot_uv_out j k b lt out =
+    copied_in_out 4 (600 - 32 + j * 32 - 4) (600 - 32 + j * 32 + 4) k _ (omega (lt, out))
+    ∙ copied_in_out 4 (584 - 32 + j * 32 - 4) (584 - 32 + j * 32 + 4) k b (omega (lt, out))
+
+pub rot_y : (r : ℕ) (b : List ℕ) → r < 17 → 544 ≤ length b → get_or (for_count 17 0 b rotate_y) (7 + r * 32) 0 ≡ get_or b (23 + r * 32) 0
+rot_y r b lt long =
+    loop_move 17 r (7 + r * 32) (23 + r * 32) b rotate_y rot_y_len
+      (λ j b lj ne. copied_in_out 4 (40 - 32 + j * 32 - 4) (40 - 32 + j * 32 + 12) (7 + r * 32) b
+                      (let ways : (j < r) ⊎ (r < j) = omega (ne) in omega (ways)))
+      (λ j b lj. rot_y_out j (23 + r * 32) b lj omega)
+      (λ b there. copied_in_at 4 (40 - 32 + r * 32 - 4) (40 - 32 + r * 32 + 12) 3 (7 + r * 32) (23 + r * 32) b omega omega omega omega there)
+      lt (omega (lt, long))
+
+pub rot_uv : (r : ℕ) (b : List ℕ) → r < 9 → 832 ≤ length b
+    → (get_or (for_count 9 0 b rotate_uv) (551 + r * 32) 0 ≡ get_or b (559 + r * 32) 0)
+      × (get_or (for_count 9 0 b rotate_uv) (567 + r * 32) 0 ≡ get_or b (575 + r * 32) 0)
+rot_uv r b lt long =
+    ( loop_move 9 r (551 + r * 32) (559 + r * 32) b rotate_uv rot_uv_len
+        (λ j b lj ne.
+          let ways : (j < r) ⊎ (r < j) = omega (ne) in
+          copied_in_out 4 (600 - 32 + j * 32 - 4) (600 - 32 + j * 32 + 4) (551 + r * 32) _ (omega (ways))
+          ∙ copied_in_out 4 (584 - 32 + j * 32 - 4) (584 - 32 + j * 32 + 4) (551 + r * 32) b (omega (ways)))
+        (λ j b lj. rot_uv_out j (559 + r * 32) b lj omega)
+        (λ b there.
+          let before : 551 + r * 32 < 600 - 32 + r * 32 - 4 = omega in
+          copied_in_out 4 (600 - 32 + r * 32 - 4) (600 - 32 + r * 32 + 4) (551 + r * 32) _ (inl before)
+          ∙ copied_in_at 4 (584 - 32 + r * 32 - 4) (584 - 32 + r * 32 + 4) 3 (551 + r * 32) (559 + r * 32) b omega omega omega omega there)
+        lt (omega (lt, long))
+    , loop_move 9 r (567 + r * 32) (575 + r * 32) b rotate_uv rot_uv_len
+        (λ j b lj ne.
+          let ways : (j < r) ⊎ (r < j) = omega (ne) in
+          copied_in_out 4 (600 - 32 + j * 32 - 4) (600 - 32 + j * 32 + 4) (567 + r * 32) _ (omega (ways))
+          ∙ copied_in_out 4 (584 - 32 + j * 32 - 4) (584 - 32 + j * 32 + 4) (567 + r * 32) b (omega (ways)))
+        (λ j b lj. rot_uv_out j (575 + r * 32) b lj omega)
+        (λ b there.
+          copied_in_at 4 (600 - 32 + r * 32 - 4) (600 - 32 + r * 32 + 4) 3 (567 + r * 32) (575 + r * 32) _ omega omega omega omega
+            (omega (there, copied_in_length 4 (584 - 32 + r * 32 - 4) (584 - 32 + r * 32 + 4) b))
+          ∙ copied_in_out 4 (584 - 32 + r * 32 - 4) (584 - 32 + r * 32 + 4) (575 + r * 32) b (omega))
+        lt (omega (lt, long)) )
+
+-- The column of the block before that the left samples come from; none in the first column.
+abbrev pub side : (x z : ℕ) → ℕ
+side zero z = 0
+side (suc x) z = z
+
+-- The work buffer `B` where a macroblock is about to be predicted, from the one before, `W`.
+pub record Bordered (mb_y x : ℕ) (y u v W B : List ℕ) : Type 0 where
+  pub len : length B ≡ length W
+  pub bytes : Bytes B
+  pub left_y : (r : ℕ) → r < 17 → get_or B (7 + r * 32) 0 ≡ get_or W (7 + r * 32 + side x 16) 0
+  pub left_u : (r : ℕ) → r < 9 → get_or B (551 + r * 32) 0 ≡ get_or W (551 + r * 32 + side x 8) 0
+  pub left_v : (r : ℕ) → r < 9 → get_or B (567 + r * 32) 0 ≡ get_or W (567 + r * 32 + side x 8) 0
+  pub top_y : mb_y ≢ 0 → (j : ℕ) → j < 16 → get_or B (8 + j) 0 ≡ get_or y j 0
+  pub top_u : mb_y ≢ 0 → (j : ℕ) → j < 8 → get_or B (552 + j) 0 ≡ get_or u j 0
+  pub top_v : mb_y ≢ 0 → (j : ℕ) → j < 8 → get_or B (568 + j) 0 ≡ get_or v j 0
+  -- in the first row the 127 stay
+  pub first_y : mb_y ≡ 0 → (j : ℕ) → j < 20 → get_or B (8 + j) 0 ≡ get_or W (8 + j) 0
+  pub first_u : mb_y ≡ 0 → (j : ℕ) → j < 8 → get_or B (552 + j) 0 ≡ get_or W (552 + j) 0
+  pub first_v : mb_y ≡ 0 → (j : ℕ) → j < 8 → get_or B (568 + j) 0 ≡ get_or W (568 + j) 0
+
+-- The same for the rotation alone.
+record Rotated (x : ℕ) (W R : List ℕ) : Type 0 where
+  len : length R ≡ length W
+  bytes : Bytes R
+  left_y : (r : ℕ) → r < 17 → get_or R (7 + r * 32) 0 ≡ get_or W (7 + r * 32 + side x 16) 0
+  left_u : (r : ℕ) → r < 9 → get_or R (551 + r * 32) 0 ≡ get_or W (551 + r * 32 + side x 8) 0
+  left_v : (r : ℕ) → r < 9 → get_or R (567 + r * 32) 0 ≡ get_or W (567 + r * 32 + side x 8) 0
+  first : (k : ℕ) → ((8 ≤ k) × (k < 28)) ⊎ ((552 ≤ k) × (k < 560)) ⊎ ((568 ≤ k) × (k < 576)) → get_or R k 0 ≡ get_or W k 0
+
+rotated_is : (x : ℕ) (W : List ℕ) → Bytes W → 832 ≤ length W → Rotated x W (rotated x W)
+rotated_is zero W bytes long =
+    let same : (k : ℕ) → k ≡ k + 0 = λ k. omega in
+    record {
+      len = refl; bytes = bytes;
+      left_y = λ r lt. ap (λ k. get_or W k 0) (same (7 + r * 32));
+      left_u = λ r lt. ap (λ k. get_or W k 0) (same (551 + r * 32));
+      left_v = λ r lt. ap (λ k. get_or W k 0) (same (567 + r * 32));
+      first = λ k where_. refl;
+    }
+rotated_is (suc x) W bytes long =
+    let yes : ltb 0 (suc x) ≡ true = grind in
+    let A : List ℕ = for_count 17 0 W rotate_y in
+    let a_len : length A ≡ length W = loop_length 17 W rotate_y rot_y_len in
+    let a_out : (k : ℕ) → (8 ≤ k % 32) ⊎ (544 ≤ k) → get_or A k 0 ≡ get_or W k 0 =
+        λ k out. loop_miss 17 k W rotate_y (λ j b lt. rot_y_out j k b lt out) in
+    let b_out : (k : ℕ) → (k < 544) ⊎ ((8 ≤ k % 32) × (k % 32 < 16)) ⊎ (24 ≤ k % 32)
+              → get_or (for_count 9 0 A rotate_uv) k 0 ≡ get_or A k 0 =
+        λ k out. loop_miss 9 k A rotate_uv (λ j b lt. rot_uv_out j k b lt out) in
+    let go : for_count 9 0 A rotate_uv ≡ rotated (suc x) W = simp (yes) refl in
+    subst (Rotated (suc x) W) go (record {
+      len = loop_length 9 A rotate_uv rot_uv_len ∙ a_len;
+      bytes =
+        loop_keeps Bytes 9 A rotate_uv
+          (λ j b h. copied_in_bytes 4 (600 - 32 + j * 32 - 4) (600 - 32 + j * 32 + 4) _
+                      (copied_in_bytes 4 (584 - 32 + j * 32 - 4) (584 - 32 + j * 32 + 4) b h))
+          (loop_keeps Bytes 17 W rotate_y (λ j b h. copied_in_bytes 4 (40 - 32 + j * 32 - 4) (40 - 32 + j * 32 + 12) b h) bytes);
+      left_y = λ r lt.
+        let e : 23 + r * 32 ≡ 7 + r * 32 + 16 = omega in
+        b_out (7 + r * 32) (inl (omega (lt))) ∙ rot_y r W lt (omega (long)) ∙ ap (λ k. get_or W k 0) e;
+      left_u = λ r lt.
+        let e : 559 + r * 32 ≡ 551 + r * 32 + 8 = omega in
+        (rot_uv r A lt (omega (long, a_len))).0 ∙ a_out (559 + r * 32) (inr omega) ∙ ap (λ k. get_or W k 0) e;
+      left_v = λ r lt.
+        let e : 575 + r * 32 ≡ 567 + r * 32 + 8 = omega in
+        (rot_uv r A lt (omega (long, a_len))).1 ∙ a_out (575 + r * 32) (inr omega) ∙ ap (λ k. get_or W k 0) e;
+      first = λ k where_. b_out k (omega (where_)) ∙ a_out k (omega (where_));
+    })
+
+pub bordered : (mb_y x : ℕ) (y u v W : List ℕ) → Bytes W → Bytes y → Bytes u → Bytes v → 832 ≤ length W
+    → Bordered mb_y x y u v W (topped mb_y y u v (rotated x W))
+bordered zero x y u v W bytes yb ub vb long =
+    let R = rotated_is x W bytes long in
+    record {
+      len = R.len; bytes = R.bytes; left_y = R.left_y; left_u = R.left_u; left_v = R.left_v;
+      top_y = λ no. absurd (no refl); top_u = λ no. absurd (no refl); top_v = λ no. absurd (no refl);
+      first_y = λ z j lt. R.first (8 + j) (inl (omega, omega (lt)));
+      first_u = λ z j lt. R.first (552 + j) (inr (inl (omega, omega (lt))));
+      first_v = λ z j lt. R.first (568 + j) (inr (inr (omega, omega (lt))));
+    }
+bordered (suc q) x y u v W bytes yb ub vb long =
+    let r0 : List ℕ = rotated x W in
+    let R = rotated_is x W bytes long in
+    let c1 : List ℕ = copied_from 16 r0 8 y 0 in
+    let c2 : List ℕ = copied_from 8 c1 552 u 0 in
+    let l1 = copied_from_length 16 8 0 r0 y in
+    let l2 = copied_from_length 8 552 0 c1 u in
+    let out : (k : ℕ) → (k < 8) ⊎ ((24 ≤ k) × (k < 552)) ⊎ ((560 ≤ k) × (k < 568)) ⊎ (576 ≤ k)
+            → get_or (copied_from 8 c2 568 v 0) k 0 ≡ get_or r0 k 0 =
+        λ k a. copied_from_out 8 568 0 k c2 v (omega (a)) ∙ copied_from_out 8 552 0 k c1 u (omega (a)) ∙ copied_from_out 16 8 0 k r0 y (omega (a)) in
+    let yes : ltb 0 (suc q) ≡ true = grind in
+    let go : copied_from 8 c2 568 v 0 ≡ topped (suc q) y u v r0 = simp (yes) refl in
+    subst (Bordered (suc q) x y u v W) go (record {
+      len = copied_from_length 8 568 0 c2 v ∙ l2 ∙ l1 ∙ R.len;
+      bytes = copied_from_bytes 8 568 0 c2 v vb (copied_from_bytes 8 552 0 c1 u ub (copied_from_bytes 16 8 0 r0 y yb R.bytes));
+      left_y = λ r lt. out (7 + r * 32) (omega (lt)) ∙ R.left_y r lt;
+      left_u = λ r lt. out (551 + r * 32) (omega (lt)) ∙ R.left_u r lt;
+      left_v = λ r lt. out (567 + r * 32) (omega (lt)) ∙ R.left_v r lt;
+      top_y = λ no j lt.
+        copied_from_out 8 568 0 (8 + j) c2 v (omega (lt)) ∙ copied_from_out 8 552 0 (8 + j) c1 u (omega (lt))
+        ∙ copied_from_at 16 8 0 j (8 + j) j r0 y lt refl omega (omega (lt, long, R.len));
+      top_u = λ no j lt.
+        copied_from_out 8 568 0 (552 + j) c2 v (omega (lt))
+        ∙ copied_from_at 8 552 0 j (552 + j) j c1 u lt refl omega (omega (lt, long, R.len, l1));
+      top_v = λ no j lt. copied_from_at 8 568 0 j (568 + j) j c2 v lt refl omega (omega (lt, long, R.len, l1, l2));
+      first_y = λ z. absurd (omega only z); first_u = λ z. absurd (omega only z); first_v = λ z. absurd (omega only z);
+    })

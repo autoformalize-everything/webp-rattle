@@ -1,0 +1,308 @@
+-- DCT/WHT coefficient tokens (RFC 6386 §13; reference source §20.16 `tokens.c`).
+-- Translated from webp-lean/WebP/Spec/VP8/Tokens.lean.
+--
+-- Transcription of `decode_mb_tokens` (whose `goto`-based control flow becomes the recursive
+-- `block_tokens`), `reset_mb_context` and `vp8_dixie_tokens_process_row`.
+--
+-- C semantics kept: coefficients are stored in `short` (the dequantized value `v * dqf`,
+-- computed in `int`, is truncated to 16 bits — **[interp]** two's complement truncation, the
+-- behaviour of every C compiler the reference decoder is built with); `eob_mask` is an `int`
+-- whose bit 31 is set with `t << 31` (**[interp]** formally undefined in C for `t = 1`; the mask
+-- is only ever tested for being non-zero, so we read it as setting bit 31).
+--
+-- Rendering: Lean's early `return` in a `do` block is the `then` branch of an `if` whose `else`
+-- branch is the rest of the block; the variables that a loop assigns are the loop's state, a
+-- tuple.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, [], bit_or, eqb, false, length, ltb, not, pos, true, ℕ, ℤ, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌^◌, ◌∷◌
+from RattleIntegers.Integer use leb_ℤ, neg_ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌
+from Rattle.webp_spec_vp8.specs.Basics use
+    bool_to_nat, emod, for_range, range_from, to_nat, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.BoolDecoder use
+    BoolM, Prims, for_each_m, for_range_m, get, get_bit, pure, ◌>>=◌
+from Rattle.webp_spec_vp8.specs.Header use DequantFactors
+from Rattle.webp_spec_vp8.specs.ModeMV use B_PRED, MbInfo, mb_info_zero, modemv_computes
+from Rattle.webp_spec_vp8.specs.Tables use
+    above_context_index, bands_x, extrabits_length, extrabits_min_val, extrabits_probs,
+    left_context_index, zigzag
+from native.List use get_or, replicate, set
+from std.List use map
+
+-- Lean `toShort`: truncation to `short` (two's complement).
+unfoldable pub to_short : ℤ → ℤ
+to_short v =
+    let m : ℤ = emod v 65536 in
+    if leb_ℤ (pos 32768) m then m -ℤ pos 65536 else m
+
+-- Lean `TokenCtx`: `token_entropy_ctx_t`: 4 Y, 2 U, 2 V and 1 Y2 "has non-zero data" flags.
+abbrev pub TokenCtx : Type 0
+TokenCtx = List ℕ
+
+-- Lean `EOB_CONTEXT_NODE` .. `CAT_FIVE_CONTEXT_NODE`: node indices of the token tree.
+abbrev pub EOB_CONTEXT_NODE : ℕ
+EOB_CONTEXT_NODE = 0
+
+abbrev pub ZERO_CONTEXT_NODE : ℕ
+ZERO_CONTEXT_NODE = 1
+
+abbrev pub ONE_CONTEXT_NODE : ℕ
+ONE_CONTEXT_NODE = 2
+
+abbrev pub LOW_VAL_CONTEXT_NODE : ℕ
+LOW_VAL_CONTEXT_NODE = 3
+
+abbrev pub TWO_CONTEXT_NODE : ℕ
+TWO_CONTEXT_NODE = 4
+
+abbrev pub THREE_CONTEXT_NODE : ℕ
+THREE_CONTEXT_NODE = 5
+
+abbrev pub HIGH_LOW_CONTEXT_NODE : ℕ
+HIGH_LOW_CONTEXT_NODE = 6
+
+abbrev pub CAT_ONE_CONTEXT_NODE : ℕ
+CAT_ONE_CONTEXT_NODE = 7
+
+abbrev pub CAT_THREEFOUR_CONTEXT_NODE : ℕ
+CAT_THREEFOUR_CONTEXT_NODE = 8
+
+abbrev pub CAT_THREE_CONTEXT_NODE : ℕ
+CAT_THREE_CONTEXT_NODE = 9
+
+abbrev pub CAT_FIVE_CONTEXT_NODE : ℕ
+CAT_FIVE_CONTEXT_NODE = 10
+
+-- Lean `ENTROPY_NODES`.
+abbrev pub ENTROPY_NODES : ℕ
+ENTROPY_NODES = 11
+
+-- Lean `DCT_VAL_CATEGORY1`, `DCT_VAL_CATEGORY6`: token numbers of the value categories.
+abbrev pub DCT_VAL_CATEGORY1 : ℕ
+DCT_VAL_CATEGORY1 = 5
+
+abbrev pub DCT_VAL_CATEGORY6 : ℕ
+DCT_VAL_CATEGORY6 = 10
+
+-- Lean `blocksWithY2`: `(block, type)` in decoding order for macroblocks with a Y2 block.
+unfoldable pub blocks_with_y2 : List (ℕ × ℕ)
+blocks_with_y2 =
+    [ (24, 1) ]
+      ++ map {B = ℕ × ℕ} (λ i. (i, 0)) (range_from 0 16)
+      ++ map {B = ℕ × ℕ} (λ i. (i, 2)) (range_from 16 8)
+
+-- Lean `blocksNoY2`: `(block, type)` in decoding order for `B_PRED` macroblocks.
+unfoldable pub blocks_no_y2 : List (ℕ × ℕ)
+blocks_no_y2 =
+    map {B = ℕ × ℕ} (λ i. (i, 3)) (range_from 0 16) ++ map {B = ℕ × ℕ} (λ i. (i, 2)) (range_from 16 8)
+
+mod _ (P : Prims) where
+  -- Lean `extraBits`: the extra bits of `DCT_VAL_CATEGORYt`: `val = extrabits[t].min_val`, then
+  -- `DECODE_EXTRABIT_AND_ADJUST_VAL(t, b)` for `b = extrabits[t].length` down to `0`, i.e.
+  -- `val += bool_get(bool, extrabits[t].probs[b]) << b`.
+  unfoldable pub extra_bits : (t : ℕ) → BoolM ℤ
+  extra_bits t = do
+    let len : ℕ = to_nat (get_or extrabits_length t (pos 0))
+    let val : ℤ = get_or extrabits_min_val t (pos 0)
+    for_range_m 0 (len + 1) val λ k val. do
+      let b : ℕ = len - k
+      bit ← get P (get_or extrabits_probs (12 * t + b) 0)
+      pure (val +ℤ pos (bool_to_nat bit * 2 ^ b))
+
+  -- Lean `tokenValue`: the value of a non-zero token, after `prob[ZERO_CONTEXT_NODE]` decoded
+  -- as non-zero (labels `CHECK_0_` … `ONE_CONTEXT_NODE_0_` of `decode_mb_tokens`). Returns the
+  -- absolute value and whether it was a `ONE_TOKEN` (which selects context 1 instead of 2 for
+  -- the next token).
+  unfoldable pub token_value : (probs : List ℕ) (prob : ℕ) → BoolM (ℤ × Bool)
+  token_value probs prob = do
+    let p : ℕ → ℕ = λ n. get_or probs (prob + n) 0
+    b ← get P (p ONE_CONTEXT_NODE)
+    if not b then pure (pos 1, true) else do
+      b ← get P (p LOW_VAL_CONTEXT_NODE)
+      if not b then
+        (do
+          -- LOW_VAL_CONTEXT_NODE_0_
+          b ← get P (p TWO_CONTEXT_NODE)
+          if not b then pure (pos 2, false) else do
+            b ← get P (p THREE_CONTEXT_NODE)
+            if not b then pure (pos 3, false) else pure (pos 4, false))
+        else do
+          b ← get P (p HIGH_LOW_CONTEXT_NODE)
+          if not b then
+            (do
+              -- HIGH_LOW_CONTEXT_NODE_0_
+              b ← get P (p CAT_ONE_CONTEXT_NODE)
+              if not b then
+                (do
+                  -- CAT_ONE_CONTEXT_NODE_0_
+                  v ← extra_bits DCT_VAL_CATEGORY1
+                  pure (v, false))
+                else do
+                  -- DCT_VAL_CATEGORY2
+                  v ← extra_bits (DCT_VAL_CATEGORY1 + 1)
+                  pure (v, false))
+            else do
+              b ← get P (p CAT_THREEFOUR_CONTEXT_NODE)
+              if not b then
+                (do
+                  -- CAT_THREEFOUR_CONTEXT_NODE_0_
+                  b ← get P (p CAT_THREE_CONTEXT_NODE)
+                  if not b then
+                    (do
+                      -- DCT_VAL_CATEGORY3
+                      v ← extra_bits (DCT_VAL_CATEGORY1 + 2)
+                      pure (v, false))
+                    else do
+                      -- DCT_VAL_CATEGORY4
+                      v ← extra_bits (DCT_VAL_CATEGORY1 + 3)
+                      pure (v, false))
+                else do
+                  b ← get P (p CAT_FIVE_CONTEXT_NODE)
+                  if not b then
+                    (do
+                      -- DCT_VAL_CATEGORY5
+                      v ← extra_bits (DCT_VAL_CATEGORY1 + 4)
+                      pure (v, false))
+                    else do
+                      v ← extra_bits DCT_VAL_CATEGORY6
+                      pure (v, false)
+
+  -- Lean `blockTokens`: the tokens of one block, from label `DO_WHILE` (`at_check0 = false`) or
+  -- `CHECK_0_` (`at_check0 = true`) to `BLOCK_FINISHED`. `c` is the coefficient index, `prob`
+  -- the offset of the current probabilities in `probs` (`prob` already includes `bands_x[c]`),
+  -- `type_probs` the offset of `probs[type]`, `dqf` the dequantization factors `(dc, ac)` of the
+  -- block, and the block's coefficients are `tokens[base, base + 16)`. Returns the final `c`.
+  -- Every step increases `c` and the block finishes at `c = 15` at the latest, so the fuel `17`
+  -- suffices: with `c ≥ 0` at the start at most 16 calls are made, and the 16th (`c = 15`) makes
+  -- no call.
+  -- `finished` is the outcome of the first test, `DECODE_AND_BRANCH_IF_ZERO(.., BLOCK_FINISHED)`,
+  -- which Lean writes as an early `return` inside `if !atCheck0`.
+  unfoldable pub block_tokens :
+      (probs : List ℕ) (type_probs : ℕ) (dqf : ℤ × ℤ) (base : ℕ)
+      → (fuel c prob : ℕ)
+      → (at_check0 : Bool)
+      → (tokens : List ℤ)
+      → BoolM (ℕ × List ℤ)
+  block_tokens probs type_probs dqf base zero c prob at_check0 tokens = pure (c, tokens)
+  block_tokens probs type_probs dqf base (suc fuel) c prob at_check0 tokens = do
+    -- DO_WHILE: DECODE_AND_BRANCH_IF_ZERO(prob[EOB_CONTEXT_NODE], BLOCK_FINISHED)
+    finished ←
+      if not at_check0 then
+        (do
+          b ← get P (get_or probs (prob + EOB_CONTEXT_NODE) 0)
+          pure (not b))
+        else pure false
+    if finished then pure (c, tokens) else do
+      -- CHECK_0_: DECODE_AND_LOOP_IF_ZERO(prob[ZERO_CONTEXT_NODE], CHECK_0_)
+      b ← get P (get_or probs (prob + ZERO_CONTEXT_NODE) 0)
+      if not b then
+        (if ltb c 15 then
+          block_tokens probs type_probs dqf base fuel (c + 1)
+            (type_probs + get_or bands_x (c + 1) 0)
+            true
+            tokens
+        else pure (c, tokens))  -- "for malformed input"
+        else do
+          r ← token_value probs prob
+          let val : ℤ = r.0
+          let is_one : Bool = r.1
+          -- DECODE_AND_APPLYSIGN(val): v = (bool_get_bit(bool) ? -val : val) * dqf[!!c]
+          sign ← get_bit P
+          let v : ℤ = (if sign then neg_ℤ val else val) *ℤ (if eqb c 0 then dqf.0 else dqf.1)
+          -- prob = type_probs + ENTROPY_NODES * (isOne ? 1 : 2)
+          let prob : ℕ = type_probs + ENTROPY_NODES * (if is_one then 1 else 2)
+          if ltb c 15 then
+            (let tokens : List ℤ = set tokens (base + get_or zigzag c 0) (to_short v) in
+              block_tokens probs type_probs dqf base fuel (c + 1) (prob + get_or bands_x (c + 1) 0)
+                false
+                tokens)
+            else pure (c, set tokens (base + get_or zigzag 15 0) (to_short v))
+
+  -- Lean `decodeMbTokens`: `decode_mb_tokens(bool, left, above, tokens, mode, probs, factor)`
+  -- for a key frame: decode the coefficients of one macroblock into a fresh (`memset` 0) array of
+  -- 25 × 16 `short`s (blocks 0–15 Y, 16–19 U, 20–23 V, 24 Y2). `above` is the whole
+  -- above-context array, this macroblock's entry being `above[a_off, a_off + 9)`. Returns the
+  -- coefficients, `eob_mask`, and the updated contexts.
+  -- The loop's state is `(tokens, eob_mask, left, above)`, which is also the result.
+  unfoldable pub decode_mb_tokens :
+      (left above : TokenCtx) (a_off : ℕ) (mode : ℕ) (probs : List ℕ) (factor : List ℤ)
+      → BoolM (List ℤ × ℕ × TokenCtx × TokenCtx)
+  decode_mb_tokens left above a_off mode probs factor = do
+    let tokens : List ℤ = replicate (25 * 16) (pos 0)
+    let eob_mask : ℕ = 0
+    -- The block sequence: with a Y2 block (mode != B_PRED): block 24 (type 1), blocks 0–15
+    -- (type 0), blocks 16–23 (type 2); otherwise blocks 0–15 (type 3), blocks 16–23 (type 2).
+    let blocks : List (ℕ × ℕ) = if not (eqb mode B_PRED) then blocks_with_y2 else blocks_no_y2
+    for_each_m {S = List ℤ × ℕ × TokenCtx × TokenCtx} blocks (tokens, eob_mask, left, above) λ blk st. do
+      let i : ℕ = blk.0
+      let type : ℕ = blk.1
+      let tokens : List ℤ = st.0
+      let eob_mask : ℕ = st.1
+      let left : TokenCtx = st.2
+      let above : TokenCtx = st.3
+      -- dqf = factor[TOKEN_BLOCK_Y2 | TOKEN_BLOCK_Y1 | TOKEN_BLOCK_UV]
+      let ft : ℕ = if eqb type 1 then 2 else if eqb type 2 then 1 else 0
+      let dqf : ℤ × ℤ = (get_or factor (2 * ft) (pos 0), get_or factor (2 * ft + 1) (pos 0))
+      let type_probs : ℕ = type * (8 * 3 * ENTROPY_NODES)
+      -- BLOCK_LOOP
+      let li : ℕ = get_or left_context_index i 0
+      let ai : ℕ = a_off + get_or above_context_index i 0
+      let t : ℕ = get_or left li 0 + get_or above ai 0
+      let c0 : ℕ = if eqb type 0 then 1 else 0  -- `c = !type`
+      let prob : ℕ = type_probs + t * ENTROPY_NODES + get_or bands_x c0 0
+      r ← block_tokens probs type_probs dqf (16 * i) 17 c0 prob false tokens
+      let c : ℕ = r.0
+      let tokens : List ℤ = r.1
+      -- BLOCK_FINISHED
+      let eob_mask : ℕ = if ltb 1 c then bit_or eob_mask (1 * 2 ^ i) else eob_mask
+      let nz : ℕ = if not (eqb c c0) then 1 else 0
+      let eob_mask : ℕ = if eqb nz 1 then bit_or eob_mask (1 * 2 ^ 31) else eob_mask
+      pure (tokens, eob_mask, set left li nz, set above ai nz)
+
+-- Lean `resetMbContext`: `reset_mb_context(left, above, mode)`: used for macroblocks with
+-- `skip_coeff` set; the Y2 context is preserved by `B_PRED` macroblocks (which have no Y2 block).
+-- (It does not use the primitives, so it stands outside the section over them.)
+unfoldable pub reset_mb_context : (left above : TokenCtx) (a_off : ℕ) (mode : ℕ) → TokenCtx × TokenCtx
+reset_mb_context left above a_off mode =
+    let st : TokenCtx × TokenCtx =
+      for_range {S = TokenCtx × TokenCtx} 0 8 (left, above) λ k st. (set st.0 k 0, set st.1 (a_off + k) 0) in
+    if not (eqb mode B_PRED) then (set st.0 8 0, set st.1 (a_off + 8) 0) else st
+
+mod _ (P : Prims) where
+  -- Lean `tokensProcessRow`: `vp8_dixie_tokens_process_row(ctx, partition, row, 0, mb_cols)`:
+  -- decode the coefficients of a macroblock row from its token partition. `left` is reset at the
+  -- start of the row; `above` (9 entries per column) is reset by the caller before row 0.
+  -- Returns, per macroblock, its 400 coefficients, the row's `mb_info` with `eob_mask` set, and
+  -- the new above context.
+  -- The loop's state is `(left, above, coeffs, out)`; `mbi[col]` is `get_or mbi col mb_info_zero`,
+  -- in bounds by the loop's bound.
+  unfoldable pub tokens_process_row :
+      (probs : List ℕ) (dqf : List DequantFactors) (mbi : List MbInfo) (above : TokenCtx)
+      → BoolM (List (List ℤ) × List MbInfo × TokenCtx)
+  tokens_process_row probs dqf mbi above = do
+    let left : TokenCtx = replicate 9 0  -- reset_row_context
+    st ←
+      for_range_m {S = TokenCtx × TokenCtx × List (List ℤ) × List MbInfo} 0 (length mbi)
+        (left, above, [], [])
+        λ col st. do
+          let left : TokenCtx = st.0
+          let above : TokenCtx = st.1
+          let coeffs : List (List ℤ) = st.2
+          let out : List MbInfo = st.3
+          let m : MbInfo = get_or mbi col mb_info_zero
+          if m.skip_coeff then
+            (let la : TokenCtx × TokenCtx = reset_mb_context left above (9 * col) m.y_mode in
+              pure
+                (la.0, la.1, coeffs ++ [ replicate (25 * 16) (pos 0) ],
+                  out ++ [ record m { eob_mask = 0 } ]))
+            else do
+              let factor : List ℤ =
+                (get_or dqf m.segment_id (record { quant_idx = pos 0; factor = [] })).factor
+              r ← decode_mb_tokens P left above (9 * col) m.y_mode probs factor
+              pure (r.2, r.3, coeffs ++ [ r.0 ], out ++ [ record m { eob_mask = r.1 } ])
+    pure (st.2, st.3, st.1)
+
+pub unfolding tokens_computes =
+    (modemv_computes, to_short, blocks_with_y2, blocks_no_y2, extra_bits, token_value, block_tokens,
+      decode_mb_tokens, reset_mb_context, tokens_process_row)

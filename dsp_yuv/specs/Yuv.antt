@@ -1,0 +1,173 @@
+-- The scalar YUV → RGB conversion of libwebp's `yuv.h` against the specification's
+-- (`mul_hi`, `clip8`, `yuv_to_r/g/b`, `put_rgba` of `spec_vp8/specs/ToRGBA.antt`).
+-- libwebp computes in `int`, the specification in ℕ with the subtraction kept apart
+-- (`clip8 pos neg`): the laws below join the two.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.webp_spec_vp8.specs.ToRGBA use
+    clip8, mul_hi, put_rgba, rd_plane, wr_plane, yuv_to_b, yuv_to_g, yuv_to_r
+from RattleIntegers.Integer use floor_div, negative_part, negsuc, positive_part
+from RattleIntegers.Proofs.Integer use integers
+from RattleLanguage.Operators use bitwise
+from RattleLanguage.Syntax use i32
+from RattleLanguage.Value use from_bits
+from native.Bits use bit_and-bit_not-two-pow-sub-one
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from native.Nat use mod-eq_of_lt
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- What the functions claim
+
+-- `MultHi` on numbers that are not negative is the specification's `mul_hi`.
+abbrev pub MultHi : ℤ → ℤ → ℤ → Type 0
+MultHi v coeff result = (a c : ℕ) → v ≡ pos a → coeff ≡ pos c → result ≡ pos (mul_hi a c)
+
+-- `VP8Clip8` of `p - n` is the specification's `clip8 p n`.
+abbrev pub Clip8 : ℤ → ℤ → Type 0
+Clip8 v result = (p n : ℕ) → v ≡ pos p -ℤ pos n → result ≡ pos (clip8 p n)
+
+-- `VP8YUVToR`, `VP8YUVToG`, `VP8YUVToB` on samples that are not negative.
+abbrev pub ToR : ℤ → ℤ → ℤ → Type 0
+ToR y v result = (a c : ℕ) → y ≡ pos a → v ≡ pos c → result ≡ pos (yuv_to_r a c)
+
+abbrev pub ToG : ℤ → ℤ → ℤ → ℤ → Type 0
+ToG y u v result = (a b c : ℕ) → y ≡ pos a → u ≡ pos b → v ≡ pos c → result ≡ pos (yuv_to_g a b c)
+
+abbrev pub ToB : ℤ → ℤ → ℤ → Type 0
+ToB y u result = (a b : ℕ) → y ≡ pos a → u ≡ pos b → result ≡ pos (yuv_to_b a b)
+
+-- The three color bytes of a pixel, written at the byte offset `o`.
+abbrev pub put_rgb : (out : List ℕ) (o : ℕ) (y u v : ℕ) → List ℕ
+put_rgb out o y u v =
+    wr_plane (wr_plane (wr_plane out o (yuv_to_r y v)) (o + 1) (yuv_to_g y u v)) (o + 2) (yuv_to_b y u)
+
+-- The specification's `put_rgba` at a byte offset in place of a pixel index.
+abbrev pub put_at : (out : List ℕ) (o : ℕ) (y u v : ℕ) → List ℕ
+put_at out o y u v = wr_plane (put_rgb out o y u v) (o + 3) 255
+
+-- `VP8YuvToRgb` on samples that are not negative.
+abbrev pub ToRgb : ℤ → ℤ → ℤ → List ℕ → ℕ → List ℕ → Type 0
+ToRgb y u v old o new =
+    (a b c : ℕ) → y ≡ pos a → u ≡ pos b → v ≡ pos c → new ≡ put_rgb old o a b c
+
+-- ---- When they panic (in the Rust dialect an overflow or a bad index is a panic)
+
+-- `MultHi` on numbers that are not negative overflows only if the product does not fit an `int`.
+abbrev pub MultHiOverflows : ℤ → ℤ → Type 0
+MultHiOverflows v coeff = (a c : ℕ) → v ≡ pos a → coeff ≡ pos c → 2 ^ 31 ≤ a * c
+
+-- "The two (three) samples are not all bytes": `VP8YUVToR/G/B` do not overflow on bytes.
+abbrev pub NotBytes2 : ℤ → ℤ → Type 0
+NotBytes2 y v = (a c : ℕ) → y ≡ pos a → v ≡ pos c → a < 256 → c < 256 → ⊥
+
+abbrev pub NotBytes3 : ℤ → ℤ → ℤ → Type 0
+NotBytes3 y u v = (a b c : ℕ) → y ≡ pos a → u ≡ pos b → v ≡ pos c → a < 256 → b < 256 → c < 256 → ⊥
+
+-- `VP8YuvToRgb` on bytes panics only if the three bytes do not fit the buffer.
+abbrev pub RgbPanics : ℤ → ℤ → ℤ → List ℕ → ℕ → Type 0
+RgbPanics y u v old o =
+    (a b c : ℕ) → y ≡ pos a → u ≡ pos b → v ≡ pos c → a < 256 → b < 256 → c < 256 → length old ≤ o + 2
+
+-- ---- Laws
+
+pub put_rgba_at : (out : List ℕ) (i y u v : ℕ) → put_rgba out i y u v ≡ put_at out (4 * i) y u v
+unfolding put_rgba
+put_rgba_at out i y u v = refl
+
+-- `x & ~YUV_MASK2` on 32 bits keeps the bits from the 14th up.
+mask_clear : (x : ℕ) → x < 2 ^ 32 → bit_and x 4294950912 ≡ x / 2 ^ 14 * 2 ^ 14
+mask_clear x h = bit_and-bit_not-two-pow-sub-one 32 14 x h
+
+-- A 32-bit pattern that reads as the integer 0 is 0.
+from_bits_zero : (b : ℕ) → b < 2 ^ 32 → from_bits i32 b ≡ pos 0 → b ≡ 0
+from_bits_zero b h e = grind
+
+-- The test of `VP8Clip8`, `(v & ~YUV_MASK2) == 0`, holds exactly for `0 ≤ v < 2 ^ 14`.
+pub clip_test_small : (a : ℕ) → a < 2 ^ 31 → bitwise bit_and i32 (pos a) (negsuc 16383) ≡ pos 0 → a < 16384
+clip_test_small a h test =
+    let whole : a % 2 ^ 32 ≡ a = mod-eq_of_lt (omega (h)) in
+    let kept : bit_and (a % 2 ^ 32) 4294950912 ≡ a / 2 ^ 14 * 2 ^ 14 =
+        ap (λ x. bit_and x 4294950912) whole ∙ mask_clear a (omega (h)) in
+    let none : bit_and (a % 2 ^ 32) 4294950912 ≡ 0 =
+        from_bits_zero (bit_and (a % 2 ^ 32) 4294950912) (omega (kept, h)) test in
+    omega (kept, none)
+
+pub clip_test_of_small : (a : ℕ) → a < 16384 → bitwise bit_and i32 (pos a) (negsuc 16383) ≡ pos 0
+clip_test_of_small a h =
+    let whole : a % 2 ^ 32 ≡ a = mod-eq_of_lt (omega (h)) in
+    let kept : bit_and (a % 2 ^ 32) 4294950912 ≡ 0 =
+        ap (λ x. bit_and x 4294950912) whole ∙ mask_clear a (omega (h)) ∙ omega (h) in
+    ap (from_bits i32) kept
+
+pub clip_test_negative : (m : ℕ) → m < 2 ^ 31 → bitwise bit_and i32 (negsuc m) (negsuc 16383) ≢ pos 0
+clip_test_negative m h test =
+    let x = 2 ^ 32 - suc (m % 2 ^ 32) in
+    let kept : bit_and x 4294950912 ≡ x / 2 ^ 14 * 2 ^ 14 = mask_clear x omega in
+    let none : bit_and x 4294950912 ≡ 0 = from_bits_zero (bit_and x 4294950912) (omega (kept)) test in
+    absurd (omega (kept, none, h))
+
+-- `VP8Clip8`, by its three ways out.
+pub clip_small : (v : ℤ) (p n : ℕ) → v ≡ pos p -ℤ pos n → pos 0 ≤ℤ v → v <ℤ pos 16384
+    → floor_div v (2 ^ 6) ≡ pos (clip8 p n)
+unfolding clip8
+clip_small (pos a) p n e low high = grind (integers)
+clip_small (negsuc m) p n e low high = absurd (grind (integers))
+
+pub clip_negative : (v : ℤ) (p n : ℕ) → v ≡ pos p -ℤ pos n → v <ℤ pos 0 → pos 0 ≡ pos (clip8 p n)
+unfolding clip8
+clip_negative v p n e low = grind (integers)
+
+pub clip_large : (v : ℤ) (p n : ℕ) → v ≡ pos p -ℤ pos n → pos 16384 ≤ℤ v → pos 255 ≡ pos (clip8 p n)
+unfolding clip8
+clip_large v p n e high = grind (integers)
+
+-- The test of `VP8Clip8` on any `int`.
+pub clip_test_bounds : (v : ℤ) → negsuc 2147483647 ≤ℤ v → v ≤ℤ pos 2147483647
+    → bitwise bit_and i32 v (negsuc 16383) ≡ pos 0 → (pos 0 ≤ℤ v) × (v <ℤ pos 16384)
+clip_test_bounds (pos a) low high test =
+    let small : a < 16384 = clip_test_small a (grind (integers)) test in
+    (grind (integers), grind (integers))
+clip_test_bounds (negsuc m) low high test = absurd (clip_test_negative m (grind (integers)) test)
+
+pub clip_test_fails : (v : ℤ) → bitwise bit_and i32 v (negsuc 16383) ≢ pos 0 → pos 0 ≤ℤ v → pos 16384 ≤ℤ v
+clip_test_fails (pos a) test low =
+    let cases : (a < 16384) ⊎ (16384 ≤ a) = omega in
+    elim cases [
+      inl small ↦ absurd (test (clip_test_of_small a small))
+    | inr large ↦ grind (integers)
+    ]
+clip_test_fails (negsuc m) test low = absurd (grind (integers))
+
+-- The sum of `VP8YUVToG`, as the specification splits it into what it adds and what it takes off.
+pub g_sum : (a b c : ℕ) → ((pos a -ℤ pos b) -ℤ pos c) +ℤ pos 8708 ≡ pos (a + 8708) -ℤ pos (b + c)
+g_sum a b c = grind (integers)
+
+-- ---- No overflow on bytes
+
+-- "Fits an `int`", as an overflow check states it (`FitsBits 32`).
+abbrev pub Fits32 : ℤ → Type 0
+Fits32 x = (negsuc 2147483647 ≤ℤ x) × (x ≤ℤ pos 2147483647)
+
+pub fits_sum : (x1 x2 : ℤ) (m1 m2 : ℕ) → x1 ≡ pos m1 → x2 ≡ pos m2 → m1 + m2 < 2 ^ 31 → Fits32 (x1 +ℤ x2)
+fits_sum x1 x2 m1 m2 e1 e2 h = grind (integers)
+
+pub fits_sum_less : (x1 x2 : ℤ) (m1 m2 k : ℕ) → x1 ≡ pos m1 → x2 ≡ pos m2 → m1 + m2 < 2 ^ 31 → k ≤ 2 ^ 31
+    → Fits32 ((x1 +ℤ x2) -ℤ pos k)
+fits_sum_less x1 x2 m1 m2 k e1 e2 h hk = grind (integers)
+
+pub fits_less : (x1 x2 : ℤ) (m1 m2 : ℕ) → x1 ≡ pos m1 → x2 ≡ pos m2 → m1 < 2 ^ 31 → m2 ≤ 2 ^ 31
+    → Fits32 (x1 -ℤ x2)
+fits_less x1 x2 m1 m2 e1 e2 h1 h2 = grind (integers)
+
+pub fits_less2 : (x1 x2 x3 : ℤ) (m1 m2 m3 : ℕ) → x1 ≡ pos m1 → x2 ≡ pos m2 → x3 ≡ pos m3
+    → m1 < 2 ^ 31 → m2 + m3 ≤ 2 ^ 31 → Fits32 ((x1 -ℤ x2) -ℤ x3)
+fits_less2 x1 x2 x3 m1 m2 m3 e1 e2 e3 h1 h2 = grind (integers)
+
+pub fits_less2_more : (x1 x2 x3 : ℤ) (m1 m2 m3 k : ℕ) → x1 ≡ pos m1 → x2 ≡ pos m2 → x3 ≡ pos m3
+    → m1 + k < 2 ^ 31 → m2 + m3 ≤ 2 ^ 31 → Fits32 (((x1 -ℤ x2) -ℤ x3) +ℤ pos k)
+fits_less2_more x1 x2 x3 m1 m2 m3 k e1 e2 e3 h1 h2 = grind (integers)

@@ -1,0 +1,92 @@
+-- The lossy decoder with a choice for the loop filter's test of the inner edges (`lossy_with vq`,
+-- spec_vp8/specs/Quirks.antt), against the specification's `lossy`.
+--
+-- `lossy_with no_quirks` is `lossy`, for all inputs. (The text is that of spec_vp8/proofs/QuirksFacts.antt: other crates
+-- cannot use what is in `proofs/`.)
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, Option, Some, length, [], eqb, not, refl, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌≡◌
+from Rattle.webp_spec.specs.Basic use RGBAImage
+from Rattle.webp_spec_vp8.specs.Basics use and_then, for_count, for_range, if◌then◌else◌, map_opt
+from Rattle.webp_spec_vp8.specs.BoolDecoder use BoolDecoder, Prims, init_bool_decoder, spec_prims
+from Rattle.webp_spec_vp8.specs.Dixie use Headers, RowsState, crop_plane, decode, decode_headers, decode_rows, decode_with
+from Rattle.webp_spec_vp8.specs.Frame use Frame
+from Rattle.webp_spec_vp8.specs.Header use DequantFactors, dequant_init
+from Rattle.webp_spec_vp8.specs.Predict use Geom, Img, geom_of_mbs, img_alloc
+from Rattle.webp_spec_vp8.specs.Quirks use
+    QuirkState, decode_quirks, decode_rows_with, decode_with_quirks, lossy_with, no_quirks, row_step
+from Rattle.webp_spec_vp8.specs.ToRGBA use frame_to_rgba
+from Rattle.webp_spec_vp8.specs.VP8 use lossy
+from Rattle.webp_spec_vp8.specs.LoopFilter use loopfilter_process_row
+from Rattle.webp_spec_vp8.specs.ModeMV use mb_info_zero
+from native.List use replicate
+from std.List use map
+from std.Path use ap, fun_ext, subst, sym, ◌∙◌
+
+-- The state of `decode_rows`, with the previous row as the filter sees it: the row itself.
+abbrev both : RowsState → QuirkState
+both s = record { st = s; seen = s.above }
+
+-- A loop on `both s` is `both` of the loop on `s`, if every turn is.
+loop_both : (n i : ℕ) (s : RowsState) (f : ℕ → RowsState → RowsState) (h : ℕ → QuirkState → QuirkState)
+    → ((j : ℕ) (x : RowsState) → h j (both x) ≡ both (f j x))
+    → for_count n i (both s) h ≡ both (for_count n i s f)
+unfolding for_count
+loop_both zero i s f h turn = refl
+loop_both (suc n) i s f h turn =
+    ap (λ q. for_count n (suc i) q h) (turn i s) ∙ loop_both n (suc i) (f i s) f h turn
+
+pub decode_rows_exact : (P : Prims) (buf : List ℕ) (H : Headers) (mb_cols mb_rows : ℕ)
+    → decode_rows_with no_quirks P buf H mb_cols mb_rows ≡ decode_rows P buf H mb_cols mb_rows
+unfolding decode_rows_with decode_rows row_step
+decode_rows_exact P buf H mb_cols mb_rows =
+    let g : Geom = geom_of_mbs mb_cols in
+    let start : RowsState =
+      record {
+        img = img_alloc mb_cols mb_rows;
+        bool = H.bool;
+        token_bools = map {B = BoolDecoder} (λ os. init_bool_decoder buf os.0 os.1) H.parts;
+        above = replicate mb_cols mb_info_zero;
+        above_ctx = replicate (9 * mb_cols) 0;
+        partition = 0;
+      } in
+    let turn : ℕ → QuirkState → QuirkState =
+        row_step no_quirks P H g (dequant_init H.seg H.quant) (length H.parts) (init_bool_decoder buf 0 0) mb_cols in
+    let last : QuirkState → Img =
+        λ q. if not (eqb H.lf.level 0) then
+          loopfilter_process_row g q.st.img.y q.st.img.u q.st.img.v H.seg H.lf (mb_rows - 1) q.seen
+        else q.st.img in
+    ap last (loop_both (mb_rows - 0) 0 start (λ row s. (turn row (both s)).st) turn (λ row s. refl))
+
+-- **The default is the specification.** With `no_quirks` the decoder is `Dixie.decode_with`, over
+-- every primitives and for every input, accepted or not.
+pub decode_with_quirks_exact : (P : Prims) (buf : List ℕ) → decode_with_quirks no_quirks P buf ≡ decode_with P buf
+unfolding decode_with_quirks decode_with
+decode_with_quirks_exact P buf =
+    ap (and_then {B = Frame} (decode_headers P buf))
+      (fun_ext (λ H. λ i.
+        let w : ℕ = H.hdr.w in
+        let h : ℕ = H.hdr.h in
+        let img : Img = decode_rows_exact P buf H ((w + 15) / 16) ((h + 15) / 16) i in
+        let g : Geom = geom_of_mbs ((w + 15) / 16) in
+        Some (record {
+          width = w;
+          height = h;
+          y = crop_plane img.y g.y_origin g.stride w h;
+          u = crop_plane img.u g.uv_origin g.uv_stride ((w + 1) / 2) ((h + 1) / 2);
+          v = crop_plane img.v g.uv_origin g.uv_stride ((w + 1) / 2) ((h + 1) / 2);
+        })))
+
+pub decode_quirks_exact : (buf : List ℕ) → decode_quirks no_quirks buf ≡ decode buf
+unfolding decode_quirks decode
+decode_quirks_exact buf = decode_with_quirks_exact spec_prims buf
+
+pub lossy_exact : (d : List ℕ) → lossy_with no_quirks d ≡ lossy d
+unfolding lossy_with lossy
+lossy_exact d =
+    ap (map_opt {A = Frame} {B = RGBAImage}
+        (λ f. record { width = f.width; height = f.height; rgba = frame_to_rgba f })) (decode_quirks_exact d)
+
+-- The two decoders as functions.
+pub lossy_is_exact : lossy_with no_quirks ≡ lossy
+lossy_is_exact = fun_ext lossy_exact

@@ -1,0 +1,335 @@
+-- The specification's `bool_get` in closed form: its normalization loop is one shift.
+-- Translated from webp-lean/WebP/Proofs/VP8Bool.lean (and `shiftBy`, `normShift` of
+-- webp-lean/WebP/VP8/BoolDecoder.lean, which that proof is about).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.webp_spec_vp8.specs.Basics use if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.BoolDecoder use BoolDecoder, bool_get, byte_at, normalize, shift_once
+from native.Bits use bit_or-lt-two-pow, bit_or-mod-two-pow, bit_or-mul-two-pow, two-pow-pos
+from native.Nat use le-mul_of_pos_right, mul-le-mul, mul-le-mul_left, mod-eq_of_lt, mod-mul-mod, mul_assoc, pow-add, pow-suc, pow-succ'
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Lean `shiftBy`: `k` turns of the normalization loop at once (for `bit_count < 8`, `k ≤ 7`).
+unfoldable pub shift_by : BoolDecoder → ℕ → BoolDecoder
+shift_by d k =
+    if leb 8 (d.bit_count + k) then
+      (if not (eqb d.input_len 0) then
+        record d {
+          range = d.range * 2 ^ k % 2 ^ 32;
+          value = bit_or (d.value * 2 ^ k % 2 ^ 32) (byte_at d.input d.pos * 2 ^ (d.bit_count + k - 8) % 2 ^ 32);
+          bit_count = d.bit_count + k - 8;
+          pos = d.pos + 1;
+          input_len = d.input_len - 1;
+        }
+      else
+        record d {
+          range = d.range * 2 ^ k % 2 ^ 32;
+          value = d.value * 2 ^ k % 2 ^ 32;
+          bit_count = d.bit_count + k - 8;
+        })
+    else
+      record d {
+        range = d.range * 2 ^ k % 2 ^ 32;
+        value = d.value * 2 ^ k % 2 ^ 32;
+        bit_count = d.bit_count + k;
+      }
+
+-- Lean `shiftBy_zero`. (A `UInt32` is below 2 ^ 32 by its type; here that is a hypothesis.)
+pub shift_by_zero : (d : BoolDecoder) → d.bit_count < 8 → d.range < 2 ^ 32 → d.value < 2 ^ 32 → shift_by d 0 ≡ d
+unfolding shift_by
+shift_by_zero d bc r v = grind
+
+-- Lean `shl_shl`.
+pub shl_shl : (x a b : ℕ) → x * 2 ^ a % 2 ^ 32 * 2 ^ b % 2 ^ 32 ≡ x * 2 ^ (a + b) % 2 ^ 32
+shl_shl x a b =
+    mod-mul-mod (x * 2 ^ a) (2 ^ b) (2 ^ 32)
+    ∙ ap (λ t. t % 2 ^ 32) (mul_assoc x (2 ^ a) (2 ^ b) ∙ ap (λ t. x * t) (sym (pow-add 2 a b)))
+
+shl_one : (x k : ℕ) → x * 2 ^ 1 % 2 ^ 32 * 2 ^ k % 2 ^ 32 ≡ x * 2 ^ suc k % 2 ^ 32
+shl_one x k = let same : 1 + k ≡ suc k = omega in shl_shl x 1 k ∙ ap (λ e. x * 2 ^ e % 2 ^ 32) same
+
+or_shl : (a b k : ℕ) → bit_or a b * 2 ^ k % 2 ^ 32 ≡ bit_or (a * 2 ^ k % 2 ^ 32) (b * 2 ^ k % 2 ^ 32)
+or_shl a b k = ap (λ t. t % 2 ^ 32) (bit_or-mul-two-pow k a b) ∙ bit_or-mod-two-pow 32 (a * 2 ^ k) (b * 2 ^ k)
+
+-- Lean `shiftBy_shiftOnce`.
+pub shift_by_shift_once : (d : BoolDecoder) (k : ℕ) → suc k ≤ 7 → d.bit_count < 8
+    → shift_by (shift_once d) k ≡ shift_by d (suc k)
+unfolding shift_by shift_once
+shift_by_shift_once d k small bc =
+    let r2 = shl_one d.range k in
+    let v2 = shl_one d.value k in
+    let vb : bit_or (d.value * 2 ^ 1 % 2 ^ 32) (byte_at d.input d.pos) * 2 ^ k % 2 ^ 32
+            ≡ bit_or (d.value * 2 ^ suc k % 2 ^ 32) (byte_at d.input d.pos * 2 ^ k % 2 ^ 32) =
+        or_shl (d.value * 2 ^ 1 % 2 ^ 32) (byte_at d.input d.pos) k
+        ∙ ap (λ t. bit_or t (byte_at d.input d.pos * 2 ^ k % 2 ^ 32)) v2 in
+    grind
+
+shift_once_range : (d : BoolDecoder) → (shift_once d).range ≡ d.range * 2 ^ 1 % 2 ^ 32
+unfolding shift_once
+shift_once_range d = grind
+
+-- Lean `shiftOnce_bitCount`.
+shift_once_bit_count : (d : BoolDecoder) → d.bit_count < 8 → (shift_once d).bit_count < 8
+unfolding shift_once
+shift_once_bit_count d bc = grind
+
+-- What `shift_by` asks of the byte that it may take in. (In Lean a `UInt8` is below 256 by its
+-- type; here the buffer is a `List ℕ`.)
+abbrev pub NextByte : BoolDecoder → ℕ → Type 0
+NextByte d k = 8 ≤ d.bit_count + k → d.input_len ≢ 0 → byte_at d.input d.pos < 2 ^ 32
+
+shift_once_value : (d : BoolDecoder) (k : ℕ) → suc k ≤ 7 → d.bit_count < 8 → NextByte d (suc k)
+    → ((shift_once d).value < 2 ^ 32) × NextByte (shift_once d) k
+unfolding shift_once
+shift_once_value d k small bc next =
+    let low : d.value * 2 ^ 1 % 2 ^ 32 < 2 ^ 32 = omega in
+    let joined : byte_at d.input d.pos < 2 ^ 32
+            → bit_or (d.value * 2 ^ 1 % 2 ^ 32) (byte_at d.input d.pos) < 2 ^ 32 =
+        λ byte. bit_or-lt-two-pow 32 (d.value * 2 ^ 1 % 2 ^ 32) (byte_at d.input d.pos) low byte in
+    grind
+
+normalize_done : (n : ℕ) (d : BoolDecoder) → 128 ≤ d.range → normalize n d ≡ d
+unfolding normalize
+normalize_done zero d h = refl
+normalize_done (suc n) d h = grind
+
+doubled : (r k : ℕ) → r * 2 ^ suc k ≡ r * 2 ^ 1 * 2 ^ k
+doubled r k = ap (λ t. r * t) (pow-succ' 2 k) ∙ sym (mul_assoc r 2 (2 ^ k))
+
+prev_exact : (r k : ℕ) → r * 2 ^ k < 128 → (k ≡ 0) ⊎ (r * 2 ^ 1 * 2 ^ (k - 1) < 128)
+prev_exact r zero h = inl refl
+prev_exact r (suc j) h =
+    let same : j ≡ suc j - 1 = omega in
+    inr (subst (λ t. t < 128) (doubled r j ∙ ap (λ e. r * 2 ^ 1 * 2 ^ e) same) h)
+
+-- Lean `normalize_eq_shiftBy`: the reference normalization loop is a single shift by `k`, if
+-- exactly `k` doublings bring the range into [128, 256).
+pub normalize_eq_shift_by : (k n : ℕ) (d : BoolDecoder) → k ≤ 7 → k ≤ n → d.bit_count < 8
+    → d.value < 2 ^ 32 → NextByte d k
+    → 128 ≤ d.range * 2 ^ k → d.range * 2 ^ k < 256 → ((k ≡ 0) ⊎ (d.range * 2 ^ (k - 1) < 128))
+    → normalize n d ≡ shift_by d k
+unfolding normalize
+normalize_eq_shift_by zero n d k7 kn bc v next lo hi exact =
+    normalize_done n d omega ∙ sym (shift_by_zero d bc omega v)
+normalize_eq_shift_by (suc k) zero d k7 kn bc v next lo hi exact = absurd omega
+normalize_eq_shift_by (suc k) (suc n) d k7 kn bc v next lo hi exact =
+    let same : suc k - 1 ≡ k = omega in
+    let below : d.range * 2 ^ k < 128 =
+        elim exact [
+          inl none ↦ absurd omega
+        | inr lt ↦ subst (λ e. d.range * 2 ^ e < 128) same lt
+        ] in
+    let grows : d.range ≤ d.range * 2 ^ k = le-mul_of_pos_right {m = 2 ^ k} d.range (two-pow-pos k) in
+    let test : ltb d.range 128 ≡ true = grind in
+    let once : (shift_once d).range ≡ d.range * 2 ^ 1 = shift_once_range d ∙ mod-eq_of_lt omega in
+    let path : d.range * 2 ^ suc k ≡ (shift_once d).range * 2 ^ k =
+        doubled d.range k ∙ sym (ap (λ t. t * 2 ^ k) once) in
+    let after = shift_once_value d k k7 bc next in
+    let rest : normalize n (shift_once d) ≡ shift_by (shift_once d) k =
+        normalize_eq_shift_by k n (shift_once d) omega omega (shift_once_bit_count d bc) after.0 after.1
+            (subst (λ t. 128 ≤ t) path lo) (subst (λ t. t < 256) path hi)
+            (subst (λ t. (k ≡ 0) ⊎ (t * 2 ^ (k - 1) < 128)) (sym once) (prev_exact d.range k below)) in
+    ap (λ b. if b then normalize n (shift_once d) else d) test ∙ rest ∙ shift_by_shift_once d k k7 bc
+
+-- Lean `normShift`: the number of doublings that bring `r` in [1, 255] into [128, 255]
+-- (7 - ⌊log₂ r⌋). The Lean has no first test: there `r` is below 128.
+unfoldable pub norm_shift : ℕ → ℕ
+norm_shift r =
+    if leb 128 r then 0 else if leb 64 r then 1 else if leb 32 r then 2 else if leb 16 r then 3
+    else if leb 8 r then 4 else if leb 4 r then 5 else if leb 2 r then 6 else 7
+
+-- Lean `normShift_spec`.
+pub norm_shift_spec : (r : ℕ) → 0 < r → r < 256
+    → (norm_shift r ≤ 7) × (128 ≤ r * 2 ^ norm_shift r) × (r * 2 ^ norm_shift r < 256)
+      × ((norm_shift r ≡ 0) ⊎ (r * 2 ^ (norm_shift r - 1) < 128))
+unfolding norm_shift
+norm_shift_spec r lo hi = grind
+
+-- ---- `bool_get` in closed form (the counterpart of Lean `renorm_eq` and `fastBoolGet_eq`)
+
+-- The split of `bool_get` without its reductions modulo 2 ^ 32: `1 + (((range - 1) * p) >> 8)`.
+abbrev pub split_of : (range p : ℕ) → ℕ
+split_of range p = 1 + (range - 1) * p / 2 ^ 8
+
+-- The split is inside the range (RFC 6386 section 7.3: 1 ≤ split ≤ range - 1).
+pub split_bounds : (range p : ℕ) → 2 ≤ range → p ≤ 255 → (1 ≤ split_of range p) × (split_of range p < range)
+split_bounds range p two small =
+    let most : (range - 1) * p ≤ (range - 1) * 255 = mul-le-mul_left {m = p} {n = 255} (range - 1) small in
+    (omega, omega)
+
+split_small : (q : ℕ) → q ≤ 65025 → (1 + q % 2 ^ 32 / 2 ^ 8) % 2 ^ 32 ≡ 1 + q / 2 ^ 8
+split_small q small = omega
+
+spec_split : (range p : ℕ) → 1 ≤ range → range ≤ 256 → p ≤ 255
+    → (1 + ((range + 2 ^ 32 - 1) % 2 ^ 32) * (p % 2 ^ 32) % 2 ^ 32 / 2 ^ 8) % 2 ^ 32 ≡ split_of range p
+spec_split range p lo hi small =
+    let left : (range + 2 ^ 32 - 1) % 2 ^ 32 ≡ range - 1 = omega in
+    let right : p % 2 ^ 32 ≡ p = omega in
+    let most : (range - 1) * p ≤ 255 * 255 = mul-le-mul {n₁ = range - 1} {m₁ = p} {n₂ = 255} {m₂ = 255} omega small in
+    ap (λ a. (1 + a * (p % 2 ^ 32) % 2 ^ 32 / 2 ^ 8) % 2 ^ 32) left
+    ∙ ap (λ b. (1 + (range - 1) * b % 2 ^ 32 / 2 ^ 8) % 2 ^ 32) right
+    ∙ split_small ((range - 1) * p) most
+
+-- What `bool_get` asks of the decoder's state: the invariant of RFC 6386 section 7.3 (the value is
+-- below the range), a normalized range, and `bit_count` as the reference decoder keeps it.
+abbrev pub Normal : BoolDecoder → Type 0
+Normal d = (d.bit_count < 8) × (128 ≤ d.range) × (d.range ≤ 255) × (d.value < d.range * 256)
+
+-- The next input byte, if there is one, is a byte.
+abbrev pub ByteAhead : BoolDecoder → Type 0
+ByteAhead d = d.input_len ≢ 0 → byte_at d.input d.pos < 256
+
+-- The state after the decision of `bool_get` for a one, before normalization.
+abbrev pub after_one : BoolDecoder → ℕ → BoolDecoder
+after_one d p =
+    record d { range = d.range - split_of d.range p; value = d.value - split_of d.range p * 256 }
+
+-- The same for a zero.
+abbrev pub after_zero : BoolDecoder → ℕ → BoolDecoder
+after_zero d p = record d { range = split_of d.range p }
+
+-- `bool_get` with its split as a parameter.
+decided : BoolDecoder → ℕ → Bool × BoolDecoder
+decided d s =
+    if leb (s * 2 ^ 8 % 2 ^ 32) d.value then
+      (true,
+        normalize 8
+          (record d {
+            range = (d.range + 2 ^ 32 - s) % 2 ^ 32;
+            value = (d.value + 2 ^ 32 - s * 2 ^ 8 % 2 ^ 32) % 2 ^ 32;
+          }))
+    else (false, normalize 8 (record d { range = s }))
+
+bool_get_decided : (d : BoolDecoder) (p : ℕ) → Normal d → p ≤ 255 → bool_get d p ≡ decided d (split_of d.range p)
+unfolding bool_get decided
+bool_get_decided d p normal small = ap (decided d) (spec_split d.range p omega omega small)
+
+bool_get_raw_one : (d : BoolDecoder) (p : ℕ) → Normal d → p ≤ 255 → split_of d.range p * 256 ≤ d.value
+    → bool_get d p ≡ (true, normalize 8 (after_one d p))
+unfolding decided
+bool_get_raw_one d p normal small one =
+    let inside = split_bounds d.range p omega small in
+    let s = split_of d.range p in
+    let test : leb (s * 2 ^ 8 % 2 ^ 32) d.value ≡ true = grind in
+    let range : (d.range + 2 ^ 32 - s) % 2 ^ 32 ≡ d.range - s = omega in
+    let value : (d.value + 2 ^ 32 - s * 2 ^ 8 % 2 ^ 32) % 2 ^ 32 ≡ d.value - s * 256 = omega in
+    bool_get_decided d p normal small
+    ∙ ap (λ b. if b then
+            (true,
+              normalize 8
+                (record d {
+                  range = (d.range + 2 ^ 32 - s) % 2 ^ 32;
+                  value = (d.value + 2 ^ 32 - s * 2 ^ 8 % 2 ^ 32) % 2 ^ 32;
+                }))
+          else (false, normalize 8 (record d { range = s }))) test
+    ∙ ap (λ r. (true, normalize 8 (record d { range = r; value = (d.value + 2 ^ 32 - s * 2 ^ 8 % 2 ^ 32) % 2 ^ 32 }))) range
+    ∙ ap (λ v. (true, normalize 8 (record d { range = d.range - s; value = v }))) value
+
+bool_get_raw_zero : (d : BoolDecoder) (p : ℕ) → Normal d → p ≤ 255 → d.value < split_of d.range p * 256
+    → bool_get d p ≡ (false, normalize 8 (after_zero d p))
+unfolding decided
+bool_get_raw_zero d p normal small low =
+    let inside = split_bounds d.range p omega small in
+    let s = split_of d.range p in
+    let test : leb (s * 2 ^ 8 % 2 ^ 32) d.value ≡ false = grind in
+    bool_get_decided d p normal small
+    ∙ ap (λ b. if b then
+            (true,
+              normalize 8
+                (record d {
+                  range = (d.range + 2 ^ 32 - s) % 2 ^ 32;
+                  value = (d.value + 2 ^ 32 - s * 2 ^ 8 % 2 ^ 32) % 2 ^ 32;
+                }))
+          else (false, normalize 8 (record d { range = s }))) test
+
+-- Lean `renorm_eq`, read from right to left: after the decision the normalization loop is one
+-- shift by `norm_shift` of the new range.
+normalized : (d : BoolDecoder) → d.bit_count < 8 → 0 < d.range → d.range < 256 → d.value < 2 ^ 32
+    → ByteAhead d → normalize 8 d ≡ shift_by d (norm_shift d.range)
+normalized d bc lo hi v ahead =
+    let spec = norm_shift_spec d.range lo hi in
+    normalize_eq_shift_by (norm_shift d.range) 8 d spec.0 omega bc v (λ _ some. omega (ahead some)) spec.1 spec.2 spec.3
+
+-- `bool_get` where it decodes a one: the counterpart of Lean `fastBoolGet_eq`.
+pub bool_get_one : (d : BoolDecoder) (p : ℕ) → Normal d → ByteAhead d → p ≤ 255
+    → split_of d.range p * 256 ≤ d.value
+    → bool_get d p ≡ (true, shift_by (after_one d p) (norm_shift (d.range - split_of d.range p)))
+bool_get_one d p normal ahead small one =
+    let inside = split_bounds d.range p omega small in
+    bool_get_raw_one d p normal small one
+    ∙ ap (λ t. (true, t)) (normalized (after_one d p) normal.0 omega omega omega ahead)
+
+-- `bool_get` where it decodes a zero.
+pub bool_get_zero : (d : BoolDecoder) (p : ℕ) → Normal d → ByteAhead d → p ≤ 255
+    → d.value < split_of d.range p * 256
+    → bool_get d p ≡ (false, shift_by (after_zero d p) (norm_shift (split_of d.range p)))
+bool_get_zero d p normal ahead small low =
+    let inside = split_bounds d.range p omega small in
+    bool_get_raw_zero d p normal small low
+    ∙ ap (λ t. (false, t)) (normalized (after_zero d p) normal.0 omega omega omega ahead)
+
+-- ---- The fields of `shift_by`
+
+pub shift_by_range : (d : BoolDecoder) (k : ℕ) → (shift_by d k).range ≡ d.range * 2 ^ k % 2 ^ 32
+unfolding shift_by
+shift_by_range d k = grind
+
+-- No byte boundary is passed.
+pub shift_by_near : (d : BoolDecoder) (k : ℕ) → d.bit_count + k < 8
+    → ((shift_by d k).value ≡ d.value * 2 ^ k % 2 ^ 32) × ((shift_by d k).bit_count ≡ d.bit_count + k)
+      × ((shift_by d k).pos ≡ d.pos) × ((shift_by d k).input_len ≡ d.input_len)
+      × ((shift_by d k).input ≡ d.input)
+unfolding shift_by
+shift_by_near d k near = grind
+
+-- A byte boundary is passed and there is a byte to take in.
+pub shift_by_far : (d : BoolDecoder) (k : ℕ) → 8 ≤ d.bit_count + k → d.input_len ≢ 0
+    → ((shift_by d k).value
+        ≡ bit_or (d.value * 2 ^ k % 2 ^ 32) (byte_at d.input d.pos * 2 ^ (d.bit_count + k - 8) % 2 ^ 32))
+      × ((shift_by d k).bit_count ≡ d.bit_count + k - 8)
+      × ((shift_by d k).pos ≡ d.pos + 1) × ((shift_by d k).input_len ≡ d.input_len - 1)
+      × ((shift_by d k).input ≡ d.input)
+unfolding shift_by
+shift_by_far d k far some = grind
+
+-- A byte boundary is passed after the end of the partition: zeros are read.
+pub shift_by_end : (d : BoolDecoder) (k : ℕ) → 8 ≤ d.bit_count + k → d.input_len ≡ 0
+    → ((shift_by d k).value ≡ d.value * 2 ^ k % 2 ^ 32) × ((shift_by d k).bit_count ≡ d.bit_count + k - 8)
+      × ((shift_by d k).pos ≡ d.pos) × ((shift_by d k).input_len ≡ d.input_len)
+      × ((shift_by d k).input ≡ d.input)
+unfolding shift_by
+shift_by_end d k far none = grind
+
+-- ---- The range after a `bool_get`
+
+-- A doubled range is even, so after any `bool_get` the range is at most 254: 255 is the range
+-- of `init_bool_decoder` only.
+pub doubled_below : (r k : ℕ) → r ≤ 254 → r * 2 ^ k < 256 → r * 2 ^ k ≤ 254
+doubled_below r zero most below = omega
+doubled_below r (suc k) most below =
+    let even : r * 2 ^ suc k ≡ r * 2 ^ k * 2 = ap (λ t. r * t) (pow-suc 2 k) ∙ sym (mul_assoc r (2 ^ k) 2) in
+    omega
+
+-- At probability 128 the range is doubled at most once (`VP8GetSigned` relies on it, and the
+-- readers of literals count on one bit of the partition for each bit read).
+pub half_shift : (range : ℕ) → 128 ≤ range → range ≤ 255
+    → (norm_shift (range - split_of range 128) ≤ 1) × (norm_shift (split_of range 128) ≤ 1)
+unfolding norm_shift
+half_shift range lo hi = grind
+
+-- And exactly once, unless the range is 255 and a zero is decoded.
+pub half_shift_once : (range : ℕ) → 128 ≤ range → range ≤ 254
+    → (norm_shift (range - split_of range 128) ≡ 1) × (norm_shift (split_of range 128) ≡ 1)
+unfolding norm_shift
+half_shift_once range lo hi = grind
+
+-- The same on libwebp's `range - 1`, with its split `range >> 1`.
+pub half_once : (range : ℕ) → 127 ≤ range → range ≤ 253
+    → (norm_shift (range - range / 2 ^ 1) ≡ 1) × (norm_shift (range / 2 ^ 1 + 1) ≡ 1)
+      × (range * 128 / 2 ^ 8 ≡ range / 2 ^ 1)
+unfolding norm_shift
+half_once range lo hi = grind

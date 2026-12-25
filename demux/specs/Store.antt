@@ -1,0 +1,449 @@
+-- `StoreFrame` (`src/demux.rt`) against the chunks of a frame of the specification: the claim
+-- `StoresImages`, the state of its loop (`StoreInv`), and one lemma for each way through a turn.
+--
+-- The chunks are those from the cursor to the end of the RIFF payload (`cs`): first the chunks of
+-- the 'ANMF' chunk, then the chunks after it. The frame's are the ones that `is_frame_data`
+-- keeps: an optional 'ALPH' chunk and one bitstream chunk (specs/ChunkLists.antt).
+
+from Rattle.dec_webp.specs.Bitstream use Head
+from Rattle.dec_webp.specs.Chunks use chunk_at, next_at, seq_le
+from Rattle.dec_webp.specs.Bytes use le32_bytes
+from Rattle.dec_webp.specs.Headers use has_chunk
+from Rattle.dec_webp.specs.Opening use RawFound
+from Rattle.dec_webp.types use webp_dec-WebPBitstreamFeatures as Features
+from Rattle.dec_common.types use VP8StatusCode
+from Rattle.demux.specs.ChunkLists use
+    data_not_top, dropped, first_kept, is_top, kept, none_kept, seq_done, seq_first
+from Rattle.demux.types use
+    demux-ChunkData as ChunkData, demux-Frame as Frame, demux-MemBuffer as MemBuffer, demux-ParseStatus as ParseStatus
+from Rattle.webp_spec.specs.Bits use ALPH, VP8, VP8L, byte, u32
+from Rattle.webp_spec.specs.Container use Chunk, ChunkSeq, is_bitstream, is_frame_data
+from Rattle.webp_spec.specs.Core use filter, to_list
+from Rattle.webp_spec.specs.Decode use payload
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use ext_get_or, get_or-drop, get_or-take, length-drop, length-take_of_le
+from std.Bool use false≢true
+from std.List use cons-ne-nil, head-eq_of_cons-eq, tail-eq_of_cons-eq
+from std.Option use none-ne-some, some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The status codes that the demuxer tests for.
+abbrev pub parse_ok : ParseStatus
+parse_ok = ParseStatus.ParseOk
+
+abbrev pub parse_need_more_data : ParseStatus
+parse_need_more_data = ParseStatus.ParseNeedMoreData
+
+abbrev pub parse_error : ParseStatus
+parse_error = ParseStatus.ParseError
+
+pub error_not_ok : ParseStatus.ParseError ≡ ParseStatus.ParseOk → ⊥
+error_not_ok e = absurd cc
+
+pub more_not_ok : ParseStatus.ParseNeedMoreData ≡ ParseStatus.ParseOk → ⊥
+more_not_ok e = absurd cc
+
+abbrev pub vp8_ok : VP8StatusCode
+vp8_ok = VP8StatusCode.Ok
+
+abbrev pub vp8_not_enough_data : VP8StatusCode
+vp8_not_enough_data = VP8StatusCode.NotEnoughData
+
+-- A frame's alpha, where `a` is the alpha in the header of its bitstream chunk: an 'ALPH' chunk
+-- counts as alpha for 'VP8 ', and is ignored for 'VP8L' (`DecodeQuirks.lib_has_alpha`).
+abbrev pub image_alpha : ℕ → Option Chunk → Bool → Bool
+image_alpha tag alph a = cond (eqb tag VP8L) a (has_chunk alph || a)
+
+-- Where the two image chunks of a stored frame are (`img_components`: `im` with the bitstream chunk, `al` with the
+-- 'ALPH' chunk; each with its header and its padding byte): the bitstream chunk is the specification's. An 'ALPH'
+-- chunk is kept exactly for 'VP8 ', and then it ends where the bitstream chunk starts.
+abbrev pub Located : List ℕ → Option Chunk → Chunk → Frame → Type 0
+Located d alph bits fr =
+    (im al : ChunkData) × (fr.img_components ≡ im ∷ al ∷ []) × (bits ≡ chunk_at d im.offset)
+    × (im.size ≡ 8 + bits.size + bits.size % 2) × (im.offset + im.size ≤ length d) × (bits.size ≤ 4294967286)
+    × (((al.size ≡ 0) × ((alph ≡ None) ⊎ (bits.tag ≡ VP8L)))
+      ⊎ ((alph ≡ Some (chunk_at d al.offset)) × (u32 d al.offset ≡ ALPH) × (u32 d (al.offset + 4) ≤ 4294967286)
+        × (al.offset + al.size ≡ next_at d al.offset) × (al.offset + al.size ≡ im.offset)))
+
+-- A frame without image chunks yet, as `Frame::new` gives it.
+abbrev pub Unplaced : Frame → Type 0
+Unplaced fr = (im : ChunkData) × (al : ChunkData) × (fr.img_components ≡ im ∷ al ∷ []) × (al.size ≡ 0)
+
+abbrev pub Blank : Frame → Type 0
+Blank fr = (fr.has_alpha ≡ false) × Unplaced fr
+
+-- The size and the alpha of a stored frame, and its number: those of the header of the bitstream
+-- chunk (NOT of the 'ANMF' header: FINDINGS.md, 6). And the places of its image chunks.
+abbrev pub ImageOf : List ℕ → (n : ℕ) → Option Chunk → Chunk → Frame → Type 0
+ImageOf d n alph bits fr =
+    (fr.frame_num ≡ n)
+    × ((w h : ℕ) (a : Bool) → Head bits.tag (payload d bits) w h a
+        → (fr.width ≡ w) × (fr.height ≡ h) × (fr.has_alpha ≡ image_alpha bits.tag alph a))
+    × Located d alph bits fr
+
+-- The chunks from `p` on hold no more image data, and as many chunks of the other kinds as `cs`.
+abbrev pub Remains : List ℕ → (p stop : ℕ) → List Chunk → Type 0
+Remains d p stop cs =
+    (rest : List Chunk) × ChunkSeq d p stop rest × (filter is_frame_data rest ≡ [])
+    × (filter is_top rest ≡ filter is_top cs)
+
+-- The frame's chunks are the first image data in `cs`.
+abbrev pub ImagesIn : (cs : List Chunk) (alph : Option Chunk) (bits : Chunk) → Type 0
+ImagesIn cs alph bits =
+    (filter is_frame_data cs ≡ to_list alph ++ (bits ∷ [])) × ((a : Chunk) → alph ≡ Some a → a.tag ≡ ALPH)
+    × (is_bitstream bits.tag ≡ true)
+
+-- **`StoreFrame`**, when it returns PARSE_OK on a buffer `d` whose data ends where the RIFF
+-- payload ends (`stop`), from a chunk boundary `start` on: the frame has the size, the alpha and
+-- the number of `ImageOf`, and the cursor is left at a chunk boundary after the image data.
+abbrev pub StoresImages : List ℕ → (start stop riff_end n : ℕ) → (before : Frame) → Frame → ℕ → ParseStatus → Type 0
+StoresImages d start stop riff_end n before fr p r =
+    (cs : List Chunk) (alph : Option Chunk) (bits : Chunk) → stop ≡ riff_end → stop ≤ length d
+    → Blank before → ChunkSeq d start stop cs → ImagesIn cs alph bits → r ≡ ParseStatus.ParseOk
+    → ImageOf d n alph bits fr × Remains d p stop cs
+
+-- ---- The loop
+
+-- After the 'ALPH' chunk: where it is, ending at `p`.
+abbrev pub AlphAt : List ℕ → ℕ → Option Chunk → Frame → Type 0
+AlphAt d p alph fr =
+    (im al : ChunkData) × (fr.img_components ≡ im ∷ al ∷ []) × (alph ≡ Some (chunk_at d al.offset))
+    × (u32 d al.offset ≡ ALPH) × (u32 d (al.offset + 4) ≤ 4294967286) × (al.offset + al.size ≡ next_at d al.offset)
+    × (al.offset + al.size ≡ p)
+
+-- The three phases, by the counters `alpha_chunks` and `image_chunks`.
+abbrev pub Phase : List ℕ → (p n : ℕ) → Option Chunk → Chunk → (alpha image : ℕ) → List Chunk → Frame → Type 0
+Phase d p n alph bits alpha image rest fr =
+    ((alpha ≡ 0) × (image ≡ 0) × (filter is_frame_data rest ≡ to_list alph ++ (bits ∷ [])) × Blank fr)
+    ⊎ (((alpha ≡ 1) × (image ≡ 0) × (filter is_frame_data rest ≡ bits ∷ []) × (has_chunk alph ≡ true)
+        × (fr.has_alpha ≡ true) × AlphAt d p alph fr)
+      ⊎ ((image ≡ 1) × (filter is_frame_data rest ≡ []) × ImageOf d n alph bits fr))
+
+abbrev pub StoreAt : List ℕ → (p stop n : ℕ) → List Chunk → Option Chunk → Chunk → (alpha image : ℕ) → Frame → Type 0
+StoreAt d p stop n cs alph bits alpha image fr =
+    (rest : List Chunk) × ChunkSeq d p stop rest × (filter is_top rest ≡ filter is_top cs)
+    × Phase d p n alph bits alpha image rest fr
+
+-- What holds before and after each turn.
+abbrev pub StoreInv : List ℕ → (start stop riff_end n : ℕ) → (before : Frame) → (p alpha image : ℕ) → Frame → Type 0
+StoreInv d start stop riff_end n before p alpha image fr =
+    (cs : List Chunk) (alph : Option Chunk) (bits : Chunk) → stop ≡ riff_end → stop ≤ length d
+    → Blank before → ChunkSeq d start stop cs → ImagesIn cs alph bits
+    → StoreAt d p stop n cs alph bits alpha image fr
+
+-- The same, of the demuxer's buffers: `m0` at the start of the function, `m` after a turn.
+abbrev pub StoreTurn : (m0 : MemBuffer) (n : ℕ) → (before : Frame) → (m : MemBuffer) (alpha image : ℕ) → Frame → Type 0
+StoreTurn m0 n before m alpha image fr =
+    (m.buf ≡ m0.buf) × (m.end ≡ m0.end) × (m.riff_end ≡ m0.riff_end)
+    × StoreInv m0.buf.now m0.start m0.end m0.riff_end n before m.start alpha image fr
+
+pub store_start : {d : List ℕ} {start stop riff_end n : ℕ} {ab : Frame} {fr : Frame} → fr ≡ ab
+    → StoreInv d start stop riff_end n ab start 0 0 fr
+store_start e cs alph bits re fits ne sq im = (cs, sq, refl, inl (refl, refl, im.0, subst (λ f. Blank f) (sym e) ne))
+
+-- ---- What the first chunk with image data is
+
+bit_not_alph : (t : ℕ) → is_bitstream t ≡ true → t ≡ ALPH → ⊥
+bit_not_alph t b a = grind
+
+-- It is an 'ALPH' chunk: the frame has one, and the bitstream chunk is left.
+first_alph : (c : Chunk) (more : List Chunk) (alph : Option Chunk) (bits : Chunk) → c.tag ≡ ALPH
+    → is_bitstream bits.tag ≡ true → c ∷ more ≡ to_list alph ++ (bits ∷ [])
+    → (alph ≡ Some c) × (more ≡ bits ∷ [])
+first_alph c more None bits tag b e =
+    absurd (bit_not_alph bits.tag b (sym (ap (λ x. x.tag) (head-eq_of_cons-eq e)) ∙ tag))
+first_alph c more (Some a) bits tag b e = (ap (λ x. Some x) (sym (head-eq_of_cons-eq e)), tail-eq_of_cons-eq e)
+
+-- It is a bitstream chunk: the frame has no 'ALPH' chunk, and nothing is left.
+first_bits : (c : Chunk) (more : List Chunk) (alph : Option Chunk) (bits : Chunk) → is_bitstream c.tag ≡ true
+    → ((a : Chunk) → alph ≡ Some a → a.tag ≡ ALPH) → c ∷ more ≡ to_list alph ++ (bits ∷ [])
+    → (alph ≡ None) × (c ≡ bits) × (more ≡ [])
+first_bits c more None bits b t e = (refl, head-eq_of_cons-eq e, tail-eq_of_cons-eq e)
+first_bits c more (Some a) bits b t e =
+    absurd (bit_not_alph c.tag b (ap (λ x. x.tag) (head-eq_of_cons-eq e) ∙ t a refl))
+
+zero_one : (n : ℕ) → n ≡ 0 → n ≡ 1 → ⊥
+zero_one n a b = omega (a, b)
+
+-- ---- The turns of the loop
+
+-- The second component becomes the chunk at `p`.
+abbrev pub SetsAlph : List ℕ → ℕ → (fr fr2 : Frame) → Type 0
+SetsAlph d p fr fr2 =
+    (im al : ChunkData) → fr.img_components ≡ im ∷ al ∷ []
+    → (al2 : ChunkData) × (fr2.img_components ≡ im ∷ al2 ∷ []) × (al2.offset ≡ p) × (p + al2.size ≡ next_at d p)
+
+-- A turn that takes an 'ALPH' chunk.
+pub store_alph : {d : List ℕ} {start stop riff_end n : ℕ} {ab : Frame} {p p2 alpha image : ℕ} {fr fr2 : Frame}
+    → StoreInv d start stop riff_end n ab p alpha image fr → alpha ≡ 0 → u32 d p ≡ ALPH → p < stop
+    → (stop ≡ riff_end → p2 ≡ next_at d p) → fr2.has_alpha ≡ true → u32 d (p + 4) ≤ 4294967286
+    → (stop ≡ riff_end → SetsAlph d p fr fr2)
+    → StoreInv d start stop riff_end n ab p2 1 image fr2
+store_alph {d} {start} {stop} {riff_end} {n} {ab} {p} {p2} {alpha} {image} {fr} {fr2} inv a0 tag room go ha small set cs alph
+    bits re fits ne sq im =
+    let st = inv cs alph bits re fits ne sq im in
+    let hd = seq_first st.1 room in
+    let c = chunk_at d p in
+    let tl = hd.0 in
+    let isd : is_frame_data c ≡ true = ap (λ t. (eqb t ALPH || is_bitstream t)) tag in
+    let tops : filter is_top tl ≡ filter is_top cs =
+        sym (dropped is_top c tl (data_not_top c isd)) ∙ sym (ap (filter is_top) hd.1) ∙ st.2 in
+    let sq2 : ChunkSeq d p2 stop tl = subst (λ q. ChunkSeq d q stop tl) (sym (go re)) hd.2 in
+    let front : filter is_frame_data st.0 ≡ c ∷ filter is_frame_data tl =
+        ap (filter is_frame_data) hd.1 ∙ kept is_frame_data c tl isd in
+    elim st.3 [
+      inl A ↦
+        let f = first_alph c (filter is_frame_data tl) alph bits tag im.2 (sym front ∙ A.2) in
+        let un = A.3.1 in
+        let put = set re un.0 un.1 un.2 in
+        let at = put.2 in
+        ( tl, sq2, tops
+        , inr
+            (inl
+              ( refl, A.1, f.1, ap has_chunk f.0, ha
+              , ( un.0, put.0, put.1, f.0 ∙ ap (λ q. Some (chunk_at d q)) (sym at), ap (u32 d) at ∙ tag
+                , subst (λ q. u32 d (q + 4) ≤ 4294967286) (sym at) small
+                , ap (λ q. q + put.0.size) at ∙ put.3 ∙ ap (next_at d) (sym at)
+                , ap (λ q. q + put.0.size) at ∙ put.3 ∙ sym (go re) ) )) )
+    | inr BC ↦ elim BC [
+          inl B ↦ absurd (zero_one alpha a0 B.0)
+        | inr C ↦ absurd (cons-ne-nil c (filter is_frame_data tl) (sym front ∙ C.1))
+        ]
+    ]
+
+-- The slice of the file that is handed to `WebPGetFeatures`: the chunk with its header.
+slice_word : (d : List ℕ) (p m i : ℕ) → i < 8 + m → byte (take (8 + m) (drop p d)) i ≡ byte d (p + i)
+slice_word d p m i lt = get_or-take (8 + m) (drop p d) i 0 lt ∙ get_or-drop p d i 0
+
+pub slice_u32 : (d : List ℕ) (p m i : ℕ) → i + 4 ≤ 8 + m → u32 (take (8 + m) (drop p d)) i ≡ u32 d (p + i)
+slice_u32 d p m i lt =
+    let s = take (8 + m) (drop p d) in
+    let w : (k : ℕ) → k < 4 → byte s (i + k) ≡ byte d (p + i + k) =
+        λ k b. slice_word d p m (i + k) (omega (b, lt)) ∙ ap (byte d) omega in
+    let z : i + 0 ≡ i = omega in
+    let z2 : p + i + 0 ≡ p + i = omega in
+    le32_bytes s i
+      ∙ omega (ap (byte s) z, ap (byte d) z2, w 0 omega, w 1 omega, w 2 omega, w 3 omega)
+      ∙ sym (le32_bytes d (p + i))
+
+pub slice_payload : (d : List ℕ) (p m n : ℕ) → n ≤ m → p + 8 + m ≤ length d
+    → take n (drop 8 (take (8 + m) (drop p d))) ≡ take n (drop (p + 8) d)
+slice_payload d p m n le fits =
+    let s = take (8 + m) (drop p d) in
+    let ls : length s ≡ 8 + m =
+        length-take_of_le (8 + m) (drop p d) (omega (length-drop p d, fits)) in
+    let l1 : length (take n (drop 8 s)) ≡ n = length-take_of_le n (drop 8 s) (omega (length-drop 8 s, ls, le)) in
+    let l2 : length (take n (drop (p + 8) d)) ≡ n =
+        length-take_of_le n (drop (p + 8) d) (omega (length-drop (p + 8) d, fits, le)) in
+    ext_get_or 0 (take n (drop 8 s)) (take n (drop (p + 8) d)) (l1 ∙ sym l2)
+      (λ k lt.
+        let kn : k < n = omega (lt, l1) in
+        let at : p + (8 + k) ≡ p + 8 + k = omega in
+        get_or-take n (drop 8 s) k 0 kn ∙ get_or-drop 8 s k 0 ∙ slice_word d p m (8 + k) (omega (kn, le))
+          ∙ ap (byte d) at ∙ sym (get_or-drop (p + 8) d k 0) ∙ sym (get_or-take n (drop (p + 8) d) k 0 kn))
+
+head_moved : {t u : ℕ} {x y : List ℕ} {w h : ℕ} {a : Bool} → t ≡ u → x ≡ y → Head t x w h a → Head u y w h a
+head_moved {t} {u} {x} {y} {w} {h} {a} e g hd = subst (λ z. Head u z w h a) g (subst (λ v. Head v x w h a) e hd)
+
+-- `WebPGetFeatures` on that slice: the header of the specification's bitstream chunk.
+pub slice_found : {d : List ℕ} {p m : ℕ} {f : Features} {r : VP8StatusCode} {w h : ℕ} {a : Bool}
+    → (s : List ℕ) → s ≡ take (8 + m) (drop p d) → RawFound s None f r → p + 8 + m ≤ length d
+    → m ≡ u32 d (p + 4) + u32 d (p + 4) % 2 → u32 d (p + 4) ≤ 4294967286
+    → Head (u32 d p) (payload d (chunk_at d p)) w h a
+    → (r ≡ VP8StatusCode.Ok) × (f.width ≡ w) × (f.height ≡ h) × (f.has_alpha ≡ a)
+slice_found {d} {p} {m} {f} {r} {w} {h} {a} s se rf fits pad small hd =
+    let sl = take (8 + m) (drop p d) in
+    let z : p + 0 ≡ p = omega in
+    let t0 : u32 s 0 ≡ u32 d p = ap (λ l. u32 l 0) se ∙ slice_u32 d p m 0 omega ∙ ap (u32 d) z in
+    let n0 : u32 s 4 ≡ u32 d (p + 4) = ap (λ l. u32 l 4) se ∙ slice_u32 d p m 4 omega in
+    let ls : length s ≡ 8 + m =
+        ap (λ l. length l) se ∙ length-take_of_le (8 + m) (drop p d) (omega (length-drop p d, fits)) in
+    let len : p + 8 + u32 d (p + 4) - (p + 8) ≡ u32 d (p + 4) = omega in
+    let pay : payload d (chunk_at d p) ≡ take (u32 s 4) (drop 8 s) =
+        (λ j. take (len j) (drop (p + 8) d))
+          ∙ sym (slice_payload d p m (u32 d (p + 4)) (omega (pad)) fits)
+          ∙ (λ j. take (sym n0 j) (drop 8 (sym se j))) in
+    let got = rf 0 None w h a (omega (ls, n0, pad), omega (n0, small), inl (refl, refl)) (head_moved (sym t0) pay hd) in
+    (got.0, got.1, got.2, got.3 refl)
+
+pub slice_features : {d : List ℕ} {p m : ℕ} {f : Features} {r : VP8StatusCode} {w h : ℕ} {a : Bool}
+    → (s : List ℕ) → s ≡ take (8 + m) (drop p d) → RawFound s None f r → p + 8 + m ≤ length d
+    → m ≡ u32 d (p + 4) + u32 d (p + 4) % 2 → u32 d (p + 4) ≤ 4294967286
+    → Head (u32 d p) (payload d (chunk_at d p)) w h a
+    → (f.width ≡ w) × (f.height ≡ h) × (f.has_alpha ≡ a)
+slice_features {f = f} s se rf fits pad small hd =
+    let got = slice_found {f = f} s se rf fits pad small hd in
+    (got.1, got.2, got.3)
+
+-- The flag before the bitstream chunk is read: that of the 'ALPH' chunk for 'VP8 ', none for 'VP8L'.
+abbrev pub FlagBefore : (tag alpha : ℕ) → (before was : Bool) → Type 0
+FlagBefore tag alpha before was =
+    ((was ≡ before) × ((tag ≡ VP8L → ⊥) ⊎ (alpha ≡ 0))) ⊎ ((was ≡ false) × (tag ≡ VP8L))
+
+-- The first component becomes the chunk at `p`; the second stays, or is cleared after an 'ALPH' chunk before 'VP8L'.
+abbrev pub SetsBits : (p m tag alpha : ℕ) → (fr fr2 : Frame) → Type 0
+SetsBits p m tag alpha fr fr2 =
+    (im al : ChunkData) → fr.img_components ≡ im ∷ al ∷ []
+    → (al2 : ChunkData) × (fr2.img_components ≡ record { offset = p; size = 8 + m } ∷ al2 ∷ [])
+      × (((al2 ≡ al) × ((tag ≡ VP8L → ⊥) ⊎ (alpha ≡ 0))) ⊎ ((al2.size ≡ 0) × (tag ≡ VP8L)))
+
+-- A turn that takes a bitstream chunk.
+pub store_image : {d : List ℕ} {start stop riff_end n : ℕ} {ab : Frame} {p p2 alpha image : ℕ} {fr fr2 : Frame}
+    {f : Features} {r : VP8StatusCode} {m : ℕ} {was : Bool} (s : List ℕ)
+    → StoreInv d start stop riff_end n ab p alpha image fr → image ≡ 0 → is_bitstream (u32 d p) ≡ true → p < stop
+    → (stop ≡ riff_end → p2 ≡ next_at d p) → s ≡ take (8 + m) (drop p d) → RawFound s None f r
+    → (stop ≡ riff_end → m ≡ u32 d (p + 4) + u32 d (p + 4) % 2) → u32 d (p + 4) ≤ 4294967286
+    → (fr2.width ≡ f.width) × (fr2.height ≡ f.height) × (fr2.has_alpha ≡ (was || f.has_alpha))
+      × (fr2.frame_num ≡ n)
+    → FlagBefore (u32 d p) alpha fr.has_alpha was → SetsBits p m (u32 d p) alpha fr fr2
+    → StoreInv d start stop riff_end n ab p2 alpha 1 fr2
+store_image {d} {start} {stop} {riff_end} {n} {ab} {p} {p2} {alpha} {image} {fr} {fr2} {f} {r} {m} {was} s inv i0 tag room go
+    se rf pad small set before comps cs alph bits re fits ne sq im =
+    let st = inv cs alph bits re fits ne sq im in
+    let hd = seq_first st.1 room in
+    let c = chunk_at d p in
+    let tl = hd.0 in
+    let isd : is_frame_data c ≡ true = data_of_bits c tag in
+    let tops : filter is_top tl ≡ filter is_top cs =
+        sym (dropped is_top c tl (data_not_top c isd)) ∙ sym (ap (filter is_top) hd.1) ∙ st.2 in
+    let sq2 : ChunkSeq d p2 stop tl = subst (λ q. ChunkSeq d q stop tl) (sym (go re)) hd.2 in
+    let front : filter is_frame_data st.0 ≡ c ∷ filter is_frame_data tl =
+        ap (filter is_frame_data) hd.1 ∙ kept is_frame_data c tl isd in
+    let room2 : p + 8 + m ≤ length d = omega (seq_le hd.2, fits, pad re) in
+    let im_is : 8 + m ≡ 8 + u32 d (p + 4) + u32 d (p + 4) % 2 = omega (pad re) in
+    let found : ((a : Bool) → (was || a) ≡ image_alpha (u32 d p) alph a) → c ≡ bits → Located d alph c fr2
+            → ImageOf d n alph bits fr2 =
+        λ al cb loc.
+          (set.3, λ w h a hh.
+          let g = slice_features {f = f} s se rf room2 (pad re) small (subst (λ b. Head b.tag (payload d b) w h a) (sym cb) hh) in
+          ( set.0 ∙ g.0, set.1 ∙ g.1, set.2 ∙ ap (λ z. was || z) g.2 ∙ al a ∙ ap (λ b. image_alpha b.tag alph a) cb )
+          , subst (λ b. Located d alph b fr2) cb loc) in
+    elim st.3 [
+      inl A ↦
+        let q = first_bits c (filter is_frame_data tl) alph bits tag im.1 (sym front ∙ A.2) in
+        let un = A.3.1 in
+        let put = comps un.0 un.1 un.2 in
+        let none : put.0.size ≡ 0 = elim put.2 [ inl x ↦ ap (λ z. z.size) x.0 ∙ un.3 | inr y ↦ y.0 ] in
+        ( tl, sq2, tops
+        , inr
+            (inr
+              ( refl, q.2
+              , found (plain (u32 d p) alph alpha fr.has_alpha was before A.3.0 (ap has_chunk q.0)) q.1
+                  ( record { offset = p; size = 8 + m }, put.0, put.1, refl, im_is, omega (room2), small
+                  , inl (none, inl q.0) ) )) )
+    | inr BC ↦ elim BC [
+          inl B ↦
+            let e : c ∷ filter is_frame_data tl ≡ bits ∷ [] = sym front ∙ B.2 in
+            let L = B.5 in
+            let put = comps L.0 L.1 L.2 in
+            let im1 : ChunkData = record { offset = p; size = 8 + m } in
+            let loc : Located d alph c fr2 =
+                elim put.2 [
+                  inl x ↦
+                    ( im1, L.1, put.1 ∙ ap (λ z. im1 ∷ z ∷ []) x.0, refl, im_is, omega (room2), small
+                    , inr (L.3, L.4, L.5, L.6, L.7) )
+                | inr y ↦ (im1, put.0, put.1, refl, im_is, omega (room2), small, inl (y.0, inr y.1))
+                ] in
+            ( tl, sq2, tops
+            , inr
+                (inr
+                  ( refl, tail-eq_of_cons-eq e
+                  , found (after_alph (u32 d p) alph alpha fr.has_alpha was before B.0 B.4 B.3) (head-eq_of_cons-eq e) loc )) )
+        | inr C ↦ absurd (zero_one image i0 C.0)
+        ]
+    ]
+  where
+    -- no 'ALPH' chunk
+    plain : (tag : ℕ) (alph : Option Chunk) (alpha : ℕ) (before was : Bool) → FlagBefore tag alpha before was
+        → before ≡ false → has_chunk alph ≡ false → (a : Bool) → (was || a) ≡ image_alpha tag alph a
+    plain tag alph alpha before was fb b0 none a =
+        let off : was ≡ false = elim fb [ inl x ↦ x.0 ∙ b0 | inr y ↦ y.0 ] in
+        ap (λ z. z || a) off ∙ same (eqb tag VP8L) (has_chunk alph) none a
+      where
+        same : (l h : Bool) → h ≡ false → (a : Bool) → a ≡ cond l a (h || a)
+        same true h e a = refl
+        same false h e a = ap (λ z. z || a) (sym e)
+    -- after an 'ALPH' chunk
+    after_alph : (tag : ℕ) (alph : Option Chunk) (alpha : ℕ) (before was : Bool) → FlagBefore tag alpha before was
+        → alpha ≡ 1 → before ≡ true → has_chunk alph ≡ true → (a : Bool) → (was || a) ≡ image_alpha tag alph a
+    after_alph tag alph alpha before was fb a1 b1 some a =
+        elim fb [
+          inl x ↦ elim x.1 [
+              inl ne ↦ ap (λ z. z || a) (x.0 ∙ b1 ∙ sym some) ∙ other (eqb tag VP8L) refl ne
+            | inr z ↦ absurd (zero_one alpha z a1)
+            ]
+        | inr y ↦
+            ap (λ z. z || a) y.0 ∙ ap (λ z. cond z a (has_chunk alph || a)) (sym (is_l tag y.1))
+        ]
+      where
+        is_l : (t : ℕ) → t ≡ VP8L → eqb t VP8L ≡ true
+        is_l t e = grind
+        not_l : (t : ℕ) → eqb t VP8L ≡ true → t ≡ VP8L
+        not_l t e = grind
+        other : (l : Bool) → eqb tag VP8L ≡ l → (tag ≡ VP8L → ⊥) → (has_chunk alph || a) ≡ cond l a (has_chunk alph || a)
+        other true e ne = absurd (ne (not_l tag e))
+        other false e ne = refl
+    data_of_bits : (c : Chunk) → is_bitstream c.tag ≡ true → is_frame_data c ≡ true
+    data_of_bits c h = grind
+
+-- A turn that takes nothing.
+pub store_stay : {d : List ℕ} {start stop riff_end n : ℕ} {ab : Frame} {p p2 alpha image : ℕ} {fr fr2 : Frame}
+    → StoreInv d start stop riff_end n ab p alpha image fr → p2 ≡ p → fr2 ≡ fr
+    → StoreInv d start stop riff_end n ab p2 alpha image fr2
+store_stay {d} {start} {stop} {riff_end} {n} {ab} {p} {p2} {alpha} {image} {fr} {fr2} inv ep ef =
+    subst (λ q. StoreInv d start stop riff_end n ab q alpha image fr2) (sym ep)
+      (subst (λ g. StoreInv d start stop riff_end n ab p alpha image g) (sym ef) inv)
+
+pub store_counts : {d : List ℕ} {start stop riff_end n : ℕ} {ab : Frame} {p alpha image a2 i2 : ℕ} {fr : Frame}
+    → StoreInv d start stop riff_end n ab p alpha image fr → a2 ≡ alpha → i2 ≡ image
+    → StoreInv d start stop riff_end n ab p a2 i2 fr
+store_counts {d} {start} {stop} {riff_end} {n} {ab} {p} {alpha} {image} {a2} {i2} {fr} inv ea ei =
+    subst (λ a. StoreInv d start stop riff_end n ab p a i2 fr) (sym ea)
+      (subst (λ i. StoreInv d start stop riff_end n ab p alpha i fr) (sym ei) inv)
+
+-- A turn before the label `Done`: the chunk is taken, or (`goto_done`) the cursor is still after
+-- its header, from where it goes back.
+abbrev pub Took : (m0 : MemBuffer) (n : ℕ) → (before : Frame) → (p : ℕ) (m : MemBuffer) (alpha image : ℕ) → Frame → Bool → Type 0
+Took m0 n before p m alpha image fr goto_done =
+    (m.buf ≡ m0.buf) × (m.end ≡ m0.end) × (m.riff_end ≡ m0.riff_end)
+    × (((goto_done ≡ false) × StoreInv m0.buf.now m0.start m0.end m0.riff_end n before m.start alpha image fr)
+      ⊎ ((goto_done ≡ true) × (m.start ≡ p + 8)
+        × StoreInv m0.buf.now m0.start m0.end m0.riff_end n before p alpha image fr))
+
+pub took_turn : {m0 m m2 : MemBuffer} {n p alpha image : ℕ} {ab : Frame} {gd : Bool} {fr : Frame}
+    → Took m0 n ab p m alpha image fr gd
+    → ((gd ≡ true) × (m2.start ≡ m.start - 8) × (m2.end ≡ m.end) × (m2.riff_end ≡ m.riff_end) × (m2.buf ≡ m.buf))
+      ⊎ ((gd ≡ false) × (m2 ≡ m))
+    → StoreTurn m0 n ab m2 alpha image fr
+took_turn {m0} {m} {m2} {n} {p} {alpha} {image} {ab} {gd} {fr} t way =
+    elim way [
+      inl b ↦ elim t.3 [
+          inl x ↦ absurd (false≢true (sym x.0 ∙ b.0))
+        | inr y ↦
+            ( b.4 ∙ t.0, b.2 ∙ t.1, b.3 ∙ t.2
+            , subst (λ q. StoreInv m0.buf.now m0.start m0.end m0.riff_end n ab q alpha image fr)
+                (sym (b.1 ∙ omega (y.1))) y.2 )
+        ]
+    | inr b ↦ elim t.3 [
+          inl x ↦
+            ( ap (λ z. z.buf) b.1 ∙ t.0, ap (λ z. z.end) b.1 ∙ t.1, ap (λ z. z.riff_end) b.1 ∙ t.2
+            , subst (λ q. StoreInv m0.buf.now m0.start m0.end m0.riff_end n ab q alpha image fr)
+                (sym (ap (λ z. z.start) b.1)) x.1 )
+        | inr y ↦ absurd (false≢true (sym b.0 ∙ y.0))
+        ]
+    ]
+
+-- The end: PARSE_OK is returned only with an image.
+pub store_end : {d : List ℕ} {start stop riff_end n : ℕ} {ab : Frame} {p alpha image : ℕ} {fr : Frame}
+    {r : ParseStatus} → StoreInv d start stop riff_end n ab p alpha image fr
+    → (r ≡ ParseStatus.ParseOk → image ≢ 0) → StoresImages d start stop riff_end n ab fr p r
+store_end inv some cs alph bits re fits ne sq im ok =
+    let st = inv cs alph bits re fits ne sq im in
+    elim st.3 [
+      inl A ↦ absurd (some ok A.1)
+    | inr BC ↦ elim BC [ inl B ↦ absurd (some ok B.1) | inr C ↦ (C.2, (st.0, st.1, C.1, st.2)) ]
+    ]

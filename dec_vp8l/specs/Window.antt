@@ -1,0 +1,445 @@
+-- The sliding window of `DecodeImageData` (`GetWindowOffset`, `GetWindowRowOffset`, `GetWindowLimit`,
+-- `VP8LGetWindowRows`, `ShiftWindow32b`) and what row processing leaves alone.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, false, inl, inr, leb, length, ltb, max, min, refl, take,
+    pos, true, ℕ, ℤ, ⊤, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌⊎◌
+from Rattle.core.specs.Sequences.Slice.Bound use Bound, Excluded, Included, end_index, first_index
+from Rattle.dec_vp8l.types use vp8l_dec-ProcessRowsFunc as RowsFunc
+from Rattle.dec_vp8l.types use vp8l_dec-VP8LDecoder as Decoder
+from Rattle.dsp_lossless.specs.Transforms use TransformBand
+from Rattle.dsp_lossless.specs.Frame use Under
+from Rattle.dsp_lossless.types use lossless-VP8LTransform as Transform
+from RattleIntegers.Proofs.Integer use integers
+from native.List use get_elem?, get_or, length-drop
+from native.Nat use mul-le-mul
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- `GetMaxDistanceRows(width)`: 1048456 is LZ77_WINDOW_SIZE.
+abbrev pub max_distance_rows : ℕ → ℕ
+max_distance_rows width = (max 1048456 (7 * width + 8) + width - 1) / width
+
+-- `VP8LGetWindowRows(width, height, max_history_rows)`: 4095 is MAX_LENGTH, 16 is NUM_ARGB_CACHE_ROWS.
+abbrev pub window_rows : ℕ → ℕ → ℕ → ℕ
+window_rows width height history =
+    min (2 * (history + 16 + ((4095 + width - 1) / width + 1) + 2)) height
+
+-- `GetWindowLimit(dec, height, has_process_func)`, with `rows = dec->num_window_rows`.
+abbrev pub WindowLimit : ℕ → ℕ → ℕ → Bool → ℕ → Type 0
+WindowLimit rows width height has result =
+    ((has ≡ false) ⊎ (height ≤ rows) → result ≡ 0)
+    × (has ≡ true → rows < height → result ≡ (rows - 1) * width - 4095)
+
+-- ---- `ShiftWindow`
+
+-- The first part of `ShiftWindow`: no shift below the limit; past it, the row the window has to
+-- start at, `dec->last_row - GetMaxDistanceRows(dec->width)`, which can be negative. The C
+-- computes in `int`: the statement is for rows below `2 ^ 31`.
+abbrev pub MinStart : ℕ → ℕ → ℕ → ℕ → Option ℤ → Type 0
+MinStart last_row width src limit result =
+    ((limit ≡ 0) ⊎ (src < limit) → result ≡ None)
+    × (limit ≢ 0 → limit ≤ src → last_row < 2 ^ 31 → max_distance_rows width < 2 ^ 31
+        → (1 ≤ width) × (result ≡ Some (pos last_row -ℤ pos (max_distance_rows width))))
+
+-- The pixels of a window buffer whose first `n` pixels are decoded, after `memmove` by `s` pixels.
+abbrev pub moved : ℕ → ℕ → List ℕ → List ℕ
+moved s n old = take (n - s) (drop s old) ++ drop (n - s) old
+
+-- `VP8LShiftWindowBuffer(data, width, keep, src, &start)`: nothing where `keep ≤ start`; else
+-- `k = keep - start` rows are shifted out: the `src - k * width` pixels from `k * width` on move to
+-- the front (if there are any), the start row advances by `k`, and `k * width` is returned.
+abbrev pub BufferShifted : ℕ → ℤ → ℤ → ℕ → ℕ → List ℕ → List ℕ → ℕ → Type 0
+BufferShifted width keep src start start' old new result =
+    start < 2 ^ 31
+    → (keep ≤ℤ pos start → (result ≡ 0) × (start' ≡ start) × (new ≡ old))
+      × ((k n : ℕ) → 1 ≤ k → keep ≡ pos (start + k) → src ≡ pos n
+          → (result ≡ k * width) × (start' ≡ start + k)
+            × (n ≤ k * width → new ≡ old)
+            × (k * width < n → new ≡ moved (k * width) n old))
+
+-- Nothing moved.
+abbrev pub WindowSame : (start start' : ℕ) (old new : List ℕ) (src src' cached cached' end end' last last' : ℕ)
+    → Type 0
+WindowSame start start' old new src src' cached cached' end end' last last' =
+    (start' ≡ start) × (new ≡ old) × (src' ≡ src) × (cached' ≡ cached) × (end' ≡ end) × (last' ≡ last)
+
+-- `ShiftWindow32b(dec, data, window_limit, &src, &last_cached, &src_end, &src_last)`, with
+-- `start = dec->window_start_row`.
+-- (i) Below the limit, or with `window_limit ≡ 0`, nothing changes.
+-- (ii) Past the limit (rows below `2 ^ 31`, `src` below `2 ^ 63`): nothing changes if
+-- `last_row ≤ start + GetMaxDistanceRows(width)`; else, with `k` the rows above that, the window
+-- starts `k` rows later, the decoded pixels move down by `k * width`, and so do the four offsets
+-- (`last_cached` stops at 0: see the note in the code).
+abbrev pub WindowShifted : (limit last_row width : ℕ) (start start' : ℕ) (old new : List ℕ)
+    (src src' cached cached' end end' last last' : ℕ) → Type 0
+WindowShifted limit last_row width start start' old new src src' cached cached' end end' last last' =
+    ((limit ≡ 0) ⊎ (src < limit) → WindowSame start start' old new src src' cached cached' end end' last last')
+    × (limit ≢ 0 → limit ≤ src → last_row < 2 ^ 31 → start < 2 ^ 31 → max_distance_rows width < 2 ^ 31
+        → src < 2 ^ 63
+        → (last_row ≤ start + max_distance_rows width
+            → WindowSame start start' old new src src' cached cached' end end' last last')
+          × ((k : ℕ) → 1 ≤ k → last_row ≡ start + max_distance_rows width + k
+              → (1 ≤ width) × (start' ≡ start + k)
+                × (k * width ≤ src) × (src' ≡ src - k * width)
+                × (cached' ≡ cached - k * width)
+                × (k * width ≤ end) × (end' ≡ end - k * width)
+                × (k * width ≤ last) × (last' ≡ last - k * width)
+                × (src ≤ k * width → new ≡ old)
+                × (k * width < src → new ≡ moved (k * width) src old)))
+
+keep_low : (last_row rows start : ℕ) → last_row ≤ start + rows → pos last_row -ℤ pos rows ≤ℤ pos start
+keep_low last_row rows start le = grind integers
+
+keep_high : (last_row rows start k : ℕ) → last_row ≡ start + rows + k → pos last_row -ℤ pos rows ≡ pos (start + k)
+keep_high last_row rows start k e = grind integers
+
+-- `ShiftWindow32b` from its parts: `ms` is what the first part returned; `start1`, `data1` and `sp`
+-- are the start row, the buffer and the shifted pixels after `VP8LShiftWindowBuffer` (called
+-- with `srcz`, the offset `src` as a `ptrdiff_t`), or as they were.
+pub window_shifted : (limit last_row width start : ℕ) (old : List ℕ) (src cached end last : ℕ)
+    (ms : Option ℤ) → MinStart last_row width src limit ms
+    → (start1 : ℕ) (data1 : List ℕ) (sp : ℕ)
+    → ((keep : ℤ) → ms ≡ Some keep
+        → (srcz : ℤ) × (src < 2 ^ 63 → srcz ≡ pos src) × BufferShifted width keep srcz start start1 old data1 sp)
+    → (ms ≡ None → (start1 ≡ start) × (data1 ≡ old) × (sp ≡ 0))
+    → (src' cached' end' last' : ℕ)
+    → (0 < sp → (sp ≤ src) × (src' ≡ src - sp) × (cached' ≡ cached - sp) × (sp ≤ end) × (end' ≡ end - sp)
+         × (sp ≤ last) × (last' ≡ last - sp))
+    → (sp ≤ 0 → (src' ≡ src) × (cached' ≡ cached) × (end' ≡ end) × (last' ≡ last))
+    → WindowShifted limit last_row width start start1 old data1 src src' cached cached' end end' last last'
+window_shifted limit last_row width start old src cached end last ms min start1 data1 sp some none
+    src' cached' end' last' moved_by stayed =
+    ( (λ below.
+        let n = none (min.0 below) in
+        let s = stayed (omega (n.2)) in
+        (n.0, n.1, s.0, s.1, s.2, s.3))
+    , (λ on past rows starts dist small.
+        let m = min.1 on past rows dist in
+        let given = some (pos last_row -ℤ pos (max_distance_rows width)) m.1 in
+        let srcz_is = given.1 in
+        let b = given.2 starts in
+        ( (λ le.
+            let n = b.0 (keep_low last_row (max_distance_rows width) start le) in
+            let s = stayed (omega (n.0)) in
+            (n.1, n.2, s.0, s.1, s.2, s.3))
+        , (λ k one e.
+            let n = b.1 k src one (keep_high last_row (max_distance_rows width) start k e) (srcz_is small) in
+            let some_px : 1 * 1 ≤ k * width = mul-le-mul one m.0 in
+            let g = moved_by (omega (n.0, some_px)) in
+            ( m.0, n.1
+            , subst (λ x. x ≤ src) n.0 g.0
+            , g.1 ∙ ap (λ x. src - x) n.0
+            , g.2 ∙ ap (λ x. cached - x) n.0
+            , subst (λ x. x ≤ end) n.0 g.3
+            , g.4 ∙ ap (λ x. end - x) n.0
+            , subst (λ x. x ≤ last) n.0 g.5
+            , g.6 ∙ ap (λ x. last - x) n.0
+            , n.2, n.3 ))
+        ))
+    )
+
+-- ---- The named hypothesis: the window does not shift
+
+-- `DecodeImageData` runs without a row-processing function (`has ≡ false`: the entropy image, the
+-- transforms' data, the color map), or the whole image fits the window (`height ≤ rows`, with
+-- `rows = dec->num_window_rows`), and the window starts at row 0. `AllocateInternalBuffers32b`
+-- sets `num_window_rows = VP8LGetWindowRows(width, height, GetMaxDistanceRows(width))`
+-- (`window_rows`) and `window_start_row = 0`, so the second case is exactly the images with
+-- `height ≤ 2 * (max_distance_rows width + 16 + ((4095 + width - 1) / width + 1) + 2)`
+-- (`window_rows_all`): at least `2 * 1048456 / width` rows, that is every image of up to
+-- 2,096,912 pixels, and for instance every image of width 1000 and height up to 2146.
+abbrev pub NoShift : Bool → (rows height start : ℕ) → Type 0
+NoShift has rows height start = ((has ≡ false) ⊎ (height ≤ rows)) × (start ≡ 0)
+
+pub window_rows_all : (width height history : ℕ)
+    → height ≤ 2 * (history + 16 + ((4095 + width - 1) / width + 1) + 2)
+    → window_rows width height history ≡ height
+window_rows_all width height history le = omega
+
+pub window_rows_less : (width height history : ℕ)
+    → 2 * (history + 16 + ((4095 + width - 1) / width + 1) + 2) < height
+    → window_rows width height history < height
+window_rows_less width height history lt = omega
+
+-- `GetWindowLimit` is 0.
+pub no_shift_limit : (has : Bool) (rows width height start limit : ℕ) → NoShift has rows height start
+    → WindowLimit rows width height has limit → limit ≡ 0
+no_shift_limit has rows width height start limit fits given = given.0 fits.0
+
+-- `GetWindowOffset` is 0, `GetWindowRowOffset(dec, row)` is `row * width`, and
+-- `GetAbsoluteOffset(dec, src)` is `src`.
+pub no_shift_offset : (start width result : ℕ) → start ≡ 0 → result ≡ start * width → result ≡ 0
+no_shift_offset start width result none is = is ∙ ap (λ s. s * width) none ∙ omega
+
+pub no_shift_row : (start width row result : ℕ) → start ≡ 0 → result ≡ (row - start) * width
+    → result ≡ row * width
+no_shift_row start width row result none is =
+    let same : row - 0 ≡ row = omega in
+    is ∙ ap (λ s. (row - s) * width) none ∙ ap (λ r. r * width) same
+
+pub no_shift_absolute : (start width src result : ℕ) → start ≡ 0 → result ≡ src + start * width → result ≡ src
+no_shift_absolute start width src result none is = is ∙ ap (λ s. src + s * width) none ∙ omega
+
+-- `ShiftWindow32b` changes nothing.
+pub no_shift_same : (limit last_row width : ℕ) (start start' : ℕ) (old new : List ℕ)
+    (src src' cached cached' end end' last last' : ℕ) → limit ≡ 0
+    → WindowShifted limit last_row width start start' old new src src' cached cached' end end' last last'
+    → WindowSame start start' old new src src' cached cached' end end' last last'
+no_shift_same limit last_row width start start' old new src src' cached cached' end end' last last' none given =
+    given.0 (inl none)
+
+-- ---- Row processing: what `ApplyInverseTransforms` does to the pixel buffer
+
+-- `VP8LInverseTransform(transform, y0, y1, in, out)` on the buffer, as dsp_lossless states it.
+abbrev pub BandOf : Transform → (y0 y1 in0 out0 : ℕ) → List ℕ → List ℕ → Type 0
+BandOf t y0 y1 in0 out0 old new =
+    TransformBand t.type_ t.data t.bits t.xsize t.ysize y0 y1 in0 out0 old new × Under (out0 - t.xsize) old new
+
+-- The loop of `ApplyInverseTransforms` from `n` down: transform `n - 1` from `in0` to `out`, the
+-- ones below it in place at `out`. `last` is where the rows are in the end (`in0` if `n ≡ 0`).
+unfoldable pub Applied : List Transform → (n y0 y1 in0 out : ℕ) → List ℕ → List ℕ → ℕ → Type 0
+Applied ts zero y0 y1 in0 out old new last = (new ≡ old) × (last ≡ in0)
+Applied ts (suc n) y0 y1 in0 out old new last =
+    (t : Transform) × (get_elem? ts n ≡ Some t)
+    × (mid : List ℕ) × BandOf t y0 y1 in0 out old mid × Applied ts n y0 y1 out out mid new last
+
+-- The invariant of that loop: what is left to do, done, completes the whole.
+abbrev pub ApplyLoop : List Transform → (total n y0 y1 rows rows_in out : ℕ) → List ℕ → List ℕ → Type 0
+ApplyLoop ts total n y0 y1 rows rows_in out old now =
+    (new : List ℕ) (last : ℕ) → Applied ts n y0 y1 rows_in out now new last
+    → Applied ts total y0 y1 rows out old new last
+
+-- `memmove(out, last, count)` on a buffer (`copy_within`), if it fits.
+abbrev pub copied_to : (out last count : ℕ) → List ℕ → List ℕ
+copied_to out last count mid = take out mid ++ (take count (drop last mid) ++ drop (out + count) mid)
+
+-- `ApplyInverseTransforms(dec, start_row, num_rows, rows)`, with `out = dec->argb_cache`, `ts` and
+-- `total` the decoder's transforms and their number: the transforms from the last down, and
+-- the copy of the rows to the cache when there is none.
+abbrev pub Inverted : List Transform → (total width y0 num rows out : ℕ) → List ℕ → List ℕ → Type 0
+Inverted ts total width y0 num rows out old new =
+    (mid : List ℕ) × (last : ℕ) × Applied ts total y0 (y0 + num) rows out old mid last
+    × (last ≡ out → new ≡ mid)
+    × (last ≢ out → (out + width * num ≤ length mid) × (new ≡ copied_to out last (width * num) mid))
+
+pub apply_step : (ts : List Transform) (total n y0 y1 rows rows_in out : ℕ) (old now next : List ℕ) (t : Transform)
+    → 1 ≤ n → get_elem? ts (n - 1) ≡ Some t → BandOf t y0 y1 rows_in out now next
+    → ApplyLoop ts total n y0 y1 rows rows_in out old now
+    → ApplyLoop ts total (n - 1) y0 y1 rows out out old next
+unfolding Applied
+apply_step ts total zero y0 y1 rows rows_in out old now next t one at band keep = absurd omega
+apply_step ts total (suc m) y0 y1 rows rows_in out old now next t one at band keep =
+    let less : suc m - 1 ≡ m = omega in
+    λ new last rest.
+      keep new last
+        ( t, subst (λ i. get_elem? ts i ≡ Some t) less at, next, band
+        , subst (λ i. Applied ts i y0 y1 out out next new last) less rest )
+
+pub apply_done : (ts : List Transform) (total n y0 y1 rows rows_in out : ℕ) (old now : List ℕ) → n ≡ 0
+    → ApplyLoop ts total n y0 y1 rows rows_in out old now → Applied ts total y0 y1 rows out old now rows_in
+unfolding Applied
+apply_done ts total zero y0 y1 rows rows_in out old now none keep = keep now rows_in (refl, refl)
+apply_done ts total (suc m) y0 y1 rows rows_in out old now none keep = absurd omega
+
+-- `copy_within(last..last + count, out)`, as the library states it, is `copied_to`.
+pub within_to : (out last count : ℕ) (mid new : List ℕ) (first lastb : Bound ℕ)
+    → first ≡ Included last → lastb ≡ Excluded (last + count)
+    → (out + (end_index (length mid) lastb - first_index first) ≤ length mid)
+      × (new ≡ take out mid
+               ++ (take (end_index (length mid) lastb - first_index first) (drop (first_index first) mid)
+                   ++ drop (out + (end_index (length mid) lastb - first_index first)) mid))
+    → (out + count ≤ length mid) × (new ≡ copied_to out last count mid)
+within_to out last count mid new first lastb ef el got =
+    let count_is : end_index (length mid) lastb - first_index first ≡ count =
+        subst (λ b. end_index (length mid) b - first_index first ≡ count) (sym el)
+          (subst (λ b. last + count - first_index b ≡ count) (sym ef) omega) in
+    let from_is : first_index first ≡ last = subst (λ b. first_index b ≡ last) (sym ef) refl in
+    subst (λ f. (out + count ≤ length mid) × (new ≡ take out mid ++ (take count (drop f mid) ++ drop (out + count) mid)))
+      from_is
+      (subst (λ c. (out + c ≤ length mid)
+                   × (new ≡ take out mid ++ (take c (drop (first_index first) mid) ++ drop (out + c) mid)))
+        count_is got)
+
+-- `ProcessRows(dec, row)` on the pixel buffer and on `dec->last_row` (16 is NUM_ARGB_CACHE_ROWS;
+-- `start` is `dec->window_start_row`, `out` is `dec->argb_cache`): nothing while it waits for a
+-- full batch; else the rows from `last_row` to `row`, if there are any, go through
+-- `ApplyInverseTransforms` to the cache (and from there to the output, which is not `data`).
+abbrev pub RowsProcessed : List Transform → (total width start out last_row row : ℕ) → Bool → ℕ
+    → List ℕ → List ℕ → Type 0
+RowsProcessed ts total width start out last_row row wait last_row' old new =
+    ((wait ≡ true) × (row % 16 ≢ 0) → (new ≡ old) × (last_row' ≡ last_row))
+    × ((wait ≡ false) ⊎ (row % 16 ≡ 0)
+        → (last_row' ≡ row)
+          × (row ≤ last_row → new ≡ old)
+          × (last_row < row
+              → Inverted ts total width last_row (row - last_row) ((last_row - start) * width) out old new))
+
+-- The pixel buffer after `c` calls of `ApplyInverseTransforms` with the cache at `out`.
+unfoldable pub Passes : List Transform → (total width out : ℕ) → ℕ → List ℕ → List ℕ → Type 0
+Passes ts total width out zero old new = new ≡ old
+Passes ts total width out (suc c) old new =
+    (mid : List ℕ) × Passes ts total width out c old mid
+    × ((y0 num rows : ℕ) × Inverted ts total width y0 num rows out mid new)
+
+-- What a row-processing function (`ProcessRows`, `ExtractAlphaRows`, or none) does to the pixel
+-- buffer: some calls of `ApplyInverseTransforms`.
+abbrev pub Passed : List Transform → (total width out : ℕ) → List ℕ → List ℕ → Type 0
+Passed ts total width out old new = (c : ℕ) × Passes ts total width out c old new
+
+pub passed_none : (ts : List Transform) (total width out : ℕ) (old new : List ℕ) → new ≡ old
+    → Passed ts total width out old new
+unfolding Passes
+passed_none ts total width out old new same = (0, same)
+
+pub passed_more : (ts : List Transform) (total width out : ℕ) (old mid new : List ℕ) (y0 num rows : ℕ)
+    → Passed ts total width out old mid → Inverted ts total width y0 num rows out mid new
+    → Passed ts total width out old new
+unfolding Passes
+passed_more ts total width out old mid new y0 num rows before inv = (suc before.0, (mid, before.1, (y0, num, rows, inv)))
+
+pub rows_passed : (ts : List Transform) (total width start out last_row row : ℕ) (wait : Bool) (last_row' : ℕ)
+    (old new : List ℕ) → RowsProcessed ts total width start out last_row row wait last_row' old new
+    → Passed ts total width out old new
+rows_passed ts total width start out last_row row wait last_row' old new given =
+    let cases : ((wait ≡ true) × (row % 16 ≢ 0)) ⊎ ((wait ≡ false) ⊎ (row % 16 ≡ 0)) = grind in
+    elim cases [
+      inl early ↦ passed_none ts total width out old new (given.0 early).0
+    | inr late ↦
+        let done = given.1 late in
+        let order : (row ≤ last_row) ⊎ (last_row < row) = omega in
+        elim order [
+          inl le ↦ passed_none ts total width out old new (done.1 le)
+        | inr lt ↦
+            passed_more ts total width out old old new last_row (row - last_row) ((last_row - start) * width)
+              (passed_none ts total width out old old refl) (done.2 lt)
+        ]
+    ]
+
+-- The pixels below `out` are as they were.
+abbrev pub Below : ℕ → List ℕ → List ℕ → Type 0
+Below out old new = (k : ℕ) → k < out → get_elem? new k ≡ get_elem? old k
+
+-- NAMED HYPOTHESIS: the row processing leaves the first `n` pixels of the buffer alone: there is
+-- no row function, or whatever `ApplyInverseTransforms` may do (`Passed`) stays above them.
+abbrev pub Quiet : RowsFunc → Decoder → ℕ → Type 0
+Quiet pf dec n =
+    (pf ≡ RowsFunc.None)
+    ⊎ ((old new : List ℕ) → Passed dec.transforms dec.next_transform dec.width dec.argb_cache old new → Below n old new)
+
+front_kept : (out : ℕ) (mid rest : List ℕ) (k : ℕ) → k < out → out ≤ length mid
+    → get_elem? (take out mid ++ rest) k ≡ get_elem? mid k
+front_kept zero mid rest k lt fits = absurd omega
+front_kept (suc out) [] rest k lt fits = absurd omega
+front_kept (suc out) (x ∷ xs) rest zero lt fits = refl
+front_kept (suc out) (x ∷ xs) rest (suc k) lt fits = front_kept out xs rest k omega omega
+
+-- Without transforms (`dec->next_transform ≡ 0`), `ApplyInverseTransforms` only copies the rows to
+-- the cache: the pixels below the cache stay.
+pub inverted_below : (ts : List Transform) (total width y0 num rows out : ℕ) (old new : List ℕ) → total ≡ 0
+    → Inverted ts total width y0 num rows out old new → Below out old new
+unfolding Applied
+inverted_below ts (suc total) width y0 num rows out old new none inv = absurd omega
+inverted_below ts zero width y0 num rows out old new none inv =
+    let mid = inv.0 in
+    let last = inv.1 in
+    let mid_is : mid ≡ old = inv.2.0 in
+    let cases : (last ≡ out) ⊎ ((last < out) ⊎ (out < last)) = omega in
+    λ k lt.
+      elim cases [
+        inl same ↦ ap (λ l. get_elem? l k) (inv.3 same ∙ mid_is)
+      | inr apart ↦
+          let differ : last ≢ out = λ e. elim apart [ inl a ↦ absurd (omega (e, a)) | inr b ↦ absurd (omega (e, b)) ] in
+          let got = inv.4 differ in
+          ap (λ l. get_elem? l k) got.1
+          ∙ front_kept out mid (take (width * num) (drop last mid) ++ drop (out + width * num) mid) k lt
+              (omega (got.0))
+          ∙ ap (λ l. get_elem? l k) mid_is
+      ]
+
+passes_below : (ts : List Transform) (total width out : ℕ) (c : ℕ) (old new : List ℕ) → total ≡ 0
+    → Passes ts total width out c old new → Below out old new
+unfolding Passes
+passes_below ts total width out zero old new none given = λ k lt. ap (λ l. get_elem? l k) given
+passes_below ts total width out (suc c) old new none given =
+    λ k lt.
+      inverted_below ts total width given.2.0 given.2.1 given.2.2 out given.0 new none given.2.3 k lt
+      ∙ passes_below ts total width out c old given.0 none given.1 k lt
+
+-- Without transforms, row processing leaves the pixels below the cache as they were.
+pub passed_below : (ts : List Transform) (total width out : ℕ) (old new : List ℕ) → total ≡ 0
+    → Passed ts total width out old new → Below out old new
+passed_below ts total width out old new none given = passes_below ts total width out given.0 old new none given.1
+
+-- With transforms whose rows are at most `wide` pixels long, `ApplyInverseTransforms` writes nothing below
+-- `out - wide`: the pixels that `DecodeImageData` has decoded stay (P14; notes/P14.md, D).
+abbrev pub Narrow : List Transform → (total wide : ℕ) → Type 0
+Narrow ts total wide = (i : ℕ) (t : Transform) → i < total → get_elem? ts i ≡ Some t → t.xsize ≤ wide
+
+applied_below : (ts : List Transform) (n y0 y1 in0 out wide : ℕ) (old new : List ℕ) (last : ℕ) → Narrow ts n wide
+    → Applied ts n y0 y1 in0 out old new last → Below (out - wide) old new
+unfolding Applied
+applied_below ts zero y0 y1 in0 out wide old new last narrow given k lt = ap (λ l. get_elem? l k) given.0
+applied_below ts (suc n) y0 y1 in0 out wide old new last narrow given k lt =
+    let t = given.0 in
+    let w = narrow n t omega given.1 in
+    applied_below ts n y0 y1 out out wide given.2 new last (λ i s less. narrow i s (omega (less))) given.4 k lt
+    ∙ given.3.1 k (omega (lt, w))
+
+inverted_under : (ts : List Transform) (total width y0 num rows out wide : ℕ) (old new : List ℕ) → Narrow ts total wide
+    → Inverted ts total width y0 num rows out old new → Below (out - wide) old new
+inverted_under ts total width y0 num rows out wide old new narrow inv k lt =
+    let mid = inv.0 in
+    let last = inv.1 in
+    let first = applied_below ts total y0 (y0 + num) rows out wide old mid last narrow inv.2 k lt in
+    let cases : (last ≡ out) ⊎ ((last < out) ⊎ (out < last)) = omega in
+    elim cases [
+      inl same ↦ ap (λ l. get_elem? l k) (inv.3 same) ∙ first
+    | inr apart ↦
+        let differ : last ≢ out = λ e. elim apart [ inl a ↦ absurd (omega (e, a)) | inr b ↦ absurd (omega (e, b)) ] in
+        let got = inv.4 differ in
+        ap (λ l. get_elem? l k) got.1
+        ∙ front_kept out mid (take (width * num) (drop last mid) ++ drop (out + width * num) mid) k (omega (lt))
+            (omega (got.0))
+        ∙ first
+    ]
+
+passes_under : (ts : List Transform) (total width out wide c : ℕ) (old new : List ℕ) → Narrow ts total wide
+    → Passes ts total width out c old new → Below (out - wide) old new
+unfolding Passes
+passes_under ts total width out wide zero old new narrow given = λ k lt. ap (λ l. get_elem? l k) given
+passes_under ts total width out wide (suc c) old new narrow given =
+    λ k lt.
+      inverted_under ts total width given.2.0 given.2.1 given.2.2 out wide given.0 new narrow given.2.3 k lt
+      ∙ passes_under ts total width out wide c old given.0 narrow given.1 k lt
+
+pub passed_under : (ts : List Transform) (total width out wide : ℕ) (old new : List ℕ) → Narrow ts total wide
+    → Passed ts total width out old new → Below (out - wide) old new
+passed_under ts total width out wide old new narrow given =
+    passes_under ts total width out wide given.0 old new narrow given.1
+
+-- ---- The shifted buffer, pixel by pixel
+
+pub drop_at : (s : ℕ) (old : List ℕ) (j : ℕ) → get_elem? (drop s old) j ≡ get_elem? old (j + s)
+drop_at zero old j =
+    let same : j ≡ j + 0 = omega in
+    ap (λ i. get_elem? old i) same
+drop_at (suc s) [] j = refl
+drop_at (suc s) (x ∷ xs) j =
+    let next : suc (j + s) ≡ j + suc s = omega in
+    drop_at s xs j ∙ ap (λ i. get_elem? (x ∷ xs) i) next
+
+-- After a shift by `s` pixels of a buffer with `n` decoded pixels, pixel `j` of the kept ones is
+-- the old pixel `j + s`.
+pub moved_at : (s n : ℕ) (old : List ℕ) (j : ℕ) → n ≤ length old → j < n - s
+    → get_elem? (moved s n old) j ≡ get_elem? old (j + s)
+moved_at s n old j fits lt =
+    front_kept (n - s) (drop s old) (drop (n - s) old) j lt (omega (fits, length-drop s old))
+    ∙ drop_at s old j
+
+-- `dec->last_row` after a row-processing function was called for `row`: as it was while the
+-- function waits for a full batch, else `row`.
+abbrev pub LastRow : Bool → (row last_row last_row' : ℕ) → Type 0
+LastRow wait row last_row last_row' =
+    ((wait ≡ true) × (row % 16 ≢ 0) → last_row' ≡ last_row)
+    × ((wait ≡ false) ⊎ (row % 16 ≡ 0) → last_row' ≡ row)

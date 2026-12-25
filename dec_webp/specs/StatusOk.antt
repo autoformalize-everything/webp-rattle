@@ -1,0 +1,107 @@
+-- **A status of OK is the truth about a lossy image**: if `webp_decode` gives it for a lossy bitstream, then `vp8_get_headers`
+-- and `vp8_decode` both returned true, and the buffer is the one that this call of `vp8_decode` left (`LossyTrue`). This needs no
+-- condition on the chunks: it is the clause `lossy_ok` of `webp_decode` and `webp_decode_rgba`.
+
+from Rattle.dec_common.types use VP8Io, VP8StatusCode, WebPCspMode, WebPDecBuffer
+from Rattle.dec_vp8.specs.Decode use DecodeRuns, headers_io
+from Rattle.dec_vp8.specs.Filter use FreshDeltas
+from Rattle.dec_vp8.specs.Headers use GetsHeaders
+from Rattle.dec_vp8.types use vp8i_dec-VP8Decoder as LossyDecoder
+from Rattle.dec_webp.specs.Bitstream use LossyHead
+from Rattle.dec_webp.specs.Buffer use Allocates
+from Rattle.dec_webp.specs.Calls use HookPuts, HookSets, HookTears
+from Rattle.dec_webp.specs.FrameData use FrameLossy, LossyCall, frame_alpha, frame_payload
+from Rattle.dec_webp.specs.Headers use FrameAt, Vp8xTen
+from Rattle.dec_webp.specs.Opening use FitsCanvas
+from Rattle.dec_webp.specs.StillData use StillLossy
+from Rattle.dec_webp.specs.StillFile use DecodesRgba
+from Rattle.dec_webp.types use webp_dec-WebPDecParams as Params
+from Rattle.dsp_yuv.specs.Upsample use row_now
+from Rattle.webp_spec.specs.Bits use VP8, u32
+from Rattle.webp_spec.specs.Container use Chunk, Demux, Layout, VP8XInfo
+from Rattle.webp_spec.specs.Decode use payload
+from RattleGenerated.Prelude use Bool, Err, List, Ok, Option, Result, false, inl, inr, refl, true, ℕ, ◌≡◌, ◌≢◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The two calls of the lossy decoder for the bitstream `pay` with the alpha data `alpha`, each with the result true: their contracts
+-- (`GetsHeaders`, `DecodeRuns`) hold with `true`, and `b1` is the buffer that the second one left.
+pub record LossyTrue (pay : List ℕ) (alpha : Option (List ℕ)) (external : Bool) (b0 b1 : WebPDecBuffer) : Type 0 where
+  pub dec0 : LossyDecoder
+  pub dec1 : LossyDecoder
+  pub io0 : VP8Io
+  pub io : VP8Io
+  pub new : (dec0.ready ≡ false) × FreshDeltas dec0.filter_hdr
+  pub alpha_is : row_now dec0.alpha_data ≡ alpha
+  pub headers : GetsHeaders dec0 pay dec1 true
+  pub same_alpha : dec1.alpha_data ≡ dec0.alpha_data
+  pub given : io ≡ headers_io dec1.pic_hdr.width dec1.pic_hdr.height io0
+  pub p0 : Params
+  pub p1 : Params
+  pub allocated : Allocates io.width io.height external b0 p0.output VP8StatusCode.Ok
+  pub decoded : DecodeRuns HookSets HookPuts HookTears dec1 io p0 p1 true
+  pub output : b1 ≡ p1.output
+
+pub lossy_true : {pay : List ℕ} {alpha : Option (List ℕ)} {external : Bool} {b0 b1 : WebPDecBuffer} {r : VP8StatusCode}
+    → LossyCall pay alpha external b0 b1 r → r ≡ VP8StatusCode.Ok → LossyTrue pay alpha external b0 b1
+lossy_true {pay} {alpha} {external} {b0} {b1} c ok =
+    let s = c.sure ok in
+    record {
+      dec0 = c.dec0; dec1 = c.dec1; io0 = c.io0; io = c.io; new = c.new; alpha_is = c.alpha_is;
+      headers = subst (λ b. GetsHeaders c.dec0 pay c.dec1 b) s.0 c.headers;
+      same_alpha = c.same_alpha; given = c.given s.0; p0 = c.p0; p1 = c.p1;
+      allocated = subst (λ room. Allocates c.io.width c.io.height external b0 c.p0.output room) s.1 (c.allocated s.0);
+      decoded = subst (λ b. DecodeRuns HookSets HookPuts HookTears c.dec1 c.io c.p0 c.p1 b) s.2 (c.runs s.0 s.1);
+      output = (c.ends s.0 s.1 s.2).1 }
+
+-- ---- `webp_decode`: for the data of an animation frame, and for a still image file
+
+abbrev pub LossyOk : (d : List ℕ) (external : Bool) (b0 b1 : WebPDecBuffer) → VP8StatusCode → Type 0
+LossyOk d external b0 b1 r =
+    r ≡ VP8StatusCode.Ok
+    → ((q : ℕ) (alph : Option Chunk) (w h : ℕ) → FrameAt d q alph → u32 d q ≡ VP8 → LossyHead (frame_payload d q) w h
+        → LossyTrue (frame_payload d q) (frame_alpha d alph) external b0 b1)
+      × ((vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk) (w h : ℕ)
+        → Demux d (Layout.still vp8x alph bits) → Vp8xTen d → bits.tag ≡ VP8 → LossyHead (payload d bits) w h → FitsCanvas vp8x w h
+        → LossyTrue (payload d bits) (frame_alpha d alph) external b0 b1)
+
+pub lossy_ok : (d : List ℕ) (external : Bool) (b0 b1 : WebPDecBuffer) (r : VP8StatusCode) → FrameLossy d external b0 b1 r
+    → StillLossy d external b0 b1 r → LossyOk d external b0 b1 r
+lossy_ok d external b0 b1 r frame still ok =
+    ( (λ q alph w h at tag head. lossy_true (frame q alph w h at tag head) ok)
+    , (λ vp8x alph bits w h dm ten tag head fits. lossy_true (still vp8x alph bits w h dm ten tag head fits) ok) )
+
+-- ---- `webp_decode_rgba`: the result is `Ok b`
+
+abbrev pub RgbaLossyOk : (d : List ℕ) → Result WebPDecBuffer VP8StatusCode → Type 0
+RgbaLossyOk d result =
+    (b : WebPDecBuffer) → result ≡ Ok b
+    → (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk) (w h : ℕ)
+    → Demux d (Layout.still vp8x alph bits) → Vp8xTen d → bits.tag ≡ VP8 → LossyHead (payload d bits) w h → FitsCanvas vp8x w h
+    → (b0 : WebPDecBuffer) × (b0.colorspace ≡ WebPCspMode.Rgba) × LossyTrue (payload d bits) (frame_alpha d alph) false b0 b
+
+is_ok : (r : VP8StatusCode) → (r ≡ VP8StatusCode.Ok) ⊎ (r ≢ VP8StatusCode.Ok)
+is_ok VP8StatusCode.Ok = inl refl
+is_ok VP8StatusCode.OutOfMemory = inr (λ e. absurd (grind (e)))
+is_ok VP8StatusCode.InvalidParam = inr (λ e. absurd (grind (e)))
+is_ok VP8StatusCode.BitstreamError = inr (λ e. absurd (grind (e)))
+is_ok VP8StatusCode.UnsupportedFeature = inr (λ e. absurd (grind (e)))
+is_ok VP8StatusCode.Suspended = inr (λ e. absurd (grind (e)))
+is_ok VP8StatusCode.UserAbort = inr (λ e. absurd (grind (e)))
+is_ok VP8StatusCode.NotEnoughData = inr (λ e. absurd (grind (e)))
+
+same_buffer : (a b : WebPDecBuffer) (o : Result WebPDecBuffer VP8StatusCode) → o ≡ Ok a → o ≡ Ok b → a ≡ b
+same_buffer a b o e1 e2 = grind (e1, e2)
+
+no_error : (r : VP8StatusCode) (b : WebPDecBuffer) (o : Result WebPDecBuffer VP8StatusCode) → o ≡ Err r → o ≡ Ok b → ⊥
+no_error r b o e1 e2 = absurd (grind (e1, e2))
+
+pub rgba_lossy_ok : (d : List ℕ) (result : Result WebPDecBuffer VP8StatusCode) → DecodesRgba d result → RgbaLossyOk d result
+rgba_lossy_ok d result calls b is vp8x alph bits w h dm ten tag head fits =
+    let c = calls vp8x alph bits w h false dm ten (inr (tag, head, refl)) fits in
+    elim (is_ok c.r) [
+      inl ok ↦
+        ( c.b0, c.mode
+        , subst (λ x. LossyTrue (payload d bits) (frame_alpha d alph) false c.b0 x) (same_buffer c.b1 b result (c.good ok) is)
+            (lossy_true (c.lossy vp8x alph bits w h dm ten tag head fits) ok) )
+    | inr no_ ↦ absurd (no_error c.r b result (c.bad no_) is)
+    ]

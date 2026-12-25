@@ -1,0 +1,437 @@
+-- The calls of the hooks: `custom_setup`, then `custom_put` for the rows of the frame from top to
+-- bottom, in any split that `Cut` allows. After `n` rows the buffer is `Painted`: the rows
+-- `0 .. finished H n - 1` are the specification's picture, and nothing else of the buffer has changed.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.dec_common.types use VP8Io, VP8StatusCode
+pub from Rattle.dec_vp8.specs.Alpha use HandedAlpha
+from Rattle.dec_vp8.specs.Alpha use SetupSized
+from Rattle.dec_vp8.specs.Start use PlainIo
+from Rattle.dec_vp8.specs.Whole use SetupAccepts, SetupPlain
+from Rattle.dec_webp.specs.AlphaRows use set_alpha_at, set_alpha_length
+from Rattle.dec_webp.specs.AlphaSteps use finished_grows
+from Rattle.dec_webp.specs.Emit use
+    AlphaEmitted, AlphaKept, AlphaRow, Band, Cut, FancyEmitted, FancyKept, Handed, Holds, LeftOver, NotAlpha, OffRows,
+    RestKept, RowsAre, WholePicture, finished
+from Rattle.dec_webp.specs.FancySteps use cut_end, finished_before, finished_end, row_after, rows_apart
+from Rattle.dec_webp.specs.FrameRows use picture_length
+from Rattle.dec_webp.types use
+    io_dec-OutputAlphaFunc as OutputAlphaFunc, io_dec-OutputFunc as OutputFunc, webp_dec-WebPDecParams as Params
+from Rattle.webp_spec.specs.Decode use set_alpha
+from Rattle.webp_spec_vp8.specs.Frame use Frame
+from Rattle.webp_spec_vp8.specs.ToRGBA use frame_to_rgba, rd_plane
+from native.List use ext_get_or, get_or, replicate
+from native.Nat use div-add-mod
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- What is painted
+
+-- The specification's picture: the planes as RGBA, with the alpha plane merged if there is one.
+abbrev pub picture : Frame → Option (List ℕ) → List ℕ
+picture f None = frame_to_rgba f
+picture f (Some plane) = set_alpha (frame_to_rgba f) plane
+
+abbrev pub KeptAlpha : Option (List ℕ) → (w n : ℕ) → List ℕ → Type 0
+KeptAlpha None w n tmp_a = ⊤
+KeptAlpha (Some plane) w n tmp_a = AlphaRow plane w n tmp_a
+
+-- `p` after `n` rows of the frame, where `start` was the state before the first one.
+abbrev pub Painted : (f : Frame) (plane : Option (List ℕ)) (start : Params) (n : ℕ) (p : Params) → Type 0
+Painted f plane start n p =
+    (p.output ≡ record start.output { rgba = p.output.rgba })
+    × (p.emit ≡ OutputFunc.EmitFancyRgb) × (p.emit_alpha ≡ OutputAlphaFunc.EmitAlphaRgb)
+    × RowsAre p.output.rgba (picture f plane) start.output.stride f.width 0 (finished f.height n)
+    × RestKept start.output.rgba p.output.rgba start.output.stride f.width 0 (finished f.height n)
+    × (n < f.height → LeftOver f n p.tmp_y p.tmp_u p.tmp_v)
+    × KeptAlpha plane f.width n p.tmp_a
+    × (p.last_y ≡ start.last_y + finished f.height n)
+    × (p.status ≡ start.status) × (p.is_external_memory ≡ start.is_external_memory)
+
+-- The alpha rows of a call, if the image has an alpha plane: `HandedAlpha` of dec_vp8/specs/Alpha.antt, which says it of the
+-- calls that the lossy decoder makes. There is this one definition of it (re-exported above).
+
+-- `custom_put`: a call that hands in the next rows paints them.
+abbrev pub PutsRows : (io : VP8Io) (p0 p1 : Params) (y u v : List ℕ) (a : Option (List ℕ)) (r : Bool) → Type 0
+PutsRows io p0 p1 y u v a r =
+    (f : Frame) (plane : Option (List ℕ)) (start : Params) → WholePicture f.width f.height io → Cut f.height io
+    → Holds f.width f.height start.output.stride start.output.rgba → Handed f io y u v
+    → HandedAlpha plane a io f.width → Painted f plane start io.mb_y p0
+    → (r ≡ true) × Painted f plane start (io.mb_y + io.mb_h) p1
+
+-- A call without rows is refused, and changes nothing.
+abbrev pub PutsNothing : (io : VP8Io) (p0 p1 : Params) (r : Bool) → Type 0
+PutsNothing io p0 p1 r = (io.mb_w ≡ 0) ⊎ (io.mb_h ≡ 0) → (r ≡ false) × (p1 ≡ p0)
+
+-- `custom_setup` leaves these parameters, where `io` is as `webp_io_init_from_options` left it.
+abbrev pub set_up : VP8Io → Params → Params
+set_up io p =
+    record p {
+      tmp_y = cond io.fancy_upsampling (replicate io.mb_w 0) [];
+      tmp_u = cond io.fancy_upsampling (replicate ((io.mb_w + 1) / 2) 0) [];
+      tmp_v = cond io.fancy_upsampling (replicate ((io.mb_w + 1) / 2) 0) [];
+      tmp_a = replicate io.mb_w 0;
+      status = VP8StatusCode.Ok;
+      emit = cond io.fancy_upsampling OutputFunc.EmitFancyRgb OutputFunc.EmitSampledRgb;
+      emit_alpha = OutputAlphaFunc.EmitAlphaRgb }
+
+-- And this `io`: the whole picture, filtered, not scaled, with the fancy upsampler (`webp_io_init_from_options`).
+abbrev pub WholeIo : (io0 io1 : VP8Io) → Type 0
+WholeIo io0 io1 =
+    (io1.width ≡ io0.width) × (io1.height ≡ io0.height) × (io1.crop_left ≡ 0) × (io1.crop_top ≡ 0)
+    × (io1.crop_right ≡ io0.width) × (io1.crop_bottom ≡ io0.height) × (io1.bypass_filtering ≡ false)
+    × (io1.fancy_upsampling ≡ true) × (io1.use_scaling ≡ false) × (io1.use_cropping ≡ false)
+    × (io1.mb_w ≡ io0.width) × (io1.mb_h ≡ io0.height)
+
+-- The ghost `Sets` of the implementation of `VP8IoHooks` for `WebPDecParams` (io_dec.rt).
+abbrev pub HookSets : Params → VP8Io → Bool → Params → VP8Io → Type 0
+HookSets p0 io0 r p1 io1 = (r ≡ true) × (p1 ≡ set_up io1 p0) × WholeIo io0 io1
+
+-- The ghosts `Puts` and `Tears`.
+abbrev pub HookPuts : Params → VP8Io → List ℕ → List ℕ → List ℕ → Option (List ℕ) → Bool → Params → Type 0
+HookPuts p0 io y u v a r p1 = PutsRows io p0 p1 y u v a r × PutsNothing io p0 p1 r
+
+-- The two hypotheses of `whole_lossy` (dec_vp8/specs/Whole.antt) on `setup` hold of it, for every picture.
+pub setup_accepts : SetupAccepts HookSets
+setup_accepts h h' io io' s = s.0
+
+pub setup_plain : (w h : ℕ) (p : Params) → SetupPlain HookSets w h p
+setup_plain w h p iz i2 p2 s =
+    let i = s.2 in
+    record { left = i.2; top = i.3; right = i.4; bottom = i.5; filtered = i.6 }
+
+-- The one that `whole_alpha` (dec_vp8/specs/Alpha.antt) asks for besides.
+pub setup_sized : (w h : ℕ) (p : Params) → SetupSized HookSets w h p
+setup_sized w h p iz i2 p2 s = (s.2.0, s.2.1)
+
+abbrev pub torn_down : Params → Params
+torn_down p = record p { tmp_y = []; tmp_u = []; tmp_v = []; tmp_a = [] }
+
+abbrev pub HookTears : Params → VP8Io → Params → Type 0
+HookTears p0 io p1 = p1 ≡ torn_down p0
+
+-- ---- One call
+
+-- A byte of the picture that is no alpha byte, and one that is.
+pub picture_color : (f : Frame) (plane : List ℕ) (j i : ℕ) → i % 4 ≢ 3 → 4 * (j * f.width) + i < length (frame_to_rgba f)
+    → get_or (frame_to_rgba f) (4 * (j * f.width) + i) 0 ≡ get_or (picture f (Some plane)) (4 * (j * f.width) + i) 0
+picture_color f plane j i color inside =
+    let k = 4 * (j * f.width) + i in
+    let no_ : k % 4 ≢ 3 = omega only (color) in
+    let t : eqb (k % 4) 3 ≡ false = grind only (no_) in
+    sym
+      (set_alpha_at (frame_to_rgba f) plane k inside
+       ∙ ap (λ b. cond b (get_or plane (k / 4) 0 % 256) (get_or (frame_to_rgba f) k 0)) t)
+
+pub picture_alpha : (f : Frame) (plane : List ℕ) (j x v : ℕ) → v ≡ rd_plane plane (j * f.width + x) → v < 256
+    → 4 * (j * f.width) + (4 * x + 3) < length (frame_to_rgba f)
+    → v ≡ get_or (picture f (Some plane)) (4 * (j * f.width) + (4 * x + 3)) 0
+picture_alpha f plane j x v is small inside =
+    let k = 4 * (j * f.width) + (4 * x + 3) in
+    let three : k % 4 ≡ 3 = omega in
+    let t : eqb (k % 4) 3 ≡ true = grind only (three) in
+    let at : k / 4 ≡ j * f.width + x = omega in
+    let same : v % 256 ≡ v = omega only (small) in
+    sym same ∙ ap (λ v. v % 256) is ∙ ap (λ m. get_or plane m 0 % 256) (sym at)
+    ∙ sym
+        (set_alpha_at (frame_to_rgba f) plane k inside
+         ∙ ap (λ b. cond b (get_or plane (k / 4) 0 % 256) (get_or (frame_to_rgba f) k 0)) t)
+
+pub byte_inside : (f : Frame) (j i : ℕ) → 1 ≤ f.width → j < f.height → i < 4 * f.width
+    → 4 * (j * f.width) + i < length (frame_to_rgba f)
+byte_inside f j i wide low small =
+    let len = picture_length f wide (omega only (low)) in
+    let a : 4 * f.width * f.height ≡ 4 * (f.height * f.width) = grind in
+    let b = rows_apart j f.height f.width low in
+    omega only (len, a, b, small)
+
+-- The old rows, and the bytes outside the rows, after a call that wrote the rows `d0 .. d1 - 1`.
+off_old : (s w j i d0 d1 : ℕ) → 4 * w ≤ s → i < 4 * w → j < d0 → OffRows s w d0 d1 (j * s + i)
+off_old s w j i d0 d1 wide small old j' lo hi =
+    let a = rows_apart j j' s (omega only (old, lo)) in inl (omega only (a, wide, small))
+
+off_alpha : (s w d0 d1 k : ℕ) → OffRows s w d0 d1 k → NotAlpha s w d0 d1 k
+off_alpha s w d0 d1 k off j x lo hi lx e = let a = off j lo hi in omega only (a, e, lx)
+
+color_kept : (s w j i d0 d1 : ℕ) → 4 * w ≤ s → i < 4 * w → i % 4 ≢ 3 → NotAlpha s w d0 d1 (j * s + i)
+color_kept s w j i d0 d1 wide small color j' x lo hi lx e =
+    let cases : (j < j') ⊎ ((j ≡ j') ⊎ (j' < j)) = omega in
+    elim cases [
+      inl less ↦ let a = rows_apart j j' s less in omega only (a, e, small, wide)
+    | inr rest ↦ elim rest [
+        inl same ↦ let a : j * s ≡ j' * s = ap (λ j. j * s) same in color (omega only (a, e))
+      | inr more ↦ let a = rows_apart j' j s more in omega only (a, e, lx, wide)
+      ]
+    ]
+
+-- The buffer after both writers, without an alpha plane and with one.
+paint_buffer : (io : VP8Io) (p0 pm pa : Params) (a : Option (List ℕ)) (f : Frame) (plane : Option (List ℕ)) (start : Params)
+    → WholePicture f.width f.height io → Cut f.height io
+    → Holds f.width f.height start.output.stride start.output.rgba → HandedAlpha plane a io f.width
+    → RowsAre p0.output.rgba (picture f plane) start.output.stride f.width 0 (finished f.height io.mb_y)
+    → RestKept start.output.rgba p0.output.rgba start.output.stride f.width 0 (finished f.height io.mb_y)
+    → KeptAlpha plane f.width io.mb_y p0.tmp_a → pm.output.stride ≡ start.output.stride
+    → RowsAre pm.output.rgba (frame_to_rgba f) start.output.stride f.width (finished f.height io.mb_y)
+        (finished f.height (io.mb_y + io.mb_h))
+    → RestKept p0.output.rgba pm.output.rgba start.output.stride f.width (finished f.height io.mb_y)
+        (finished f.height (io.mb_y + io.mb_h))
+    → pm.tmp_a ≡ p0.tmp_a → AlphaEmitted io pm pa a → ((k : ℕ) → get_or pa.output.rgba k 0 < 256)
+    → RowsAre pa.output.rgba (picture f plane) start.output.stride f.width 0 (finished f.height (io.mb_y + io.mb_h))
+      × RestKept start.output.rgba pa.output.rgba start.output.stride f.width 0 (finished f.height (io.mb_y + io.mb_h))
+      × KeptAlpha plane f.width (io.mb_y + io.mb_h) pa.tmp_a
+paint_buffer io p0 pm pa None f None start whole cut holds band old old_rest kepta strm rows1 rest1 tam alpha small =
+    let w = f.width in
+    let h = f.height in
+    let s = start.output.stride in
+    let d0 = finished h io.mb_y in
+    let d1 = finished h (io.mb_y + io.mb_h) in
+    let fits = holds.0 in
+    let grows = finished_grows w h io cut in
+    let len0 : length p0.output.rgba ≡ length start.output.rgba = old_rest.0 in
+    let same : pa.output.rgba ≡ pm.output.rgba = ap (λ p. p.output.rgba) alpha in
+    ( (λ j i lo hi lt.
+        let cases : (j < d0) ⊎ (d0 ≤ j) = omega in
+        ap (λ l. get_or l (j * s + i) 0) same
+        ∙ elim cases [
+            inl less ↦ rest1.1 (j * s + i) (off_old s w j i d0 d1 fits lt less) ∙ old j i lo less lt
+          | inr more ↦ rows1 j i more hi lt
+          ])
+    , ( ap (λ l. length l) same ∙ rest1.0 ∙ len0
+      , λ k off.
+          ap (λ l. get_or l k 0) same ∙ rest1.1 k (λ j lo hi. off j omega hi)
+          ∙ old_rest.1 k (λ j lo hi. off j lo (omega only (hi, grows.0))) )
+    , tt )
+paint_buffer io p0 pm pa (Some rows) f None start whole cut holds no_ old old_rest kepta strm rows1 rest1 tam alpha small =
+    absurd no_
+paint_buffer io p0 pm pa None f (Some pl) start whole cut holds no_ old old_rest kepta strm rows1 rest1 tam alpha small =
+    absurd no_
+paint_buffer io p0 pm pa (Some rows) f (Some pl) start whole cut holds band old old_rest kepta strm rows1 rest1 tam alpha small =
+    let w = f.width in
+    let h = f.height in
+    let s = start.output.stride in
+    let d0 = finished h io.mb_y in
+    let d1 = finished h (io.mb_y + io.mb_h) in
+    let fits = holds.0 in
+    let grows = finished_grows w h io cut in
+    let len0 : length p0.output.rgba ≡ length start.output.rgba = old_rest.0 in
+    let holdsm : Holds w h pm.output.stride pm.output.rgba =
+        subst (λ s. Holds w h s pm.output.rgba) (sym strm) (fits, omega only (holds.1, len0, rest1.0)) in
+    let two = alpha pl w h whole cut holdsm (subst (λ t. AlphaRow pl w io.mb_y t) (sym tam) kepta) band in
+    let vals : (j x : ℕ) → d0 ≤ j → j < d1 → x < w
+          → get_or pa.output.rgba (j * s + 4 * x + 3) 0 ≡ rd_plane pl (j * w + x) =
+        subst (λ s. (j x : ℕ) → d0 ≤ j → j < d1 → x < w
+          → get_or pa.output.rgba (j * s + 4 * x + 3) 0 ≡ rd_plane pl (j * w + x)) strm two.0 in
+    let others : (k : ℕ) → NotAlpha s w d0 d1 k → get_or pa.output.rgba k 0 ≡ get_or pm.output.rgba k 0 =
+        subst (λ s. (k : ℕ) → NotAlpha s w d0 d1 k → get_or pa.output.rgba k 0 ≡ get_or pm.output.rgba k 0) strm
+          two.2 in
+    ( (λ j i lo hi lt.
+        let cases : (j < d0) ⊎ (d0 ≤ j) = omega in
+        let inside = byte_inside f j i whole.4 (omega only (hi, grows.1)) lt in
+        elim cases [
+          inl less ↦
+            let off = off_old s w j i d0 d1 fits lt less in
+            others (j * s + i) (off_alpha s w d0 d1 (j * s + i) off) ∙ rest1.1 (j * s + i) off
+            ∙ old j i lo less lt
+        | inr more ↦
+            let kind : (i % 4 ≢ 3) ⊎ (i % 4 ≡ 3) = omega in
+            elim kind [
+              inl color ↦
+                others (j * s + i) (color_kept s w j i d0 d1 fits lt color) ∙ rows1 j i more hi lt
+                ∙ picture_color f pl j i color inside
+            | inr three ↦
+                let x : ℕ = i / 4 in
+                let is : i ≡ 4 * x + 3 = omega only (three) in
+                let lx : x < w = omega only (is, lt) in
+                let at : j * s + i ≡ j * s + 4 * x + 3 = omega only (is) in
+                let value = ap (λ k. get_or pa.output.rgba k 0) at ∙ vals j x more hi lx in
+                let v : ℕ = get_or pa.output.rgba (j * s + i) 0 in
+                let tiny : v < 256 = small (j * s + i) in
+                picture_alpha f pl j x v value tiny (omega only (inside, is))
+                ∙ ap (λ i. get_or (picture f (Some pl)) (4 * (j * w) + i) 0) (sym is)
+            ]
+        ])
+    , ( two.1 ∙ rest1.0 ∙ len0
+      , λ k off.
+          let here : OffRows s w d0 d1 k = λ j lo hi. off j omega hi in
+          others k (off_alpha s w d0 d1 k here) ∙ rest1.1 k here
+          ∙ old_rest.1 k (λ j lo hi. off j lo (omega only (hi, grows.0))) )
+    , two.3 )
+
+-- `emit_fancy_rgb` and then `emit_alpha_rgb`, from a painted state.
+pub put_paints : (io : VP8Io) (p0 pm p1 : Params) (y u v : List ℕ) (a : Option (List ℕ)) (num : ℕ) (pa : Params)
+    → FancyEmitted io p0 pm y u v num → FancyKept p0 pm → AlphaEmitted io pm pa a → AlphaKept pm pa
+    → p1 ≡ record pa { last_y = pa.last_y + num } → ((k : ℕ) → get_or p1.output.rgba k 0 < 256)
+    → (f : Frame) (plane : Option (List ℕ)) (start : Params) → WholePicture f.width f.height io → Cut f.height io
+    → Holds f.width f.height start.output.stride start.output.rgba → Handed f io y u v
+    → HandedAlpha plane a io f.width → Painted f plane start io.mb_y p0
+    → Painted f plane start (io.mb_y + io.mb_h) p1
+put_paints io p0 pm p1 y u v a num pa fancy kept alpha akept last small f plane start whole cut holds handed ahanded
+    painted =
+    let w = f.width in
+    let h = f.height in
+    let s = start.output.stride in
+    let d0 = finished h io.mb_y in
+    let d1 = finished h (io.mb_y + io.mb_h) in
+    let stride0 : p0.output.stride ≡ s = ap (λ o. o.stride) painted.0 in
+    let fits = holds.0 in
+    let grows = finished_grows w h io cut in
+    let len0 : length p0.output.rgba ≡ length start.output.rgba = painted.4.0 in
+    let holds0 : Holds w h p0.output.stride p0.output.rgba =
+        subst (λ s. Holds w h s p0.output.rgba) (sym stride0) (fits, omega only (holds.1, len0)) in
+    let high = cut_end h io cut in
+    let top : io.mb_y < h = omega only (high, cut.1) in
+    let one = fancy f whole cut holds0 (λ nz. painted.5 top nz) handed in
+    let rows1 : RowsAre pm.output.rgba (frame_to_rgba f) s w d0 d1 =
+        subst (λ s. RowsAre pm.output.rgba (frame_to_rgba f) s w d0 d1) stride0 one.1 in
+    let rest1 : RestKept p0.output.rgba pm.output.rgba s w d0 d1 =
+        subst (λ s. RestKept p0.output.rgba pm.output.rgba s w d0 d1) stride0 one.2 in
+    let strm : pm.output.stride ≡ s = ap (λ p. p.output.stride) kept ∙ stride0 in
+    let rgba1 : p1.output.rgba ≡ pa.output.rgba = ap (λ p. p.output.rgba) last in
+    let outs : p1.output ≡ record start.output { rgba = p1.output.rgba } =
+        let a1 : p1.output ≡ pa.output = ap (λ p. p.output) last in
+        let a2 : pa.output ≡ record pm.output { rgba = pa.output.rgba } = ap (λ p. p.output) akept in
+        let a3 : pm.output ≡ record p0.output { rgba = pm.output.rgba } = ap (λ p. p.output) kept in
+        a1 ∙ a2 ∙ ap (λ o. record o { rgba = pa.output.rgba }) (a3 ∙ ap (λ o. record o { rgba = pm.output.rgba }) painted.0)
+        ∙ ap (λ l. record start.output { rgba = l }) (sym rgba1) in
+    let emit1 : p1.emit ≡ p0.emit =
+        ap (λ p. p.emit) last ∙ ap (λ p. p.emit) akept ∙ ap (λ p. p.emit) kept in
+    let emita1 : p1.emit_alpha ≡ p0.emit_alpha =
+        ap (λ p. p.emit_alpha) last ∙ ap (λ p. p.emit_alpha) akept ∙ ap (λ p. p.emit_alpha) kept in
+    let stat1 : p1.status ≡ p0.status =
+        ap (λ p. p.status) last ∙ ap (λ p. p.status) akept ∙ ap (λ p. p.status) kept in
+    let ext1 : p1.is_external_memory ≡ p0.is_external_memory =
+        ap (λ p. p.is_external_memory) last ∙ ap (λ p. p.is_external_memory) akept
+        ∙ ap (λ p. p.is_external_memory) kept in
+    let ty1 : p1.tmp_y ≡ pm.tmp_y = ap (λ p. p.tmp_y) last ∙ ap (λ p. p.tmp_y) akept in
+    let tu1 : p1.tmp_u ≡ pm.tmp_u = ap (λ p. p.tmp_u) last ∙ ap (λ p. p.tmp_u) akept in
+    let tv1 : p1.tmp_v ≡ pm.tmp_v = ap (λ p. p.tmp_v) last ∙ ap (λ p. p.tmp_v) akept in
+    let ta1 : p1.tmp_a ≡ pa.tmp_a = ap (λ p. p.tmp_a) last in
+    let tam : pm.tmp_a ≡ p0.tmp_a = ap (λ p. p.tmp_a) kept in
+    let left1 : io.mb_y + io.mb_h < h → LeftOver f (io.mb_y + io.mb_h) p1.tmp_y p1.tmp_u p1.tmp_v =
+        λ lt. subst (λ t. LeftOver f (io.mb_y + io.mb_h) t p1.tmp_u p1.tmp_v) (sym ty1)
+          (subst (λ t. LeftOver f (io.mb_y + io.mb_h) pm.tmp_y t p1.tmp_v) (sym tu1)
+            (subst (λ t. LeftOver f (io.mb_y + io.mb_h) pm.tmp_y pm.tmp_u t) (sym tv1) (one.3 lt))) in
+    let count : p1.last_y ≡ start.last_y + d1 =
+        let b : pa.last_y ≡ p0.last_y = ap (λ p. p.last_y) akept ∙ ap (λ p. p.last_y) kept in
+        let c : p1.last_y ≡ pa.last_y + num = ap (λ p. p.last_y) last in
+        omega only (b, c, one.0, painted.7) in
+    let buffer :
+          RowsAre pa.output.rgba (picture f plane) s w 0 d1 × RestKept start.output.rgba pa.output.rgba s w 0 d1
+          × KeptAlpha plane w (io.mb_y + io.mb_h) pa.tmp_a =
+        paint_buffer io p0 pm pa a f plane start whole cut holds ahanded painted.3 painted.4 painted.6 strm rows1 rest1 tam
+          alpha (subst (λ l. (k : ℕ) → get_or l k 0 < 256) rgba1 small) in
+    ( outs, emit1 ∙ painted.1, emita1 ∙ painted.2
+    , subst (λ l. RowsAre l (picture f plane) s w 0 d1) (sym rgba1) buffer.0
+    , subst (λ l. RestKept start.output.rgba l s w 0 d1) (sym rgba1) buffer.1
+    , left1, subst (λ t. KeptAlpha plane w (io.mb_y + io.mb_h) t) (sym ta1) buffer.2, count, stat1 ∙ painted.8
+    , ext1 ∙ painted.9 )
+
+-- ---- All the calls
+
+-- One call of `custom_put`, with the parameters that it leaves.
+pub record Put : Type 0 where
+  pub io : VP8Io
+  pub y : List ℕ
+  pub u : List ℕ
+  pub v : List ℕ
+  pub a : Option (List ℕ)
+  pub after : Params
+  pub result : Bool
+
+-- The calls `calls`, from the state `p` with `n` rows done: each is a call of `custom_put` (its clause
+-- `PutsRows` holds of it), each hands in the rows after those of the call before, and the last one ends
+-- with the last row. `last` is the state at the end.
+abbrev pub Puts : (f : Frame) (plane : Option (List ℕ)) (p : Params) (n : ℕ) (calls : List Put) (last : Params) → Type 0
+Puts f plane p n [] last = (n ≡ f.height) × (last ≡ p)
+Puts f plane p n (c ∷ calls) last =
+    (c.io.mb_y ≡ n) × WholePicture f.width f.height c.io × Cut f.height c.io × Handed f c.io c.y c.u c.v
+    × HandedAlpha plane c.a c.io f.width × PutsRows c.io p c.after c.y c.u c.v c.a c.result
+    × Puts f plane c.after (n + c.io.mb_h) calls last
+
+abbrev pub AllTrue : List Put → Type 0
+AllTrue [] = ⊤
+AllTrue (c ∷ calls) = (c.result ≡ true) × AllTrue calls
+
+pub puts_paint : (f : Frame) (plane : Option (List ℕ)) (start p : Params) (n : ℕ) (calls : List Put) (last : Params)
+    → Holds f.width f.height start.output.stride start.output.rgba → Painted f plane start n p
+    → Puts f plane p n calls last → AllTrue calls × Painted f plane start f.height last
+puts_paint f plane start p n [] last holds painted run =
+    (tt, subst (λ q. Painted f plane start f.height q) (sym run.1) (subst (λ n. Painted f plane start n p) run.0 painted))
+puts_paint f plane start p n (c ∷ calls) last holds painted run =
+    let one =
+        run.5 f plane start run.1 run.2 holds run.3 run.4 (subst (λ n. Painted f plane start n p) (sym run.0) painted) in
+    let next : c.io.mb_y + c.io.mb_h ≡ n + c.io.mb_h = ap (λ n. n + c.io.mb_h) run.0 in
+    let more =
+        puts_paint f plane start c.after (n + c.io.mb_h) calls last holds
+          (subst (λ n. Painted f plane start n c.after) next one.1) run.6 in
+    ((one.0, more.0), more.1)
+
+-- Before the first call.
+pub painted_start : (f : Frame) (plane : Option (List ℕ)) (p : Params) → 1 ≤ f.height
+    → p.emit ≡ OutputFunc.EmitFancyRgb → p.emit_alpha ≡ OutputAlphaFunc.EmitAlphaRgb → Painted f plane p 0 p
+painted_start f plane p high fancy alpha =
+    let z : finished f.height 0 ≡ 0 = finished_before f.height 0 (omega only (high)) in
+    ( refl, fancy, alpha, (λ j i lo hi lt. absurd (omega only (hi, z))), (refl, (λ k off. refl))
+    , (λ lt nz. absurd (nz refl))
+    , elim plane as (λ a. KeptAlpha a f.width 0 p.tmp_a) [ None ↦ tt | Some pl ↦ (λ nz. absurd (nz refl)) ]
+    , omega only (z), refl, refl )
+
+-- THEOREM (the output stage). From the state that `custom_setup` leaves, calls of `custom_put` that hand
+-- in the frame's rows from top to bottom, in any split that `Cut` allows, all return true and leave the
+-- specification's picture in the rows of the buffer. The other bytes of the buffer are as before.
+pub output_is_picture : (f : Frame) (plane : Option (List ℕ)) (io : VP8Io) (p : Params) (calls : List Put)
+    (last : Params) → 1 ≤ f.height → io.fancy_upsampling ≡ true
+    → Holds f.width f.height p.output.stride p.output.rgba → Puts f plane (set_up io p) 0 calls last
+    → AllTrue calls × (last.output ≡ record p.output { rgba = last.output.rgba })
+      × RowsAre last.output.rgba (picture f plane) p.output.stride f.width 0 f.height
+      × RestKept p.output.rgba last.output.rgba p.output.stride f.width 0 f.height × (last.status ≡ VP8StatusCode.Ok)
+output_is_picture f plane io p calls last high fancy holds run =
+    let q = set_up io p in
+    let first =
+        painted_start f plane q high (ap (λ b. cond b OutputFunc.EmitFancyRgb OutputFunc.EmitSampledRgb) fancy) refl in
+    let all = puts_paint f plane q q 0 calls last holds first run in
+    let e : finished f.height f.height ≡ f.height = finished_end f.height f.height refl in
+    ( all.0, all.1.0
+    , subst (λ n. RowsAre last.output.rgba (picture f plane) p.output.stride f.width 0 n) e all.1.3
+    , subst (λ n. RestKept p.output.rgba last.output.rgba p.output.stride f.width 0 n) e all.1.4, all.1.8 )
+
+pub picture_size : (f : Frame) (plane : Option (List ℕ)) → 1 ≤ f.width → 1 ≤ f.height
+    → length (picture f plane) ≡ 4 * f.width * f.height
+picture_size f None wide high = picture_length f wide high
+picture_size f (Some pl) wide high = set_alpha_length (frame_to_rgba f) pl ∙ picture_length f wide high
+
+-- Rows without a gap: the whole buffer is the picture.
+pub packed_rows : (f : Frame) (plane : Option (List ℕ)) (out : List ℕ) → 1 ≤ f.width → 1 ≤ f.height
+    → length out ≡ 4 * f.width * f.height → RowsAre out (picture f plane) (4 * f.width) f.width 0 f.height
+    → out ≡ picture f plane
+packed_rows f plane out wide high len rows =
+    ext_get_or 0 out (picture f plane) (len ∙ sym (picture_size f plane wide high))
+      (λ k lt.
+        let m : ℕ = 4 * f.width in
+        let j : ℕ = k / m in
+        let i : ℕ = k % m in
+        let pos_ : 0 < m = omega only (wide) in
+        let small : i < m = grind only (pos_) in
+        let whole : m * j + i ≡ k = div-add-mod k m in
+        let below : j < f.height =
+            let c : k < m * f.height = omega only (lt, len) in grind only (c, whole, pos_) in
+        let a1 : j * m + i ≡ k = let c : j * m ≡ m * j = grind in omega only (c, whole) in
+        let a2 : 4 * (j * f.width) + i ≡ k = let c : 4 * (j * f.width) ≡ m * j = grind in omega only (c, whole) in
+        ap (λ p. get_or out p 0) (sym a1) ∙ rows j i omega below small ∙ ap (λ p. get_or (picture f plane) p 0) a2)
+
+-- ---- The hypotheses can hold together
+
+-- One call that hands in all the rows, as the planes themselves.
+pub handed_at_once : (f : Frame) (io : VP8Io) → 1 ≤ f.height → io.mb_y ≡ 0 → io.mb_h ≡ f.height
+    → io.y_stride ≡ f.width → io.uv_stride ≡ (f.width + 1) / 2 → Cut f.height io × Handed f io f.y f.u f.v
+handed_at_once f io high top all sy su =
+    let band : (plane : List ℕ) (s w first n : ℕ) → s ≡ w → first ≡ 0 → Band plane plane s w first n =
+        λ plane s w first n es ef r x lr lx.
+          ap (λ s. rd_plane plane (r * s + x)) es ∙ ap (λ m. rd_plane plane (m * w + x)) (omega only (ef)) in
+    ( (omega only (top), omega only (all, high), inl (omega only (top, all)))
+    , ( band f.y io.y_stride f.width io.mb_y io.mb_h sy top
+      , band f.u io.uv_stride ((f.width + 1) / 2) (io.mb_y / 2) ((io.mb_h + 1) / 2) su (omega only (top))
+      , band f.v io.uv_stride ((f.width + 1) / 2) (io.mb_y / 2) ((io.mb_h + 1) / 2) su (omega only (top)) ) )

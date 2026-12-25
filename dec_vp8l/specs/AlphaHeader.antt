@@ -1,0 +1,248 @@
+-- `VP8LDecodeAlphaHeader`: the state that the first call of `VP8LDecodeAlphaImageStream` finds (P18; notes/P18.md, C).
+
+from RattleGenerated.Prelude use ◌%◌
+from Rattle.dec_vp8l.specs.Shift use gap, gap_wide
+from Rattle.dec_vp8l.specs.Main use Near
+from Rattle.dec_vp8l.specs.Main use WindowAt
+from Rattle.dec_vp8l.specs.Main use window_made
+from native.Nat use mul-le-mul_right
+from Rattle.dec_vp8l.specs.Bytes use BytesAt
+from Rattle.dec_vp8l.specs.Reader use ready_place
+from Rattle.dec_vp8l.specs.AlphaRows use raw_of
+from Rattle.dec_vp8l.specs.Main use HeaderHeld
+from Rattle.dec_vp8l.specs.Pixels use PixelsAt
+from Rattle.utils_vp8l.specs.BitReader use Started
+from Rattle.dec_common.types use VP8Io, VP8StatusCode
+from Rattle.dec_vp8l.specs.AlphaRows use AlphaFixed, greens
+from Rattle.dec_vp8l.specs.AlphaStream use StreamAt, StreamFixed, job_of
+from Rattle.dec_vp8l.specs.Listed use ListHeld, StandsFor
+from Rattle.dec_vp8l.specs.Main use Task, no_cache
+from Rattle.dec_vp8l.specs.Inverse use list_width
+from Rattle.dec_vp8l.specs.Monad use run_some
+from Rattle.dec_vp8l.specs.Optimizable use BytesMade, Counted, NoBits
+from Rattle.dec_vp8l.specs.Palette use expanded
+from Rattle.dec_vp8l.specs.PalettedRows use PalettedFixed
+from Rattle.dec_vp8l.specs.Pixels use pixels_begin, pixels_length, pixels_start
+from Rattle.dec_vp8l.specs.Plane use AlphHeld, PrevHeld
+from Rattle.dec_vp8l.specs.Stream use StreamDone, StreamGiven
+from Rattle.dec_vp8l.specs.Whole use BuffersMade, Fresh
+from Rattle.dec_vp8l.specs.Window use max_distance_rows, window_rows
+from Rattle.dec_vp8l.types use alpha_dec-ALPHDecoder as Alph
+from Rattle.dec_vp8l.types use vp8l_dec-VP8LDecoder as Decoder
+from Rattle.dsp_lossless.specs.Unfilter use method
+from Rattle.dsp_lossless.types use lossless-VP8LTransform as PortTransform
+from Rattle.dsp_lossless.types use lossless-VP8LImageTransformType as Kind
+from Rattle.utils_vp8l.specs.BitReader use position
+from Rattle.webp_spec.specs.Lossless use
+    Transform, apply_inverse_transforms, cache_size, decode_image_stream, decode_stream, decode_stream_with,
+    delta_decode_palette, spec_prims, sub_sample_size
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], false, inl, inr, length, ltb, refl, true, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌,
+    ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, get_or, length-replicate, replicate
+from native.Nat use mul_comm
+from std.List use map
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- NAMED HYPOTHESES, with `w × h` the plane's size: the specification decodes the stream `dat` to the pixels `px`; the
+-- plane is no wider than a frame can be; the frame is not cropped; the ALPH decoder is new, and its output has the rows that it says.
+abbrev pub StreamGivenTo : Alph → (dat : List ℕ) → (px : List ℕ) → Type 0
+StreamGivenTo old dat px =
+    (decode_stream dat old.width old.height ≡ Some px) × (1 ≤ old.width) × (1 ≤ old.height) × (old.width ≤ 2 ^ 14)
+    × (old.height < 2 ^ 31) × (old.io.crop_top ≡ 0) × (old.prev_line ≡ None)
+    × (old.output_start_row ≡ 0) × (old.num_output_rows * old.width ≤ length old.output)
+
+abbrev pub StreamStarted : Alph → (dat : List ℕ) → Alph → VP8StatusCode → Type 0
+StreamStarted old dat new result =
+    (px : List ℕ) → StreamGivenTo old dat px
+    → (result ≡ VP8StatusCode.Ok) × StreamAt new 0 old.width old.height (greens px) 0
+      × (new ≡ record old { vp8l_dec = new.vp8l_dec; use_8b_decode = new.use_8b_decode;
+                            io = record (old.io) { width = old.width; height = old.height } })
+
+-- A run of the specification on a whole stream.
+pub stream_run : (d : List ℕ) (w h : ℕ) (px : List ℕ) → decode_stream d w h ≡ Some px
+    → (R : List ℕ × ℕ) × (decode_image_stream spec_prims d w h 0 ≡ Some R) × (R.0 ≡ px)
+unfolding decode_stream decode_stream_with
+stream_run d w h px given =
+    let r = run_some (decode_image_stream spec_prims d w h) 0 px given in
+    ((px, r.0), r.1, refl)
+
+-- One transform, and it is a palette.
+pub only_index : (port : List PortTransform) (h w w' : ℕ) (ts : List Transform) (T0 : PortTransform)
+    → ListHeld port h 0 ts w w' → length ts ≡ 1 → get_elem? port 0 ≡ Some T0 → T0.type_ ≡ Kind.ColorIndexingTransform
+    → (pal : List ℕ) × (ts ≡ [ Transform.color_indexing w T0.bits (delta_decode_palette pal) ])
+      × (T0.data ≡ expanded pal T0.bits) × (T0.bits ≤ 3) × (T0.xsize ≡ w) × (w' ≡ sub_sample_size w T0.bits)
+unfolding ListHeld
+only_index port h w w' [] T0 held one at index = absurd (omega (one))
+only_index port h w w' (t ∷ (u ∷ r)) T0 held one at index = absurd (omega (one))
+only_index port h w w' (t ∷ []) T0 held one at index =
+    let T_is : held.0 ≡ T0 = cc (sym held.1 ∙ at) in
+    let stands = subst (λ T. StandsFor T w h t held.2) T_is held.3 in
+    elim stands.2 [
+      inl plain ↦ absurd (plain.0 index)
+    | inr is ↦ (is.1, ap (λ x. [ x ]) is.3, is.2, is.5, stands.0, held.4 ∙ is.4)
+    ]
+
+-- A window without rows.
+pub none_held : (D : Alph) (raw : List ℕ) → D.output_start_row ≡ 0 → D.prev_line ≡ None
+    → D.num_output_rows * D.width ≤ length D.output → AlphHeld D raw 0 0 true
+none_held D raw start prev room =
+    ( omega (start), omega, omega, room, (λ y x low lt. absurd (omega (lt)))
+    , subst (λ p. PrevHeld (method D.filter) 0 D.output_start_row D.width true p) (sym prev) (inl refl) )
+
+pub stream_ready : (dat : List ℕ) (B : Decoder) (w h : ℕ) (px : List ℕ) (R : List ℕ × ℕ) → Fresh B → Started dat B.br
+    → w < 2 ^ 31 → decode_image_stream spec_prims dat w h 0 ≡ Some R → StreamGiven B w h R
+stream_ready dat B w h px R fresh started small run =
+    ( ready_place B.br started.0, fresh.1, fresh.2, fresh.3, small, fresh.4, fresh.5, fresh.6
+    , ap (λ d. decode_image_stream spec_prims d w h (position B.br)) started.2
+      ∙ ap (λ p. decode_image_stream spec_prims dat w h p) started.1 ∙ run )
+
+-- What both ways share. `N` is the decoder after `DecodeImageStream`, `v` after the allocation of the buffers.
+start_fixed : (B N v : Decoder) (w h : ℕ) (R : List ℕ × ℕ) (done : Bool) (D : StreamDone B N w h R done) → 1 ≤ w → w ≤ 2 ^ 14
+    → B.last_row ≡ 0 → v.width ≡ N.width → v.height ≡ N.height → v.hdr ≡ N.hdr
+    → v.last_row ≡ N.last_row → v.num_window_rows ≡ window_rows N.width N.height (max_distance_rows N.width)
+    → StreamFixed D.1 v 0 × (v.num_window_rows ≡ window_rows D.1.w h (max_distance_rows D.1.w)) × (D.1.w ≤ w)
+start_fixed B N v w h R done D some small first w_is h_is hdr_is row_is rows_is =
+    let S = D.1 in
+    let widths = list_width N.transforms h 0 D.2 w S.w D.17 in
+    ( ( w_is ∙ D.6, h_is ∙ D.7 ∙ sym D.4, widths.1 some, D.5
+      , subst (λ x. HeaderHeld S x) (sym hdr_is) D.12, row_is ∙ ap (λ x. x.last_row) D.21 ∙ first, omega )
+    , rows_is ∙ ap (λ x. window_rows x N.height (max_distance_rows x)) D.6
+      ∙ ap (λ x. window_rows S.w x (max_distance_rows S.w)) D.7
+    , widths.0 )
+
+start_raw : (B N : Decoder) (w h : ℕ) (R : List ℕ × ℕ) (done : Bool) (D : StreamDone B N w h R done) (px : List ℕ) → R.0 ≡ px
+    → greens px ≡ raw_of (job_of D.1 w D.2)
+start_raw B N w h R done D px px_is =
+    ap (λ l. greens l) (sym px_is ∙ D.18 ∙ ap (λ x. apply_inverse_transforms x D.2 D.1.R.0) (sym D.4))
+
+-- The way over 32-bit pixels.
+pub words_start : (old new : Alph) (dat px : List ℕ) (B N v : Decoder) (R : List ℕ × ℕ) (done res : Bool)
+    → StreamGivenTo old dat px → StreamDone B N old.width old.height R done → R.0 ≡ px → B.last_row ≡ 0
+    → BuffersMade N v old.width res
+    → new ≡ record old { vp8l_dec = Some v; use_8b_decode = false; io = record (old.io) { width = old.width; height = old.height } }
+    → StreamAt new 0 old.width old.height (greens px) 0
+words_start old new dat px B N v R done res G D px_is first A new_is =
+    let w = old.width in
+    let h = old.height in
+    let S = D.1 in
+    let ts = D.2 in
+    let frame = A.4 in
+    let W = start_fixed B N v w h R done D G.1 G.3 first (ap (λ x. x.width) frame) (ap (λ x. x.height) frame)
+        (ap (λ x. x.hdr) frame) (ap (λ x. x.last_row) frame) A.1 in
+    let rows = v.num_window_rows in
+    let area : N.width * rows ≡ rows * S.w = ap (λ x. x * rows) D.6 ∙ mul_comm S.w rows in
+    let start0 : v.window_start_row ≡ 0 = ap (λ x. x.window_start_row) frame in
+    let window : WindowAt S.w S.h (rows * S.w) rows v.window_start_row 0 =
+        subst (λ s. WindowAt S.w S.h (rows * S.w) rows s 0) (sym start0)
+          (window_made S.w S.h rows (W.1 ∙ ap (λ x. window_rows S.w x (max_distance_rows S.w)) (sym D.4)) (omega (W.2, G.3))
+             (omega (D.4, G.4))) in
+    let area' : S.h * v.width ≡ S.w * S.h = ap (λ x. S.h * x) W.0.0 ∙ mul_comm S.h S.w in
+    let px0 = replicate (S.w * S.h) 0 in
+    let cache0 = replicate (cache_size S.cb) 0 in
+    let pos_is : v.last_pixel ≡ 0 = ap (λ x. x.last_pixel) frame ∙ D.10 in
+    let begun0 = pixels_begin S.d S.w S.h S.cb S.groups S.mi S.R px0 cache0 N.br N.hdr.color_cache v.pixels D.14
+        (length-replicate (S.w * S.h) 0) D.13 D.9 D.8 in
+    let st = v.window_start_row * S.w in
+    let st0 : st ≡ 0 = ap (λ x. x * S.w) start0 ∙ omega in
+    let src0 : v.last_pixel - st ≡ 0 = omega (pos_is) in
+    let begun : PixelsAt S.d S.w S.h S.cb S.groups S.mi S.R st v.last_pixel px0 cache0 v.br v.hdr.color_cache v.pixels
+          (v.last_pixel - st) (v.last_pixel - st) =
+        subst (λ i. PixelsAt S.d S.w S.h S.cb S.groups S.mi S.R st v.last_pixel px0 cache0 v.br v.hdr.color_cache v.pixels i i)
+          (sym src0)
+          (subst (λ i. PixelsAt S.d S.w S.h S.cb S.groups S.mi S.R i v.last_pixel px0 cache0 v.br v.hdr.color_cache v.pixels 0 0)
+            (sym st0)
+            (subst (λ i. PixelsAt S.d S.w S.h S.cb S.groups S.mi S.R 0 i px0 cache0 v.br v.hdr.color_cache v.pixels 0 0)
+              (sym pos_is)
+              (subst (λ b. PixelsAt S.d S.w S.h S.cb S.groups S.mi S.R 0 0 px0 cache0 b v.hdr.color_cache v.pixels 0 0)
+                 (sym (ap (λ x. x.br) frame))
+                (subst (λ x. PixelsAt S.d S.w S.h S.cb S.groups S.mi S.R 0 0 px0 cache0 N.br x.color_cache v.pixels 0 0)
+                   (sym (ap (λ x. x.hdr) frame)) begun0)))) in
+    let len : length S.R.0 ≡ S.w * S.h =
+        pixels_length S.d S.w S.h S.cb S.groups S.mi 0 px0 cache0 (position N.br) S.R begun0.8 ∙ begun0.2 in
+    let list : ListHeld v.transforms S.h 0 ts w v.width =
+        subst (λ x. ListHeld x S.h 0 ts w v.width) (sym (ap (λ x. x.transforms) frame))
+          (subst (λ x. ListHeld N.transforms S.h 0 ts w x) (sym W.0.0)
+            (subst (λ x. ListHeld N.transforms x 0 ts w S.w) (sym D.4) D.17)) in
+    let fixed : AlphaFixed (job_of S w ts) v =
+        ( list, ap (λ x. x.next_transform) frame ∙ D.16, D.20, G.1, omega (start0), omega (len, area')
+        , omega (A.2), omega (G.3), omega (D.4, G.4) ) in
+    let src = v.last_pixel - st in
+    let near0 : Near (record S { last = 0; cap = rows * S.w; s = st }) src (v.last_pixel % S.w) =
+        elim window [
+          inl fit ↦ inl (st0, fit.1)
+        | inr t ↦
+            let long : (2 * gap S.w) * S.w ≤ rows * S.w = mul-le-mul_right S.w (omega (t.0.1)) in
+            let twice : (2 * gap S.w) * S.w ≡ 2 * (gap S.w * S.w) = grind in
+            inr (omega (pos_is, st0), omega (pos_is, long, twice, gap_wide S.w W.0.2, W.0.2))
+        ] in
+    subst (λ x. StreamAt x 0 w h (greens px) 0) (sym new_is)
+      ( v, refl, S, ts, start_raw B N w h R done D px px_is, D.4, W.0, refl, refl, none_held old (greens px) G.7 G.6 G.8
+      , (λ z. G.6), omega, inl (refl, ((px0, cache0, begun), fixed, (λ some. absurd (omega (some)))
+                       , rows * S.w, window, near0, omega (A.3, area), omega (A.2, area))) )
+
+-- The way over bytes: the only transform is a palette, and `Is8bOptimizable` said yes.
+pub bytes_start : (old new : Alph) (dat px : List ℕ) (B N v : Decoder) (T : PortTransform) (R : List ℕ × ℕ) (done res : Bool)
+    → StreamGivenTo old dat px → StreamDone B N old.width old.height R done → R.0 ≡ px → B.last_row ≡ 0 → B.last_out_row ≡ 0
+    → get_elem? N.transforms 0 ≡ Some T → T.type_ ≡ Kind.ColorIndexingTransform → N.next_transform ≡ 1
+    → NoBits N.hdr N.hdr.num_htree_groups → Counted N.hdr → BytesMade N v res
+    → new ≡ record old { vp8l_dec = Some v; use_8b_decode = true; io = record (old.io) { width = old.width; height = old.height } }
+    → StreamAt new 0 old.width old.height (greens px) 0
+bytes_start old new dat px B N v T R done res G D px_is first out0 T_at index one free counted A new_is =
+    let w = old.width in
+    let h = old.height in
+    let S = D.1 in
+    let ts = D.2 in
+    let frame = A.3 in
+    let W = start_fixed B N v w h R done D G.1 G.3 first (ap (λ x. x.width) frame) (ap (λ x. x.height) frame)
+        (ap (λ x. x.hdr) frame) (ap (λ x. x.last_row) frame) A.1 in
+    let rows = v.num_window_rows in
+    let start0 : v.window_start_row ≡ 0 = ap (λ x. x.window_start_row) frame in
+    let window : WindowAt S.w S.h (rows * S.w) rows v.window_start_row 0 =
+        subst (λ s. WindowAt S.w S.h (rows * S.w) rows s 0) (sym start0)
+          (window_made S.w S.h rows (W.1 ∙ ap (λ x. window_rows S.w x (max_distance_rows S.w)) (sym D.4)) (omega (W.2, G.3))
+             (omega (D.4, G.4))) in
+    let area : N.width * rows ≡ rows * S.w = ap (λ x. x * rows) D.6 ∙ mul_comm S.w rows in
+    let px0 = replicate (S.w * S.h) 0 in
+    let cache0 = replicate (cache_size S.cb) 0 in
+    let pos_is : v.last_pixel ≡ 0 = ap (λ x. x.last_pixel) frame ∙ D.10 in
+    let hdr_is : v.hdr ≡ N.hdr = ap (λ x. x.hdr) frame in
+    let st = v.window_start_row * S.w in
+    let st0 : st ≡ 0 = ap (λ x. x * S.w) start0 ∙ omega in
+    let src = v.last_pixel - st in
+    let src0 : src ≡ 0 = omega (pos_is) in
+    let At : (s i : ℕ) → Type 0 = λ s i.
+        BytesAt (record S { last = 0; cap = rows * S.w; s = s }) i px0 cache0 v.br v.pixels8 in
+    let begun : At st src =
+        subst (λ i. At st i) (sym src0)
+          (subst (λ s. At s 0) (sym st0)
+            (subst (λ b. BytesAt (record S { last = 0; cap = rows * S.w; s = 0 }) 0 px0 cache0 b v.pixels8)
+               (sym (ap (λ x. x.br) frame))
+              ( omega, length-replicate (S.w * S.h) 0, omega (A.2, area), (λ k lt. absurd (omega (lt))), D.9, D.8
+              , pixels_start S.d S.w S.h S.cb S.groups S.mi 0 px0 cache0 (position N.br) S.R D.14 ))) in
+    let near0 : Near (record S { last = 0; cap = rows * S.w; s = st }) src (v.last_pixel % S.w) =
+        elim window [
+          inl fit ↦ inl (st0, fit.1)
+        | inr t ↦
+            let long : (2 * gap S.w) * S.w ≤ rows * S.w = mul-le-mul_right S.w (omega (t.0.1)) in
+            let twice : (2 * gap S.w) * S.w ≡ 2 * (gap S.w * S.w) = grind in
+            inr (omega (pos_is, st0), omega (pos_is, long, twice, gap_wide S.w W.0.2, W.0.2))
+        ] in
+    let P = only_index N.transforms h w S.w ts T D.17 (sym D.16 ∙ one) T_at index in
+    let size0 : N.hdr.color_cache_size ≡ 0 = free.0 in
+    let cb0 : S.cb ≡ 0 =
+        no_cache S.cb N.hdr.color_cache_size (ltb 0 N.hdr.color_cache_size) D.12.0 refl (ap (λ n. ltb 0 n) size0) in
+    let all : NoBits N.hdr (length N.hdr.htree_groups) = subst (λ n. NoBits N.hdr n) (sym counted.0) free in
+    let new0 : Alph = record old { vp8l_dec = Some v; use_8b_decode = true;
+                                   io = record (old.io) { width = old.width; height = old.height } } in
+    let fixed : PalettedFixed (job_of S w ts) T P.0 v new0 =
+        ( ap (λ x. get_elem? x.transforms 0) frame ∙ T_at, P.1, P.2, P.3, P.4, W.0.0 ∙ P.5
+        , omega (start0), G.5, G.1, omega (G.3), omega (D.4, G.4) ) in
+    subst (λ x. StreamAt x 0 w h (greens px) 0) (sym new_is)
+      ( v, refl, S, ts, start_raw B N w h R done D px px_is, D.4, W.0, refl, refl, none_held old (greens px) G.7 G.6 G.8
+      , (λ z. G.6), omega
+      , inr ( refl, ( rows * S.w, (px0, cache0, begun), cb0, subst (λ x. NoBits x (length x.htree_groups)) (sym hdr_is) all
+                    , subst (λ x. (x.huffman_subsample_bits ≡ 0) ⊎ (x.huffman_mask + 2 ≤ 2 ^ 64)) (sym hdr_is) counted.1
+                    , ap (λ x. x.last_out_row) frame ∙ ap (λ x. x.last_out_row) D.21 ∙ out0, T, P.0, fixed
+                    , window, near0, omega (st0) ) ) )

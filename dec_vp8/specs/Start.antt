@@ -1,0 +1,225 @@
+-- The decoder before the first row, from the headers on: `VP8GetHeaders` has left the specification's
+-- headers, `VP8EnterCritical` and `VP8InitFrame` have run, `io` crops nothing. What is left to ask is
+-- about the stream only (`StreamFits`).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from native.List use drop-replicate, take-replicate
+from native.List use get_or-map_of_lt, get_or-replicate, length-map, length-replicate
+from native.Nat use zero-mod
+from std.List use map
+from std.Path use ap, subst, sym, transport, ◌∙◌
+from Rattle.dec_common.types use VP8Io
+from Rattle.dec_vp8.types use vp8i_dec-VP8Decoder as VP8Decoder, vp8i_dec-VP8MB as VP8MB, vp8i_dec-VP8QuantMatrix as VP8QuantMatrix
+from Rattle.utils_vp8.types use bit_reader_utils-VP8BitReader as VP8BitReader
+from Rattle.dec_vp8.specs.Room use Rel
+from Rattle.dec_vp8.specs.Contexts use slice9
+from Rattle.dec_vp8.specs.Filter use FilterVals
+from Rattle.dec_vp8.specs.Frame use Long, WholeFrame, shape_of
+from Rattle.dec_vp8.specs.FrameStep use FilterKind, Layout
+from Rattle.dec_vp8.specs.Headers use
+    Accepted, SameHeaders, accepted, after_head, d_parts, head_facts, headers_modes, headers_seg_q, reset_segment, reset_segments, rest_part
+from Rattle.dec_vp8.specs.Info use Bytes
+from Rattle.dec_vp8.specs.LoopRow use extra_rows
+from Rattle.dec_vp8.specs.Modes use LeftRel, TopRel, TopsRel, sub_mode
+from Rattle.dec_vp8.specs.ParseRows use Heads, RowFits, Sync, head_of, zero_ctx
+from Rattle.dec_vp8.specs.Partitions use layout
+from Rattle.dec_vp8.specs.Quant use NotStale, seg_index
+from Rattle.dec_vp8.specs.Residuals use SameCtx, SameFactors
+from Rattle.dec_vp8.specs.Segment use HasData
+from Rattle.dec_vp8.specs.Setup use Entered, Inited, mb_zero
+from Rattle.dec_vp8.specs.SpecFrames use coeffs_at_row, mbi_at, rows_begin, state_at
+from Rattle.dec_vp8.specs.Strength use LevelInRange, same_seg_l
+from Rattle.dec_vp8.specs.TokenLaws use bool_cases
+from Rattle.dec_vp8.specs.TokenRow use no_factors
+from Rattle.webp_spec_vp8.specs.Basics use for_count, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.BoolDecoder use BoolDecoder, get_uint, init_bool_decoder, spec_prims
+from Rattle.webp_spec_vp8.specs.Dixie use Headers, decode_headers
+from Rattle.webp_spec_vp8.specs.Header use DequantFactors, dequant_init
+from Rattle.webp_spec_vp8.specs.ModeMV use MbInfo, above_block_mode, left_block_mode, mb_info_zero
+from Rattle.webp_spec_vp8.specs.Predict use BORDER_PIXELS, geom_of_mbs
+
+-- `io` after `io->setup()`, for a picture `w` x `h` that is decoded whole and with its loop filter.
+-- `VP8GetHeaders` writes the crop fields so; `bypass_filtering` is the caller's.
+pub record PlainIo (w h : ℕ) (io : VP8Io) : Type 0 where
+  pub left : io.crop_left ≡ 0
+  pub top : io.crop_top ≡ 0
+  pub right : io.crop_right ≡ w
+  pub bottom : io.crop_bottom ≡ h
+  pub filtered : io.bypass_filtering ≡ false
+
+-- HYPOTHESES about the stream `dat` with the headers `H`.
+pub record StreamFits (dat : List ℕ) (H : Headers) (n h : ℕ) : Type 0 where
+  -- a segmented frame brings its segments' data (FINDINGS.md 1)
+  pub has : HasData H.seg
+  -- no segment in use has the quantizer index -1 without quantizer deltas (FINDINGS.md 8)
+  pub fresh : (s : ℕ) → s < 4 → (H.seg.update_map ≡ false → s ≡ 0) → NotStale H.seg H.quant s
+  -- the filter level of each segment is in range before the deltas, if the frame is filtered
+  pub levels : H.lf.level ≢ 0 → (s : ℕ) → s < 4 → LevelInRange H.seg H.lf s
+  -- no coefficient overflows the port's 16 bits
+  pub rows : (r : ℕ) → r < h → RowFits dat H n (mbi_at spec_prims dat H n h r) (coeffs_at_row spec_prims dat H n h r)
+
+get_some : {A : Type 0} (l : List A) (x : ℕ) (d v : A) → get_elem? l x ≡ Some v → get_or l x d ≡ v
+get_some [] x d v e = absurd (grind (e))
+get_some (y ∷ l) zero d v e = grind (e)
+get_some (y ∷ l) (suc x) d v e = get_some l x d v e
+
+-- Modes and contexts outside the frame.
+zero_top : (t : List ℕ) (top : ℕ) → ((i : ℕ) → get_or t i 0 ≡ 0) → TopRel mb_info_zero t top
+unfolding above_block_mode mb_info_zero
+zero_top t top z zero lt = ap sub_mode (z (top + 0))
+zero_top t top z (suc zero) lt = ap sub_mode (z (top + 1))
+zero_top t top z (suc (suc zero)) lt = ap sub_mode (z (top + 2))
+zero_top t top z (suc (suc (suc zero))) lt = ap sub_mode (z (top + 3))
+zero_top t top z (suc (suc (suc (suc k)))) lt = absurd (omega (lt))
+
+zero_left : LeftRel mb_info_zero [ 0, 0, 0, 0 ]
+unfolding left_block_mode mb_info_zero
+zero_left zero lt = refl
+zero_left (suc zero) lt = refl
+zero_left (suc (suc zero)) lt = refl
+zero_left (suc (suc (suc zero))) lt = refl
+zero_left (suc (suc (suc (suc k)))) lt = absurd (omega (lt))
+
+nine_zeros : (m x : ℕ) → 9 * x + 9 ≤ m → slice9 (replicate m 0) x ≡ replicate 9 0
+nine_zeros m x room =
+    ap (take 9) (drop-replicate (9 * x) m 0) ∙ take-replicate 9 (m - 9 * x) 0
+    ∙ ap (λ k. replicate {A = ℕ} k 0) (let e : min 9 (m - 9 * x) ≡ 9 = omega (room) in e)
+
+-- The number of token partitions is a power of two.
+pub parts_power : (dat : List ℕ) (H : Headers) → Bytes dat → Accepted dat H → (k : ℕ) × (length H.parts ≡ 2 ^ k)
+parts_power dat H bytes acc =
+    let h = acc.0 in
+    let f = head_facts dat H bytes acc in
+    let fits : h.part0_sz + 10 < length dat = subst (λ x. x.hdr.part0_sz + 10 < length dat) (sym acc.7) f.4 in
+    let k : ℕ = (get_uint spec_prims 2 (d_parts dat h)).0 in
+    let rest : List ℕ = drop h.part0_sz (drop 7 (drop 3 dat)) in
+    let p = rest_part dat (drop 7 (drop 3 dat)) rest h.part0_sz refl refl fits in
+    let pos2 : 1 ≤ 2 ^ k = powers k in
+    let n_is : 1 * 2 ^ k ≡ suc (2 ^ k - 1) = omega (pos2) in
+    let bytes' : Bytes rest = λ i lt. subst (λ z. z < 2 ^ 8) (p.0 i lt) (bytes (10 + h.part0_sz + i) (omega (lt, p.1, fits))) in
+    let l = layout dat rest (1 * 2 ^ k) (2 ^ k - 1) (10 + h.part0_sz) acc.1 bytes' p.0 n_is
+              (ap (λ z. Rattle.webp_spec_vp8.specs.Header.token_partitions dat (1 * 2 ^ k) (10 + h.part0_sz) z) p.1 ∙ acc.6) in
+    (k, ap (λ x. length x.parts) (sym acc.7) ∙ l.1 ∙ omega (pos2))
+  where
+    powers : (k : ℕ) → 1 ≤ 2 ^ k
+    powers zero = omega
+    powers (suc k) = omega (powers k)
+
+-- ---- One frame: `d1` after `VP8GetHeaders`, `d2` after `VP8EnterCritical`, `d0` after `VP8InitFrame`
+
+mod _ (dat : List ℕ) (H : Headers) (io : VP8Io) (d1 d2 d0 : VP8Decoder) (bytes : Bytes dat) (accepts : decode_headers spec_prims dat ≡ Some H)
+      (sh : SameHeaders dat H d1) (E : Entered d1 io d2) (I : Inited d2 d0) (plain : PlainIo H.hdr.w H.hdr.h io)
+      (n h : ℕ) (n_is : n ≡ (H.hdr.w + 15) / 16) (h_is : h ≡ (H.hdr.h + 15) / 16) (fits : StreamFits dat H n h) where
+
+  acc : Accepted dat H
+  acc = accepted dat H accepts
+
+  ft_is : d2.filter_type ≡ d1.filter_type
+  ft_is = E.kind ∙ ap (λ b. cond b 0 d1.filter_type) plain.filtered
+
+  -- `VP8GetHeaders` sets the filter from the specification's header.
+  pub kind_is : FilterKind H.lf d0.filter_type
+  kind_is =
+      let is : d0.filter_type ≡ cond (eqb H.lf.level 0) 0 (cond H.lf.use_simple 1 2) =
+          ap (λ d. d.filter_type) I.only ∙ ft_is ∙ sh.6.6 in
+      elim (bool_cases (eqb H.lf.level 0)) [
+        inl none ↦ inl (is ∙ ap (λ b. cond b 0 (cond H.lf.use_simple 1 2)) none, grind (none))
+      | inr some ↦
+          (let ne : H.lf.level ≢ 0 = grind (some) in
+           let is' : d0.filter_type ≡ cond H.lf.use_simple 1 2 = is ∙ ap (λ b. cond b 0 (cond H.lf.use_simple 1 2)) some in
+           elim (bool_cases H.lf.use_simple) [
+             inl on ↦ inr (inl (is' ∙ ap (λ b. cond b 1 2) on, ne, on))
+           | inr off ↦ inr (inr (is' ∙ ap (λ b. cond b 1 2) off, ne, off))
+           ])
+      ]
+
+  head_is : head_of d0 ≡ record (head_of d1) { tab = d2.fstrengths; filter_type = d2.filter_type }
+  head_is = ap head_of I.only ∙ ap head_of E.only
+
+  pub heads : Heads H n (head_of d0)
+  heads =
+      let modes = headers_modes dat H d1 sh in
+      let power = parts_power dat H bytes acc in
+      subst (Heads H n) (sym head_is)
+        (record {
+          wide = sh.2 ∙ sym n_is;
+          count = sh.7;
+          power = (power.0, sym sh.7 ∙ power.1);
+          modes = modes;
+          probs = sh.10;
+          factors = λ s q lt zero_if at.
+            (let idx : seg_index H.seg.enabled s ≡ s =
+                 elim (bool_cases H.seg.enabled) [
+                   inl on ↦ ap (λ b. seg_index b s) on
+                 | inr off ↦ ap (λ b. seg_index b s) off ∙ sym (zero_if (sh.5.6 off).1)
+                 ] in
+             let r = sh.9 (headers_seg_q dat H d1 sh fits.has) s q lt at (subst (NotStale H.seg H.quant) (sym idx) (fits.fresh s lt zero_if)) in
+             let f_is : get_or (dequant_init H.seg H.quant) s no_factors ≡ r.0 =
+                 get_some (dequant_init H.seg H.quant) s no_factors r.0 (ap (get_elem? (dequant_init H.seg H.quant)) (sym idx) ∙ r.1) in
+             subst (λ f. SameFactors f.factor q) (sym f_is) r.2);
+          strengths = λ some.
+            E.tab some H.seg H.lf d1.filter_type sh.6
+              (same_seg_l H.seg reset_segment d1.segment_hdr reset_segments d1.proba.segments sh.5 (refl, refl, refl) fits.has);
+        })
+
+  pub start_sync : Sync dat H n 0 (record d0 { mb_y = 0 }) (state_at spec_prims dat H n h 0).st
+  unfolding for_count
+  start_sync =
+      let br_is : d0.br ≡ d1.br = ap (λ d. d.br) I.only ∙ ap (λ d. d.br) E.only in
+      let parts_is : d0.parts ≡ d1.parts = ap (λ d. d.parts) I.only ∙ ap (λ d. d.parts) E.only in
+      record {
+        heads = heads;
+        at_row = refl;
+        at_col = I.col;
+        reader = λ still. subst (λ b. Rel b H.bool) (sym br_is) (inl sh.4);
+        tops = λ c ge lt.
+          subst (λ m. TopRel m d0.intra_t (4 * c)) (sym (get_or-replicate mb_info_zero mb_info_zero n lt))
+            (zero_top d0.intra_t (4 * c) I.modes_top);
+        left = subst (LeftRel mb_info_zero) (sym I.modes_left) zero_left;
+        wide = length-replicate (9 * n) 0;
+        above = λ x am lt at.
+          subst (SameCtx am) (sym (nine_zeros (9 * n) x (omega (lt)))) (zero_ctx dat H n am (I.info (x + 1) am at));
+        corner = λ lm at. zero_ctx dat H n lm (I.info 0 lm at);
+        partition = sym (zero-mod (length H.parts));
+        count = length-map H.parts _;
+        tokens = λ i br lt at still.
+          (let os : ℕ × ℕ = get_or H.parts i (0, 0) in
+           let r = sh.8 i os.0 os.1 br (get_elem?-eq-get_or H.parts (0, 0) lt) (ap (λ l. get_elem? l i) (sym parts_is) ∙ at) in
+           subst (Rel br) (sym (get_or-map_of_lt H.parts (0, 0) (init_bool_decoder dat 0 0) i (λ os. init_bool_decoder dat os.0 os.1) lt))
+             (inl (r.1 (r.0.0 still))));
+      }
+
+  pub some_n : 0 < n
+  some_n = let f = head_facts dat H bytes acc in omega (n_is, f.0.7, f.1)
+  pub some_h : 0 < h
+  some_h = let f = head_facts dat H bytes acc in omega (h_is, f.0.8, f.2)
+
+  w0 : d2.mb_w ≡ n
+  w0 = ap (λ d. d.mb_w) E.only ∙ sh.2 ∙ sym n_is
+  h0 : d2.mb_h ≡ h
+  h0 = ap (λ d. d.mb_h) E.only ∙ sh.3 ∙ sym h_is
+
+  pub whole_is : WholeFrame d0
+  whole_is =
+      let w1 : d1.mb_w ≤ (io.crop_right + 15) / 16 = omega (sh.2, plain.right) in
+      let h1 : d1.mb_h ≤ (io.crop_bottom + 15) / 16 = omega (sh.3, plain.bottom) in
+      record {
+        left = ap (λ d. d.tl_mb_x) I.only ∙ E.left plain.left;
+        top = ap (λ d. d.tl_mb_y) I.only ∙ E.top plain.top;
+        right = ap (λ d. d.br_mb_x) I.only ∙ E.right w1 ∙ sym (ap (λ d. d.mb_w) I.only ∙ ap (λ d. d.mb_w) E.only);
+        bottom = ap (λ d. d.br_mb_y) I.only ∙ E.bottom h1 ∙ sym (ap (λ d. d.mb_h) I.only ∙ ap (λ d. d.mb_h) E.only);
+        slots = I.slots;
+      }
+
+  -- The caches: strides and first pixels.
+  pub wide_is : (d0.mb_w ≡ n) × (d0.mb_h ≡ h)
+  wide_is = (ap (λ d. d.mb_w) I.only ∙ w0, ap (λ d. d.mb_h) I.only ∙ h0)
+
+  pub long_is : Long d0
+  long_is = (omega (I.work), omega (I.tops, wide_is.0, w0))

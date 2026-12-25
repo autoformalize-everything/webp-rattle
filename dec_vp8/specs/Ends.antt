@@ -1,0 +1,113 @@
+-- Where the specification's decoder does not read past the end of a partition (`StreamLasts`), no row of the port
+-- stops because one of its readers is at its end.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, get_or-map_of_lt, length-map
+from native.Nat use mod-le
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.dec_common.types use VP8Io
+from Rattle.dec_vp8.types use vp8i_dec-VP8Decoder as VP8Decoder
+from Rattle.dec_vp8.specs.FrameRows use ModesEnd, RanRows, TokensEnd, part_of
+from Rattle.dec_vp8.specs.Headers use SameHeaders
+from Rattle.dec_vp8.specs.Info use Bytes
+from Rattle.dec_vp8.specs.Lasts use
+    StreamLasts, header_input, modes_on, padded_at, padded_begin, padded_next, tokens_on, used_is
+from Rattle.dec_vp8.specs.LoopRow use PutsRel
+from Rattle.dec_vp8.specs.ParseRows use Sync, modes_end, row_part, row_tokens_end, rows_open, rows_sync_from
+from Rattle.dec_vp8.specs.Room use Rel, Spent, bytes_of, first_reads, pad_part, part_reads
+from Rattle.dec_vp8.specs.Setup use Entered, Inited
+from Rattle.dec_vp8.specs.SpecFrames use one_row
+from Rattle.dec_vp8.specs.Start use PlainIo, StreamFits, start_sync
+from Rattle.dec_vp8.specs.TokenRow use OpenAt
+from Rattle.webp_spec_vp8.specs.Basics use for_count
+from Rattle.webp_spec_vp8.specs.BoolDecoder use init_bool_decoder, spec_prims
+from Rattle.webp_spec_vp8.specs.Dixie use Headers, decode_headers
+from Rattle.webp_spec_vp8.specs.ModeMV use modemv_process_row
+from Rattle.webp_spec_vp8.specs.Quirks use QuirkState, row_step
+
+mod _ (dat : List ℕ) (H : Headers) (io : VP8Io) (d1 d2 d0 : VP8Decoder) (bytes : Bytes dat) (accepts : decode_headers spec_prims dat ≡ Some H)
+      (sh : SameHeaders dat H d1) (E : Entered d1 io d2) (I : Inited d2 d0) (plain : PlainIo H.hdr.w H.hdr.h io)
+      (n h : ℕ) (n_is : n ≡ (H.hdr.w + 15) / 16) (h_is : h ≡ (H.hdr.h + 15) / 16) (fits : StreamFits dat H n h)
+      (lasts : StreamLasts dat H n h) where
+
+  parts_are : d0.parts ≡ d1.parts
+  parts_are = ap (λ d. d.parts) I.only ∙ ap (λ d. d.parts) E.only
+
+  br_is : d0.br ≡ d1.br
+  br_is = ap (λ d. d.br) I.only ∙ ap (λ d. d.br) E.only
+
+  -- The decoder before the first row is where the specification starts on the padded partitions.
+  pub start_padded : Sync dat H n 0 (record d0 { mb_y = 0 }) (padded_begin dat H n h).st
+  unfolding for_count
+  start_padded =
+      let s = start_sync dat H io d1 d2 d0 bytes accepts sh E I plain n h n_is h_is fits in
+      record {
+        heads = s.heads; at_row = s.at_row; at_col = s.at_col;
+        reader = λ open_.
+          subst (λ b. Rel b (padded_begin dat H n h).st.bool) (sym br_is)
+            (first_reads dat d1.br H.bool (bytes_of dat bytes) (header_input dat H accepts) sh.4 lasts.head);
+        tops = s.tops; left = s.left; wide = s.wide; above = s.above; corner = s.corner; partition = s.partition;
+        count = length-map H.parts _;
+        tokens = λ i br lt at open_.
+          (let os : ℕ × ℕ = get_or H.parts i (0, 0) in
+           let r = sh.8 i os.0 os.1 br (get_elem?-eq-get_or H.parts (0, 0) lt) (ap (λ l. get_elem? l i) (sym parts_are) ∙ at) in
+           let some : 1 ≤ os.1 = r.0.0 open_ in
+           subst (Rel br)
+             (sym (get_or-map_of_lt H.parts (0, 0) (init_bool_decoder dat 0 0) i (λ os. pad_part dat os.0 os.1) lt))
+             (part_reads dat os.0 os.1 br (bytes_of dat bytes) open_ some r.2 (r.1 some)));
+      }
+
+  mod _ {S : Type 0} (Puts : PutsRel S) (open1 : d1.br.eof ≡ false) (k : ℕ) (lt : k < h) (p : VP8Decoder) (io0 ip : VP8Io) (h0 hp : S)
+        (before : RanRows Puts k d0 p io0 ip h0 hp) where
+
+    abbrev q : QuirkState
+    q = padded_at dat H n h k
+
+    at_k : Sync dat H n k p q.st
+    at_k = rows_sync_from dat H n Puts (padded_begin dat H n h) d0 start_padded k p io0 ip h0 hp before
+
+    opens : (d0.br.eof ≡ false → p.br.eof ≡ false) × ((i : ℕ) → OpenAt d0.parts i → OpenAt p.parts i)
+    opens = rows_open dat H n Puts (padded_begin dat H n h) d0 start_padded k p io0 ip h0 hp before
+
+    to_end : h - suc k + suc k ≡ h
+    to_end = omega (lt)
+
+    modes_are : (r : ℕ) (q : QuirkState) → (one_row spec_prims dat H n r q).st.bool ≡ (modemv_process_row spec_prims H.seg H.ent q.st.above n q.st.bool).1
+    unfolding row_step
+    modes_are r q = refl
+
+    no_modes_end : ModesEnd p → ⊥
+    no_modes_end e =
+        let s = modes_end dat H n k p q at_k (opens.0 (ap (λ b. b.eof) br_is ∙ open1)) e in
+        let next : Spent (padded_at dat H n h (suc k)).st.bool =
+            subst (λ (w : QuirkState). Spent w.st.bool) (sym (padded_next dat H n h k)) (subst Spent (sym (modes_are k q)) s) in
+        lasts.modes (subst (λ j. Spent (padded_at dat H n h j).st.bool) to_end (modes_on dat H n h (h - suc k) (suc k) next))
+
+    no_tokens_end : TokensEnd p → ⊥
+    no_tokens_end e =
+        let part = row_part dat H n k p q at_k in
+        let i : ℕ = part_of p in
+        let used : i < h = omega (part.1, mod-le k (length H.parts), lt) in
+        let open0 : OpenAt d0.parts i =
+            λ br at.
+              (let os : ℕ × ℕ = get_or H.parts i (0, 0) in
+               let at_os = get_elem?-eq-get_or H.parts (0, 0) part.2 in
+               let r = sh.8 i os.0 os.1 br at_os (ap (λ l. get_elem? l i) (sym parts_are) ∙ at) in
+               r.0.1 (lasts.some i os.0 os.1 used at_os)) in
+        let s = row_tokens_end dat H n k p q at_k (opens.1 i open0) e in
+        let inside : q.st.partition < length q.st.token_bools = omega (part.0, part.2, at_k.count) in
+        let next : Spent (get_or (padded_at dat H n h (suc k)).st.token_bools q.st.partition (init_bool_decoder dat 0 0)) =
+            subst (λ (w : QuirkState). Spent (get_or w.st.token_bools q.st.partition (init_bool_decoder dat 0 0))) (sym (padded_next dat H n h k))
+              (subst Spent (sym (used_is dat H n k q inside)) s) in
+        let j_lt : q.st.partition < length H.parts = omega (part.0, part.2) in
+        lasts.tokens q.st.partition j_lt
+          (subst (λ j. Spent (get_or (padded_at dat H n h j).st.token_bools q.st.partition (init_bool_decoder dat 0 0))) to_end
+            (tokens_on dat H n h (h - suc k) (suc k) q.st.partition j_lt next))
+
+    -- **No row stops at an `eof`.**
+    pub no_end : ModesEnd p ⊎ TokensEnd p → ⊥
+    no_end e = elim e [ inl m ↦ no_modes_end m | inr t ↦ no_tokens_end t ]

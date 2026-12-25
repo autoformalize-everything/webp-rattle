@@ -1,0 +1,77 @@
+-- libwebp's upsampler filters u and v together, stashed into 32 bits (16 bits each):
+-- `uv = u | (v << 16)`. The laws here say that the packed arithmetic of `UPSAMPLE_FUNC` gives,
+-- in its two lanes, what the specification computes one sample at a time: no sum carries out of
+-- its lane, and the bits that a shift moves from the upper lane into the lower one are masked
+-- or shifted out before a lane is read.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, bit_or, cond, eqb, false, inl, inr, length, refl, true, ℕ,
+    ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.Bits use bit_and-two-pow-sub-one, bit_or_comm, mul-two-pow-bit_or
+from std.Path use ap, sym, ◌∙◌
+
+-- `w` holds the bytes `u` and `v` in its two lanes.
+abbrev pub Packs : (w u v : ℕ) → Type 0
+Packs w u v = (u < 256) × (v < 256) × (w ≡ u + 65536 * v)
+
+-- What a call `FUNC(y, uv & 0xff, uv >> 16, ..)` passes for u and v (with the casts to `uint8_t`).
+abbrev pub Reads : (w u v : ℕ) → Type 0
+Reads w u v = (bit_and w 255 % 2 ^ 8 ≡ u) × (w / 2 ^ 16 % 2 ^ 8 ≡ v)
+
+-- A packed diagonal `(avg + 2 * (..)) >> 3`: its lanes are the two diagonals, and the three low
+-- bits of the upper sum sit in bits 13 to 15.
+abbrev pub Diag : (d du dv : ℕ) → Type 0
+Diag d du dv = (du ≤ 256) × (dv ≤ 256) × (d % 8192 ≡ du) × (d / 65536 ≡ dv)
+
+-- `LOAD_UV(u, v)`.
+pub load_packed : (u v : ℕ) → u < 2 ^ 8 → v < 2 ^ 8 → bit_or u (v * 2 ^ 16 % 2 ^ 32) ≡ u + 65536 * v
+load_packed u v hu hv =
+    let whole : v * 2 ^ 16 % 2 ^ 32 ≡ v * 2 ^ 16 = omega in
+    ap (λ x. bit_or u x) whole ∙ bit_or_comm u (v * 2 ^ 16) ∙ mul-two-pow-bit_or 16 v u (omega (hu)) ∙ omega
+
+-- The lower lane, as the call reads it: `uv & 0xff`, then the cast to `uint8_t`.
+low_lane : (w : ℕ) → bit_and w 255 % 2 ^ 8 ≡ w % 256
+low_lane w = ap (λ x. x % 2 ^ 8) (bit_and-two-pow-sub-one 8 w) ∙ omega
+
+-- An end of a row: `(3 * tl_uv + l_uv + 0x00020002u) >> 2`.
+pub edge_packed : (a a' b b' tl l w : ℕ) → Packs tl a a' → Packs l b b' → w ≡ (3 * tl + l + 131074) / 2 ^ 2
+    → Reads w ((3 * a + b + 2) / 2 ^ 2) ((3 * a' + b' + 2) / 2 ^ 2)
+edge_packed a a' b b' tl l w pt pl ew =
+    (low_lane w ∙ omega (pt.0, pt.1, pt.2, pl.0, pl.1, pl.2, ew), omega (pt.0, pt.1, pt.2, pl.0, pl.1, pl.2, ew))
+
+-- The first diagonal: `avg = tl_uv + t_uv + l_uv + uv + 0x00080008u`, `(avg + 2 * (t_uv + l_uv)) >> 3`.
+pub diag12_packed : (tl_u tl_v t_u t_v l_u l_v c_u c_v tl t l c avg d : ℕ)
+    → Packs tl tl_u tl_v → Packs t t_u t_v → Packs l l_u l_v → Packs c c_u c_v
+    → avg ≡ tl + t + l + c + 524296 → d ≡ (avg + 2 * (t + l)) / 2 ^ 3
+    → Diag d ((tl_u + t_u + l_u + c_u + 8 + 2 * (t_u + l_u)) / 2 ^ 3)
+        ((tl_v + t_v + l_v + c_v + 8 + 2 * (t_v + l_v)) / 2 ^ 3)
+diag12_packed tl_u tl_v t_u t_v l_u l_v c_u c_v tl t l c avg d ptl pt pl pc ea ed =
+    let su = tl_u + t_u + l_u + c_u + 8 + 2 * (t_u + l_u) in
+    let sv = tl_v + t_v + l_v + c_v + 8 + 2 * (t_v + l_v) in
+    let sum : avg + 2 * (t + l) ≡ su + 65536 * sv = omega (ptl.2, pt.2, pl.2, pc.2, ea) in
+    let small_u : su ≤ 2048 = omega (ptl.0, pt.0, pl.0, pc.0) in
+    let small_v : sv ≤ 2048 = omega (ptl.1, pt.1, pl.1, pc.1) in
+    (omega (small_u), omega (small_v), omega (sum, ed, small_u, small_v), omega (sum, ed, small_u, small_v))
+
+-- The second diagonal: `(avg + 2 * (tl_uv + uv)) >> 3`.
+pub diag03_packed : (tl_u tl_v t_u t_v l_u l_v c_u c_v tl t l c avg d : ℕ)
+    → Packs tl tl_u tl_v → Packs t t_u t_v → Packs l l_u l_v → Packs c c_u c_v
+    → avg ≡ tl + t + l + c + 524296 → d ≡ (avg + 2 * (tl + c)) / 2 ^ 3
+    → Diag d ((tl_u + t_u + l_u + c_u + 8 + 2 * (tl_u + c_u)) / 2 ^ 3)
+        ((tl_v + t_v + l_v + c_v + 8 + 2 * (tl_v + c_v)) / 2 ^ 3)
+diag03_packed tl_u tl_v t_u t_v l_u l_v c_u c_v tl t l c avg d ptl pt pl pc ea ed =
+    let su = tl_u + t_u + l_u + c_u + 8 + 2 * (tl_u + c_u) in
+    let sv = tl_v + t_v + l_v + c_v + 8 + 2 * (tl_v + c_v) in
+    let sum : avg + 2 * (tl + c) ≡ su + 65536 * sv = omega (ptl.2, pt.2, pl.2, pc.2, ea) in
+    let small_u : su ≤ 2048 = omega (ptl.0, pt.0, pl.0, pc.0) in
+    let small_v : sv ≤ 2048 = omega (ptl.1, pt.1, pl.1, pc.1) in
+    (omega (small_u), omega (small_v), omega (sum, ed, small_u, small_v), omega (sum, ed, small_u, small_v))
+
+-- A pixel inside a row: `(diag + sample) >> 1`.
+pub half_packed : (du dv s_u s_v d s w : ℕ) → Diag d du dv → Packs s s_u s_v → w ≡ (d + s) / 2 ^ 1
+    → Reads w ((du + s_u) / 2 ^ 1) ((dv + s_v) / 2 ^ 1)
+half_packed du dv s_u s_v d s w dg ps ew =
+    ( low_lane w ∙ omega (dg.0, dg.1, dg.2, dg.3, ps.0, ps.1, ps.2, ew)
+    , omega (dg.0, dg.1, dg.2, dg.3, ps.0, ps.1, ps.2, ew)
+    )

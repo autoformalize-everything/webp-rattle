@@ -1,0 +1,949 @@
+-- Coefficient tokens: libwebp's `GetLargeValue` and `GetCoeffsFast` against the specification's
+-- `token_value` and `block_tokens` (spec_vp8/specs/Tokens.antt).
+
+from Rattle.utils_vp8.types use bit_reader_utils-VP8BitReader as VP8BitReader
+from Rattle.dec_vp8.types use vp8i_dec-VP8BandProbas as VP8BandProbas
+from Rattle.dec_vp8.types use tables-K_ZIGZAG as K_ZIGZAG
+from Rattle.utils_vp8.specs use GetsBit, GetsSign, Started
+from Rattle.dec_vp8.specs.Room use
+    Keeps, Rel, Spent, gets_open, gets_shut, gets_shut_is, keeps_if, open_or_shut, signs_open, signs_shut, spent_get
+from Rattle.dec_vp8.specs.Keeps use
+    keeps_34, keeps_56, keeps_after, keeps_block, keeps_bt_value, keeps_cat, keeps_cond, keeps_large, keeps_rest, keeps_sign,
+    keeps_value
+from Rattle.webp_lemmas.specs.BitLaws use byte_at as byte_is
+from Rattle.webp_lemmas_vp8.specs.IntLaws use wrap_small
+from Rattle.webp_spec_vp8.specs.Basics use bool_to_nat, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.BoolDecoder use BoolDecoder, BoolM, bool_get, get, pure, spec_prims, ◌>>=◌
+from Rattle.webp_spec_vp8.specs.Tokens use block_tokens, token_value
+from Rattle.webp_spec_vp8.specs.Tables use bands_x, zigzag
+from Rattle.dec_vp8.specs.TokenLaws use
+    bt_after, bt_after_last, bt_after_more, bt_sign, bt_sign_is, bt_top, bt_value, bt_value_is, bt_zero, coeff,
+    nat_false, nat_true, to_short_is, tv_one, zero_last, zero_more,
+    bind_get, row, bits_m, bits_step, bits_stop, bool_cases, cat_is, cat_rest, cat_tab, node_eq, pos_add,
+    token_value_is, tv_cat, tv_cat12, tv_cat34, tv_cat3456, tv_cat56, tv_high, tv_large, tv_low, tv_three
+from RattleIntegers.Integer use neg_ℤ
+from RattleIntegers.Proofs.Integer use integers
+from RattleLanguage.Operators use wrap
+from RattleLanguage.Syntax use i16, i32
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- `eof` is never cleared.
+pub open_before : (old new : VP8BitReader) → (old.eof ≡ true → new.eof ≡ true) → new.eof ≡ false → old.eof ≡ false
+open_before old new mono open_ =
+    elim (bool_cases old.eof) [ inl shut ↦ absurd (grind only (mono shut, open_)) | inr o ↦ o ]
+
+-- ---- `GetLargeValue`
+
+-- `GetLargeValue(br, p)`: the value of a token that is not `ONE_TOKEN`. `d0` is the
+-- specification's decoder before the bool at `p[ONE_CONTEXT_NODE]`, which was a one; the
+-- probabilities of the specification's `token_value` are `p` itself. The last clause: where `eof` was
+-- set on the way, the specification's partition is used up after the token (`Spent`).
+abbrev pub GetsLarge : (old : VP8BitReader) (p : List ℕ) (new : VP8BitReader) (result : ℤ) → Type 0
+GetsLarge old p new result =
+    (new.buf.now ≡ old.buf.now)
+    × (old.eof ≡ true → new.eof ≡ true)
+    × ((d0 : BoolDecoder) → (bool_get d0 (get_or p 2 0)).0 ≡ true → Rel old (bool_get d0 (get_or p 2 0)).1
+        → new.eof ≡ false
+        → (result ≡ (token_value spec_prims p 0 d0).0.0)
+          × ((token_value spec_prims p 0 d0).0.1 ≡ false)
+          × Rel new (token_value spec_prims p 0 d0).1
+          × Started (token_value spec_prims p 0 d0).1)
+    × ((d0 : BoolDecoder) → (bool_get d0 (get_or p 2 0)).0 ≡ true → Rel old (bool_get d0 (get_or p 2 0)).1
+        → old.eof ≡ false → new.eof ≡ true → Spent (token_value spec_prims p 0 d0).1)
+
+-- In the middle of `GetLargeValue`: the reader is `cur`, and what is left of `token_value` is
+-- `X`, from a decoder of the specification that `cur` is related to (and that satisfies `S`).
+abbrev pub Mid : (S : BoolDecoder → Type 0) (old : VP8BitReader) (p : List ℕ) (cur : VP8BitReader)
+    (X : BoolM (ℤ × Bool)) → Type 0
+Mid S old p cur X =
+    (cur.buf.now ≡ old.buf.now)
+    × (old.eof ≡ true → cur.eof ≡ true)
+    × ((d0 : BoolDecoder) → (bool_get d0 (get_or p 2 0)).0 ≡ true → Rel old (bool_get d0 (get_or p 2 0)).1
+        → cur.eof ≡ false
+        → (dc : BoolDecoder) × Rel cur dc × S dc × (token_value spec_prims p 0 d0 ≡ X dc))
+    × ((d0 : BoolDecoder) → (bool_get d0 (get_or p 2 0)).0 ≡ true → Rel old (bool_get d0 (get_or p 2 0)).1
+        → old.eof ≡ false → cur.eof ≡ true → Spent (token_value spec_prims p 0 d0).1)
+
+abbrev pub Any : BoolDecoder → Type 0
+Any d = ⊤
+
+-- At the start.
+pub mid_start : (old : VP8BitReader) (p : List ℕ) → Mid Any old p old (tv_large p)
+mid_start old p =
+    ( refl
+    , (λ shut. shut)
+    , (λ d0 one rel open_.
+        let r = bool_get d0 (get_or p 2 0) in
+        ( r.1
+        , rel
+        , tt
+        , ap (λ f. f d0) (token_value_is p)
+          ∙ bind_get (get_or p 2 0) (λ b. if not b then pure (pos 1, true) else tv_large p) d0
+          ∙ ap (λ b. (if not b then pure (pos 1, true) else tv_large p) r.1) one
+        ))
+    , (λ d0 one rel start_ shut. absurd (grind (start_, shut)))
+    )
+
+-- One `VP8GetBit(br, q)`, where the specification goes on with `Y` of the bool.
+pub mid_read : (S : BoolDecoder → Type 0) (old cur new : VP8BitReader) (p : List ℕ) (q bit : ℕ)
+    (X : BoolM (ℤ × Bool)) (Y : ℕ → BoolM (ℤ × Bool))
+    → Mid S old p cur X
+    → ((d : BoolDecoder) → X d ≡ Y (bool_to_nat (bool_get d q).0) (bool_get d q).1)
+    → q < 2 ^ 8 → GetsBit cur q new bit → ((n : ℕ) → Keeps (Y n))
+    → Mid Started old p new (Y bit)
+mid_read S old cur new p q bit X Y m eq small gets keeps =
+    ( gets.0 ∙ m.0
+    , (λ shut. gets.1 (m.1 shut))
+    , (λ d0 one rel open_.
+        let before : cur.eof ≡ false = open_before cur new gets.1 open_ in
+        let h = m.2 d0 one rel before in
+        let g = gets_open cur new q bit gets h.0 h.1 (omega (small)) open_ in
+        ( (bool_get h.0 q).1
+        , g.1
+        , g.2
+        , h.3 ∙ eq h.0 ∙ ap (λ n. Y n (bool_get h.0 q).1) (sym g.0)
+        ))
+    , (λ d0 one rel start_ shut.
+        elim (open_or_shut cur.eof) [
+          inl gone ↦ m.3 d0 one rel start_ gone
+        | inr still ↦
+            (let h = m.2 d0 one rel still in
+             let sp = gets_shut cur new q bit gets h.0 h.1 (omega (small)) still shut in
+             subst (λ (t : (ℤ × Bool) × BoolDecoder). Spent t.1) (sym (h.3 ∙ eq h.0))
+               (keeps (bool_to_nat (bool_get h.0 q).0) (bool_get h.0 q).1 sp))
+        ])
+    )
+
+-- A node of the tree, whose probability is `p[i]`.
+pub mid_node : (S : BoolDecoder → Type 0) (old cur new : VP8BitReader) (p : List ℕ) (i q bit : ℕ)
+    (x y : BoolM (ℤ × Bool))
+    → Mid S old p cur (get spec_prims (get_or p i 0) >>= λ b. if not b then x else y)
+    → get_elem? p i ≡ Some q → q < 2 ^ 8 → GetsBit cur q new bit → Keeps x → Keeps y
+    → Mid Started old p new (cond (eqb bit 0) x y)
+mid_node S old cur new p i q bit x y m at small gets kx ky =
+    let q_is : get_or p i 0 ≡ q = byte_is p i q at in
+    mid_read S old cur new p q bit (get spec_prims (get_or p i 0) >>= λ b. if not b then x else y)
+      (λ n. cond (eqb n 0) x y) m
+      (λ d. ap (λ t. (get spec_prims t >>= λ b. if not b then x else y) d) q_is ∙ node_eq q x y d)
+      small gets (λ n. keeps_cond (eqb n 0) x y kx ky)
+
+-- The same computation, written otherwise.
+pub mid_cong : (S : BoolDecoder → Type 0) (old cur : VP8BitReader) (p : List ℕ) (X X' : BoolM (ℤ × Bool))
+    → Mid S old p cur X → ((d : BoolDecoder) → X d ≡ X' d) → Mid S old p cur X'
+mid_cong S old cur p X X' m eq =
+    ( m.0
+    , m.1
+    , (λ d0 one rel open_.
+        let h = m.2 d0 one rel open_ in
+        (h.0, h.1, h.2, h.3 ∙ eq h.0))
+    , m.3
+    )
+
+-- At the end: the value is known.
+pub large_done : (old new : VP8BitReader) (p : List ℕ) (result val : ℤ)
+    → Mid Started old p new (pure (val, false)) → result ≡ val → GetsLarge old p new result
+large_done old new p result val m res =
+    ( m.0
+    , m.1
+    , (λ d0 one rel open_.
+        let h = m.2 d0 one rel open_ in
+        ( res ∙ sym (ap (λ t. t.0.0) h.3)
+        , ap (λ t. t.0.1) h.3
+        , subst (λ t. Rel new t) (sym (ap (λ t. t.1) h.3)) h.1
+        , subst (λ t. Started t) (sym (ap (λ t. t.1) h.3)) h.2
+        ))
+    , m.3
+    )
+
+-- The two bools that choose among the categories 3 to 6: `bit1`, `bit0`, `cat = 2 * bit1 + bit0`.
+mid_cat_at : (old new : VP8BitReader) (p : List ℕ) (cat c : ℕ) → cat ≤ 3 → cat ≡ c
+    → Mid Started old p new (tv_cat (7 + cat)) → Mid Started old p new (cat_rest c (cat_tab c) 0)
+mid_cat_at old new p cat c le same m =
+    subst (λ k. Mid Started old p new (cat_rest k (cat_tab k) 0)) same
+      (mid_cong Started old new p (tv_cat (7 + cat)) (cat_rest cat (cat_tab cat) 0) m (cat_is cat le))
+
+pub mid_cat : (S : BoolDecoder → Type 0) (old cur mid new : VP8BitReader) (p : List ℕ) (q8 q9 bit1 bit0 : ℕ)
+    → Mid S old p cur (tv_cat3456 p)
+    → get_elem? p 8 ≡ Some q8 → q8 < 2 ^ 8 → GetsBit cur q8 mid bit1
+    → get_elem? p (9 + bit1) ≡ Some q9 → q9 < 2 ^ 8 → GetsBit mid q9 new bit0
+    → Mid Started old p new (cat_rest (2 * bit1 + bit0) (cat_tab (2 * bit1 + bit0)) 0)
+mid_cat S old cur mid new p q8 q9 bit1 bit0 m at8 small8 gets8 at9 small9 gets9 =
+    let m1 = mid_node S old cur mid p 8 q8 bit1 (tv_cat34 p) (tv_cat56 p) m at8 small8 gets8 (keeps_34 p) (keeps_56 p) in
+    let c1 : (bit1 ≡ 0) ⊎ (bit1 ≡ 1) = omega (gets8.2) in
+    let c0 : (bit0 ≡ 0) ⊎ (bit0 ≡ 1) = omega (gets9.2) in
+    elim c1 [
+      inl z1 ↦
+        let m1z : Mid Started old p mid (tv_cat34 p) =
+            subst (λ n. Mid Started old p mid (cond (eqb n 0) (tv_cat34 p) (tv_cat56 p))) z1 m1 in
+        let at : get_elem? p 9 ≡ Some q9 = subst (λ n. get_elem? p (9 + n) ≡ Some q9) z1 at9 in
+        let m2 = mid_node Started old mid new p 9 q9 bit0 (tv_cat 7) (tv_cat 8) m1z at small9 gets9 (keeps_cat 7) (keeps_cat 8) in
+        elim c0 [
+          inl z0 ↦
+            mid_cat_at old new p 0 (2 * bit1 + bit0) omega (omega (z1, z0))
+              (subst (λ n. Mid Started old p new (cond (eqb n 0) (tv_cat 7) (tv_cat 8))) z0 m2)
+        | inr o0 ↦
+            mid_cat_at old new p 1 (2 * bit1 + bit0) omega (omega (z1, o0))
+              (subst (λ n. Mid Started old p new (cond (eqb n 0) (tv_cat 7) (tv_cat 8))) o0 m2)
+        ]
+    | inr o1 ↦
+        let m1o : Mid Started old p mid (tv_cat56 p) =
+            subst (λ n. Mid Started old p mid (cond (eqb n 0) (tv_cat34 p) (tv_cat56 p))) o1 m1 in
+        let at : get_elem? p 10 ≡ Some q9 = subst (λ n. get_elem? p (9 + n) ≡ Some q9) o1 at9 in
+        let m2 = mid_node Started old mid new p 10 q9 bit0 (tv_cat 9) (tv_cat 10) m1o at small9 gets9 (keeps_cat 9) (keeps_cat 10) in
+        elim c0 [
+          inl z0 ↦
+            mid_cat_at old new p 2 (2 * bit1 + bit0) omega (omega (o1, z0))
+              (subst (λ n. Mid Started old p new (cond (eqb n 0) (tv_cat 9) (tv_cat 10))) z0 m2)
+        | inr o0 ↦
+            mid_cat_at old new p 3 (2 * bit1 + bit0) omega (omega (o1, o0))
+              (subst (λ n. Mid Started old p new (cond (eqb n 0) (tv_cat 9) (tv_cat 10))) o0 m2)
+        ]
+    ]
+
+-- The loop of `GetLargeValue` over `tab = kCat3456[cat]`, at the index `i` with the value `v`.
+abbrev pub ReadsExtra : (old : VP8BitReader) (p : List ℕ) (cat : ℕ) (tab : List ℕ) (cur : VP8BitReader)
+    (v : ℤ) (i : ℕ) → Type 0
+ReadsExtra old p cat tab cur v i =
+    (cat ≤ 3) × (tab ≡ cat_tab cat)
+    × ((vn : ℕ) × (v ≡ pos vn) × Mid Started old p cur (cat_rest cat (drop i tab) vn))
+
+pub extra_start : (old cur : VP8BitReader) (p : List ℕ) (cat : ℕ) (tab : List ℕ) → cat ≤ 3 → tab ≡ cat_tab cat
+    → Mid Started old p cur (cat_rest cat (cat_tab cat) 0) → ReadsExtra old p cat tab cur (pos 0) 0
+extra_start old cur p cat tab le tab_is m =
+    (le, tab_is, (0, refl, subst (λ l. Mid Started old p cur (cat_rest cat l 0)) (sym tab_is) m))
+
+doubled : (vn bit : ℕ) → bit ≤ 1 → pos vn +ℤ (pos vn +ℤ wrap i32 (pos bit)) ≡ pos (2 * vn + bit)
+doubled vn bit small =
+    ap (λ t. pos vn +ℤ (pos vn +ℤ t)) (wrap_small bit (omega (small))) ∙ grind integers
+
+pub extra_next : (old cur new : VP8BitReader) (p : List ℕ) (cat : ℕ) (tab : List ℕ) (v v' : ℤ) (i i' q bit : ℕ)
+    → ReadsExtra old p cat tab cur v i
+    → get_elem? tab i ≡ Some q → q ≢ 0 → q < 2 ^ 8 → GetsBit cur q new bit
+    → v' ≡ v +ℤ (v +ℤ wrap i32 (pos bit)) → i' ≡ i + 1
+    → ReadsExtra old p cat tab new v' i'
+extra_next old cur new p cat tab v v' i i' q bit inv at some small gets v_is next =
+    let vn = inv.2.0 in
+    let m = mid_read Started old cur new p q bit (cat_rest cat (drop i tab) vn)
+              (λ n. cat_rest cat (drop i' tab) (2 * vn + n)) inv.2.2
+              (λ d. ap (λ r. ((pos (3 + 8 * 2 ^ cat + r.0), false), r.1)) (bits_step tab i i' q vn d at some next))
+              small gets (λ n. keeps_rest cat (drop i' tab) (2 * vn + n)) in
+    ( inv.0
+    , inv.1
+    , ( 2 * vn + bit
+      , v_is ∙ ap (λ t. t +ℤ (t +ℤ wrap i32 (pos bit))) inv.2.1 ∙ doubled vn bit gets.2
+      , m ) )
+
+cat_base : (cat vn : ℕ) → cat ≤ 3
+    → pos vn +ℤ (pos 3 +ℤ wrap i32 (pos 8 *ℤ pos (2 ^ cat))) ≡ pos (3 + 8 * 2 ^ cat + vn)
+cat_base zero vn le = grind integers
+cat_base (suc zero) vn le = grind integers
+cat_base (suc (suc zero)) vn le = grind integers
+cat_base (suc (suc (suc zero))) vn le = grind integers
+cat_base (suc (suc (suc (suc n)))) vn le = absurd (omega (le))
+
+pub extra_done : (old new : VP8BitReader) (p : List ℕ) (cat : ℕ) (tab : List ℕ) (v result : ℤ) (i q : ℕ)
+    → ReadsExtra old p cat tab new v i
+    → get_elem? tab i ≡ Some q → q ≡ 0
+    → result ≡ v +ℤ (pos 3 +ℤ wrap i32 (pos 8 *ℤ pos (2 ^ cat)))
+    → GetsLarge old p new result
+extra_done old new p cat tab v result i q inv at none res =
+    let vn = inv.2.0 in
+    large_done old new p result (pos (3 + 8 * 2 ^ cat + vn))
+      (mid_cong Started old new p (cat_rest cat (drop i tab) vn) (pure (pos (3 + 8 * 2 ^ cat + vn), false)) inv.2.2
+        (λ d. ap (λ r. ((pos (3 + 8 * 2 ^ cat + r.0), false), r.1)) (bits_stop tab i q vn d at none)))
+      (res ∙ ap (λ t. t +ℤ (pos 3 +ℤ wrap i32 (pos 8 *ℤ pos (2 ^ cat)))) inv.2.1 ∙ cat_base cat vn inv.0)
+
+-- The small values: `3 + bit`, `5 + bit`, `7 + 2 * bit1 + bit0` in `int`.
+pub small_sum : (a bit : ℕ) → bit ≤ 1 → pos a +ℤ wrap i32 (pos bit) ≡ pos (a + bit)
+small_sum a bit small = ap (λ t. pos a +ℤ t) (wrap_small bit (omega (small))) ∙ pos_add a bit
+
+pub small_sum2 : (bit1 bit0 : ℕ) → bit1 ≤ 1 → bit0 ≤ 1
+    → (pos 7 +ℤ (pos 2 *ℤ wrap i32 (pos bit1))) +ℤ wrap i32 (pos bit0) ≡ pos (7 + 2 * bit1 + bit0)
+small_sum2 bit1 bit0 small1 small0 =
+    ap (λ t. (pos 7 +ℤ (pos 2 *ℤ t)) +ℤ wrap i32 (pos bit0)) (wrap_small bit1 (omega (small1)))
+    ∙ ap (λ t. (pos 7 +ℤ (pos 2 *ℤ pos bit1)) +ℤ t) (wrap_small bit0 (omega (small0)))
+    ∙ grind integers
+
+-- A node where `VP8GetBit` gave 0, and one where it did not.
+pub node_zero : (S : BoolDecoder → Type 0) (old cur new : VP8BitReader) (p : List ℕ) (i q bit : ℕ)
+    (x y : BoolM (ℤ × Bool))
+    → Mid S old p cur (get spec_prims (get_or p i 0) >>= λ b. if not b then x else y)
+    → get_elem? p i ≡ Some q → q < 2 ^ 8 → GetsBit cur q new bit → bit ≡ 0 → Keeps x → Keeps y
+    → Mid Started old p new x
+node_zero S old cur new p i q bit x y m at small gets none kx ky =
+    subst (λ n. Mid Started old p new (cond (eqb n 0) x y)) none (mid_node S old cur new p i q bit x y m at small gets kx ky)
+
+pub node_one : (S : BoolDecoder → Type 0) (old cur new : VP8BitReader) (p : List ℕ) (i q bit : ℕ)
+    (x y : BoolM (ℤ × Bool))
+    → Mid S old p cur (get spec_prims (get_or p i 0) >>= λ b. if not b then x else y)
+    → get_elem? p i ≡ Some q → q < 2 ^ 8 → GetsBit cur q new bit → bit ≢ 0 → Keeps x → Keeps y
+    → Mid Started old p new y
+node_one S old cur new p i q bit x y m at small gets some kx ky =
+    let one : bit ≡ 1 = omega (some, gets.2) in
+    subst (λ n. Mid Started old p new (cond (eqb n 0) x y)) one (mid_node S old cur new p i q bit x y m at small gets kx ky)
+
+-- ---- `GetCoeffsFast`
+
+-- libwebp's probabilities of one type, `bands` (`dec->proba.bands[t]`) with `bands_ptr`
+-- (`dec->proba.bands_ptr[t]`), against the specification's flat table `probs`, in which that type
+-- starts at `tp`: `bands_ptr[n]` is the band of the coefficient `n` (the specification's
+-- `bands_x[n]` is `33 * band`), and `bands[b].probas[ctx]` is the row of eleven probabilities at
+-- `tp + 33 * b + 11 * ctx`.
+abbrev pub SameProbs : (probs : List ℕ) (tp : ℕ) (bands : List VP8BandProbas) (bands_ptr : List ℕ) → Type 0
+SameProbs probs tp bands bands_ptr =
+    ((n b : ℕ) → n < 16 → get_elem? bands_ptr n ≡ Some b → get_or bands_x n 0 ≡ 33 * b)
+    × ((b ctx : ℕ) (band : VP8BandProbas) (p : List ℕ) → get_elem? bands b ≡ Some band
+        → get_elem? band.probas ctx ≡ Some p → p ≡ row probs (tp + 33 * b + 11 * ctx))
+
+-- The dequantization factors `(dc, ac)` of the specification, from libwebp's `quant_t`.
+abbrev pub dqf_of : List ℤ → ℤ × ℤ
+dqf_of dq = (get_or dq 0 (pos 0), get_or dq 1 (pos 0))
+
+-- The specification's tokens of the block: from the coefficient `n0`, in the context `ctx`,
+-- into `out0` (the sixteen coefficients are `out0[0 .. 16)`).
+abbrev pub block_start : (ctx : ℕ) (dq : List ℤ) (n0 : ℕ) (out0 : List ℤ) (probs : List ℕ) (tp : ℕ)
+    → BoolM (ℕ × List ℤ)
+block_start ctx dq n0 out0 probs tp =
+    block_tokens spec_prims probs tp (dqf_of dq) 0 17 n0 (tp + ctx * 11 + get_or bands_x n0 0) false out0
+
+-- `GetCoeffsFast(br, prob, ctx, dq, n, out)`: where the token partition is not exhausted
+-- afterwards (`eof` is false), `out` holds the specification's coefficients, the reader is where
+-- the specification's decoder is, and the result is the specification's last position `c`,
+-- except that libwebp returns 16 where the specification stops at `c = 15` after a token (or a
+-- zero) at the last position. Where the function set `eof`, the specification's partition is used up
+-- after the block (`Spent`): the last clause.
+abbrev pub GetsCoeffs : (old : VP8BitReader) (bands : List VP8BandProbas) (bands_ptr : List ℕ) (ctx : ℕ)
+    (dq : List ℤ) (n : ℕ) (out_old : List ℤ) (new : VP8BitReader) (out_new : List ℤ) (result : ℕ) → Type 0
+GetsCoeffs old bands bands_ptr ctx dq n out_old new out_new result =
+    (new.buf.now ≡ old.buf.now)
+    × (old.eof ≡ true → new.eof ≡ true)
+    × (length out_new ≡ length out_old)
+    × (result ≤ 16)
+    × ((d : BoolDecoder) (probs : List ℕ) (tp : ℕ) → Rel old d → SameProbs probs tp bands bands_ptr → n < 16
+        → new.eof ≡ false
+        → (out_new ≡ (block_start ctx dq n out_old probs tp d).0.1)
+          × (min result 15 ≡ (block_start ctx dq n out_old probs tp d).0.0)
+          × Rel new (block_start ctx dq n out_old probs tp d).1)
+    × ((d : BoolDecoder) (probs : List ℕ) (tp : ℕ) → Rel old d → SameProbs probs tp bands bands_ptr → n < 16
+        → old.eof ≡ false → new.eof ≡ true → Spent (block_start ctx dq n out_old probs tp d).1)
+
+-- In the middle of `GetCoeffsFast`: the reader is `cur`, the probabilities at hand are `p`,
+-- and what is left of the specification's block is `X`, from a decoder of the specification that
+-- `cur` is related to (and that satisfies `S`), with `p` the row at `at` of the specification's
+-- table. `start` is the specification's block from the entry of the function.
+abbrev pub MidC : (S : BoolDecoder → Type 0) (old : VP8BitReader) (bands : List VP8BandProbas)
+    (bands_ptr : List ℕ) (n0 : ℕ) (start : (probs : List ℕ) (tp : ℕ) → BoolM (ℕ × List ℤ))
+    (cur : VP8BitReader) (p : List ℕ) (X : (probs : List ℕ) (tp at : ℕ) → BoolM (ℕ × List ℤ)) → Type 0
+MidC S old bands bands_ptr n0 start cur p X =
+    (cur.buf.now ≡ old.buf.now)
+    × (old.eof ≡ true → cur.eof ≡ true)
+    × ((d : BoolDecoder) (probs : List ℕ) (tp : ℕ) → Rel old d → SameProbs probs tp bands bands_ptr → n0 < 16
+        → cur.eof ≡ false
+        → (dc : BoolDecoder) × (at : ℕ) × Rel cur dc × S dc × (p ≡ row probs at)
+          × (start probs tp d ≡ X probs tp at dc))
+    × ((d : BoolDecoder) (probs : List ℕ) (tp : ℕ) → Rel old d → SameProbs probs tp bands bands_ptr → n0 < 16
+        → old.eof ≡ false → cur.eof ≡ true → Spent (start probs tp d).1)
+
+-- What is left: at `DO_WHILE` (before the bool at `p[0]`), at `CHECK_0_` (before `p[1]`), at a
+-- token that is not zero (before `p[2]`), before its sign, after its sign, and at the end.
+abbrev pub XTop : (dq : List ℤ) (n0 n : ℕ) (out : List ℤ) (probs : List ℕ) (tp at : ℕ) → BoolM (ℕ × List ℤ)
+XTop dq n0 n out probs tp at =
+    block_tokens spec_prims probs tp (dqf_of dq) 0 (suc (16 + n0 - n)) n at false out
+
+abbrev pub XZero : (dq : List ℤ) (n0 n : ℕ) (out : List ℤ) (probs : List ℕ) (tp at : ℕ) → BoolM (ℕ × List ℤ)
+XZero dq n0 n out probs tp at =
+    block_tokens spec_prims probs tp (dqf_of dq) 0 (suc (16 + n0 - n)) n at true out
+
+abbrev pub XValue : (dq : List ℤ) (n0 n : ℕ) (out : List ℤ) (probs : List ℕ) (tp at : ℕ) → BoolM (ℕ × List ℤ)
+XValue dq n0 n out probs tp at = bt_value probs tp (dqf_of dq) 0 (16 + n0 - n) n at out
+
+abbrev pub XSign : (dq : List ℤ) (n0 n : ℕ) (out : List ℤ) (val : ℤ) (is_one : Bool) (probs : List ℕ)
+    (tp at : ℕ) → BoolM (ℕ × List ℤ)
+XSign dq n0 n out val is_one probs tp at = bt_sign probs tp (dqf_of dq) 0 (16 + n0 - n) n out val is_one
+
+abbrev pub XAfter : (dq : List ℤ) (n0 n : ℕ) (out : List ℤ) (sv : ℤ) (is_one : Bool) (probs : List ℕ)
+    (tp at : ℕ) → BoolM (ℕ × List ℤ)
+XAfter dq n0 n out sv is_one probs tp at = bt_after probs tp (dqf_of dq) 0 (16 + n0 - n) n out sv is_one
+
+abbrev pub XDone : (c : ℕ) (out : List ℤ) (probs : List ℕ) (tp at : ℕ) → BoolM (ℕ × List ℤ)
+XDone c out probs tp at = pure (c, out)
+
+-- At the entry: `p = &prob[n]->probas[ctx]`.
+pub coeffs_start : (old : VP8BitReader) (bands : List VP8BandProbas) (bands_ptr : List ℕ) (ctx : ℕ)
+    (dq : List ℤ) (n0 : ℕ) (out0 : List ℤ) (b : ℕ) (band : VP8BandProbas) (p : List ℕ)
+    → get_elem? bands_ptr n0 ≡ Some b → get_elem? bands b ≡ Some band → get_elem? band.probas ctx ≡ Some p
+    → MidC Any old bands bands_ptr n0 (block_start ctx dq n0 out0) old p (XTop dq n0 n0 out0)
+coeffs_start old bands bands_ptr ctx dq n0 out0 b band p at_ptr at_band at_p =
+    ( refl
+    , (λ shut. shut)
+    , (λ d probs tp rel same lt open_.
+        let fuel : 17 ≡ suc (16 + n0 - n0) = omega in
+        let at_is : tp + ctx * 11 + get_or bands_x n0 0 ≡ tp + 33 * b + 11 * ctx = omega (same.0 n0 b lt at_ptr) in
+        ( d
+        , tp + 33 * b + 11 * ctx
+        , rel
+        , tt
+        , same.1 b ctx band p at_band at_p
+        , ap (λ f. block_tokens spec_prims probs tp (dqf_of dq) 0 f n0 (tp + ctx * 11 + get_or bands_x n0 0) false out0 d) fuel
+          ∙ ap (λ a. block_tokens spec_prims probs tp (dqf_of dq) 0 (suc (16 + n0 - n0)) n0 a false out0 d) at_is
+        ))
+    , (λ d probs tp rel same lt start_ shut. absurd (grind (start_, shut)))
+    )
+
+-- Nothing is claimed for `n0 ≥ 16`.
+pub coeffs_none : (old : VP8BitReader) (bands : List VP8BandProbas) (bands_ptr : List ℕ) (n0 : ℕ)
+    (start : (probs : List ℕ) (tp : ℕ) → BoolM (ℕ × List ℤ)) (p : List ℕ)
+    (X : (probs : List ℕ) (tp at : ℕ) → BoolM (ℕ × List ℤ)) → 16 ≤ n0
+    → MidC Any old bands bands_ptr n0 start old p X
+coeffs_none old bands bands_ptr n0 start p X ge =
+    (refl, (λ shut. shut), (λ d probs tp rel same lt open_. absurd (omega (lt, ge))),
+      (λ d probs tp rel same lt start_ shut. absurd (grind (start_, shut))))
+
+pub midc_any : (S : BoolDecoder → Type 0) (old : VP8BitReader) (bands : List VP8BandProbas)
+    (bands_ptr : List ℕ) (n0 : ℕ) (start : (probs : List ℕ) (tp : ℕ) → BoolM (ℕ × List ℤ))
+    (cur : VP8BitReader) (p : List ℕ) (X : (probs : List ℕ) (tp at : ℕ) → BoolM (ℕ × List ℤ))
+    → MidC S old bands bands_ptr n0 start cur p X → MidC Any old bands bands_ptr n0 start cur p X
+midc_any S old bands bands_ptr n0 start cur p X m =
+    ( m.0
+    , m.1
+    , (λ d probs tp rel same lt open_.
+        let h = m.2 d probs tp rel same lt open_ in
+        (h.0, h.1, h.2, tt, h.4, h.5))
+    , m.3
+    )
+
+-- One `VP8GetBit(br, p[i])`, where the specification goes on with `Y` of the bool.
+pub midc_read : (S : BoolDecoder → Type 0) (old : VP8BitReader) (bands : List VP8BandProbas)
+    (bands_ptr : List ℕ) (n0 : ℕ) (start : (probs : List ℕ) (tp : ℕ) → BoolM (ℕ × List ℤ))
+    (cur new : VP8BitReader) (p : List ℕ) (i q bit : ℕ)
+    (X : (probs : List ℕ) (tp at : ℕ) → BoolM (ℕ × List ℤ))
+    (Y : ℕ → (probs : List ℕ) (tp at : ℕ) → BoolM (ℕ × List ℤ))
+    → MidC S old bands bands_ptr n0 start cur p X
+    → get_elem? p i ≡ Some q → q < 2 ^ 8 → GetsBit cur q new bit
+    → ((probs : List ℕ) (tp at : ℕ) (d : BoolDecoder)
+        → X probs tp at d
+          ≡ Y (bool_to_nat (bool_get d (get_or (row probs at) i 0)).0) probs tp at
+              (bool_get d (get_or (row probs at) i 0)).1)
+    → ((k : ℕ) (probs : List ℕ) (tp at : ℕ) → Keeps (Y k probs tp at))
+    → MidC Started old bands bands_ptr n0 start new p (Y bit)
+midc_read S old bands bands_ptr n0 start cur new p i q bit X Y m at_ small gets eq keeps =
+    ( gets.0 ∙ m.0
+    , (λ shut. gets.1 (m.1 shut))
+    , (λ d probs tp rel same lt open_.
+        let before : cur.eof ≡ false = open_before cur new gets.1 open_ in
+        let h = m.2 d probs tp rel same lt before in
+        let q_is : get_or (row probs h.1) i 0 ≡ q = ap (λ l. get_or l i 0) (sym h.4) ∙ byte_is p i q at_ in
+        let g = gets_open cur new q bit gets h.0 h.2 (omega (small)) open_ in
+        ( (bool_get h.0 q).1
+        , h.1
+        , g.1
+        , g.2
+        , h.4
+        , h.5
+          ∙ eq probs tp h.1 h.0
+          ∙ ap (λ t. Y (bool_to_nat (bool_get h.0 t).0) probs tp h.1 (bool_get h.0 t).1) q_is
+          ∙ ap (λ k. Y k probs tp h.1 (bool_get h.0 q).1) (sym g.0)
+        ))
+    , (λ d probs tp rel same lt start_ shut.
+        elim (open_or_shut cur.eof) [
+          inl gone ↦ m.3 d probs tp rel same lt start_ gone
+        | inr still ↦
+            (let h = m.2 d probs tp rel same lt still in
+             let q' = get_or (row probs h.1) i 0 in
+             let q_is : q ≡ q' = sym (ap (λ l. get_or l i 0) (sym h.4) ∙ byte_is p i q at_) in
+             let sp = gets_shut cur new q bit gets h.0 h.2 (omega (small)) still shut in
+             subst (λ (t : (ℕ × List ℤ) × BoolDecoder). Spent t.1) (sym (h.5 ∙ eq probs tp h.1 h.0))
+               (keeps (bool_to_nat (bool_get h.0 q').0) probs tp h.1 (bool_get h.0 q').1
+                 (subst (λ t. Spent (bool_get h.0 t).1) q_is sp)))
+        ])
+    )
+
+-- Other probabilities at hand: `p' = bands[b].probas[cx]`, and the same computation written
+-- with that row.
+pub midc_row : (S : BoolDecoder → Type 0) (old : VP8BitReader) (bands : List VP8BandProbas)
+    (bands_ptr : List ℕ) (n0 : ℕ) (start : (probs : List ℕ) (tp : ℕ) → BoolM (ℕ × List ℤ))
+    (cur : VP8BitReader) (p p' : List ℕ) (b cx : ℕ) (band : VP8BandProbas)
+    (X X' : (probs : List ℕ) (tp at : ℕ) → BoolM (ℕ × List ℤ))
+    → MidC S old bands bands_ptr n0 start cur p X
+    → get_elem? bands b ≡ Some band → get_elem? band.probas cx ≡ Some p'
+    → ((probs : List ℕ) (tp at : ℕ) (d : BoolDecoder) → SameProbs probs tp bands bands_ptr
+        → X probs tp at d ≡ X' probs tp (tp + 33 * b + 11 * cx) d)
+    → MidC S old bands bands_ptr n0 start cur p' X'
+midc_row S old bands bands_ptr n0 start cur p p' b cx band X X' m at_band at_p eq =
+    ( m.0
+    , m.1
+    , (λ d probs tp rel same lt open_.
+        let h = m.2 d probs tp rel same lt open_ in
+        ( h.0
+        , tp + 33 * b + 11 * cx
+        , h.2
+        , h.3
+        , same.1 b cx band p' at_band at_p
+        , h.5 ∙ eq probs tp h.1 h.0 same
+        ))
+    , m.3
+    )
+
+-- `DO_WHILE`: the bool at `p[0]` was 0, the block is finished; or it was not.
+pub top_stop : (S : BoolDecoder → Type 0) (old : VP8BitReader) (bands : List VP8BandProbas)
+    (bands_ptr : List ℕ) (n0 : ℕ) (start : (probs : List ℕ) (tp : ℕ) → BoolM (ℕ × List ℤ))
+    (cur new : VP8BitReader) (p : List ℕ) (dq : List ℤ) (n : ℕ) (out : List ℤ) (q bit : ℕ)
+    → MidC S old bands bands_ptr n0 start cur p (XTop dq n0 n out)
+    → get_elem? p 0 ≡ Some q → q < 2 ^ 8 → GetsBit cur q new bit → bit ≡ 0
+    → MidC Started old bands bands_ptr n0 start new p (XDone n out)
+top_stop S old bands bands_ptr n0 start cur new p dq n out q bit m at_ small gets none =
+    subst (λ k. MidC Started old bands bands_ptr n0 start new p
+                  (λ probs tp at. cond (eqb k 0) (pure (n, out)) (XZero dq n0 n out probs tp at)))
+      none
+      (midc_read S old bands bands_ptr n0 start cur new p 0 q bit (XTop dq n0 n out)
+        (λ k probs tp at. cond (eqb k 0) (pure (n, out)) (XZero dq n0 n out probs tp at))
+        m at_ small gets
+        (λ probs tp at d. bt_top probs tp (dqf_of dq) 0 (16 + n0 - n) n at out d)
+        (λ k probs tp at. keeps_cond (eqb k 0) (pure (n, out)) (XZero dq n0 n out probs tp at) (λ e x. x)
+          (keeps_block probs tp (dqf_of dq) 0 (suc (16 + n0 - n)) n at true out)))
+
+pub top_go : (S : BoolDecoder → Type 0) (old : VP8BitReader) (bands : List VP8BandProbas)
+    (bands_ptr : List ℕ) (n0 : ℕ) (start : (probs : List ℕ) (tp : ℕ) → BoolM (ℕ × List ℤ))
+    (cur new : VP8BitReader) (p : List ℕ) (dq : List ℤ) (n : ℕ) (out : List ℤ) (q bit : ℕ)
+    → MidC S old bands bands_ptr n0 start cur p (XTop dq n0 n out)
+    → get_elem? p 0 ≡ Some q → q < 2 ^ 8 → GetsBit cur q new bit → bit ≢ 0
+    → MidC Started old bands bands_ptr n0 start new p (XZero dq n0 n out)
+top_go S old bands bands_ptr n0 start cur new p dq n out q bit m at_ small gets some =
+    let one : bit ≡ 1 = omega (some, gets.2) in
+    subst (λ k. MidC Started old bands bands_ptr n0 start new p
+                  (λ probs tp at. cond (eqb k 0) (pure (n, out)) (XZero dq n0 n out probs tp at)))
+      one
+      (midc_read S old bands bands_ptr n0 start cur new p 0 q bit (XTop dq n0 n out)
+        (λ k probs tp at. cond (eqb k 0) (pure (n, out)) (XZero dq n0 n out probs tp at))
+        m at_ small gets
+        (λ probs tp at d. bt_top probs tp (dqf_of dq) 0 (16 + n0 - n) n at out d)
+        (λ k probs tp at. keeps_cond (eqb k 0) (pure (n, out)) (XZero dq n0 n out probs tp at) (λ e x. x)
+          (keeps_block probs tp (dqf_of dq) 0 (suc (16 + n0 - n)) n at true out)))
+
+-- `CHECK_0_`: the bool at `p[1]`.
+abbrev pub YZero : (dq : List ℤ) (n0 n : ℕ) (out : List ℤ) → ℕ → (probs : List ℕ) (tp at : ℕ)
+    → BoolM (ℕ × List ℤ)
+YZero dq n0 n out k probs tp at =
+    cond (eqb k 0)
+      (if ltb n 15 then
+        block_tokens spec_prims probs tp (dqf_of dq) 0 (16 + n0 - n) (n + 1) (tp + get_or bands_x (n + 1) 0) true out
+        else pure (n, out))
+      (XValue dq n0 n out probs tp at)
+
+zero_read : (S : BoolDecoder → Type 0) (old : VP8BitReader) (bands : List VP8BandProbas)
+    (bands_ptr : List ℕ) (n0 : ℕ) (start : (probs : List ℕ) (tp : ℕ) → BoolM (ℕ × List ℤ))
+    (cur new : VP8BitReader) (p : List ℕ) (dq : List ℤ) (n : ℕ) (out : List ℤ) (q bit : ℕ)
+    → MidC S old bands bands_ptr n0 start cur p (XZero dq n0 n out)
+    → get_elem? p 1 ≡ Some q → q < 2 ^ 8 → GetsBit cur q new bit
+    → MidC Started old bands bands_ptr n0 start new p (YZero dq n0 n out bit)
+zero_read S old bands bands_ptr n0 start cur new p dq n out q bit m at_ small gets =
+    midc_read S old bands bands_ptr n0 start cur new p 1 q bit (XZero dq n0 n out) (YZero dq n0 n out)
+      m at_ small gets (λ probs tp at d. bt_zero probs tp (dqf_of dq) 0 (16 + n0 - n) n at out d)
+      (λ k probs tp at.
+        keeps_cond (eqb k 0)
+          (if ltb n 15 then
+            block_tokens spec_prims probs tp (dqf_of dq) 0 (16 + n0 - n) (n + 1) (tp + get_or bands_x (n + 1) 0) true out
+            else pure (n, out))
+          (XValue dq n0 n out probs tp at)
+          (keeps_if (ltb n 15)
+            (block_tokens spec_prims probs tp (dqf_of dq) 0 (16 + n0 - n) (n + 1) (tp + get_or bands_x (n + 1) 0) true out)
+            (pure (n, out))
+            (keeps_block probs tp (dqf_of dq) 0 (16 + n0 - n) (n + 1) (tp + get_or bands_x (n + 1) 0) true out) (λ e x. x))
+          (keeps_bt_value probs tp (dqf_of dq) 0 (16 + n0 - n) n at out))
+
+-- It was 0, and the next position `n'` is in the block: `p' = &prob[n']->probas[0]`.
+pub zero_next : (S : BoolDecoder → Type 0) (old : VP8BitReader) (bands : List VP8BandProbas)
+    (bands_ptr : List ℕ) (n0 : ℕ) (start : (probs : List ℕ) (tp : ℕ) → BoolM (ℕ × List ℤ))
+    (cur new : VP8BitReader) (p p' : List ℕ) (dq : List ℤ) (n n' : ℕ) (out : List ℤ) (q bit b : ℕ)
+    (band : VP8BandProbas)
+    → MidC S old bands bands_ptr n0 start cur p (XZero dq n0 n out)
+    → get_elem? p 1 ≡ Some q → q < 2 ^ 8 → GetsBit cur q new bit → bit ≡ 0
+    → n' ≡ n + 1 → n' < 16
+    → get_elem? bands_ptr n' ≡ Some b → get_elem? bands b ≡ Some band → get_elem? band.probas 0 ≡ Some p'
+    → MidC Started old bands bands_ptr n0 start new p' (XZero dq n0 n' out)
+zero_next S old bands bands_ptr n0 start cur new p p' dq n n' out q bit b band m at_ small gets none next lt
+    at_ptr at_band at_p =
+    let m1 : MidC Started old bands bands_ptr n0 start new p (YZero dq n0 n out 0) =
+        subst (λ k. MidC Started old bands bands_ptr n0 start new p (YZero dq n0 n out k)) none
+          (zero_read S old bands bands_ptr n0 start cur new p dq n out q bit m at_ small gets) in
+    midc_row Started old bands bands_ptr n0 start new p p' b 0 band (YZero dq n0 n out 0) (XZero dq n0 n' out)
+      m1 at_band at_p
+      (λ probs tp at d same.
+        let few : n < 15 = omega (next, lt) in
+        let fuel : 16 + n0 - n ≡ suc (16 + n0 - n') = omega (next, lt) in
+        let at_is : tp + get_or bands_x n' 0 ≡ tp + 33 * b + 11 * 0 = omega (same.0 n' b lt at_ptr) in
+        ap (λ g. g d) (zero_more probs tp (dqf_of dq) 0 (16 + n0 - n) n out few)
+        ∙ ap (λ k. block_tokens spec_prims probs tp (dqf_of dq) 0 (16 + n0 - n) k (tp + get_or bands_x k 0) true out d)
+            (sym next)
+        ∙ ap (λ f. block_tokens spec_prims probs tp (dqf_of dq) 0 f n' (tp + get_or bands_x n' 0) true out d) fuel
+        ∙ ap (λ a. block_tokens spec_prims probs tp (dqf_of dq) 0 (suc (16 + n0 - n')) n' a true out d) at_is)
+
+-- It was 0 at the last position: the block is finished ("for malformed input").
+pub zero_end : (S : BoolDecoder → Type 0) (old : VP8BitReader) (bands : List VP8BandProbas)
+    (bands_ptr : List ℕ) (n0 : ℕ) (start : (probs : List ℕ) (tp : ℕ) → BoolM (ℕ × List ℤ))
+    (cur new : VP8BitReader) (p : List ℕ) (dq : List ℤ) (n n' : ℕ) (out : List ℤ) (q bit : ℕ)
+    → MidC S old bands bands_ptr n0 start cur p (XZero dq n0 n out)
+    → get_elem? p 1 ≡ Some q → q < 2 ^ 8 → GetsBit cur q new bit → bit ≡ 0
+    → n' ≡ n + 1 → n' ≡ 16
+    → MidC Started old bands bands_ptr n0 start new p (XDone 15 out)
+zero_end S old bands bands_ptr n0 start cur new p dq n n' out q bit m at_ small gets none next last =
+    let m1 : MidC Started old bands bands_ptr n0 start new p (YZero dq n0 n out 0) =
+        subst (λ k. MidC Started old bands bands_ptr n0 start new p (YZero dq n0 n out k)) none
+          (zero_read S old bands bands_ptr n0 start cur new p dq n out q bit m at_ small gets) in
+    ( m1.0
+    , m1.1
+    , (λ d probs tp rel same lt open_.
+        let h = m1.2 d probs tp rel same lt open_ in
+        ( h.0, h.1, h.2, h.3, h.4
+        , h.5 ∙ ap (λ g. g h.0) (zero_last probs tp (dqf_of dq) 0 (16 + n0 - n) n out (omega (next, last)))
+        ))
+    , m1.3
+    )
+
+-- It was not 0: a token with a value.
+pub zero_exit : (S : BoolDecoder → Type 0) (old : VP8BitReader) (bands : List VP8BandProbas)
+    (bands_ptr : List ℕ) (n0 : ℕ) (start : (probs : List ℕ) (tp : ℕ) → BoolM (ℕ × List ℤ))
+    (cur new : VP8BitReader) (p : List ℕ) (dq : List ℤ) (n : ℕ) (out : List ℤ) (q bit : ℕ)
+    → MidC S old bands bands_ptr n0 start cur p (XZero dq n0 n out)
+    → get_elem? p 1 ≡ Some q → q < 2 ^ 8 → GetsBit cur q new bit → bit ≢ 0
+    → MidC Started old bands bands_ptr n0 start new p (XValue dq n0 n out)
+zero_exit S old bands bands_ptr n0 start cur new p dq n out q bit m at_ small gets some =
+    let one : bit ≡ 1 = omega (some, gets.2) in
+    subst (λ k. MidC Started old bands bands_ptr n0 start new p (YZero dq n0 n out k)) one
+      (zero_read S old bands bands_ptr n0 start cur new p dq n out q bit m at_ small gets)
+
+-- The bool at `p[2]` was 0: `ONE_TOKEN`, the value is 1.
+pub value_one : (S : BoolDecoder → Type 0) (old : VP8BitReader) (bands : List VP8BandProbas)
+    (bands_ptr : List ℕ) (n0 : ℕ) (start : (probs : List ℕ) (tp : ℕ) → BoolM (ℕ × List ℤ))
+    (cur new : VP8BitReader) (p : List ℕ) (dq : List ℤ) (n : ℕ) (out : List ℤ) (q bit : ℕ)
+    → MidC S old bands bands_ptr n0 start cur p (XValue dq n0 n out)
+    → get_elem? p 2 ≡ Some q → q < 2 ^ 8 → GetsBit cur q new bit → bit ≡ 0
+    → MidC Started old bands bands_ptr n0 start new p (XSign dq n0 n out (pos 1) true)
+value_one S old bands bands_ptr n0 start cur new p dq n out q bit m at_ small gets none =
+    ( gets.0 ∙ m.0
+    , (λ shut. gets.1 (m.1 shut))
+    , (λ d probs tp rel same lt open_.
+        let before : cur.eof ≡ false = open_before cur new gets.1 open_ in
+        let h = m.2 d probs tp rel same lt before in
+        let r = row probs h.1 in
+        let q_is : get_or r 2 0 ≡ q = ap (λ l. get_or l 2 0) (sym h.4) ∙ byte_is p 2 q at_ in
+        let g = gets_open cur new q bit gets h.0 h.2 (omega (small)) open_ in
+        let zero_ : (bool_get h.0 (get_or r 2 0)).0 ≡ false =
+            ap (λ t. (bool_get h.0 t).0) q_is ∙ nat_false (bool_get h.0 q).0 (sym g.0 ∙ none) in
+        let tv = tv_one r h.0 zero_ in
+        ( (bool_get h.0 q).1
+        , h.1
+        , g.1
+        , g.2
+        , h.4
+        , h.5
+          ∙ bt_value_is probs tp (dqf_of dq) 0 (16 + n0 - n) n h.1 out h.0
+          ∙ ap (λ t. bt_sign probs tp (dqf_of dq) 0 (16 + n0 - n) n out t.0.0 t.0.1 t.1) tv
+          ∙ ap (λ t. bt_sign probs tp (dqf_of dq) 0 (16 + n0 - n) n out (pos 1) true (bool_get h.0 t).1) q_is
+        ))
+    , (λ d probs tp rel same lt start_ shut.
+        elim (open_or_shut cur.eof) [
+          inl gone ↦ m.3 d probs tp rel same lt start_ gone
+        | inr still ↦
+            (let h = m.2 d probs tp rel same lt still in
+             let r = row probs h.1 in
+             let q_is : get_or r 2 0 ≡ q = ap (λ l. get_or l 2 0) (sym h.4) ∙ byte_is p 2 q at_ in
+             let g : (bit ≡ bool_to_nat (bool_get h.0 q).0) × Spent (bool_get h.0 q).1 =
+                 gets_shut_is cur new q bit gets h.0 h.2 (omega (small)) still shut in
+             let zero_ : (bool_get h.0 (get_or r 2 0)).0 ≡ false =
+                 ap (λ t. (bool_get h.0 t).0) q_is ∙ nat_false (bool_get h.0 q).0 (sym g.0 ∙ none) in
+             let tv = tv_one r h.0 zero_ in
+             subst (λ (t : (ℕ × List ℤ) × BoolDecoder). Spent t.1)
+               (sym (h.5
+                 ∙ bt_value_is probs tp (dqf_of dq) 0 (16 + n0 - n) n h.1 out h.0
+                 ∙ ap (λ t. bt_sign probs tp (dqf_of dq) 0 (16 + n0 - n) n out t.0.0 t.0.1 t.1) tv
+                 ∙ ap (λ t. bt_sign probs tp (dqf_of dq) 0 (16 + n0 - n) n out (pos 1) true (bool_get h.0 t).1) q_is))
+               (keeps_sign probs tp (dqf_of dq) 0 (16 + n0 - n) n out (pos 1) true (bool_get h.0 q).1 g.1))
+        ])
+    )
+
+-- A token that is used up after its first bool is used up after the others.
+value_after : (p : List ℕ) (d : BoolDecoder) → (bool_get d (get_or p 2 0)).0 ≡ true → Spent (bool_get d (get_or p 2 0)).1
+    → Spent (token_value spec_prims p 0 d).1
+value_after p d one s =
+    subst (λ (t : (ℤ × Bool) × BoolDecoder). Spent t.1)
+      (sym (ap (λ f. f d) (token_value_is p)
+            ∙ bind_get (get_or p 2 0) (λ b. if not b then pure (pos 1, true) else tv_large p) d
+            ∙ ap (λ b. (if not b then pure (pos 1, true) else tv_large p) (bool_get d (get_or p 2 0)).1) one))
+      (keeps_large p (bool_get d (get_or p 2 0)).1 s)
+
+-- It was not 0: `GetLargeValue`.
+pub value_large : (S : BoolDecoder → Type 0) (old : VP8BitReader) (bands : List VP8BandProbas)
+    (bands_ptr : List ℕ) (n0 : ℕ) (start : (probs : List ℕ) (tp : ℕ) → BoolM (ℕ × List ℤ))
+    (cur mid new : VP8BitReader) (p : List ℕ) (dq : List ℤ) (n : ℕ) (out : List ℤ) (q bit : ℕ) (v : ℤ)
+    → MidC S old bands bands_ptr n0 start cur p (XValue dq n0 n out)
+    → get_elem? p 2 ≡ Some q → q < 2 ^ 8 → GetsBit cur q mid bit → bit ≢ 0 → GetsLarge mid p new v
+    → MidC Started old bands bands_ptr n0 start new p (XSign dq n0 n out v false)
+value_large S old bands bands_ptr n0 start cur mid new p dq n out q bit v m at_ small gets some large =
+    ( large.0 ∙ gets.0 ∙ m.0
+    , (λ shut. large.1 (gets.1 (m.1 shut)))
+    , (λ d probs tp rel same lt open_.
+        let mid_open : mid.eof ≡ false = open_before mid new large.1 open_ in
+        let before : cur.eof ≡ false = open_before cur mid gets.1 mid_open in
+        let h = m.2 d probs tp rel same lt before in
+        let p2 : q ≡ get_or p 2 0 = sym (byte_is p 2 q at_) in
+        let g = gets_open cur mid q bit gets h.0 h.2 (omega (small)) mid_open in
+        let one : (bool_get h.0 (get_or p 2 0)).0 ≡ true =
+            ap (λ t. (bool_get h.0 t).0) (sym p2) ∙ nat_true (bool_get h.0 q).0 (λ z. some (g.0 ∙ z)) in
+        let rel_mid : Rel mid (bool_get h.0 (get_or p 2 0)).1 = subst (λ t. Rel mid (bool_get h.0 t).1) p2 g.1 in
+        let l = large.2 h.0 one rel_mid open_ in
+        let tv = token_value spec_prims p 0 h.0 in
+        ( tv.1
+        , h.1
+        , l.2
+        , l.3
+        , h.4
+        , h.5
+          ∙ bt_value_is probs tp (dqf_of dq) 0 (16 + n0 - n) n h.1 out h.0
+          ∙ ap (λ r. bt_sign probs tp (dqf_of dq) 0 (16 + n0 - n) n out (token_value spec_prims r 0 h.0).0.0
+                      (token_value spec_prims r 0 h.0).0.1 (token_value spec_prims r 0 h.0).1) (sym h.4)
+          ∙ ap (λ t. bt_sign probs tp (dqf_of dq) 0 (16 + n0 - n) n out t tv.0.1 tv.1) (sym l.0)
+          ∙ ap (λ t. bt_sign probs tp (dqf_of dq) 0 (16 + n0 - n) n out v t tv.1) l.1
+        ))
+    , (λ d probs tp rel same lt start_ shut.
+        elim (open_or_shut cur.eof) [
+          inl gone ↦ m.3 d probs tp rel same lt start_ gone
+        | inr still ↦
+            (let h = m.2 d probs tp rel same lt still in
+             let p2 : q ≡ get_or p 2 0 = sym (byte_is p 2 q at_) in
+             let done : start probs tp d ≡ bt_sign probs tp (dqf_of dq) 0 (16 + n0 - n) n out (token_value spec_prims p 0 h.0).0.0
+                        (token_value spec_prims p 0 h.0).0.1 (token_value spec_prims p 0 h.0).1 =
+                 h.5
+                 ∙ bt_value_is probs tp (dqf_of dq) 0 (16 + n0 - n) n h.1 out h.0
+                 ∙ ap (λ r. bt_sign probs tp (dqf_of dq) 0 (16 + n0 - n) n out (token_value spec_prims r 0 h.0).0.0
+                             (token_value spec_prims r 0 h.0).0.1 (token_value spec_prims r 0 h.0).1) (sym h.4) in
+             let last : Spent (token_value spec_prims p 0 h.0).1 → Spent (start probs tp d).1 =
+                 λ x. subst (λ (t : (ℕ × List ℤ) × BoolDecoder). Spent t.1) (sym done)
+                        (keeps_sign probs tp (dqf_of dq) 0 (16 + n0 - n) n out (token_value spec_prims p 0 h.0).0.0
+                          (token_value spec_prims p 0 h.0).0.1 (token_value spec_prims p 0 h.0).1 x) in
+             let one_of : bit ≡ bool_to_nat (bool_get h.0 q).0 → (bool_get h.0 (get_or p 2 0)).0 ≡ true =
+                 λ g. ap (λ t. (bool_get h.0 t).0) (sym p2) ∙ nat_true (bool_get h.0 q).0 (λ z. some (g ∙ z)) in
+             elim (open_or_shut mid.eof) [
+               inl gone ↦
+                 (let g = gets_shut_is cur mid q bit gets h.0 h.2 (omega (small)) still gone in
+                  last (value_after p h.0 (one_of g.0) (subst (λ t. Spent (bool_get h.0 t).1) p2 g.1)))
+             | inr on ↦
+                 (let g = gets_open cur mid q bit gets h.0 h.2 (omega (small)) on in
+                  last (large.3 h.0 (one_of g.0) (subst (λ t. Rel mid (bool_get h.0 t).1) p2 g.1) on shut))
+             ])
+        ])
+    )
+
+-- `VP8GetSigned(br, v)`.
+pub sign_read : (old : VP8BitReader) (bands : List VP8BandProbas)
+    (bands_ptr : List ℕ) (n0 : ℕ) (start : (probs : List ℕ) (tp : ℕ) → BoolM (ℕ × List ℤ))
+    (cur new : VP8BitReader) (p : List ℕ) (dq : List ℤ) (n : ℕ) (out : List ℤ) (val sv : ℤ) (is_one : Bool)
+    → MidC Started old bands bands_ptr n0 start cur p (XSign dq n0 n out val is_one)
+    → GetsSign cur val new sv
+    → MidC Started old bands bands_ptr n0 start new p (XAfter dq n0 n out sv is_one)
+sign_read old bands bands_ptr n0 start cur new p dq n out val sv is_one m gets =
+    ( gets.0 ∙ m.0
+    , (λ shut. gets.1 (m.1 shut))
+    , (λ d probs tp rel same lt open_.
+        let before : cur.eof ≡ false = open_before cur new gets.1 open_ in
+        let h = m.2 d probs tp rel same lt before in
+        let g = signs_open cur new val sv gets h.0 h.2 h.3 open_ in
+        ( (bool_get h.0 128).1
+        , h.1
+        , g.1
+        , g.2
+        , h.4
+        , h.5
+          ∙ bt_sign_is probs tp (dqf_of dq) 0 (16 + n0 - n) n out val is_one h.0
+          ∙ ap (λ t. bt_after probs tp (dqf_of dq) 0 (16 + n0 - n) n out t is_one (bool_get h.0 128).1) (sym g.0)
+        ))
+    , (λ d probs tp rel same lt start_ shut.
+        elim (open_or_shut cur.eof) [
+          inl gone ↦ m.3 d probs tp rel same lt start_ gone
+        | inr still ↦
+            (let h = m.2 d probs tp rel same lt still in
+             subst (λ (t : (ℕ × List ℤ) × BoolDecoder). Spent t.1)
+               (sym (h.5 ∙ bt_sign_is probs tp (dqf_of dq) 0 (16 + n0 - n) n out val is_one h.0))
+               (keeps_after probs tp (dqf_of dq) 0 (16 + n0 - n) n out (cond (bool_get h.0 128).0 (neg_ℤ val) val) is_one
+                 (bool_get h.0 128).1 (signs_shut cur new val sv gets h.0 h.2 h.3 still shut)))
+        ])
+    )
+
+-- The coefficient that the port stores is the specification's.
+stored : (dq : List ℤ) (n z : ℕ) (out out' : List ℤ) (sv cf dqv : ℤ)
+    → get_or zigzag n 0 ≡ z → out' ≡ set out z cf → cf ≡ wrap i16 (sv *ℤ dqv)
+    → dqv ≡ cond (eqb n 0) (get_or dq 0 (pos 0)) (get_or dq 1 (pos 0))
+    → set out (0 + get_or zigzag n 0) (coeff (dqf_of dq) n sv) ≡ out'
+stored dq n z out out' sv cf dqv z_is out_is cf_is dq_is =
+    let at : 0 + get_or zigzag n 0 ≡ z = omega (z_is) in
+    let c_is : coeff (dqf_of dq) n sv ≡ cf =
+        to_short_is (sv *ℤ cond (eqb n 0) (get_or dq 0 (pos 0)) (get_or dq 1 (pos 0)))
+        ∙ ap (λ t. wrap i16 (sv *ℤ t)) (sym dq_is) ∙ sym cf_is in
+    ap (λ k. set out k (coeff (dqf_of dq) n sv)) at ∙ ap (λ t. set out z t) c_is ∙ sym out_is
+
+-- After the coefficient at `n < 15`: `p' = &prob[n + 1]->probas[1 or 2]`, and `DO_WHILE` again.
+pub after_more : (S : BoolDecoder → Type 0) (old : VP8BitReader) (bands : List VP8BandProbas)
+    (bands_ptr : List ℕ) (n0 : ℕ) (start : (probs : List ℕ) (tp : ℕ) → BoolM (ℕ × List ℤ))
+    (cur : VP8BitReader) (p p' : List ℕ) (dq : List ℤ) (n n' : ℕ) (out out' : List ℤ) (sv cf dqv : ℤ)
+    (is_one : Bool) (b cx z : ℕ) (band : VP8BandProbas)
+    → MidC S old bands bands_ptr n0 start cur p (XAfter dq n0 n out sv is_one)
+    → n' ≡ n + 1 → n' < 16
+    → get_elem? bands_ptr n' ≡ Some b → get_elem? bands b ≡ Some band → get_elem? band.probas cx ≡ Some p'
+    → cx ≡ cond is_one 1 2
+    → get_or zigzag n 0 ≡ z → out' ≡ set out z cf → cf ≡ wrap i16 (sv *ℤ dqv)
+    → dqv ≡ cond (eqb n 0) (get_or dq 0 (pos 0)) (get_or dq 1 (pos 0))
+    → MidC S old bands bands_ptr n0 start cur p' (XTop dq n0 n' out')
+after_more S old bands bands_ptr n0 start cur p p' dq n n' out out' sv cf dqv is_one b cx z band m next lt
+    at_ptr at_band at_p cx_is z_is out_is cf_is dq_is =
+    midc_row S old bands bands_ptr n0 start cur p p' b cx band (XAfter dq n0 n out sv is_one) (XTop dq n0 n' out')
+      m at_band at_p
+      (λ probs tp at d same.
+        let few : n < 15 = omega (next, lt) in
+        let fuel : 16 + n0 - n ≡ suc (16 + n0 - n') = omega (next, lt) in
+        let at_is : tp + 11 * cond is_one 1 2 + get_or bands_x n' 0 ≡ tp + 33 * b + 11 * cx =
+            omega (same.0 n' b lt at_ptr, cx_is) in
+        ap (λ g. g d) (bt_after_more probs tp (dqf_of dq) 0 (16 + n0 - n) n out sv is_one few)
+        ∙ ap (λ k. block_tokens spec_prims probs tp (dqf_of dq) 0 (16 + n0 - n) k
+                    (tp + 11 * cond is_one 1 2 + get_or bands_x k 0) false
+                    (set out (0 + get_or zigzag n 0) (coeff (dqf_of dq) n sv)) d) (sym next)
+        ∙ ap (λ f. block_tokens spec_prims probs tp (dqf_of dq) 0 f n'
+                    (tp + 11 * cond is_one 1 2 + get_or bands_x n' 0) false
+                    (set out (0 + get_or zigzag n 0) (coeff (dqf_of dq) n sv)) d) fuel
+        ∙ ap (λ a. block_tokens spec_prims probs tp (dqf_of dq) 0 (suc (16 + n0 - n')) n' a false
+                    (set out (0 + get_or zigzag n 0) (coeff (dqf_of dq) n sv)) d) at_is
+        ∙ ap (λ o. block_tokens spec_prims probs tp (dqf_of dq) 0 (suc (16 + n0 - n')) n' (tp + 33 * b + 11 * cx)
+                    false o d) (stored dq n z out out' sv cf dqv z_is out_is cf_is dq_is))
+
+-- After the coefficient at 15: the block is finished.
+pub after_last : (S : BoolDecoder → Type 0) (old : VP8BitReader) (bands : List VP8BandProbas)
+    (bands_ptr : List ℕ) (n0 : ℕ) (start : (probs : List ℕ) (tp : ℕ) → BoolM (ℕ × List ℤ))
+    (cur : VP8BitReader) (p : List ℕ) (dq : List ℤ) (n : ℕ) (out out' : List ℤ) (sv cf dqv : ℤ)
+    (is_one : Bool) (z : ℕ)
+    → MidC S old bands bands_ptr n0 start cur p (XAfter dq n0 n out sv is_one)
+    → n ≡ 15
+    → get_or zigzag n 0 ≡ z → out' ≡ set out z cf → cf ≡ wrap i16 (sv *ℤ dqv)
+    → dqv ≡ cond (eqb n 0) (get_or dq 0 (pos 0)) (get_or dq 1 (pos 0))
+    → MidC S old bands bands_ptr n0 start cur p (XDone 15 out')
+after_last S old bands bands_ptr n0 start cur p dq n out out' sv cf dqv is_one z m last z_is out_is cf_is dq_is =
+    ( m.0
+    , m.1
+    , (λ d probs tp rel same lt open_.
+        let h = m.2 d probs tp rel same lt open_ in
+        ( h.0, h.1, h.2, h.3, h.4
+        , h.5
+          ∙ ap (λ g. g h.0) (bt_after_last probs tp (dqf_of dq) 0 (16 + n0 - n) n out sv is_one last)
+          ∙ ap (λ o. ((15, o), h.0)) (stored dq n z out out' sv cf dqv z_is out_is cf_is dq_is)
+        ))
+    , m.3
+    )
+
+-- The block is finished with the specification at `c`, and the port returns `result`.
+pub coeffs_done : (S : BoolDecoder → Type 0) (old : VP8BitReader) (bands : List VP8BandProbas)
+    (bands_ptr : List ℕ) (ctx : ℕ) (dq : List ℤ) (n0 : ℕ) (out0 : List ℤ) (new : VP8BitReader) (p : List ℕ)
+    (c : ℕ) (out : List ℤ) (result : ℕ)
+    → MidC S old bands bands_ptr n0 (block_start ctx dq n0 out0) new p (XDone c out)
+    → length out ≡ length out0 → result ≤ 16 → min result 15 ≡ c
+    → GetsCoeffs old bands bands_ptr ctx dq n0 out0 new out result
+coeffs_done S old bands bands_ptr ctx dq n0 out0 new p c out result m len small res =
+    ( m.0
+    , m.1
+    , len
+    , small
+    , (λ d probs tp rel same lt open_.
+        let h = m.2 d probs tp rel same lt open_ in
+        ( sym (ap (λ t. t.0.1) h.5)
+        , res ∙ sym (ap (λ t. t.0.0) h.5)
+        , subst (λ t. Rel new t) (sym (ap (λ t. t.1) h.5)) h.2
+        ))
+    , m.3
+    )
+
+-- The invariant of the loop over the tokens (`while (n < 16)`), at its head.
+abbrev pub ReadsTokens : (old : VP8BitReader) (bands : List VP8BandProbas) (bands_ptr : List ℕ) (ctx : ℕ)
+    (dq : List ℤ) (n0 : ℕ) (out0 : List ℤ) (cur : VP8BitReader) (n : ℕ) (p : List ℕ) (out : List ℤ) → Type 0
+ReadsTokens old bands bands_ptr ctx dq n0 out0 cur n p out =
+    ((n ≤ 15) × MidC Any old bands bands_ptr n0 (block_start ctx dq n0 out0) cur p (XTop dq n0 n out))
+    ⊎ ((16 ≤ n) × MidC Any old bands bands_ptr n0 (block_start ctx dq n0 out0) cur p (XDone 15 out))
+
+-- The invariant of the loop over a run of zeros, at its head (before the bool at `p[1]`).
+abbrev pub ReadsZeros : (old : VP8BitReader) (bands : List VP8BandProbas) (bands_ptr : List ℕ) (ctx : ℕ)
+    (dq : List ℤ) (n0 : ℕ) (out0 : List ℤ) (cur : VP8BitReader) (n : ℕ) (p : List ℕ) (out : List ℤ) → Type 0
+ReadsZeros old bands bands_ptr ctx dq n0 out0 cur n p out =
+    (n ≤ 15) × MidC Started old bands bands_ptr n0 (block_start ctx dq n0 out0) cur p (XZero dq n0 n out)
+
+-- `kZigzag` is the specification's `zigzag`.
+pub zigzag_is : (n z : ℕ) → get_elem? K_ZIGZAG n ≡ Some z → get_or zigzag n 0 ≡ z
+unfolding zigzag
+zigzag_is n z at_ = byte_is K_ZIGZAG n z at_
+
+-- `dq[n > 0]`.
+at_int : (l : List ℤ) (i : ℕ) (v : ℤ) → get_elem? l i ≡ Some v → get_or l i (pos 0) ≡ v
+at_int l i v at_ =
+    let inside : i < length l = at_bound l i at_ in
+    let read : get_elem? l i ≡ Some (get_or l i (pos 0)) = get_elem?-eq-get_or l (pos 0) inside in
+    cc (at_, read)
+
+pub dq_at : (dq : List ℤ) (n idx : ℕ) (dqv : ℤ) → idx ≡ cond (ltb 0 n) 1 0 → get_elem? dq idx ≡ Some dqv
+    → dqv ≡ cond (eqb n 0) (get_or dq 0 (pos 0)) (get_or dq 1 (pos 0))
+dq_at dq n idx dqv idx_is at_ =
+    let cases : (n ≡ 0) ⊎ (0 < n) = omega in
+    elim cases [
+      inl none ↦
+        let i0 : idx ≡ 0 = idx_is ∙ ap (λ k. cond (ltb 0 k) 1 0) none in
+        let pick : cond (eqb n 0) (get_or dq 0 (pos 0)) (get_or dq 1 (pos 0)) ≡ get_or dq 0 (pos 0) =
+            ap (λ k. cond (eqb k 0) (get_or dq 0 (pos 0)) (get_or dq 1 (pos 0))) none in
+        sym (at_int dq 0 dqv (subst (λ k. get_elem? dq k ≡ Some dqv) i0 at_)) ∙ sym pick
+    | inr some ↦
+        let test : ltb 0 n ≡ true = grind in
+        let i1 : idx ≡ 1 = idx_is ∙ ap (λ t. cond t 1 0) test in
+        let test0 : eqb n 0 ≡ false = grind in
+        let pick : cond (eqb n 0) (get_or dq 0 (pos 0)) (get_or dq 1 (pos 0)) ≡ get_or dq 1 (pos 0) =
+            ap (λ t. cond t (get_or dq 0 (pos 0)) (get_or dq 1 (pos 0))) test0 in
+        sym (at_int dq 1 dqv (subst (λ k. get_elem? dq k ≡ Some dqv) i1 at_)) ∙ sym pick
+    ]
+
+-- The end of a turn of the loop over the tokens: the sign, the coefficient stored, and
+-- `p' = &prob[n + 1]->probas[1 or 2]` for the next token.
+pub sign_done : (old : VP8BitReader) (bands : List VP8BandProbas) (bands_ptr : List ℕ) (ctx : ℕ)
+    (dq : List ℤ) (n0 : ℕ) (out0 : List ℤ) (cur new : VP8BitReader) (p p' : List ℕ) (n n' : ℕ)
+    (out out' : List ℤ) (val sv cf dqv : ℤ) (is_one : Bool) (b cx z idx : ℕ) (band : VP8BandProbas)
+    → MidC Started old bands bands_ptr n0 (block_start ctx dq n0 out0) cur p (XSign dq n0 n out val is_one)
+    → GetsSign cur val new sv → n ≤ 15 → n' ≡ n + 1
+    → get_elem? bands_ptr n' ≡ Some b → get_elem? bands b ≡ Some band → get_elem? band.probas cx ≡ Some p'
+    → cx ≡ cond is_one 1 2
+    → get_elem? K_ZIGZAG n ≡ Some z → out' ≡ set out z cf → cf ≡ wrap i16 (sv *ℤ dqv)
+    → idx ≡ cond (ltb 0 n) 1 0 → get_elem? dq idx ≡ Some dqv
+    → ReadsTokens old bands bands_ptr ctx dq n0 out0 new n' p' out'
+sign_done old bands bands_ptr ctx dq n0 out0 cur new p p' n n' out out' val sv cf dqv is_one b cx z idx band
+    m gets le next at_ptr at_band at_p cx_is at_z out_is cf_is idx_is at_dq =
+    let start = block_start ctx dq n0 out0 in
+    let ma = sign_read old bands bands_ptr n0 start cur new p dq n out val sv is_one m gets in
+    let z_is = zigzag_is n z at_z in
+    let dq_is = dq_at dq n idx dqv idx_is at_dq in
+    let cases : (n < 15) ⊎ (n ≡ 15) = omega (le) in
+    elim cases [
+      inl few ↦
+        inl ( omega (few, next)
+            , midc_any Started old bands bands_ptr n0 start new p' (XTop dq n0 n' out')
+                (after_more Started old bands bands_ptr n0 start new p p' dq n n' out out' sv cf dqv is_one b cx z band
+                  ma next (omega (few, next)) at_ptr at_band at_p cx_is z_is out_is cf_is dq_is) )
+    | inr last ↦
+        inr ( omega (last, next)
+            , midc_any Started old bands bands_ptr n0 start new p' (XDone 15 out')
+                (midc_row Started old bands bands_ptr n0 start new p p' b cx band (XDone 15 out') (XDone 15 out')
+                  (after_last Started old bands bands_ptr n0 start new p dq n out out' sv cf dqv is_one z
+                    ma last z_is out_is cf_is dq_is)
+                  at_band at_p (λ probs tp at d same. refl)) )
+    ]

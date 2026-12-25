@@ -1,0 +1,451 @@
+-- What `ReconstructRow` does to the work buffer `dec->yuv_b`, step by step: an exact model in terms
+-- of the specification's predictors and inverse transform (stride 32). `Recon.antt` compares such
+-- steps with the specification's on the frame buffer.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.dec_vp8.specs.Blocks use CodeFits, StandsFor, copied_from, copied_in, filled
+from Rattle.dec_vp8.specs.Codes use Shape, pk, pk_zero
+from Rattle.dec_vp8.specs.TokenLaws use bool_cases
+from Rattle.dsp_dec.specs.Ints use I16
+from RattleIntegers.Proofs.Integer use integers
+from native.List use get_or-eq_default, get_or-replicate, length-replicate
+from native.Nat use pow-add, pow-suc
+from Rattle.dec_common.types use VP8Io
+from Rattle.dec_vp8.specs.LoopRow use AlphaRow, FinishesRow, HandsRow, KeptFinish, PutsRel
+from Rattle.dec_vp8.types use
+    vp8i_dec-VP8MBData as VP8MBData, vp8i_dec-VP8TopSamples as VP8TopSamples, vp8i_dec-VP8Decoder as VP8Decoder
+from Rattle.dsp_dec.specs.Idct use Bytes, ColumnsFit, ShortsAt, at_drop, fits_drop, idct_add_four, shorts_drop
+from native.Bits use bit_or-eq-zero_iff, test_bit, test_bit-bit_and, zero-test_bit
+from Rattle.dsp_dec.specs.Predict use left_sum, put_block, top_sum
+from Rattle.dsp_dec.specs.Wht use at
+from Rattle.webp_spec_vp8.specs.Basics use asr, for_count, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.IdctAdd use idct_add
+from Rattle.webp_spec_vp8.specs.Predict use predict4x4, predict_dc_nxn, predict_h_nxn, predict_tm_nxn, predict_v_nxn
+
+-- The blocks' places in `yuv_b` are those of `Y_OFF` = 40, `U_OFF` = 584 and `V_OFF` = 600.
+
+-- Initialize the left-most block.
+abbrev pub left_y : (j : ℕ) (b : List ℕ) → List ℕ
+left_y j b = set b (40 + j * 32 - 1) 129
+
+abbrev pub left_uv : (j : ℕ) (b : List ℕ) → List ℕ
+left_uv j b = set (set b (584 + j * 32 - 1) 129) (600 + j * 32 - 1) 129
+
+abbrev pub corners : (mb_y : ℕ) (b : List ℕ) → List ℕ
+corners mb_y b =
+    if ltb 0 mb_y then set (set (set b 7 129) 551 129) 567 129
+    else filled 9 567 127 (filled 9 551 127 (filled 21 7 127 b))
+
+abbrev pub row_begins : (mb_y : ℕ) (b : List ℕ) → List ℕ
+row_begins mb_y b = corners mb_y (for_count 8 0 (for_count 16 0 b left_y) left_uv)
+
+-- Rotate in the left samples of the block before.
+abbrev pub rotate_y : (row : ℕ) (b : List ℕ) → List ℕ
+rotate_y row b = copied_in 4 (40 - 32 + row * 32 - 4) (40 - 32 + row * 32 + 12) b
+
+abbrev pub rotate_uv : (row : ℕ) (b : List ℕ) → List ℕ
+rotate_uv row b =
+    copied_in 4 (600 - 32 + row * 32 - 4) (600 - 32 + row * 32 + 4)
+      (copied_in 4 (584 - 32 + row * 32 - 4) (584 - 32 + row * 32 + 4) b)
+
+abbrev pub rotated : (mb_x : ℕ) (b : List ℕ) → List ℕ
+rotated mb_x b = if ltb 0 mb_x then for_count 9 0 (for_count 17 0 b rotate_y) rotate_uv else b
+
+-- ---- One macroblock
+
+-- The predictor of a 4x4 block by libwebp's number of the mode (`VP8PredLuma4`), with the
+-- specification's predictors.
+abbrev pub pred4 : (mode : ℕ) (b : List ℕ) (p : ℕ) → List ℕ
+pred4 mode b p =
+    if eqb mode 0 then predict_dc_nxn b p 32 4
+    else if eqb mode 1 then predict_tm_nxn b p 32 4
+    else if eqb mode 4 then predict4x4 b p 32 5
+    else if eqb mode 5 then predict4x4 b p 32 6
+    else if eqb mode 6 then predict4x4 b p 32 4
+    else predict4x4 b p 32 mode
+
+-- The predictor of a whole plane (`VP8PredLuma16`, `VP8PredChroma8`), for a mode below 4.
+abbrev pub pred_n : (mode : ℕ) (b : List ℕ) (p n : ℕ) → List ℕ
+pred_n mode b p n =
+    if eqb mode 0 then predict_dc_nxn b p 32 n
+    else if eqb mode 1 then predict_tm_nxn b p 32 n
+    else if eqb mode 2 then predict_v_nxn b p 32 n
+    else predict_h_nxn b p 32 n
+
+-- DC prediction on the frame's top or left edge, its corner excepted: one of the two borders is
+-- outside of the frame, and libwebp takes the mean of the other one alone.
+abbrev pub edge_dc : (mb_x mb_y mode : ℕ) → Bool
+edge_dc mb_x mb_y mode = (if eqb mb_x 0 then not (eqb mb_y 0) else eqb mb_y 0) && eqb mode 0
+
+-- The mean of `n` samples of sum `sum`, `n` being 16 or 8.
+abbrev pub half_dc : (n : ℕ) (sum : ℤ) → ℤ
+half_dc n sum = if eqb n 16 then asr (pos 8 +ℤ sum) 4 else asr (pos 4 +ℤ sum) 3
+
+-- The predictor of a whole plane for the macroblock at (`mb_x`, `mb_y`).
+abbrev pub pred_at : (mb_x mb_y mode : ℕ) (b : List ℕ) (p n : ℕ) → List ℕ
+pred_at mb_x mb_y mode b p n =
+    if edge_dc mb_x mb_y mode then put_block b p n (half_dc n (if eqb mb_x 0 then top_sum b p n else left_sum b p n))
+    else pred_n mode b p n
+
+pub pred_at_plain : (mb_x mb_y mode : ℕ) (b : List ℕ) (p n : ℕ) → edge_dc mb_x mb_y mode ≡ false
+    → pred_at mb_x mb_y mode b p n ≡ pred_n mode b p n
+pred_at_plain mb_x mb_y mode b p n off = simp (off) refl
+
+pub pred_at_top : (mb_x mb_y mode : ℕ) (b : List ℕ) (p n : ℕ) → mb_x ≡ 0 → mb_y ≢ 0 → mode ≡ 0
+    → pred_at mb_x mb_y mode b p n ≡ put_block b p n (half_dc n (top_sum b p n))
+pred_at_top mb_x mb_y mode b p n x0 y1 m0 =
+    let ex : eqb mb_x 0 ≡ true = grind (x0) in
+    let ey : eqb mb_y 0 ≡ false = grind (y1) in
+    let em : eqb mode 0 ≡ true = grind (m0) in
+    simp (ex, ey, em) refl
+
+pub pred_at_left : (mb_x mb_y mode : ℕ) (b : List ℕ) (p n : ℕ) → mb_x ≢ 0 → mb_y ≡ 0 → mode ≡ 0
+    → pred_at mb_x mb_y mode b p n ≡ put_block b p n (half_dc n (left_sum b p n))
+pred_at_left mb_x mb_y mode b p n x1 y0 m0 =
+    let ex : eqb mb_x 0 ≡ false = grind (x1) in
+    let ey : eqb mb_y 0 ≡ true = grind (y0) in
+    let em : eqb mode 0 ≡ true = grind (m0) in
+    simp (ex, ey, em) refl
+
+pub no_edge : (mb_x mb_y mode : ℕ) → (mode ≡ 0 → (mb_x ≡ 0 → mb_y ≡ 0) × (mb_y ≡ 0 → mb_x ≡ 0)) → edge_dc mb_x mb_y mode ≡ false
+no_edge zero zero mode h = refl
+no_edge zero (suc y) zero h = absurd (omega only ((h refl).0 refl))
+no_edge zero (suc y) (suc m) h = grind
+no_edge (suc x) zero zero h = absurd (omega only ((h refl).1 refl))
+no_edge (suc x) zero (suc m) h = grind
+no_edge (suc x) (suc y) mode h = grind
+
+-- `y_dst + kScan[n]`.
+abbrev pub place : (n : ℕ) → ℕ
+place n = 40 + (n / 4) * 4 * 32 + (n % 4) * 4
+
+abbrev pub residual : (coeffs : List ℤ) (n : ℕ) (b : List ℕ) → List ℕ
+residual coeffs n b = idct_add b (place n) 32 (drop (n * 16) coeffs) 0
+
+abbrev pub block4 : (modes : List ℕ) (coeffs : List ℤ) (n : ℕ) (b : List ℕ) → List ℕ
+block4 modes coeffs n b = residual coeffs n (pred4 (get_or modes n 0) b (place n))
+
+-- The top samples brought in; `y`, `u`, `v` are `top_yuv[0]`.
+abbrev pub topped : (mb_y : ℕ) (y u v : List ℕ) (b : List ℕ) → List ℕ
+topped mb_y y u v b =
+    if ltb 0 mb_y then copied_from 8 (copied_from 8 (copied_from 16 b 8 y 0) 552 u 0) 568 v 0 else b
+
+-- The four samples at the top right, from the next macroblock's top samples `next` or the last
+-- sample of this one's, and their copies further down.
+abbrev pub top_right : (mb_y : ℕ) (last : Bool) (y next : List ℕ) (b : List ℕ) → List ℕ
+top_right mb_y last y next b =
+    let b : List ℕ =
+      if ltb 0 mb_y then (if last then filled 4 24 (get_or y 15 0) b else copied_from 4 b 24 next 0) else b in
+    copied_in 4 408 24 (copied_in 4 280 24 (copied_in 4 152 24 b))
+
+abbrev pub luma4 : (mb_y : ℕ) (last : Bool) (y next : List ℕ) (modes : List ℕ) (coeffs : List ℤ) (b : List ℕ) → List ℕ
+luma4 mb_y last y next modes coeffs b = for_count 16 0 (top_right mb_y last y next b) (block4 modes coeffs)
+
+abbrev pub luma16 : (mb_x mb_y mode : ℕ) (coeffs : List ℤ) (b : List ℕ) → List ℕ
+luma16 mb_x mb_y mode coeffs b = for_count 16 0 (pred_at mb_x mb_y mode b 40 16) (residual coeffs)
+
+abbrev pub chroma : (mb_x mb_y mode : ℕ) (coeffs : List ℤ) (b : List ℕ) → List ℕ
+chroma mb_x mb_y mode coeffs b =
+    idct_add_four (idct_add_four (pred_at mb_x mb_y mode (pred_at mb_x mb_y mode b 584 8) 600 8) 584 (drop (16 * 16) coeffs) 0) 600
+      (drop (20 * 16) coeffs) 0
+
+-- ---- The codes in `bits`, taken from the top two bits
+
+pub pk_small : (K : ℕ → ℕ) (top : ℕ) → ((j : ℕ) → j < top → K j ≤ 3) → (a n : ℕ) → a + n ≤ top → pk K a n < 4 ^ n
+pk_small K top small a zero in_top = omega
+pk_small K top small a (suc n) in_top =
+    let e : 4 ^ suc n ≡ 4 ^ n * 4 = pow-suc 4 n in
+    omega (pk_small K top small a n (omega (in_top)), small (a + n) (omega (in_top)), e)
+
+pk_head : (K : ℕ → ℕ) (a n : ℕ) → pk K a (suc n) ≡ K a * 4 ^ n + pk K (suc a) n
+pk_head K a zero = let e : a + 0 ≡ a = omega in ap (λ k. 4 * 0 + K k) e ∙ grind
+pk_head K a (suc n) =
+    let e : 4 ^ suc n ≡ 4 ^ n * 4 = pow-suc 4 n in
+    let k : a + suc n ≡ suc a + n = omega in
+    let m : K a * 4 ^ suc n ≡ 4 * (K a * 4 ^ n) = ap (λ z. K a * z) e ∙ grind in
+    let same : K (a + suc n) ≡ K (suc a + n) = ap K k in
+    omega (pk_head K a n, m, same)
+
+spread : (k p rest q w : ℕ) → p * q ≡ w → (k * p + rest) * q ≡ k * w + rest * q
+spread k p rest q w is = let e : (k * p + rest) * q ≡ k * (p * q) + rest * q = grind in e ∙ ap (λ z. k * z + rest * q) is
+
+mul_below : (a b c : ℕ) → a < b → 0 < c → a * c < b * c
+mul_below a b c lt some =
+    let d : ℕ = b - suc a in
+    let is : b ≡ suc a + d = omega (lt) in
+    let e : b * c ≡ a * c + c + d * c = ap (λ z. z * c) is ∙ grind in
+    omega (e, some)
+
+pow_some : (n : ℕ) → 0 < 4 ^ n
+pow_some zero = omega
+pow_some (suc n) = let e : 4 ^ suc n ≡ 4 ^ n * 4 = pow-suc 4 n in omega (e, pow_some n)
+
+-- `bits` before block `n`: the codes of the blocks from `n`, the first in the top two bits.
+abbrev pub BitsAt : (K : ℕ → ℕ) (n bits : ℕ) → Type 0
+BitsAt K n bits = bits ≡ pk K n (16 - n) * 4 ^ n
+
+pub bits_start : (K : ℕ → ℕ) → BitsAt K 0 (pk K 0 16)
+bits_start K = omega
+
+pub bits_next : (K : ℕ → ℕ) → ((j : ℕ) → j < 24 → K j ≤ 3) → (n bits : ℕ) → n < 16 → BitsAt K n bits
+    → (bits / 2 ^ 30 ≡ K n) × BitsAt K (suc n) (bits * 2 ^ 2 % 2 ^ 32)
+bits_next K small n bits lt is =
+    let m : ℕ = 15 - n in
+    let rest : ℕ = pk K (suc n) m in
+    let len : 16 - n ≡ suc m = omega (lt) in
+    let len' : 16 - suc n ≡ m = omega (lt) in
+    let head : bits ≡ (K n * 4 ^ m + rest) * 4 ^ n = is ∙ ap (λ k. pk K n k * 4 ^ n) len ∙ ap (λ z. z * 4 ^ n) (pk_head K n m) in
+    let sum_is : m + n ≡ 15 = omega (lt) in
+    let whole : 4 ^ m * 4 ^ n ≡ 1073741824 = sym (pow-add 4 m n) ∙ ap (λ k. 4 ^ k) sum_is in
+    let split : bits ≡ K n * 1073741824 + rest * 4 ^ n = head ∙ spread (K n) (4 ^ m) rest (4 ^ n) 1073741824 whole in
+    let low : rest * 4 ^ n < 1073741824 =
+        subst (λ z. rest * 4 ^ n < z) whole (mul_below rest (4 ^ m) (4 ^ n) (pk_small K 24 small (suc n) m (omega (lt))) (pow_some n)) in
+    let k_small = small n (omega (lt)) in
+    let up : 4 ^ suc n ≡ 4 ^ n * 4 = pow-suc 4 n in
+    let next : rest * 4 ^ suc n ≡ rest * 4 ^ n * 4 = ap (λ z. rest * z) up ∙ grind in
+    let there : pk K (suc n) (16 - suc n) * 4 ^ suc n ≡ rest * 4 ^ suc n = ap (λ k. pk K (suc n) k * 4 ^ suc n) len' in
+    ( omega (split, low)
+    , omega (split, low, k_small, next, there) )
+
+-- ---- The row
+
+-- What is asked of a macroblock, as it counts (`settled`):
+--   the codes of `non_zero_y` and `non_zero_uv` say what the blocks hold (proved of the parser:
+--     `Summary`);
+--   `ColumnsFit`: the first pass of each inverse transform fits in 16 bits (libwebp keeps `int`s
+--     where the specification has `short`s);
+--   the modes are modes (proved of the parser).
+pub record MbOk (blk : VP8MBData) : Type 0 where
+  pub K : ℕ → ℕ
+  pub nz_y : blk.non_zero_y ≡ pk K 0 16
+  pub nz_uv : blk.non_zero_uv ≡ pk K 16 4 + 256 * pk K 20 4
+  pub shapes : (j : ℕ) → j < 24 → Shape blk.coeffs j (K j)
+  pub fits : (j : ℕ) → j < 24 → ColumnsFit blk.coeffs (j * 16)
+  pub modes4 : blk.is_i4x4 ≡ true → (n : ℕ) → n < 16 → get_or blk.imodes n 0 ≤ 9
+  pub mode16 : blk.is_i4x4 ≡ false → get_or blk.imodes 0 0 ≤ 3
+  pub mode8 : blk.uvmode ≤ 3
+
+-- The macroblock as it counts: without coefficients if its codes are all 0. `VP8DecodeMB` clears only the
+-- codes of a macroblock that has `skip` set, so that `coeffs` still holds those of the row above, and
+-- `ReconstructRow` does not look at them.
+abbrev pub settled_coeffs : VP8MBData → List ℤ
+settled_coeffs blk = if eqb (bit_or blk.non_zero_y blk.non_zero_uv) 0 then replicate 384 (pos 0) else blk.coeffs
+
+abbrev pub settled : VP8MBData → VP8MBData
+settled blk = record blk { coeffs = settled_coeffs blk }
+
+-- Entry `x` of `dec->mb_data` is the macroblock `blk`, but for coefficients that do not count.
+pub record Holding (blocks : List VP8MBData) (x : ℕ) (blk : VP8MBData) : Type 0 where
+  pub raw : VP8MBData
+  pub at_ : get_elem? blocks x ≡ Some raw
+  pub is : blk ≡ settled raw
+
+-- The blocks and the old top samples of the row, by column.
+abbrev pub RowReads : (n mb_y : ℕ) (blocks : List VP8MBData) (tops0 : List VP8TopSamples) (blk : ℕ → VP8MBData)
+    (top : ℕ → VP8TopSamples) → Type 0
+RowReads n mb_y blocks tops0 blk top =
+    (x : ℕ) → x < n
+    → Holding blocks x (blk x) × (get_elem? tops0 x ≡ Some (top x)) × MbOk (blk x)
+
+-- The work buffer after one macroblock.
+abbrev pub mb_work : (n mb_y : ℕ) (blk : ℕ → VP8MBData) (top : ℕ → VP8TopSamples) (x : ℕ) (b : List ℕ) → List ℕ
+mb_work n mb_y blk top x b =
+    let m : VP8MBData = blk x in
+    let t : VP8TopSamples = top x in
+    let b : List ℕ = topped mb_y t.y t.u t.v (rotated x b) in
+    let b : List ℕ =
+      if m.is_i4x4 then luma4 mb_y (not (ltb x (n - 1))) t.y (top (x + 1)).y m.imodes m.coeffs b
+      else luma16 x mb_y (get_or m.imodes 0 0) m.coeffs b in
+    chroma x mb_y m.uvmode m.coeffs b
+
+-- The work buffer when the macroblock in column `x` has been reconstructed.
+abbrev pub work_at : (n mb_y : ℕ) (blk : ℕ → VP8MBData) (top : ℕ → VP8TopSamples) (b0 : List ℕ) (x : ℕ) → List ℕ
+work_at n mb_y blk top b0 x = for_count (suc x) 0 (row_begins mb_y b0) (mb_work n mb_y blk top)
+
+-- Stash away the top samples for the next row.
+abbrev pub stashed : (mb_y mb_h : ℕ) (w : List ℕ) (x : ℕ) (top : VP8TopSamples) (t : List VP8TopSamples) → List VP8TopSamples
+stashed mb_y mb_h w x top t =
+    if ltb mb_y (mb_h - 1) then
+      set t x (record { y = copied_from 16 top.y 0 w 520; u = copied_from 8 top.u 0 w 808; v = copied_from 8 top.v 0 w 824 })
+    else t
+
+-- Transfer the `n x n` samples at `from` to the cache, whose stride is `s`.
+abbrev pub moved : (n s at from : ℕ) (w c : List ℕ) → List ℕ
+moved n s at from w c = for_count n 0 c (λ j c. copied_from n c (at + j * s) w (from + j * 32))
+
+-- What `ReconstructRow` leaves when `x` macroblocks are done.
+abbrev pub RowDone : (x n mb_y mb_h id s us oy ou ov : ℕ) (blk : ℕ → VP8MBData) (top : ℕ → VP8TopSamples)
+    (d0 d : VP8Decoder) → Type 0
+RowDone x n mb_y mb_h id s us oy ou ov blk top d0 d =
+    let W : ℕ → List ℕ = work_at n mb_y blk top d0.yuv_b in
+    (d.yuv_b ≡ for_count x 0 (row_begins mb_y d0.yuv_b) (mb_work n mb_y blk top))
+    × (d.yuv_t ≡ for_count x 0 d0.yuv_t (λ x t. stashed mb_y mb_h (W x) x (top x) t))
+    × (d.cache_y ≡ for_count x 0 d0.cache_y (λ x c. moved 16 s (oy + x * 16 + id * 16 * s) 40 (W x) c))
+    × (d.cache_u ≡ for_count x 0 d0.cache_u (λ x c. moved 8 us (ou + x * 8 + id * 8 * us) 584 (W x) c))
+    × (d.cache_v ≡ for_count x 0 d0.cache_v (λ x c. moved 8 us (ov + x * 8 + id * 8 * us) 600 (W x) c))
+
+-- `ReconstructRow`. `yuv_b` has its `YUV_SIZE` = 832 bytes in every decoder that `AllocateMemory` set up.
+abbrev pub Reconstructs : (d0 d : VP8Decoder) → Type 0
+Reconstructs d0 d =
+    (blk : ℕ → VP8MBData) (top : ℕ → VP8TopSamples)
+    → RowReads d0.mb_w d0.thread_ctx.mb_y d0.mb_data d0.yuv_t blk top → 832 ≤ length d0.yuv_b
+    → RowDone d0.mb_w d0.mb_w d0.thread_ctx.mb_y d0.mb_h d0.thread_ctx.id d0.cache_y_stride d0.cache_uv_stride
+        d0.cache_y_off d0.cache_u_off d0.cache_v_off blk top d0 d
+
+-- Only these change.
+abbrev pub KeptRow : (d0 d : VP8Decoder) → Type 0
+KeptRow d0 d =
+    d ≡ record d0 { yuv_b = d.yuv_b; yuv_t = d.yuv_t; cache_y = d.cache_y; cache_u = d.cache_u; cache_v = d.cache_v; }
+
+abbrev pub OnlyWork : (d0 d : VP8Decoder) → Type 0
+OnlyWork d0 d = d ≡ record d0 { yuv_b = d.yuv_b; }
+
+-- ---- Steps of the answers
+
+-- What was written through a `&mut` of the buffer.
+pub wrote : {A : Type 0} (old lent back new : List A) (f : List A → List A) → lent ≡ old → back ≡ new → back ≡ f lent
+    → new ≡ f old
+wrote old lent back new f before after is = sym after ∙ is ∙ ap f before
+
+-- `y_dst + kScan[n]`.
+pub place_is : (n v : ℕ) → n < 16
+    → get_elem? (0 ∷ 4 ∷ 8 ∷ 12 ∷ 128 ∷ 132 ∷ 136 ∷ 140 ∷ 256 ∷ 260 ∷ 264 ∷ 268 ∷ 384 ∷ 388 ∷ 392 ∷ 396 ∷ []) n ≡ Some v
+    → 40 + v ≡ place n
+place_is n v lt at = grind (lt, at)
+
+-- The shape of block `j` as `DoTransform` uses it.
+pub code_fits : (C : List ℤ) (j k : ℕ) → Shape C j k → CodeFits k (drop (j * 16) C)
+code_fits C j k shape =
+    let here : (q : ℕ) → at (drop (j * 16) C) q ≡ get_or C (16 * j + q) (pos 0) =
+        λ q. at_drop (j * 16) C q ∙ ap (at C) (omega) in
+    let first : at (drop (j * 16) C) 0 ≡ get_or C (16 * j) (pos 0) = here 0 ∙ ap (at C) (omega) in
+    ( (λ low q inside n0 n1 n4. here q ∙ shape.1 low q inside n0 n1 n4)
+    , (λ low q some inside. here q ∙ shape.2 low q inside (omega (some)))
+    , (λ none. first ∙ shape.3 none) )
+
+-- `VP8PredLuma4` by its clauses.
+pub pred4_is : (mode : ℕ) (b b' : List ℕ) (p : ℕ) → mode ≤ 9
+    → (mode ≡ 0 → b' ≡ predict_dc_nxn b p 32 4) → (mode ≡ 1 → b' ≡ predict_tm_nxn b p 32 4)
+    → (mode ≡ 2 → b' ≡ predict4x4 b p 32 2) → (mode ≡ 3 → b' ≡ predict4x4 b p 32 3)
+    → (mode ≡ 4 → b' ≡ predict4x4 b p 32 5) → (mode ≡ 5 → b' ≡ predict4x4 b p 32 6)
+    → (mode ≡ 6 → b' ≡ predict4x4 b p 32 4) → (mode ≡ 7 → b' ≡ predict4x4 b p 32 7)
+    → (mode ≡ 8 → b' ≡ predict4x4 b p 32 8) → (mode ≡ 9 → b' ≡ predict4x4 b p 32 9)
+    → b' ≡ pred4 mode b p
+pred4_is zero b b' p small c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 = c0 refl
+pred4_is (suc zero) b b' p small c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 = c1 refl
+pred4_is (suc (suc zero)) b b' p small c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 = c2 refl
+pred4_is (suc (suc (suc zero))) b b' p small c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 = c3 refl
+pred4_is (suc (suc (suc (suc zero)))) b b' p small c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 = c4 refl
+pred4_is (suc (suc (suc (suc (suc zero))))) b b' p small c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 = c5 refl
+pred4_is (suc (suc (suc (suc (suc (suc zero)))))) b b' p small c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 = c6 refl
+pred4_is (suc (suc (suc (suc (suc (suc (suc zero))))))) b b' p small c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 = c7 refl
+pred4_is (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) b b' p small c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 = c8 refl
+pred4_is (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))) b b' p small c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 = c9 refl
+pred4_is (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc n)))))))))) b b' p small c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 =
+    absurd (omega only small)
+
+-- One turn of a block loop: the residual of block `n`, by the code in the top bits of `bits`.
+pub residual_turn : (K : ℕ → ℕ) (C src : List ℤ) (n bits off : ℕ) (b b' : List ℕ) → n < 16
+    → ((j : ℕ) → j < 24 → Shape C j (K j)) → ((j : ℕ) → j < 24 → ColumnsFit C (j * 16))
+    → BitsAt K n bits → StandsFor (bits / 2 ^ 30) src (drop (n * 16) C) → off ≡ place n
+    → ((c : List ℤ) → StandsFor (bits / 2 ^ 30) src c → CodeFits (bits / 2 ^ 30) c → ColumnsFit c 0 → b' ≡ idct_add b off 32 c 0)
+    → b' ≡ residual C n b
+residual_turn K C src n bits off b b' lt shapes fits is stands off_is done =
+    let small : (j : ℕ) → j < 24 → K j ≤ 3 = λ j inside. (shapes j inside).0 in
+    let code : K n ≡ bits / 2 ^ 30 = sym (bits_next K small n bits lt is).0 in
+    let here : CodeFits (bits / 2 ^ 30) (drop (n * 16) C) =
+        subst (λ k. CodeFits k (drop (n * 16) C)) code (code_fits C n (K n) (shapes n (omega (lt)))) in
+    done (drop (n * 16) C) stands here (fits_drop C (n * 16) (fits n (omega (lt)))) ∙ (λ i. idct_add b (off_is i) 32 (drop (n * 16) C) 0)
+
+-- The codes are 0 where the coefficients do not count.
+pub codes_zero : (m : VP8MBData) → eqb (bit_or m.non_zero_y m.non_zero_uv) 0 ≡ true → (m.non_zero_y ≡ 0) × (m.non_zero_uv ≡ 0)
+codes_zero m quiet =
+    let none : bit_or m.non_zero_y m.non_zero_uv ≡ 0 = grind (quiet) in
+    (bit_or-eq-zero_iff m.non_zero_y m.non_zero_uv).0 none
+
+zeros_at : (n k : ℕ) → at (replicate n (pos 0)) k ≡ pos 0
+zeros_at n k =
+    let cases : (k < n) ⊎ (n ≤ k) = omega in
+    elim cases [
+      inl inside ↦ get_or-replicate (pos 0) (pos 0) n inside
+    | inr outside ↦ get_or-eq_default (replicate n (pos 0)) (pos 0) (omega (outside, length-replicate n (pos 0)))
+    ]
+
+pub zeros_short : (n : ℕ) → ShortsAt (replicate n (pos 0))
+zeros_short n k = subst I16 (sym (zeros_at n k)) (grind integers, grind integers)
+
+pub settled_short : (m : VP8MBData) → ShortsAt m.coeffs → ShortsAt (settled_coeffs m)
+settled_short m shorts =
+    elim (eqb (bit_or m.non_zero_y m.non_zero_uv) 0) as (λ b. ShortsAt (if b then replicate 384 (pos 0) else m.coeffs)) [
+      true ↦ zeros_short 384
+    | false ↦ shorts ]
+
+-- A turn without a code.
+pub quiet_code : (K : ℕ → ℕ) (n bits nzy : ℕ) → n < 16 → ((j : ℕ) → j < 24 → K j ≤ 3)
+    → BitsAt K n bits → nzy ≡ pk K 0 16 → nzy ≡ 0 → bits / 2 ^ 30 ≡ 0
+quiet_code K n bits nzy lt small is packed none =
+    (bits_next K small n bits lt is).0 ∙ pk_zero K 0 16 (sym packed ∙ none) n omega (omega (lt))
+
+pub settled_src : (m : VP8MBData) (src : List ℤ) (bits at_ : ℕ) → (m.non_zero_y ≡ 0 → m.non_zero_uv ≡ 0 → bits ≡ 0)
+    → src ≡ drop at_ m.coeffs → StandsFor bits src (drop at_ (settled_coeffs m))
+settled_src m src bits at_ off src_is =
+    elim (bool_cases (eqb (bit_or m.non_zero_y m.non_zero_uv) 0)) [
+      inl quiet ↦
+        (let z = codes_zero m quiet in
+         let e : replicate 384 (pos 0) ≡ settled_coeffs m = simp (quiet) refl in
+         inr (off z.0 z.1, subst (λ l. ShortsAt (drop at_ l)) e (shorts_drop (replicate 384 (pos 0)) at_ (zeros_short 384))))
+    | inr loud ↦ (let e : m.coeffs ≡ settled_coeffs m = simp (loud) refl in inl (src_is ∙ ap (drop at_) e))
+    ]
+
+-- ---- The chroma bits
+
+bit_off : (x i : ℕ) → bit_and x 170 ≡ 0 → test_bit 170 i ≡ true → test_bit x i ≡ false
+bit_off x i none set_bit =
+    let e : test_bit (bit_and x 170) i ≡ false = ap (λ z. test_bit z i) none ∙ zero-test_bit i in
+    let both = test_bit-bit_and x 170 i in
+    grind (e, both, set_bit)
+
+-- Four codes in the low byte, more above.
+pub no_ac_codes : (a b c d e x : ℕ) → a ≤ 3 → b ≤ 3 → c ≤ 3 → d ≤ 3
+    → x ≡ 4 * (4 * (4 * a + b) + c) + d + 256 * e → bit_and x 170 ≡ 0
+    → (a ≤ 1) × (b ≤ 1) × (c ≤ 1) × (d ≤ 1)
+unfolding test_bit
+no_ac_codes a b c d e x la lb lc ld is none =
+    let odd : (y : ℕ) → eqb (y % 2) 1 ≡ false → y % 2 ≡ 0 = λ y h. (let ne : y % 2 ≢ 1 = grind (h) in omega (ne)) in
+    let b7 : x / 2 ^ 7 % 2 ≡ 0 = odd (x / 2 ^ 7) (bit_off x 7 none refl) in
+    let b5 : x / 2 ^ 5 % 2 ≡ 0 = odd (x / 2 ^ 5) (bit_off x 5 none refl) in
+    let b3 : x / 2 ^ 3 % 2 ≡ 0 = odd (x / 2 ^ 3) (bit_off x 3 none refl) in
+    let b1 : x / 2 ^ 1 % 2 ≡ 0 = odd (x / 2 ^ 1) (bit_off x 1 none refl) in
+    ( omega (is, la, lb, lc, ld, b7), omega (is, la, lb, lc, ld, b5), omega (is, la, lb, lc, ld, b3)
+    , omega (is, la, lb, lc, ld, b1) )
+
+-- ---- `VP8ProcessRow`
+
+-- The decoder that `VP8ProcessRow` hands to its two steps.
+abbrev pub row_begun : (d : VP8Decoder) → VP8Decoder
+row_begun d =
+    record d {
+      thread_ctx = record d.thread_ctx {
+        mb_y = d.mb_y;
+        filter_row = ltb 0 d.filter_type && leb d.tl_mb_y d.mb_y && leb d.mb_y d.br_mb_y } }
+
+-- Facts of the types: `yuv_b` is a `Vec<u8>`, the saved samples are a `[u8; 16]` and two `[u8; 8]`.
+abbrev pub TypedRow : (d : VP8Decoder) → Type 0
+TypedRow d =
+    Bytes d.yuv_b
+    × ((x : ℕ) (t : VP8TopSamples) → get_elem? d.yuv_t x ≡ Some t
+        → (length t.y ≡ 16) × (length t.u ≡ 8) × (length t.v ≡ 8) × Bytes t.y × Bytes t.u × Bytes t.v)
+
+-- `VP8ProcessRow`: the row is reconstructed into the caches, then filtered, given out and rotated.
+-- `m` is the decoder between the two; `KeptRow` and `Reconstructs` say what it is.
+abbrev pub ProcessesRow : {S : Type 0} (Puts : PutsRel S) (d0 d : VP8Decoder) (io0 io : VP8Io) (h0 h : S) (r : Bool) → Type 0
+ProcessesRow Puts d0 d io0 io h0 h r =
+    (m : VP8Decoder) × Reconstructs (row_begun d0) m × KeptRow (row_begun d0) m × FinishesRow m d r × KeptFinish m d r
+    × HandsRow Puts m io0 io h0 h r × AlphaRow Puts m d io0 io h0 h r

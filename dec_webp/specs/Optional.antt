@@ -1,0 +1,106 @@
+-- `ParseOptionalChunks` and `ParseVP8Header` against the specification's chunk sequence.
+
+from Rattle.dec_common.types use VP8StatusCode
+from Rattle.dec_webp.specs.Chunks use
+    Walk, alpha_len, alpha_off, chunk_at, next_at, seq_cases, seq_head, seq_le
+from Rattle.webp_spec.specs.Bits use ALPH, VP8L, u32
+from Rattle.webp_spec.specs.Container use Chunk, ChunkSeq, is_bitstream
+from Rattle.webp_spec.specs.Core use ForAll
+from std.List use cons-ne-nil
+from std.Path use ap, sym, ◌∙◌
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+-- The invariant of the loop of `ParseOptionalChunks`: whatever the walk from `p0` will find,
+-- the walk from `buf` will find, with what the two variables remember.
+abbrev pub Walks : List ℕ → ℕ → ℕ → ℕ → Option ℕ → ℕ → ℕ → Type 0
+Walks d S p0 buf alpha asize total =
+    (alph : Option Chunk) (bits : Chunk) → Walk d (8 + S) p0 alph bits None 0 22
+    → Walk d (8 + S) buf alph bits alpha asize total
+
+-- `ParseOptionalChunks`: where the specification's chunk sequence from `p` to the end of the
+-- RIFF payload holds a bitstream chunk `bits`, with `alph` the last 'ALPH' chunk before it, the
+-- function succeeds with the cursor at the header of `bits`, and remembers `alph`.
+abbrev pub ParsesOptional : List ℕ → ℕ → ℕ → Option ℕ → ℕ → ℕ → VP8StatusCode → Type 0
+ParsesOptional d p S alpha asize p' result =
+    (alph : Option Chunk) (bits : Chunk) → 8 + S ≤ length d → S ≤ 2 ^ 32 - 10
+    → Walk d (8 + S) p alph bits None 0 22
+    → (result ≡ VP8StatusCode.Ok) × (bits ≡ chunk_at d p') × (alpha ≡ alpha_off alph)
+      × (asize ≡ alpha_len alph) × (30 ≤ p') × (next_at d p' ≤ 8 + S) × (is_bitstream (u32 d p') ≡ true)
+
+-- `ParseOptionalChunks` without a RIFF header (size 0), on the data of a frame: an 'ALPH' chunk at `p`,
+-- and right after it the header of a bitstream chunk.
+abbrev pub AlphFirst : List ℕ → ℕ → ℕ → Type 0
+AlphFirst d p S =
+    (S ≡ 0) × (u32 d p ≡ ALPH) × (u32 d (p + 4) ≤ 4294967286) × (is_bitstream (u32 d (next_at d p)) ≡ true)
+    × (next_at d p + 8 ≤ length d) × (u32 d (next_at d p + 4) ≤ 4294967286)
+
+-- It succeeds with the cursor at the header of the bitstream chunk, and remembers the 'ALPH' chunk.
+abbrev pub ParsesAlph : List ℕ → ℕ → ℕ → Option ℕ → ℕ → ℕ → VP8StatusCode → Type 0
+ParsesAlph d p S alpha asize p' result =
+    AlphFirst d p S
+    → (result ≡ VP8StatusCode.Ok) × (p' ≡ next_at d p) × (alpha ≡ Some (p + 8)) × (asize ≡ u32 d (p + 4))
+
+-- The loop's invariant there.
+abbrev pub AlphWalk : List ℕ → ℕ → ℕ → ℕ → Option ℕ → ℕ → Type 0
+AlphWalk d p S buf alpha asize =
+    AlphFirst d p S
+    → (buf ≡ p) ⊎ ((buf ≡ next_at d p) × (alpha ≡ Some (p + 8)) × (asize ≡ u32 d (p + 4)))
+
+-- `ParseVP8Header` at the header of a bitstream chunk that lies in the RIFF payload: it
+-- succeeds, steps over the header, and gives the payload size and whether the tag is 'VP8L'.
+abbrev pub ParsesVp8Header : List ℕ → ℕ → ℕ → ℕ → ℕ → Bool → VP8StatusCode → Type 0
+ParsesVp8Header d p S p' csize lossless result =
+    12 ≤ p → is_bitstream (u32 d p) ≡ true → p + 8 + u32 d (p + 4) ≤ 8 + S → 8 + S ≤ length d
+    → (result ≡ VP8StatusCode.Ok) × (p' ≡ p + 8) × (csize ≡ u32 d (p + 4)) × (lossless ≡ eqb (u32 d p) VP8L)
+
+-- `ParseVP8Header` without a RIFF header (size 0), at the header of a bitstream chunk that lies
+-- in the data.
+abbrev pub ParsesRawHeader : List ℕ → ℕ → ℕ → ℕ → ℕ → Bool → VP8StatusCode → Type 0
+ParsesRawHeader d p S p' csize lossless result =
+    S ≡ 0 → is_bitstream (u32 d p) ≡ true → p + 8 + u32 d (p + 4) ≤ length d
+    → (result ≡ VP8StatusCode.Ok) × (p' ≡ p + 8) × (csize ≡ u32 d (p + 4)) × (lossless ≡ eqb (u32 d p) VP8L)
+
+-- ---- A chunk sequence without a bitstream chunk: an animation
+
+-- No chunk of the list is a bitstream chunk.
+abbrev pub NoBits : List Chunk → Type 0
+NoBits cs = ForAll (λ c. is_bitstream c.tag ≡ false) cs
+
+-- The loop's invariant for such a sequence: the rest of it starts at `buf`, and the bytes
+-- counted from "WEBP" on are exactly those up to `buf`.
+abbrev pub RunsTo : List ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+RunsTo d S p0 buf total =
+    (cs0 : List Chunk) → ChunkSeq d p0 (8 + S) cs0 → NoBits cs0 → p0 ≡ 30
+    → (cs : List Chunk) × ChunkSeq d buf (8 + S) cs × NoBits cs × (total + 8 ≡ buf)
+
+-- `ParseOptionalChunks` on such a sequence (from 30, after a ten-byte 'VP8X' chunk): it runs to
+-- the end of the RIFF payload and fails there: NOT_ENOUGH_DATA if fewer than eight bytes follow
+-- the payload in the file, else BITSTREAM_ERROR (what follows is taken for a chunk that exceeds
+-- the RIFF size).
+abbrev pub RunsOut : List ℕ → ℕ → ℕ → VP8StatusCode → Type 0
+RunsOut d p S result =
+    (cs : List Chunk) → 8 + S ≤ length d → S ≤ 2 ^ 32 - 10 → 0 < S → ChunkSeq d p (8 + S) cs → NoBits cs → p ≡ 30
+    → (length d < 16 + S → result ≡ VP8StatusCode.NotEnoughData)
+      × (16 + S ≤ length d → result ≡ VP8StatusCode.BitstreamError)
+
+-- What is known at a chunk boundary `q` of such a sequence: it is the end of the payload, or a
+-- chunk that is no bitstream chunk stands there, the sequence goes on after it.
+pub runs_cases : (d : List ℕ) (stop q : ℕ) (cs : List Chunk) → ChunkSeq d q stop cs → NoBits cs
+    → (q ≡ stop)
+      ⊎ ((is_bitstream (u32 d q) ≡ false) × (next_at d q ≤ stop)
+          × ((rest : List Chunk) × ChunkSeq d (next_at d q) stop rest × NoBits rest))
+runs_cases d stop q [] h n =
+    elim (seq_cases h) [ inl e ↦ inl e.1 | inr r ↦ absurd (cons-ne-nil _ _ (sym r.1)) ]
+runs_cases d stop q (c ∷ cs) h n =
+    let s = seq_head h in
+    inr (sym (ap (λ x. is_bitstream x.tag) s.0) ∙ n.0, seq_le s.1, (cs, s.1, n.1))
+
+-- A return in the middle of the loop is at the end of the payload.
+pub runs_end : (d : List ℕ) (stop q : ℕ) (cs : List Chunk) → ChunkSeq d q stop cs → NoBits cs
+    → (next_at d q ≤ stop → ⊥) → q ≡ stop
+runs_end d stop q cs h n out =
+    elim (runs_cases d stop q cs h n) [ inl e ↦ e | inr r ↦ absurd (out r.1) ]

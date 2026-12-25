@@ -1,0 +1,428 @@
+-- The frames that the animation decoder shows, tied to the calls of `webp_decode` that made them.
+--
+-- `Playing` is the decoder between two frames of an animation of the specification. For it, the call of `webp_decode`
+-- for the next frame (`DecodeCall`, Called.antt) is on the frame's chunks and on a buffer that it accepts, so the
+-- clauses `frame_lossless` and `frame_lossy` apply: the status is OK and the buffer holds the frame. That gives
+-- `RunDecoded` (Run.antt), and that no call is refused (Ends.antt).
+
+from Rattle.dec_common.types use VP8StatusCode, WebPCspMode, WebPDecBuffer
+from Rattle.dec_webp.specs.AlphaData use PlaneFrom
+from Rattle.dec_webp.specs.Bitstream use Head, LossyHead
+from Rattle.dec_webp.specs.Calls use picture
+from Rattle.dec_webp.specs.Decoded use image_head
+from Rattle.dec_webp.specs.FrameData use
+    LosslessCall, LossyCall, LossyDone, Painted, frame_alpha, frame_payload, lossless_painted, lossy_painted
+from Rattle.dec_webp.specs.Headers use FrameAt
+from Rattle.dec_webp.specs.Image use lossless_image, lossy_image
+from Rattle.dec_webp.specs.Into use Provided
+from Rattle.dec_webp.specs.StillPixels use LossyPasses, plane_from
+from Rattle.dec_webp.types use webp_dec-WebPDecoderConfig as Config
+from Rattle.demux.specs.Animation use AllShown, shown_at
+from Rattle.demux.specs.Called use DecodeCall, PaintsRgba, frame_bytes, handed_config, room_left
+from Rattle.demux.specs.Canvas use copied, zeroed
+from Rattle.demux.specs.CanvasLaws use copied_all, zeroed_all
+from Rattle.demux.specs.Ends use EndStep, Refused, RefusedCall, last_of, run_ends
+from Rattle.demux.specs.Fragment use FrameCut, fragment_cut
+from Rattle.demux.specs.Frames use blend_of, dispose_of
+from Rattle.demux.specs.Painted use rows_decoded
+from Rattle.demux.specs.Run use
+    Call, FramesShow, Holds, Ready, Run, RunDecoded, call_step, canvases, left_buffer, next_positive, ready_holds
+from Rattle.demux.specs.Shows use
+    DecoderShows, Well, animated_frames, decoded_at, frames_show, run_is_decodes, split_frame
+from Rattle.demux.specs.Step use passed, start_canvas
+from Rattle.demux.specs.StepLaws use FrameDecoded, handed
+from Rattle.demux.specs.Store use Located
+from Rattle.demux.types use
+    anim_decode-WebPAnimDecoder as Decoder, demux-Frame as Frame, demux-WebPIterator as Iter
+from Rattle.webp_lemmas.specs.BitLaws use Bytes
+from Rattle.webp_spec.specs.AnimQuirks use libwebp_quirks
+from Rattle.webp_spec.specs.Basic use RGBAImage
+from Rattle.webp_spec.specs.Bits use VP8, VP8L, u32
+from Rattle.webp_spec.specs.Container use Chunk, Demux, FrameInfo, Layout, VP8XInfo, is_bitstream
+from Rattle.webp_spec.specs.Core use ForAll
+from Rattle.webp_spec.specs.Decode use Output, decode_frames, decode_image, payload, spec_components
+from Rattle.webp_spec.specs.DecodeQuirks use decode_layout_with, lib_has_alpha
+use Rattle.webp_spec.specs.Lossless
+from Rattle.webp_spec.specs.Lossless use Image
+from Rattle.webp_spec_vp8.specs.Frame use Frame as LossyFrame
+from Rattle.webp_spec_vp8.specs.Quirks use Quirks as LoopQuirks, decode_quirks, libwebp_quirks as loop_quirks, lossy_with
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], drop, eqb, false, inl, inr, length, min, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌*◌, ◌++◌, ◌+◌,
+    ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Nat use mul-le-mul_right
+from native.List use get_elem?, length-append, length-drop, length-replicate, length-take, replicate, take_of_length-le
+from std.Bool use false≢true
+from std.List use map
+from std.Option use none-ne-some, some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- The hypotheses
+
+-- CONDITION on `vp8_get_headers` and `vp8_decode`, of this very call: `LossyDone` of the record that the clause `frame_lossy`
+-- hands out, for the specification's frame and alpha plane (`PlaneFrom`, dec_webp/specs/AlphaData.antt). The theorems about files
+-- do without it (Mixed.antt): there it follows from `LossyPasses`, a condition on the bytes of the file.
+abbrev pub ShowsLossy : (vq : LoopQuirks) {old : Decoder} {it : Iter} {key : Bool} {cfg1 : Config} {r : VP8StatusCode}
+    → DecodeCall old it key cfg1 r → Type 0
+ShowsLossy vq {old} {it} {key} {cfg1} {r} c =
+    let s = frame_bytes old it in
+    (mode : (handed_config old it key).output.colorspace ≡ WebPCspMode.Rgba) (q : ℕ) (alph : Option Chunk) (w h : ℕ)
+      (at : FrameAt s q alph) (tag : u32 s q ≡ VP8) (head : LossyHead (frame_payload s q) w h) (f : LossyFrame)
+      (plane : Option (List ℕ))
+    → decode_quirks vq (frame_payload s q) ≡ Some f → PlaneFrom (frame_alpha s alph) f plane
+    → LossyDone f plane (c.allows.2 mode q alph w h at tag head)
+
+-- What the frame `f` needs: nothing if it is lossless.
+abbrev pub ShowsFrame : (vq : LoopQuirks) {old : Decoder} {it : Iter} {key : Bool} {cfg1 : Config} {r : VP8StatusCode}
+    → FrameInfo → DecodeCall old it key cfg1 r → Type 0
+ShowsFrame vq f c = f.bits.tag ≢ VP8L → ShowsLossy vq c
+
+-- ---- The decoder between two frames
+
+-- A frame that decodes, with its pixels.
+abbrev pub DecodedOf : (vq : LoopQuirks) → List ℕ → FrameInfo × List ℕ → Type 0
+DecodedOf vq d y =
+    (img : RGBAImage) × (decode_image (spec_components (lossy_with vq)) d y.0.alph y.0.bits ≡ Some img) × (img.width ≡ y.0.width)
+    × (img.height ≡ y.0.height) × (img.rgba ≡ y.1) × (1 ≤ y.0.width) × (is_bitstream y.0.bits.tag ≡ true)
+
+-- The frame with number `n + j` has its image chunks where the specification's frame `xs[j]` has them.
+abbrev pub FramesPlaced : List ℕ → List Frame → ℕ → List (FrameInfo × List ℕ) → Type 0
+FramesPlaced d port n xs =
+    (i j : ℕ) (fr : Frame) (y : FrameInfo × List ℕ) → get_elem? port i ≡ Some fr → fr.frame_num ≡ n + j
+    → get_elem? xs j ≡ Some y → Located d y.0.alph y.0.bits fr
+
+-- The decoder `dec` of the animation `d`, before the frames `xs` (with their pixels).
+pub record Playing (vq : LoopQuirks) (d : List ℕ) (dec : Decoder) (xs : List (FrameInfo × List ℕ)) : Type 0 where
+  pub paints : PaintsRgba dec.config
+  pub file : dec.demux.mem.buf.now ≡ d
+  pub shows :
+      FramesShow dec.info.canvas_width dec.info.canvas_height (lib_has_alpha d) dec.demux.frames dec.next_frame xs
+  pub placed : FramesPlaced d dec.demux.frames dec.next_frame xs
+  pub images : ForAll (DecodedOf vq d) xs
+  pub canvas : List ℕ
+  pub prev : Option FrameInfo
+  pub prev_key : Bool
+  pub holds : Holds dec canvas prev prev_key
+
+images_of : (vq : LoopQuirks) (d : List ℕ) (fs : List FrameInfo) (decoded : List (FrameInfo × List ℕ)) → ForAll Well fs
+    → decode_frames (spec_components (lossy_with vq)) d fs ≡ Some decoded → ForAll (DecodedOf vq d) decoded
+unfolding decode_frames
+images_of vq d [] decoded w h = subst (ForAll (DecodedOf vq d)) (some-injective [] decoded h) tt
+images_of vq d (f ∷ fs) decoded w h =
+    let s = split_frame vq d f fs decoded h in
+    subst (ForAll (DecodedOf vq d)) s.6
+      ((s.0, s.2, s.3, s.4, refl, w.0.0, w.0.2), images_of vq d fs s.1 w.1 s.5)
+
+-- **What `webp_anim_decoder_new` gives is such a decoder**, before the first frame.
+pub new_plays : (vq : LoopQuirks) {d : List ℕ} {x : VP8XInfo} {bg loops : ℕ} {frames : List FrameInfo} {decoded : List (FrameInfo × List ℕ)}
+    {dec : Decoder} → Ready dec → DecoderShows d dec → PaintsRgba dec.config
+    → Demux d (Layout.animated x bg loops frames) → decode_frames (spec_components (lossy_with vq)) d frames ≡ Some decoded
+    → Playing vq d dec decoded
+new_plays vq {d} {x} {bg} {loops} {frames} {decoded} {dec} ready sh paints dem ran =
+    let s = sh x bg loops frames dem in
+    let w = animated_frames dem in
+    record {
+      paints = paints; file = s.7;
+      shows =
+        subst (λ n. FramesShow dec.info.canvas_width dec.info.canvas_height (lib_has_alpha d) dec.demux.frames n decoded)
+          (sym ready.0) (frames_show vq {dec = dec} sh dem ran);
+      placed =
+        λ i j fr y at num e.
+          (shown_at d 1 dec.demux.frames frames i j fr y.0 s.5 at (omega (num, ready.0))
+            (decoded_at vq d frames decoded j y w.0 ran e).0).1.2;
+      images = images_of vq d frames decoded w.0 ran;
+      canvas = replicate (dec.info.canvas_width * dec.info.canvas_height * 4) 0; prev = None; prev_key = false;
+      holds = ready_holds dec ready }
+
+-- ---- The buffer
+
+passed_length : (init : List ℕ) (off n size : ℕ) → n ≤ size → n ≤ length init - off
+    → length (passed init off n size) ≡ size
+passed_length init off n size small fits =
+    let a = length-append (drop off (take (off + n) init)) (drop n (replicate size 0)) in
+    let b = length-drop off (take (off + n) init) in
+    let c = length-take (off + n) init in
+    let e = length-drop n (replicate {A = ℕ} size 0) in
+    let g = length-replicate {A = ℕ} size 0 in
+    omega (a, b, c, e, g, small, fits)
+
+-- `webp_decode` accepts the buffer, for a picture of the frame's height that is no wider than the canvas.
+buffer_length : (old : Decoder) (it : Iter) (key : Bool)
+    → length (handed_config old it key).output.rgba ≡ it.height * (old.info.canvas_width * 4)
+buffer_length old it key =
+    let W = old.info.canvas_width in
+    let init = start_canvas key old.curr_frame old.prev_frame_disposed W old.info.canvas_height in
+    let off = it.y_offset * (W * 4) + it.x_offset * 4 in
+    let size = it.height * (W * 4) in
+    passed_length init off (min size (length init - off)) size omega omega
+
+room_for : (old : Decoder) (it : Iter) (key : Bool) (w h : ℕ) → PaintsRgba old.config → it.height ≡ h → 1 ≤ w → 1 ≤ h
+    → w ≤ old.info.canvas_width
+    → Provided (handed_config old it key).is_external_memory (handed_config old it key).output w h
+room_for old it key w h paints high wide some narrow =
+    let W = old.info.canvas_width in
+    let init = start_canvas key old.curr_frame old.prev_frame_disposed W old.info.canvas_height in
+    let off = it.y_offset * (W * 4) + it.x_offset * 4 in
+    let size = it.height * (W * 4) in
+    let len : length (passed init off (min size (length init - off)) size) ≡ size = buffer_length old it key in
+    let rows : W * 4 * (h - 1) + W * 4 ≡ h * (W * 4) = grind (some) in
+    let same : size ≡ h * (W * 4) = ap (λ z. z * (W * 4)) high in
+    inr (inl paints.1, some, (wide, (omega (narrow), omega only (len, rows, same, narrow))))
+
+-- ---- One call
+
+-- What the iterator and the data of the next call are.
+abbrev FrameFacts : List ℕ → Decoder → Iter → FrameInfo → Type 0
+FrameFacts d old it f =
+    (it.x_offset ≡ f.x) × (it.y_offset ≡ f.y) × (it.height ≡ f.height) × (1 ≤ f.height)
+    × (f.x + f.width ≤ old.info.canvas_width) × (f.y + f.height ≤ old.info.canvas_height)
+    × FrameCut d (frame_bytes old it) f.alph f.bits
+
+frame_facts : {vq : LoopQuirks} {d : List ℕ} {old : Decoder} {x : FrameInfo × List ℕ} {xs : List (FrameInfo × List ℕ)} {it : Iter} {key : Bool}
+    {cfg1 : Config} {r : VP8StatusCode} → Playing vq d old (x ∷ xs) → DecodeCall old it key cfg1 r → FrameFacts d old it x.0
+frame_facts {vq} {d} {old} {x} {xs} {it} p c =
+    let some = next_positive old p.prev p.holds.1 in
+    let n = old.next_frame in
+    let nz : n ≢ 0 = λ z. absurd (omega (z, some)) in
+    let fi = c.frame in
+    let s = p.shows fi.0 0 fi.1 x fi.2 (omega (fi.3 nz)) refl in
+    let rd = c.ready in
+    let l = p.placed rd.0 0 rd.1 x rd.2 (omega (rd.3 nz)) refl in
+    ( fi.4.1 ∙ s.0, fi.4.2 ∙ s.1, fi.4.4 ∙ s.3, s.8, s.9, s.10
+    , subst (λ b. FrameCut d (take it.fragment_size (drop it.fragment_offset b)) x.0.alph x.0.bits) (sym p.file)
+        (fragment_cut {fr = rd.1} l rd.4) )
+
+is_lossless : (f : FrameInfo) → f.bits.tag ≡ VP8L → eqb f.bits.tag VP8L ≡ true
+is_lossless f e = grind
+
+is_lossy : (f : FrameInfo) → f.bits.tag ≢ VP8L → eqb f.bits.tag VP8L ≡ false
+is_lossy f ne = grind
+
+-- What the call for the frame `x` is to do: status OK, and the buffer holds the frame's pixels.
+abbrev pub Drawn : {old : Decoder} {it : Iter} {key : Bool} {cfg1 : Config} {r : VP8StatusCode}
+    → DecodeCall old it key cfg1 r → FrameInfo × List ℕ → Type 0
+Drawn {old} {it} {key} {cfg1} {r} c x =
+    let b0 = (handed_config old it key).output in
+    let ext = (handed_config old it key).is_external_memory in
+    (r ≡ VP8StatusCode.Ok) × Painted ext b0 cfg1.output x.0.width x.0.height x.1
+
+-- The clause `frame_lossless` applies to the call for a lossless frame.
+
+pub lossless_call : {vq : LoopQuirks} {d : List ℕ} {old : Decoder} {x : FrameInfo × List ℕ} {xs : List (FrameInfo × List ℕ)} {it : Iter} {key : Bool}
+    {cfg1 : Config} {r : VP8StatusCode} → Playing vq d old (x ∷ xs) → (c : DecodeCall old it key cfg1 r)
+    → x.0.bits.tag ≡ VP8L → Drawn c x
+lossless_call {vq} {d} {old} {x} {xs} {it} {key} {cfg1} {r} p c tag =
+    let f = x.0 in
+    let g = frame_facts p c in
+    let cut = g.6 in
+    let s = frame_bytes old it in
+    let im = p.images.0 in
+    let l = lossless_image vq d f.alph f.bits im.0 (is_lossless f tag) im.1 in
+    let i = l.0 in
+    let w_is : i.width ≡ f.width = sym l.2 ∙ im.2 in
+    let h_is : i.height ≡ f.height = sym l.3 ∙ im.3 in
+    let decodes : Lossless.decode (frame_payload s cut.q) ≡ Some i = ap (λ b. Lossless.decode b) cut.pay ∙ l.1 in
+    let room =
+        room_for old it key i.width i.height p.paints (g.2 ∙ sym h_is) (omega (w_is, im.5)) (omega (h_is, g.3))
+          (omega (w_is, g.4)) in
+    let call = c.allows.1 p.paints.0 cut.q cut.own i cut.at (cut.tag ∙ tag) decodes room in
+    ( call.0
+    , subst (λ px. Painted (handed_config old it key).is_external_memory (handed_config old it key).output cfg1.output f.width f.height px)
+          (sym l.4 ∙ im.4)
+          (subst (λ w. Painted (handed_config old it key).is_external_memory (handed_config old it key).output cfg1.output w f.height (Rattle.webp_spec.specs.Decode.argb_to_rgba i.pixels)) w_is
+            (subst (λ h. Painted (handed_config old it key).is_external_memory (handed_config old it key).output cfg1.output i.width h (Rattle.webp_spec.specs.Decode.argb_to_rgba i.pixels)) h_is
+              (lossless_painted call.1 p.paints.0))) )
+
+-- The clause `frame_lossy` applies to the call for a lossy frame. `joined` says what the record of the calls (the very
+-- one that the clause gives here) comes to: `LossyDone`.
+pub lossy_by : {vq : LoopQuirks} {d : List ℕ} {old : Decoder} {x : FrameInfo × List ℕ} {xs : List (FrameInfo × List ℕ)} {it : Iter} {key : Bool}
+    {cfg1 : Config} {r : VP8StatusCode} → Playing vq d old (x ∷ xs) → (c : DecodeCall old it key cfg1 r)
+    → x.0.bits.tag ≢ VP8L
+    → ((mode : (handed_config old it key).output.colorspace ≡ WebPCspMode.Rgba) (q : ℕ) (alph : Option Chunk) (w h : ℕ)
+         (at : FrameAt (frame_bytes old it) q alph) (tag : u32 (frame_bytes old it) q ≡ VP8)
+         (head : LossyHead (frame_payload (frame_bytes old it) q) w h) (f : LossyFrame) (plane : Option (List ℕ))
+       → decode_quirks vq (frame_payload (frame_bytes old it) q) ≡ Some f
+       → PlaneFrom (frame_alpha (frame_bytes old it) alph) f plane
+       → frame_payload (frame_bytes old it) q ≡ payload d x.0.bits
+       → frame_alpha (frame_bytes old it) alph ≡ frame_alpha d x.0.alph
+       → Provided (handed_config old it key).is_external_memory (handed_config old it key).output f.width f.height
+       → LossyDone f plane (c.allows.2 mode q alph w h at tag head))
+    → Drawn c x
+lossy_by {vq} {d} {old} {x} {xs} {it} {key} {cfg1} {r} p c other joined =
+    let f = x.0 in
+    let g = frame_facts p c in
+    let cut = g.6 in
+    let s = frame_bytes old it in
+    let im = p.images.0 in
+    let l = lossy_image vq d f.alph f.bits im.0 (is_lossy f other) im.1 in
+    let lf = l.0 in
+    let hd = image_head vq d f.alph f.bits im.0 im.6 im.1 in
+    let head : (f.bits.tag ≡ VP8) × LossyHead (payload d f.bits) im.0.width im.0.height =
+        elim hd.1 [ inl z ↦ absurd (other z.0) | inr z ↦ (z.0, z.1) ] in
+    let w_is : lf.width ≡ f.width = sym l.4 ∙ im.2 in
+    let h_is : lf.height ≡ f.height = sym l.5 ∙ im.3 in
+    let room =
+        room_for old it key lf.width lf.height p.paints (g.2 ∙ sym h_is) (omega (w_is, im.5)) (omega (h_is, g.3))
+          (omega (w_is, g.4)) in
+    let at_head : LossyHead (frame_payload s cut.q) im.0.width im.0.height =
+        subst (λ b. LossyHead b im.0.width im.0.height) (sym cut.pay) head.1 in
+    let call = c.allows.2 p.paints.0 cut.q cut.own im.0.width im.0.height cut.at (cut.tag ∙ head.0) at_head in
+    let done =
+        joined p.paints.0 cut.q cut.own im.0.width im.0.height cut.at (cut.tag ∙ head.0) at_head lf l.1
+          (ap (λ b. decode_quirks vq b) cut.pay ∙ l.2)
+          (subst (λ a. PlaneFrom a lf l.1) (sym (cut.alpha other)) (plane_from d f.alph lf l.1 l.3)) cut.pay (cut.alpha other) room in
+    let out = lossy_painted lf l.1 call done room in
+    ( out.0
+    , subst (λ px. Painted (handed_config old it key).is_external_memory (handed_config old it key).output cfg1.output f.width f.height px)
+        (sym l.6 ∙ im.4)
+        (subst (λ w. Painted (handed_config old it key).is_external_memory (handed_config old it key).output cfg1.output w f.height (picture lf l.1)) w_is
+          (subst (λ h. Painted (handed_config old it key).is_external_memory (handed_config old it key).output cfg1.output lf.width h (picture lf l.1)) h_is
+            out.1)) )
+
+lossy_call : {vq : LoopQuirks} {d : List ℕ} {old : Decoder} {x : FrameInfo × List ℕ} {xs : List (FrameInfo × List ℕ)} {it : Iter} {key : Bool}
+    {cfg1 : Config} {r : VP8StatusCode} → Playing vq d old (x ∷ xs) → (c : DecodeCall old it key cfg1 r)
+    → x.0.bits.tag ≢ VP8L → ShowsLossy vq c → Drawn c x
+lossy_call p c other shown =
+    lossy_by p c other (λ mode q alph w h at tag head f plane run from pay al room. shown mode q alph w h at tag head f plane run from)
+
+pub tag_cases : (f : FrameInfo) → (f.bits.tag ≡ VP8L) ⊎ (f.bits.tag ≢ VP8L)
+tag_cases f = by (eqb f.bits.tag VP8L) refl
+  where
+    by : (b : Bool) → eqb f.bits.tag VP8L ≡ b → (f.bits.tag ≡ VP8L) ⊎ (f.bits.tag ≢ VP8L)
+    by true e = inl grind
+    by false e = inr (λ t. false≢true (sym e ∙ is_lossless f t))
+
+-- **The call for the next frame**: the status is OK, and the buffer that this very call left holds the frame's pixels.
+pub call_painted : {vq : LoopQuirks} {d : List ℕ} {old : Decoder} {x : FrameInfo × List ℕ} {xs : List (FrameInfo × List ℕ)} {it : Iter} {key : Bool}
+    {cfg1 : Config} {r : VP8StatusCode} → Playing vq d old (x ∷ xs) → (c : DecodeCall old it key cfg1 r)
+    → ShowsFrame vq x.0 c
+    → (r ≡ VP8StatusCode.Ok)
+      × Painted (handed_config old it key).is_external_memory (handed_config old it key).output cfg1.output x.0.width x.0.height x.1
+call_painted {vq} {x = x} p c shown =
+    elim (tag_cases x.0) [
+      inl t ↦ lossless_call p c t
+    | inr t ↦ lossy_call p c t (shown t)
+    ]
+
+-- ---- A successful call
+
+-- It gives `FrameDecoded` of the buffer that it left, and the decoder is ready for the frame after.
+pub playing_drawn : {vq : LoopQuirks} {d : List ℕ} {old next : Decoder} {x : FrameInfo × List ℕ} {xs : List (FrameInfo × List ℕ)}
+    → (p : Playing vq d old (x ∷ xs)) → (c : Call old next) → Drawn c.5.1 x
+    → FrameDecoded
+        (handed old.info.canvas_width old.info.canvas_height next.prev_frame_was_keyframe old.curr_frame
+          old.prev_frame_disposed x.0)
+        (left_buffer {old = old} {new = next} c) (old.info.canvas_width * 4) x.0.width x.0.height x.1
+      × Playing vq d next xs
+playing_drawn {vq} {d} {old} {next} {x} {xs} p c drawn =
+    let W = old.info.canvas_width in
+    let H = old.info.canvas_height in
+    let f = x.0 in
+    let it = next.prev_iter in
+    let key = next.prev_frame_was_keyframe in
+    let dc = c.5.1 in
+    let cfg1 = c.5.0 in
+    let g = frame_facts p dc in
+    let im = p.images.0 in
+    let out = drawn.1 p.paints.1 in
+    let given : (handed_config old it key).output.rgba ≡ handed W H key old.curr_frame old.prev_frame_disposed f =
+        λ j.
+          let init = start_canvas key old.curr_frame old.prev_frame_disposed W H in
+          let off = g.1 j * (W * 4) + g.0 j * 4 in
+          passed init off (min (g.2 j * (W * 4)) (length init - off)) (g.2 j * (W * 4)) in
+    let fd : FrameDecoded (handed W H key old.curr_frame old.prev_frame_disposed f) cfg1.output.rgba (W * 4) f.width f.height x.1 =
+        subst (λ b. FrameDecoded b cfg1.output.rgba (W * 4) f.width f.height x.1) given
+          (rows_decoded (handed_config old it key).output.rgba cfg1.output.rgba x.1 (W * 4) f.width f.height
+            (omega (im.5, g.4)) (omega (g.4)) dc.bytes out.1 out.2) in
+    let st = call_step old next p.canvas p.prev p.prev_key (lib_has_alpha d) x xs p.holds p.shows c fd in
+    ( fd
+    , record {
+        paints =
+          ( ap (λ z. z.output.colorspace) c.5.3 ∙ ap (λ b. b.colorspace) out.0 ∙ p.paints.0
+          , ap (λ z. z.is_external_memory) c.5.3 ∙ dc.allows.3 ∙ p.paints.1 );
+        file = ap (λ m. m.mem.buf.now) c.4 ∙ p.file;
+        shows = st.2;
+        placed =
+          λ i j fr y at num e.
+            p.placed i (suc j) fr y (ap (λ m. get_elem? m.frames i) (sym c.4) ∙ at) (omega (num, c.3)) e;
+        images = p.images.1; canvas = next.curr_frame; prev = Some f;
+        prev_key = _; holds = st.1 } )
+
+pub playing_call : {vq : LoopQuirks} {d : List ℕ} {old next : Decoder} {x : FrameInfo × List ℕ} {xs : List (FrameInfo × List ℕ)}
+    → (p : Playing vq d old (x ∷ xs)) → (c : Call old next) → ShowsFrame vq x.0 c.5.1
+    → FrameDecoded
+        (handed old.info.canvas_width old.info.canvas_height next.prev_frame_was_keyframe old.curr_frame
+          old.prev_frame_disposed x.0)
+        (left_buffer {old = old} {new = next} c) (old.info.canvas_width * 4) x.0.width x.0.height x.1
+      × Playing vq d next xs
+playing_call p c shown = playing_drawn p c (call_painted p c.5.1 shown)
+
+-- No call for a frame of the animation is refused. For a lossless one this needs no hypothesis on the pixels.
+pub lossless_not_refused : {vq : LoopQuirks} {d : List ℕ} {old : Decoder} {x : FrameInfo × List ℕ} {xs : List (FrameInfo × List ℕ)}
+    → Playing vq d old (x ∷ xs) → x.0.bits.tag ≡ VP8L → RefusedCall old → ⊥
+lossless_not_refused p tag ref = absurd (ref.5 (lossless_call p ref.4 tag).0)
+
+pub not_refused : {vq : LoopQuirks} {d : List ℕ} {old : Decoder} {x : FrameInfo × List ℕ} {xs : List (FrameInfo × List ℕ)}
+    → Playing vq d old (x ∷ xs) → (ref : RefusedCall old) → ShowsFrame vq x.0 ref.4 → ⊥
+not_refused p ref shown = absurd (ref.5 (call_painted p ref.4 shown).0)
+
+-- ---- The last byte of the frame is in the canvas
+
+canvas_start : (old : Decoder) (key : Bool) {canvas : List ℕ} {prev : Option FrameInfo} {prev_key : Bool}
+    → Holds old canvas prev prev_key
+    → length (start_canvas key old.curr_frame old.prev_frame_disposed old.info.canvas_width old.info.canvas_height)
+      ≡ old.info.canvas_width * old.info.canvas_height * 4
+canvas_start old true h =
+    let L = old.info.canvas_width * old.info.canvas_height * 4 in
+    ap (λ l. length l) (zeroed_all old.curr_frame L h.0.1) ∙ length-replicate {A = ℕ} L 0
+canvas_start old false h =
+    let L = old.info.canvas_width * old.info.canvas_height * 4 in
+    ap (λ l. length l) (copied_all old.prev_frame_disposed old.curr_frame L h.0.2 h.0.1) ∙ h.0.2
+
+last_byte : (W H x y w h : ℕ) → 1 ≤ h → x + w ≤ W → y + h ≤ H
+    → W * 4 * (h - 1) + w * 4 ≤ min (h * (W * 4)) (W * H * 4 - (y * (W * 4) + x * 4))
+last_byte W H x y w h some wide high =
+    let a : W * 4 * (h - 1) + W * 4 ≡ h * (W * 4) = grind (some) in
+    let b : y * (W * 4) + h * (W * 4) ≡ (y + h) * (W * 4) = grind in
+    let c : (y + h) * (W * 4) ≤ H * (W * 4) = mul-le-mul_right (W * 4) high in
+    let e : H * (W * 4) ≡ W * H * 4 = grind in
+    omega only (a, b, c, e, wide)
+
+-- The call for a frame of the animation writes no byte past the end of the canvas.
+pub drawn_inside : {vq : LoopQuirks} {d : List ℕ} {old : Decoder} {x : FrameInfo × List ℕ} {xs : List (FrameInfo × List ℕ)} {it : Iter}
+    {key : Bool} {cfg1 : Config} {r : VP8StatusCode} → Playing vq d old (x ∷ xs) → (c : DecodeCall old it key cfg1 r)
+    → Drawn c x
+    → old.info.canvas_width * 4 * (cfg1.output.height - 1) + cfg1.output.width * 4 ≤ room_left old it key
+drawn_inside {vq} {d} {old} {x} {xs} {it} {key} {cfg1} p c drawn =
+    let W = old.info.canvas_width in
+    let H = old.info.canvas_height in
+    let f = x.0 in
+    let g = frame_facts p c in
+    let out = (drawn.1 p.paints.1).0 in
+    let w_is : cfg1.output.width ≡ f.width = ap (λ b. b.width) out in
+    let h_is : cfg1.output.height ≡ f.height = ap (λ b. b.height) out in
+    let left : min (f.height * (W * 4)) (W * H * 4 - (f.y * (W * 4) + f.x * 4)) ≡ room_left old it key =
+        sym (λ j. min (g.2 j * (W * 4)) (canvas_start old key p.holds j - (g.1 j * (W * 4) + g.0 j * 4))) in
+    subst (λ n. W * 4 * (cfg1.output.height - 1) + cfg1.output.width * 4 ≤ n) left
+      (subst (λ w. W * 4 * (cfg1.output.height - 1) + w * 4 ≤ min (f.height * (W * 4)) (W * H * 4 - (f.y * (W * 4) + f.x * 4)))
+        (sym w_is)
+        (subst (λ h. W * 4 * (h - 1) + f.width * 4 ≤ min (f.height * (W * 4)) (W * H * 4 - (f.y * (W * 4) + f.x * 4))) (sym h_is)
+          (last_byte W H f.x f.y f.width f.height g.3 g.4 g.5)))
+
+pub inside_canvas : {vq : LoopQuirks} {d : List ℕ} {old : Decoder} {x : FrameInfo × List ℕ} {xs : List (FrameInfo × List ℕ)} {it : Iter}
+    {key : Bool} {cfg1 : Config} {r : VP8StatusCode} → Playing vq d old (x ∷ xs) → (c : DecodeCall old it key cfg1 r)
+    → ShowsFrame vq x.0 c
+    → old.info.canvas_width * 4 * (cfg1.output.height - 1) + cfg1.output.width * 4 ≤ room_left old it key
+inside_canvas p c shown = drawn_inside p c (call_painted p c shown)
+
+-- **The program does not stop there**: proved in the branch of `webp_anim_decoder_get_next` that panics because the
+-- frame ended past the canvas. No decoder before a frame of an animation of the specification (`Playing`: after
+-- `webp_anim_decoder_new` and any successful calls, `new_plays` and `run_plays`) gets there. For a lossless frame nothing more is
+-- asked; for a lossy one either that the call of `webp_decode` satisfies `ShowsLossy`, or only the condition `LossyPasses` on the bytes
+-- of the file.
+abbrev pub NeverPast : (old : Decoder) (it : Iter) (key : Bool) (cfg1 : Config) → VP8StatusCode → Type 0
+NeverPast old it key cfg1 r =
+    ((vq : LoopQuirks) (d : List ℕ) (x : FrameInfo × List ℕ) (xs : List (FrameInfo × List ℕ)) → Playing vq d old (x ∷ xs)
+      → (c : DecodeCall old it key cfg1 r) → ShowsFrame vq x.0 c → ⊥)
+    × ((d : List ℕ) (x : FrameInfo × List ℕ) (xs : List (FrameInfo × List ℕ)) → Playing loop_quirks d old (x ∷ xs)
+      → DecodeCall old it key cfg1 r → LossyPasses d x.0.alph x.0.bits → ⊥)

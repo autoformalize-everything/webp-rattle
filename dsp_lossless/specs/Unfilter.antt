@@ -1,0 +1,492 @@
+-- libwebp's unfilter functions (`filters.c`) on one row of the alpha plane, against the
+-- specification's `value` (`Alpha.antt`, RFC 9649 §2.7.1.2).
+-- The counterpart of `unfilterLoop_spec` of webp-lean/WebP/Proofs/Alpha.lean, a row at a time.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from RattleOwnership.References use RefValue
+from Rattle.dsp_lossless.types use filters-WebPFilterType as FilterType
+from Rattle.webp_spec.specs.Alpha use clip, predictor, unfilter, value
+from Rattle.webp_spec.specs.Bits use byte
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.core.specs.Sequences.Slice.Bound use Bound, Excluded, Included, end_index, first_index
+from Rattle.dsp_lossless.specs.AlphaLaws use
+    predictor_first, predictor_g, predictor_h, predictor_left, predictor_none, predictor_top, predictor_v,
+    unfilter_at, value_is, value_small
+from Rattle.dsp_lossless.specs.Rows use at_get_or
+from RattleIntegers.Integer use ltb_ℤ, modulo, negsuc, positive_part
+from RattleIntegers.Proofs.Integer use integers
+from RattleLanguage.Operators use bitwise
+from RattleLanguage.Syntax use i32
+from RattleLanguage.Value use from_bits
+from native.Bits use bit_and-bit_not-two-pow-sub-one
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_or, get_or-eq_default, get_or-set-ne, get_or-set_same,
+    length-set, lengths, set
+from native.Nat use add-mul, mod-eq_of_lt, mul-le-mul_right
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The buffer that libwebp's `in` points into: the slice of an `Option<&[u8]>` argument, or the
+-- buffer of `out` when there is none (the decoder then works in place).
+abbrev pub source : Option (RefValue (List ℕ)) → List ℕ → List ℕ
+source None out = out
+source (Some r) out = r.now
+
+-- In one buffer, the writes must not run into input that is still to be read.
+abbrev pub Layout : Option (RefValue (List ℕ)) → (in_pos out_pos w : ℕ) → Type 0
+Layout None in_pos out_pos w = (out_pos ≤ in_pos) ⊎ (in_pos + w ≤ out_pos)
+Layout (Some r) in_pos out_pos w = ⊤
+
+-- libwebp's `prev`. NULL: the row is the first one. Else it points at the row above, already
+-- unfiltered, and apart from the row that is written.
+abbrev pub Above : (m w : ℕ) → List ℕ → ℕ → Option ℕ → List ℕ → ℕ → Type 0
+Above m w raw y None old out_pos = y ≡ 0
+Above m w raw y (Some p) old out_pos =
+    (1 ≤ y) × ((p + w ≤ out_pos) ⊎ (out_pos + w ≤ p))
+    × ((i : ℕ) → i < w → get_or old (p + i) 0 ≡ value m w raw ((y - 1) * w + i))
+
+-- What a call for row `y` of a plane `w` wide is given: the input holds the row's bytes of `raw`.
+abbrev pub Given :
+    (m : ℕ) → Option ℕ → Option (RefValue (List ℕ)) → (in_pos : ℕ) → List ℕ → (out_pos w : ℕ) → List ℕ → ℕ
+    → Type 0
+Given m prev input in_pos old out_pos w raw y =
+    ((i : ℕ) → i < w → get_or (source input old) (in_pos + i) 0 ≡ byte raw (y * w + i))
+    × Layout input in_pos out_pos w
+    × Above m w raw y prev old out_pos
+
+-- After `n` pixels of row `y`: they hold the specification's values, and nothing else changed.
+abbrev pub Done : (m w : ℕ) → List ℕ → ℕ → List ℕ → (out_pos n : ℕ) → List ℕ → Type 0
+Done m w raw y old out_pos n cur =
+    (length cur ≡ length old)
+    × ((i : ℕ) → i < n → get_or cur (out_pos + i) 0 ≡ value m w raw (y * w + i))
+    × ((k : ℕ) → (k < out_pos) ⊎ (out_pos + n ≤ k) → get_or cur k 0 ≡ get_or old k 0)
+
+-- The same for whatever plane and row the call is for.
+abbrev pub UnfilterPart :
+    (m : ℕ) → Option ℕ → Option (RefValue (List ℕ)) → (in_pos : ℕ) → List ℕ → (out_pos w n : ℕ) → List ℕ
+    → Type 0
+UnfilterPart m prev input in_pos old out_pos w n cur =
+    (raw : List ℕ) (y : ℕ) → Given m prev input in_pos old out_pos w raw y → Done m w raw y old out_pos n cur
+
+-- The whole row.
+abbrev pub Unfiltered :
+    (m : ℕ) → Option ℕ → Option (RefValue (List ℕ)) → (in_pos : ℕ) → List ℕ → (out_pos w : ℕ) → List ℕ → Type 0
+Unfiltered m prev input in_pos old out_pos w new = UnfilterPart m prev input in_pos old out_pos w w new
+
+-- `HorizontalUnfilter_C` is also what the vertical and the gradient unfilter do in the first row.
+abbrev pub Leftwards : ℕ → Option ℕ → Type 0
+Leftwards m prev = (m ≡ 1) ⊎ ((1 ≤ m) × (prev ≡ None))
+
+-- The specification's number of a filtering method (the two bits `F` of the ALPH header).
+abbrev pub method : FilterType → ℕ
+method FilterType.None = 0
+method FilterType.Horizontal = 1
+method FilterType.Vertical = 2
+method FilterType.Gradient = 3
+
+-- The loop of `HorizontalUnfilter_C`: `pred` is the predictor of the next pixel.
+abbrev pub HorizontalPart :
+    (m : ℕ) → Option ℕ → Option (RefValue (List ℕ)) → (in_pos : ℕ) → List ℕ → (out_pos w n : ℕ) → List ℕ → ℕ
+    → Type 0
+HorizontalPart m prev input in_pos old out_pos w n cur pred =
+    (raw : List ℕ) (y : ℕ) → Given m prev input in_pos old out_pos w raw y
+    → Done m w raw y old out_pos n cur × (n < w → pred ≡ predictor m w (value m w raw) (y * w + n))
+
+-- The loop of `GradientUnfilter_C` with a row above: `left` and `top_left` are the pixel before
+-- the next one and the pixel above that; before the first pixel both are the pixel above.
+abbrev pub GradientPart :
+    Option ℕ → Option (RefValue (List ℕ)) → (in_pos : ℕ) → List ℕ → (out_pos w n : ℕ) → List ℕ
+    → (left top_left : ℕ) → Type 0
+GradientPart prev input in_pos old out_pos w n cur left top_left =
+    (raw : List ℕ) (y : ℕ) → Given 3 prev input in_pos old out_pos w raw y
+    → Done 3 w raw y old out_pos n cur
+      × (n ≡ 0 → 0 < w
+         → (left ≡ value 3 w raw ((y - 1) * w + 0)) × (top_left ≡ value 3 w raw ((y - 1) * w + 0)))
+      × (1 ≤ n → (left ≡ value 3 w raw (y * w + n - 1)) × (top_left ≡ value 3 w raw ((y - 1) * w + n - 1)))
+
+-- `NoneUnfilter_C`: the row is copied (libwebp: `memcpy` unless `out == in`).
+abbrev pub CopyPart : List ℕ → (in_pos : ℕ) → List ℕ → (out_pos n : ℕ) → List ℕ → Type 0
+CopyPart src in_pos old out_pos n cur =
+    (length cur ≡ length old)
+    × ((i : ℕ) → i < n → get_or cur (out_pos + i) 0 ≡ get_or src (in_pos + i) 0)
+    × ((k : ℕ) → (k < out_pos) ⊎ (out_pos + n ≤ k) → get_or cur k 0 ≡ get_or old k 0)
+
+-- ---- `GradientPredictor_C` is `clip(A + B - C)`
+
+-- `x & ~0xff` on 32 bits keeps the bits from the 8th up.
+mask_clear : (x : ℕ) → x < 2 ^ 32 → bit_and x 4294967040 ≡ x / 2 ^ 8 * 2 ^ 8
+mask_clear x h = bit_and-bit_not-two-pow-sub-one 32 8 x h
+
+from_bits_zero : (b : ℕ) → b < 2 ^ 32 → from_bits i32 b ≡ pos 0 → b ≡ 0
+from_bits_zero b h e = grind
+
+test_small : (a : ℕ) → a < 2 ^ 31 → bitwise bit_and i32 (pos a) (negsuc 255) ≡ pos 0 → a < 256
+test_small a h test =
+    let whole : a % 2 ^ 32 ≡ a = mod-eq_of_lt (omega (h)) in
+    let kept : bit_and (a % 2 ^ 32) 4294967040 ≡ a / 2 ^ 8 * 2 ^ 8 =
+        ap (λ x. bit_and x 4294967040) whole ∙ mask_clear a (omega (h)) in
+    let none : bit_and (a % 2 ^ 32) 4294967040 ≡ 0 =
+        from_bits_zero (bit_and (a % 2 ^ 32) 4294967040) (omega (kept, h)) test in
+    omega (kept, none)
+
+test_of_small : (a : ℕ) → a < 256 → bitwise bit_and i32 (pos a) (negsuc 255) ≡ pos 0
+test_of_small a h =
+    let whole : a % 2 ^ 32 ≡ a = mod-eq_of_lt (omega (h)) in
+    let kept : bit_and (a % 2 ^ 32) 4294967040 ≡ 0 =
+        ap (λ x. bit_and x 4294967040) whole ∙ mask_clear a (omega (h)) ∙ omega (h) in
+    ap (from_bits i32) kept
+
+test_negative : (m : ℕ) → m < 2 ^ 31 → bitwise bit_and i32 (negsuc m) (negsuc 255) ≢ pos 0
+test_negative m h test =
+    let x = 2 ^ 32 - suc (m % 2 ^ 32) in
+    let kept : bit_and x 4294967040 ≡ x / 2 ^ 8 * 2 ^ 8 = mask_clear x omega in
+    let none : bit_and x 4294967040 ≡ 0 = from_bits_zero (bit_and x 4294967040) (omega (kept)) test in
+    absurd (omega (kept, none, h))
+
+-- The test `(g & ~0xff) == 0` of an `int` holds exactly for `0 ≤ g < 256`.
+pub byte_test_bounds : (v : ℤ) → negsuc 2147483647 ≤ℤ v → v ≤ℤ pos 2147483647
+    → bitwise bit_and i32 v (negsuc 255) ≡ pos 0 → (pos 0 ≤ℤ v) × (v <ℤ pos 256)
+byte_test_bounds (pos a) low high test =
+    let small : a < 256 = test_small a (grind (integers)) test in
+    (grind (integers), grind (integers))
+byte_test_bounds (negsuc m) low high test = absurd (test_negative m (grind (integers)) test)
+
+pub byte_test_fails : (v : ℤ) → bitwise bit_and i32 v (negsuc 255) ≢ pos 0 → pos 0 ≤ℤ v → pos 256 ≤ℤ v
+byte_test_fails (pos a) test low =
+    let cases : (a < 256) ⊎ (256 ≤ a) = omega in
+    elim cases [
+      inl small ↦ absurd (test (test_of_small a small))
+    | inr large ↦ grind (integers)
+    ]
+byte_test_fails (negsuc m) test low = absurd (grind (integers))
+
+-- The specification's `clip`, by the three ways out of `GradientPredictor_C`.
+pub clip_inside : (v : ℤ) → pos 0 ≤ℤ v → v <ℤ pos 256 → v ≡ pos (clip v)
+unfolding clip
+clip_inside (pos a) low high = grind (integers)
+clip_inside (negsuc m) low high = absurd (grind (integers))
+
+pub clip_below : (v : ℤ) → v <ℤ pos 0 → pos 0 ≡ pos (clip v)
+unfolding clip
+clip_below v low = grind (integers)
+
+pub clip_above : (v : ℤ) → pos 256 ≤ℤ v → pos 255 ≡ pos (clip v)
+unfolding clip
+clip_above v high = grind (integers)
+
+pub clip_small : (v : ℤ) → clip v < 256
+unfolding clip
+clip_small v = grind (integers)
+
+-- `clip(B + B - B)` of a byte is the byte: the gradient unfilter's first pixel of a row.
+pub clip_same : (b : ℕ) → b < 256 → clip (pos b +ℤ pos b -ℤ pos b) ≡ b
+unfolding clip
+clip_same b small = grind (integers)
+
+-- `(uint8_t)(in + g)` with `g` a byte.
+pub cast_sum : (v g : ℕ) → modulo (pos v +ℤ pos g) (2 ^ 8) ≡ (g + v) % 256
+cast_sum v g = grind (integers)
+
+-- ---- A row
+
+-- A `u8` slice, as a goal's `ranges` say it.
+abbrev pub Bytes : List ℕ → Type 0
+Bytes d = (i x : ℕ) → get_elem? d i ≡ Some x → x < 256
+
+pub byte_small : (d : List ℕ) → Bytes d → (i : ℕ) → get_or d i 0 < 256
+byte_small d h i =
+    let cases : (i < length d) ⊎ (length d ≤ i) = omega in
+    elim cases [
+      inl inside ↦ h i (get_or d i 0) (get_elem?-eq-get_or d 0 inside)
+    | inr outside ↦ omega (get_or-eq_default d 0 outside)
+    ]
+
+-- The row above `y * w + x`.
+pub row_above : (w y x : ℕ) → 1 ≤ y → (w ≤ y * w) × (y * w + x - w ≡ (y - 1) * w + x)
+row_above w y x later =
+    let split : (y - 1 + 1) * w ≡ (y - 1) * w + 1 * w = add-mul (y - 1) 1 w in
+    let same : y - 1 + 1 ≡ y = omega in
+    let whole : y * w ≡ (y - 1) * w + 1 * w = ap (λ t. t * w) (sym same) ∙ split in
+    (omega (whole), omega (whole))
+
+-- Input that is still to be read holds the bytes of `raw`.
+pub unread :
+    (input : Option (RefValue (List ℕ))) (m w : ℕ) (raw : List ℕ) (y in_pos : ℕ) (old : List ℕ) (out_pos n : ℕ)
+    (cur : List ℕ) (i : ℕ)
+    → ((j : ℕ) → j < w → get_or (source input old) (in_pos + j) 0 ≡ byte raw (y * w + j))
+    → Layout input in_pos out_pos w
+    → Done m w raw y old out_pos n cur
+    → n ≤ i → i < w
+    → get_or (source input cur) (in_pos + i) 0 ≡ byte raw (y * w + i)
+unread None m w raw y in_pos old out_pos n cur i holds layout done ge lt =
+    done.2 (in_pos + i) (elim layout [ inl after ↦ inr omega | inr before ↦ inl omega ]) ∙ holds i lt
+unread (Some r) m w raw y in_pos old out_pos n cur i holds layout done ge lt = holds i lt
+
+above_at : (m w : ℕ) (raw : List ℕ) (y p : ℕ) (old : List ℕ) (out_pos n : ℕ) (cur : List ℕ) (i : ℕ)
+    → Above m w raw y (Some p) old out_pos
+    → Done m w raw y old out_pos n cur
+    → n ≤ w → i < w
+    → get_or cur (p + i) 0 ≡ value m w raw ((y - 1) * w + i)
+above_at m w raw y p old out_pos n cur i ab done le lt =
+    done.2 (p + i) (elim ab.1 [ inl before ↦ inl omega | inr after ↦ inr omega ]) ∙ ab.2 i lt
+
+-- The row above is still there while the row is written.
+pub above_kept :
+    (m w : ℕ) (raw : List ℕ) (y : ℕ) (prev : Option ℕ) (p : ℕ) (old : List ℕ) (out_pos n : ℕ) (cur : List ℕ)
+    (i : ℕ)
+    → prev ≡ Some p
+    → Above m w raw y prev old out_pos
+    → Done m w raw y old out_pos n cur
+    → n ≤ w → i < w
+    → (1 ≤ y) × (get_or cur (p + i) 0 ≡ value m w raw ((y - 1) * w + i))
+above_kept m w raw y prev p old out_pos n cur i e ab done le lt =
+    let ab' : Above m w raw y (Some p) old out_pos = subst (λ t. Above m w raw y t old out_pos) e ab in
+    (ab'.0, above_at m w raw y p old out_pos n cur i ab' done le lt)
+
+-- Nothing done yet.
+pub done_none : (m w : ℕ) (raw : List ℕ) (y : ℕ) (old : List ℕ) (out_pos : ℕ) → Done m w raw y old out_pos 0 old
+done_none m w raw y old out_pos = (refl, (λ i lt. absurd omega), (λ k out. refl))
+
+pub done_as : (m w : ℕ) (raw : List ℕ) (y : ℕ) (old : List ℕ) (out_pos n n' : ℕ) (cur cur' : List ℕ)
+    → n' ≡ n → cur' ≡ cur → Done m w raw y old out_pos n cur → Done m w raw y old out_pos n' cur'
+done_as m w raw y old out_pos n n' cur cur' en ec done =
+    subst (λ t. Done m w raw y old out_pos t cur') (sym en)
+      (subst (λ t. Done m w raw y old out_pos n t) (sym ec) done)
+
+-- One turn of an unfilter loop: it reads `v` at `in[n]` and writes `wv`, the predictor of pixel
+-- `n` plus `v`, at `out[n]`.
+pub unfilter_step :
+    (input : Option (RefValue (List ℕ))) (m : ℕ) (prev : Option ℕ) (in_pos : ℕ) (old : List ℕ) (out_pos w n : ℕ)
+    (cur : List ℕ) (v wv : ℕ) (raw : List ℕ) (y : ℕ)
+    → Given m prev input in_pos old out_pos w raw y
+    → Done m w raw y old out_pos n cur
+    → n < w
+    → get_elem? (source input cur) (in_pos + n) ≡ Some v
+    → out_pos + n < length cur
+    → wv ≡ (predictor m w (value m w raw) (y * w + n) + v) % 256
+    → Done m w raw y old out_pos (n + 1) (set cur (out_pos + n) wv)
+unfilter_step input m prev in_pos old out_pos w n cur v wv raw y given done lt read inside wv_is =
+    let v_raw : v ≡ byte raw (y * w + n) =
+        sym (at_get_or (source input cur) (in_pos + n) v read)
+        ∙ unread input m w raw y in_pos old out_pos n cur n given.0 given.1 done omega lt in
+    let wide : 0 < w = omega in
+    let val : wv ≡ value m w raw (y * w + n) =
+        wv_is ∙ ap (λ t. (predictor m w (value m w raw) (y * w + n) + t) % 256) v_raw
+        ∙ sym (value_is m w raw (y * w + n) wide) in
+    ( length-set cur (out_pos + n) wv ∙ done.0
+    , (λ j jlt.
+        let cases : (j < n) ⊎ (j ≡ n) = omega in
+        elim cases [
+          inl earlier ↦ get_or-set-ne cur (out_pos + n) (out_pos + j) wv 0 omega ∙ done.1 j earlier
+        | inr here ↦
+            ap (λ t. get_or (set cur (out_pos + n) wv) (out_pos + t) 0) here
+            ∙ get_or-set_same cur (out_pos + n) wv 0 inside
+            ∙ val
+            ∙ ap (λ t. value m w raw (y * w + t)) (sym here)
+        ])
+    , (λ k out. get_or-set-ne cur (out_pos + n) k wv 0 omega ∙ done.2 k omega)
+    )
+
+-- ---- The predictor of each pixel, as libwebp's loops have it
+
+-- `HorizontalUnfilter_C` starts from 0 without a row above, and else from the pixel above.
+abbrev pub first_pred : Option ℕ → List ℕ → ℕ
+first_pred None old = 0
+first_pred (Some p) old = get_or old p 0
+
+pub pred_start : (prev : Option ℕ) (m w : ℕ) (raw : List ℕ) (y : ℕ) (old : List ℕ) (out_pos : ℕ)
+    → Leftwards m prev
+    → Above m w raw y prev old out_pos
+    → 0 < w
+    → first_pred prev old ≡ predictor m w (value m w raw) (y * w + 0)
+pred_start None m w raw y old out_pos left ab wide =
+    let e : 0 ≡ y * w + 0 = omega (ap (λ t. t * w) ab) in
+    sym (predictor_first m w (value m w raw) wide) ∙ ap (predictor m w (value m w raw)) e
+pred_start (Some p) m w raw y old out_pos left ab wide =
+    elim left [
+      inl one ↦
+        let up = row_above w y 0 ab.0 in
+        let here : p ≡ p + 0 = omega in
+        ap (λ t. get_or old t 0) here ∙ ab.2 0 wide
+        ∙ ap (value m w raw) (sym up.1)
+        ∙ sym (predictor_left m w (value m w raw) y (omega (one)) ab.0 wide)
+    | inr none ↦ absurd (cc (none.1))
+    ]
+
+-- After a pixel, the predictor of the next one is that pixel.
+pub pred_next : (prev : Option ℕ) (m w : ℕ) (raw : List ℕ) (y : ℕ) (old : List ℕ) (out_pos n : ℕ)
+    → Leftwards m prev
+    → Above m w raw y prev old out_pos
+    → n + 1 < w
+    → value m w raw (y * w + n) ≡ predictor m w (value m w raw) (y * w + (n + 1))
+pred_next prev m w raw y old out_pos n left ab lt =
+    let back : y * w + n ≡ y * w + (n + 1) - 1 = omega in
+    elim left [
+      inl one ↦
+        ap (value m w raw) back
+        ∙ sym (subst (λ t. predictor t w (value m w raw) (y * w + (n + 1))
+                           ≡ value m w raw (y * w + (n + 1) - 1))
+                 (sym one) (predictor_h w (value m w raw) y (n + 1) omega lt))
+    | inr none ↦
+        let ab' : y ≡ 0 = subst (λ t. Above m w raw y t old out_pos) none.1 ab in
+        ap (value m w raw) back
+        ∙ sym (subst (λ t. predictor m w (value m w raw) (t * w + (n + 1))
+                           ≡ value m w raw (t * w + (n + 1) - 1))
+                 (sym ab') (predictor_top m w (value m w raw) (n + 1) none.0 omega lt))
+    ]
+
+-- `VerticalUnfilter_C` with a row above: the predictor is the pixel above.
+pub vertical_pixel : (w : ℕ) (raw : List ℕ) (y n top : ℕ) → 1 ≤ y → n < w
+    → top ≡ value 2 w raw ((y - 1) * w + n)
+    → top ≡ predictor 2 w (value 2 w raw) (y * w + n)
+vertical_pixel w raw y n top later lt top_is =
+    top_is ∙ ap (value 2 w raw) (sym (row_above w y n later).1)
+    ∙ sym (predictor_v w (value 2 w raw) y n later lt)
+
+-- `GradientUnfilter_C` with a row above: `GradientPredictor_C(left, top, top_left)` is the
+-- predictor. Before the first pixel `left` and `top_left` are both the pixel above it.
+pub gradient_pixel : (w : ℕ) (raw : List ℕ) (y n left top top_left : ℕ) → 1 ≤ y → n < w
+    → top ≡ value 3 w raw ((y - 1) * w + n)
+    → (n ≡ 0 → (left ≡ value 3 w raw ((y - 1) * w + 0)) × (top_left ≡ value 3 w raw ((y - 1) * w + 0)))
+    → (1 ≤ n → (left ≡ value 3 w raw (y * w + n - 1)) × (top_left ≡ value 3 w raw ((y - 1) * w + n - 1)))
+    → clip (pos left +ℤ pos top -ℤ pos top_left) ≡ predictor 3 w (value 3 w raw) (y * w + n)
+gradient_pixel w raw y n left top top_left later lt top_is first inner =
+    let up = row_above w y n later in
+    let cases : (n ≡ 0) ⊎ (1 ≤ n) = omega in
+    elim cases [
+      inl start ↦
+        let above : value 3 w raw ((y - 1) * w + 0) ≡ top =
+            ap (λ t. value 3 w raw ((y - 1) * w + t)) (sym start) ∙ sym top_is in
+        let f : (left ≡ top) × (top_left ≡ top) = ((first start).0 ∙ above, (first start).1 ∙ above) in
+        let small : top < 256 = subst (λ t. t < 256) (sym top_is) (value_small 3 w raw ((y - 1) * w + n)) in
+        let wide : 0 < w = omega in
+        ap (λ t. clip (pos t +ℤ pos top -ℤ pos top_left)) f.0
+        ∙ ap (λ t. clip (pos top +ℤ pos top -ℤ pos t)) f.1
+        ∙ clip_same top small
+        ∙ top_is
+        ∙ ap (value 3 w raw) (sym up.1)
+        ∙ subst (λ t. value 3 w raw (y * w + t - w) ≡ predictor 3 w (value 3 w raw) (y * w + t)) (sym start)
+            (sym (predictor_left 3 w (value 3 w raw) y omega later wide))
+    | inr later_x ↦
+        let g = inner later_x in
+        let tl : (y - 1) * w + n - 1 ≡ y * w + n - w - 1 = omega (up.0, up.1) in
+        ap (λ t. clip (pos t +ℤ pos top -ℤ pos top_left)) g.0
+        ∙ ap (λ t. clip (pos (value 3 w raw (y * w + n - 1)) +ℤ pos t -ℤ pos top_left))
+            (top_is ∙ ap (value 3 w raw) (sym up.1))
+        ∙ ap (λ t. clip (pos (value 3 w raw (y * w + n - 1)) +ℤ pos (value 3 w raw (y * w + n - w)) -ℤ pos t))
+            (g.1 ∙ ap (value 3 w raw) tl)
+        ∙ sym (predictor_g 3 w (value 3 w raw) y n omega later later_x lt)
+    ]
+
+-- ---- `NoneUnfilter_C`
+
+pub copy_none : (src : List ℕ) (in_pos : ℕ) (old : List ℕ) (out_pos : ℕ) → CopyPart src in_pos old out_pos 0 old
+copy_none src in_pos old out_pos = (refl, (λ i lt. absurd omega), (λ k out. refl))
+
+pub copy_step : (src : List ℕ) (in_pos : ℕ) (old : List ℕ) (out_pos n : ℕ) (cur : List ℕ) (v : ℕ)
+    → CopyPart src in_pos old out_pos n cur
+    → get_elem? src (in_pos + n) ≡ Some v
+    → out_pos + n < length cur
+    → CopyPart src in_pos old out_pos (n + 1) (set cur (out_pos + n) v)
+copy_step src in_pos old out_pos n cur v done read inside =
+    ( length-set cur (out_pos + n) v ∙ done.0
+    , (λ j jlt.
+        let cases : (j < n) ⊎ (j ≡ n) = omega in
+        elim cases [
+          inl earlier ↦ get_or-set-ne cur (out_pos + n) (out_pos + j) v 0 omega ∙ done.1 j earlier
+        | inr here ↦
+            ap (λ t. get_or (set cur (out_pos + n) v) (out_pos + t) 0) here
+            ∙ get_or-set_same cur (out_pos + n) v 0 inside
+            ∙ sym (at_get_or src (in_pos + n) v read)
+            ∙ ap (λ t. get_or src (in_pos + t) 0) (sym here)
+        ])
+    , (λ k out. get_or-set-ne cur (out_pos + n) k v 0 omega ∙ done.2 k omega)
+    )
+
+pub copy_as : (src src' : List ℕ) (in_pos : ℕ) (old : List ℕ) (out_pos n n' : ℕ) (cur cur' : List ℕ)
+    → src' ≡ src → n' ≡ n → cur' ≡ cur → CopyPart src in_pos old out_pos n cur
+    → CopyPart src' in_pos old out_pos n' cur'
+copy_as src src' in_pos old out_pos n n' cur cur' es en ec done =
+    subst (λ t. CopyPart t in_pos old out_pos n' cur') (sym es)
+      (subst (λ t. CopyPart src in_pos old out_pos t cur') (sym en)
+        (subst (λ t. CopyPart src in_pos old out_pos n t) (sym ec) done))
+
+-- `out == in`: nothing to do.
+pub copy_same : (old : List ℕ) (at n : ℕ) → CopyPart old at old at n old
+copy_same old at n = (refl, (λ i lt. refl), (λ k out. refl))
+
+-- `copy_within(in_pos..in_pos + n, out_pos)`, as its contract says it (a `memmove`).
+moved : (old new : List ℕ) (s n t : ℕ)
+    → s + n ≤ length old
+    → t + n ≤ length old
+    → new ≡ take t old ++ (take n (drop s old) ++ drop (t + n) old)
+    → CopyPart old s old t n new
+moved old new s n t fits_s fits_t e =
+    subst (λ l. CopyPart old s old t n l) (sym e)
+      (grind (lengths), (λ i lt. grind (elements, lengths)), (λ k out. grind (elements, lengths)))
+
+pub copy_within_moved : (old new : List ℕ) (s n t : ℕ) (first last : Bound ℕ)
+    → first ≡ Included s
+    → last ≡ Excluded (s + n)
+    → end_index (length old) last ≤ length old
+    → (t + (end_index (length old) last - first_index first) ≤ length old)
+      × (new ≡ take t old
+               ++ (take (end_index (length old) last - first_index first) (drop (first_index first) old)
+                   ++ drop (t + (end_index (length old) last - first_index first)) old))
+    → CopyPart old s old t n new
+copy_within_moved old new s n t first last ef el fits got =
+    let count : end_index (length old) last - first_index first ≡ n =
+        subst (λ b. end_index (length old) b - first_index first ≡ n) (sym el)
+          (subst (λ b. s + n - first_index b ≡ n) (sym ef) omega) in
+    let start : first_index first ≡ s = ap first_index ef in
+    let fits_s : s + n ≤ length old = subst (λ b. end_index (length old) b ≤ length old) el fits in
+    moved old new s n t fits_s (omega (got.0, count))
+      (got.1
+       ∙ ap (λ c. take t old ++ (take c (drop (first_index first) old) ++ drop (t + c) old)) count
+       ∙ ap (λ c. take t old ++ (take n (drop c old) ++ drop (t + n) old)) start)
+
+-- A copied row of bytes is the unfiltered row of method 0.
+pub copy_unfiltered :
+    (input : Option (RefValue (List ℕ))) (prev : Option ℕ) (in_pos : ℕ) (old : List ℕ) (out_pos w : ℕ)
+    (new : List ℕ)
+    → Bytes (source input old)
+    → CopyPart (source input old) in_pos old out_pos w new
+    → Unfiltered 0 prev input in_pos old out_pos w new
+copy_unfiltered input prev in_pos old out_pos w new bytes copied raw y given =
+    ( copied.0
+    , (λ i lt.
+        let v = get_or (source input old) (in_pos + i) 0 in
+        let small : v < 256 = byte_small (source input old) bytes (in_pos + i) in
+        let wide : 0 < w = omega in
+        let val : value 0 w raw (y * w + i) ≡ (0 + byte raw (y * w + i)) % 256 =
+            value_is 0 w raw (y * w + i) wide
+            ∙ ap (λ t. (t + byte raw (y * w + i)) % 256) (predictor_none w (value 0 w raw) (y * w + i)) in
+        copied.1 i lt ∙ omega (val, small, given.0 i lt))
+    , copied.2
+    )
+
+-- ---- The row of the specification's plane
+
+-- An unfiltered row is that row of `unfilter m w h raw`.
+pub done_plane : (m w h : ℕ) (raw : List ℕ) (y : ℕ) (old : List ℕ) (out_pos : ℕ) (new : List ℕ)
+    → y < h
+    → Done m w raw y old out_pos w new
+    → (i : ℕ) → i < w → get_or new (out_pos + i) 0 ≡ get_or (unfilter m w h raw) (y * w + i) 0
+done_plane m w h raw y old out_pos new inside done i lt =
+    let rows : (y + 1) * w ≤ h * w = mul-le-mul_right w (omega (inside)) in
+    let split : (y + 1) * w ≡ y * w + 1 * w = add-mul y 1 w in
+    let flip : h * w ≡ w * h = grind in
+    done.1 i lt ∙ sym (unfilter_at m w h raw (y * w + i) (omega (rows, split, flip, lt)))
+
+pub unfiltered_as :
+    (m m' : ℕ) (prev : Option ℕ) (input : Option (RefValue (List ℕ))) (in_pos : ℕ) (old : List ℕ) (out_pos w : ℕ)
+    (new new' : List ℕ)
+    → m' ≡ m → new' ≡ new
+    → Unfiltered m prev input in_pos old out_pos w new
+    → Unfiltered m' prev input in_pos old out_pos w new'
+unfiltered_as m m' prev input in_pos old out_pos w new new' em en done =
+    subst (λ t. Unfiltered t prev input in_pos old out_pos w new') (sym em)
+      (subst (λ t. Unfiltered m prev input in_pos old out_pos w t) (sym en) done)

@@ -1,0 +1,280 @@
+-- The specification's loops over the pixels of an image, as statements about each pixel.
+--
+-- `inverse_predictor`, `inverse_color` and `inverse_color_indexing` are each two nested loops
+-- (`for_range` over the rows, then over the columns) that write one pixel per turn. Here: what
+-- such a loop leaves at each pixel.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.webp_spec.specs.Core use for_range, if◌then◌else◌
+from Rattle.webp_spec.specs.Lossless use
+    add_pixels, ch_g, inverse_color, inverse_color_indexing, inverse_color_pixel, inverse_predictor, predict,
+    sub_sample_size
+from native.List use get_or, get_or-set-ne, get_or-set_same, length-replicate, length-set, replicate, set
+from native.Nat use add-mul, div-eq_of_lt, mul-add-div_right, mul-le-mul_right, mul_comm
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- A loop keeps what each of its turns keeps
+
+pub for_range_inv : {A : Type 0} (P : ℕ → A → Type 0) (n lo : ℕ) (f : ℕ → A → A) (s : A)
+    → P lo s
+    → ((i : ℕ) (t : A) → lo ≤ i → i < lo + n → P i t → P (i + 1) (f i t))
+    → P (lo + n) (for_range lo n f s)
+for_range_inv P zero lo f s base step =
+    let e : lo ≡ lo + 0 = omega in
+    subst (λ k. P k s) e base
+for_range_inv P (suc n) lo f s base step =
+    let e : suc lo + n ≡ lo + suc n = omega in
+    let e1 : lo + 1 ≡ suc lo = omega in
+    subst (λ k. P k (for_range (suc lo) n f (f lo s))) e
+      (for_range_inv P n (suc lo) f (f lo s)
+        (subst (λ k. P k (f lo s)) e1 (step lo s omega omega base))
+        (λ i t ge lt p. step i t omega omega p))
+
+-- ---- Pixels in scan-line order: `(x, y)` is at `y * w + x`
+
+pub cell_unique : (w y' x' y x : ℕ) → x' < w → x < w → y' * w + x' ≡ y * w + x → (y' ≡ y) × (x' ≡ x)
+cell_unique w y' x' y x lt' lt e =
+    let wide : 0 < w = omega in
+    let d' : (y' * w + x') / w ≡ y' + x' / w = mul-add-div_right wide y' x' in
+    let d : (y * w + x) / w ≡ y + x / w = mul-add-div_right wide y x in
+    let z' : x' / w ≡ 0 = div-eq_of_lt lt' in
+    let z : x / w ≡ 0 = div-eq_of_lt lt in
+    let same : y' ≡ y = omega (d', d, z', z, ap (λ t. t / w) e) in
+    (same, omega (e, ap (λ t. t * w) same))
+
+pub cell_lt : (w h y x : ℕ) → x < w → y < h → y * w + x < h * w
+cell_lt w h y x xlt ylt =
+    let next : y + 1 ≤ h = omega in
+    let le : (y + 1) * w ≤ h * w = mul-le-mul_right w next in
+    omega (le, add-mul y 1 w)
+
+-- ---- A scan: two nested loops that write one pixel per turn
+
+-- `g y x v o` is what the turn at `(x, y)` writes there, from the pixel `v` that it finds and the
+-- image `o` as it is then.
+abbrev pub scan : (w h : ℕ) → (ℕ → ℕ → ℕ → List ℕ → ℕ) → List ℕ → List ℕ
+scan w h g img =
+    for_range 0 h
+      (λ y out_y. for_range 0 w
+        (λ x out. set out (y * w + x) (g y x (get_or out (y * w + x) 0) out))
+        out_y)
+      img
+
+-- `g` looks at the image only before the pixel that it writes.
+abbrev pub Causal : (w : ℕ) → (ℕ → ℕ → ℕ → List ℕ → ℕ) → Type 0
+Causal w g =
+    (y x v : ℕ) (o o' : List ℕ) → x < w
+    → ((j : ℕ) → j < y * w + x → get_or o j 0 ≡ get_or o' j 0)
+    → g y x v o ≡ g y x v o'
+
+-- After the first `k` pixels: each of them is `g` of the pixel that was there and of the image
+-- `o` itself; the rest are as they were.
+abbrev pub ScanPart : (w : ℕ) → (ℕ → ℕ → ℕ → List ℕ → ℕ) → List ℕ → ℕ → List ℕ → Type 0
+ScanPart w g img k o =
+    (length o ≡ length img)
+    × ((y x : ℕ) → x < w → y * w + x < k → get_or o (y * w + x) 0 ≡ g y x (get_or img (y * w + x) 0) o)
+    × ((j : ℕ) → k ≤ j → get_or o j 0 ≡ get_or img j 0)
+
+scan_step : (w : ℕ) (g : ℕ → ℕ → ℕ → List ℕ → ℕ) (img : List ℕ) → Causal w g
+    → (y x : ℕ) (o : List ℕ) → x < w → y * w + x < length img
+    → ScanPart w g img (y * w + x) o
+    → ScanPart w g img (y * w + (x + 1)) (set o (y * w + x) (g y x (get_or o (y * w + x) 0) o))
+scan_step w g img causal y x o xlt inside h =
+    let i = y * w + x in
+    let val = g y x (get_or o i 0) o in
+    let new = set o i val in
+    let same : (k : ℕ) → k ≢ i → get_or new k 0 ≡ get_or o k 0 =
+        λ k ne. get_or-set-ne o i k val 0 (λ e. ne (sym e)) in
+    let agree : (y' x' v : ℕ) → x' < w → y' * w + x' ≤ i → g y' x' v new ≡ g y' x' v o =
+        λ y' x' v lt' le. causal y' x' v new o lt' (λ j lt. same j omega) in
+    let in_o : i < length o = omega (h.0) in
+    let at_i : get_or new (y * w + x) 0 ≡ g y x (get_or img (y * w + x) 0) new =
+        get_or-set_same o i val 0 in_o
+        ∙ ap (λ v. g y x v o) (h.2 i omega)
+        ∙ sym (agree y x (get_or img i 0) xlt omega) in
+    ( length-set o i val ∙ h.0
+    , (λ y' x' lt' lt.
+        let cases : (y' * w + x' < i) ⊎ (y' * w + x' ≡ i) = omega in
+        elim cases [
+          inl earlier ↦
+            same (y' * w + x') omega ∙ h.1 y' x' lt' earlier
+            ∙ sym (agree y' x' (get_or img (y' * w + x') 0) lt' omega)
+        | inr here ↦
+            let u = cell_unique w y' x' y x lt' xlt here in
+            subst (λ b. get_or new (y' * w + b) 0 ≡ g y' b (get_or img (y' * w + b) 0) new) (sym u.1)
+              (subst (λ a. get_or new (a * w + x) 0 ≡ g a x (get_or img (a * w + x) 0) new) (sym u.0) at_i)
+        ])
+    , (λ j ge. same j omega ∙ h.2 j omega)
+    )
+
+-- What a scan leaves.
+pub scan_is : (w h : ℕ) (g : ℕ → ℕ → ℕ → List ℕ → ℕ) (img : List ℕ) → Causal w g → h * w ≤ length img
+    → ScanPart w g img (h * w) (scan w h g img)
+scan_is w h g img causal fits =
+    let all : 0 + h ≡ h = omega in
+    subst (λ t. ScanPart w g img (t * w) (scan w h g img)) all
+      (for_range_inv (λ y o. ScanPart w g img (y * w) o) h 0
+        (λ y out_y. for_range 0 w
+          (λ x out. set out (y * w + x) (g y x (get_or out (y * w + x) 0) out))
+          out_y)
+        img
+        (refl, (λ y x lt below. absurd (omega (below))), (λ j ge. refl))
+        (λ y o ge ylt rows.
+          let row_end : y * w + (0 + w) ≡ (y + 1) * w = omega (add-mul y 1 w) in
+          let row_start : y * w ≡ y * w + 0 = omega in
+          subst (λ t. ScanPart w g img t
+                        (for_range 0 w (λ x out. set out (y * w + x) (g y x (get_or out (y * w + x) 0) out)) o))
+            row_end
+            (for_range_inv (λ x out. ScanPart w g img (y * w + x) out) w 0
+              (λ x out. set out (y * w + x) (g y x (get_or out (y * w + x) 0) out))
+              o
+              (subst (λ t. ScanPart w g img t o) row_start rows)
+              (λ x out ge' xlt part.
+                let xlt' : x < w = omega in
+                let ylt' : y < h = omega in
+                scan_step w g img causal y x out xlt' (omega (cell_lt w h y x xlt' ylt', fits)) part))))
+
+-- ---- §3.5.2: the inverse color transform at one pixel
+
+pub inverse_color_at : (w h bits : ℕ) (sub img : List ℕ) (y x : ℕ) → h * w ≤ length img → x < w → y < h
+    → get_or (inverse_color w h bits sub img) (y * w + x) 0
+      ≡ inverse_color_pixel (get_or sub (y / 2 ^ bits * sub_sample_size w bits + x / 2 ^ bits) 0)
+          (get_or img (y * w + x) 0)
+unfolding inverse_color
+inverse_color_at w h bits sub img y x fits xlt ylt =
+    (scan_is w h
+      (λ y x v o. inverse_color_pixel (get_or sub (y / 2 ^ bits * sub_sample_size w bits + x / 2 ^ bits) 0) v)
+      img (λ y x v o o' lt agree. refl) fits).1 y x xlt (cell_lt w h y x xlt ylt)
+
+pub inverse_color_length : (w h bits : ℕ) (sub img : List ℕ) → h * w ≤ length img
+    → length (inverse_color w h bits sub img) ≡ length img
+unfolding inverse_color
+inverse_color_length w h bits sub img fits =
+    (scan_is w h
+      (λ y x v o. inverse_color_pixel (get_or sub (y / 2 ^ bits * sub_sample_size w bits + x / 2 ^ bits) 0) v)
+      img (λ y x v o o' lt agree. refl) fits).0
+
+-- ---- §3.5.1: the inverse predictor transform at one pixel
+
+-- The prediction for the pixel `(x, y)` from the image `out`, as `inverse_predictor` has it: the
+-- border rules, then the mode of the pixel's block.
+abbrev pub prediction : (w bits : ℕ) → List ℕ → (y x : ℕ) → List ℕ → ℕ
+prediction w bits sub y x out =
+    let i = y * w + x in
+    if eqb y 0 then (if eqb x 0 then 0xff000000 else get_or out (i - 1) 0)
+    else if eqb x 0 then get_or out (i - w) 0
+    else
+      (let mode = ch_g (get_or sub (y / 2 ^ bits * sub_sample_size w bits + x / 2 ^ bits) 0) % 16 in
+       predict mode (get_or out (i - 1) 0) (get_or out (i - w) 0)
+         (get_or out (i - w + 1) 0) (get_or out (i - w - 1) 0))
+
+-- The top-left pixel is predicted by opaque black,
+pub prediction_first : (w bits : ℕ) (sub out : List ℕ) → prediction w bits sub 0 0 out ≡ 0xff000000
+prediction_first w bits sub out = refl
+
+-- the rest of the top row by L,
+pub prediction_top : (w bits : ℕ) (sub out : List ℕ) (x : ℕ) → 1 ≤ x
+    → prediction w bits sub 0 x out ≡ get_or out (0 * w + x - 1) 0
+prediction_top w bits sub out x ge = grind
+
+-- the leftmost column by T,
+pub prediction_left : (w bits : ℕ) (sub out : List ℕ) (y : ℕ) → 1 ≤ y
+    → prediction w bits sub y 0 out ≡ get_or out (y * w + 0 - w) 0
+prediction_left w bits sub out y ge = grind
+
+-- and the others by the mode of their block.
+pub prediction_inner : (w bits : ℕ) (sub out : List ℕ) (y x : ℕ) → 1 ≤ y → 1 ≤ x
+    → prediction w bits sub y x out
+      ≡ predict (ch_g (get_or sub (y / 2 ^ bits * sub_sample_size w bits + x / 2 ^ bits) 0) % 16)
+          (get_or out (y * w + x - 1) 0) (get_or out (y * w + x - w) 0)
+          (get_or out (y * w + x - w + 1) 0) (get_or out (y * w + x - w - 1) 0)
+prediction_inner w bits sub out y x yge xge = grind
+
+pub predict_cong : (m a b c d a' b' c' d' : ℕ) → a ≡ a' → b ≡ b' → c ≡ c' → d ≡ d'
+    → predict m a b c d ≡ predict m a' b' c' d'
+predict_cong m a b c d a' b' c' d' ea eb ec ed = rw (ea, eb, ec, ed) refl
+
+prediction_causal : (w bits : ℕ) (sub : List ℕ) (y x : ℕ) (o o' : List ℕ) → x < w
+    → ((j : ℕ) → j < y * w + x → get_or o j 0 ≡ get_or o' j 0)
+    → prediction w bits sub y x o ≡ prediction w bits sub y x o'
+prediction_causal w bits sub y x o o' xlt agree =
+    let i = y * w + x in
+    let cases : ((y ≡ 0) × (x ≡ 0)) ⊎ ((y ≡ 0) × (1 ≤ x)) ⊎ ((1 ≤ y) × (x ≡ 0)) ⊎ ((1 ≤ y) × (1 ≤ x)) = omega in
+    elim cases [
+      inl c ↦ rw (c.0, c.1) refl
+    | inr rest ↦ elim rest [
+        inl c ↦
+          subst (λ t. prediction w bits sub t x o ≡ prediction w bits sub t x o') (sym c.0)
+            (prediction_top w bits sub o x c.1
+             ∙ agree (0 * w + x - 1) (omega (c.0, c.1, ap (λ t. t * w) c.0))
+             ∙ sym (prediction_top w bits sub o' x c.1))
+      | inr rest' ↦
+          let rows : 1 * w ≤ y * w = mul-le-mul_right w (elim rest' [ inl c ↦ c.0 | inr c ↦ c.0 ]) in
+          elim rest' [
+            inl c ↦
+              subst (λ t. prediction w bits sub y t o ≡ prediction w bits sub y t o') (sym c.1)
+                (prediction_left w bits sub o y c.0
+                 ∙ agree (y * w + 0 - w) (omega (rows, c.1, xlt))
+                 ∙ sym (prediction_left w bits sub o' y c.0))
+          | inr c ↦
+              prediction_inner w bits sub o y x c.0 c.1
+              ∙ predict_cong _ _ _ _ _ _ _ _ _
+                  (agree (i - 1) (omega (rows, c.1))) (agree (i - w) (omega (rows, c.1, xlt)))
+                  (agree (i - w + 1) (omega (rows, c.1, xlt))) (agree (i - w - 1) (omega (rows, c.1, xlt)))
+              ∙ sym (prediction_inner w bits sub o' y x c.0 c.1)
+          ]
+      ]
+    ]
+
+-- Each pixel of the result is its residual plus the prediction from the result itself.
+pub inverse_predictor_at : (w h bits : ℕ) (sub img : List ℕ) (y x : ℕ) → h * w ≤ length img → x < w → y < h
+    → get_or (inverse_predictor w h bits sub img) (y * w + x) 0
+      ≡ add_pixels (get_or img (y * w + x) 0) (prediction w bits sub y x (inverse_predictor w h bits sub img))
+unfolding inverse_predictor
+inverse_predictor_at w h bits sub img y x fits xlt ylt =
+    (scan_is w h (λ y x v o. add_pixels v (prediction w bits sub y x o)) img
+      (λ y x v o o' lt agree. ap (λ t. add_pixels v t) (prediction_causal w bits sub y x o o' lt agree))
+      fits).1 y x xlt (cell_lt w h y x xlt ylt)
+
+pub inverse_predictor_length : (w h bits : ℕ) (sub img : List ℕ) → h * w ≤ length img
+    → length (inverse_predictor w h bits sub img) ≡ length img
+unfolding inverse_predictor
+inverse_predictor_length w h bits sub img fits =
+    (scan_is w h (λ y x v o. add_pixels v (prediction w bits sub y x o)) img
+      (λ y x v o o' lt agree. ap (λ t. add_pixels v t) (prediction_causal w bits sub y x o o' lt agree))
+      fits).0
+
+-- ---- §3.5.4: the inverse color indexing transform at one pixel
+
+pub inverse_color_indexing_at : (w h bits : ℕ) (palette img : List ℕ) (y x : ℕ) → x < w → y < h
+    → get_or (inverse_color_indexing w h bits palette img) (y * w + x) 0
+      ≡ get_or palette
+          (ch_g (get_or img (y * sub_sample_size w bits + x / 2 ^ bits) 0)
+             / 2 ^ (x % 2 ^ bits * (8 / 2 ^ bits)) % 2 ^ (8 / 2 ^ bits))
+          0
+unfolding inverse_color_indexing
+inverse_color_indexing_at w h bits palette img y x xlt ylt =
+    (scan_is w h
+      (λ y x v o. get_or palette
+          (ch_g (get_or img (y * sub_sample_size w bits + x / 2 ^ bits) 0)
+             / 2 ^ (x % 2 ^ bits * (8 / 2 ^ bits)) % 2 ^ (8 / 2 ^ bits))
+          0)
+      (replicate (w * h) 0) (λ y x v o o' lt agree. refl)
+      (omega (length-replicate {A = ℕ} (w * h) 0, mul_comm w h))).1 y x xlt (cell_lt w h y x xlt ylt)
+
+pub inverse_color_indexing_length : (w h bits : ℕ) (palette img : List ℕ)
+    → length (inverse_color_indexing w h bits palette img) ≡ w * h
+unfolding inverse_color_indexing
+inverse_color_indexing_length w h bits palette img =
+    (scan_is w h
+      (λ y x v o. get_or palette
+          (ch_g (get_or img (y * sub_sample_size w bits + x / 2 ^ bits) 0)
+             / 2 ^ (x % 2 ^ bits * (8 / 2 ^ bits)) % 2 ^ (8 / 2 ^ bits))
+          0)
+      (replicate (w * h) 0) (λ y x v o o' lt agree. refl)
+      (omega (length-replicate {A = ℕ} (w * h) 0, mul_comm w h))).0
+    ∙ length-replicate (w * h) 0

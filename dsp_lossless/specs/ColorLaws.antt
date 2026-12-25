@@ -1,0 +1,129 @@
+-- The color transform (RFC 9649 §3.5.2): libwebp's `VP8LTransformColorInverse_C` on one pixel
+-- against the specification's `inverse_color_pixel`. libwebp computes in `int` with casts to
+-- `int8_t`; the specification says the same with `to_int8`, `floor_div` and `modulo`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.dsp_lossless.specs.PixelLaws use
+    argb_sum, cast_byte, ch_a_is, ch_b_is, ch_g_is, ch_r_is, join, mask8, mask_ag, or_byte
+from Rattle.dsp_lossless.specs.Rows use color_pixel
+from Rattle.webp_spec.specs.Lossless use
+    argb, ch_a, ch_b, ch_g, ch_r, color_transform_delta, to_int8
+from RattleIntegers.Integer use floor_div, modulo, negsuc
+from RattleIntegers.Proofs.Integer use integers
+from RattleLanguage.Operators use bitwise, wrap
+from RattleLanguage.Syntax use i32, i8
+from RattleLanguage.Value use from_bits
+from native.Bits use bit_or-lt-two-pow, bit_or-zero, zero-bit_or
+from std.Path use ap, sym, ◌∙◌
+
+-- `x as i8` of an unsigned `x` is `to_int8` of its low byte.
+pub cast_i8 : (n : ℕ) → wrap i8 (pos n) ≡ to_int8 (n % 256)
+unfolding to_int8
+cast_i8 n = grind
+
+-- `x as i8` of a byte.
+pub cast_i8_byte : (n : ℕ) → n < 256 → wrap i8 (pos n) ≡ to_int8 n
+cast_i8_byte n small = cast_i8 n ∙ ap to_int8 omega
+
+-- Truncating twice.
+pub modulo_low : (x : ℤ) → modulo x (2 ^ 32) % 256 ≡ modulo x 256
+modulo_low (pos m) = omega
+modulo_low (negsuc m) = omega
+
+-- A value below `2 ^ 32` as `uint32_t`.
+pub modulo_pos : (n : ℕ) → n < 2 ^ 32 → modulo (pos n) (2 ^ 32) ≡ n
+modulo_pos n small = omega
+
+-- `modulo` by 256 is a byte.
+pub modulo_byte : (x : ℤ) → modulo x 256 < 256
+modulo_byte (pos m) = omega
+modulo_byte (negsuc m) = omega
+
+-- `x & 0xff` on an `int`.
+pub and_255 : (x : ℤ) → bitwise bit_and i32 x (pos 255) ≡ pos (modulo x 256)
+and_255 x =
+    let low : bit_and (modulo x (2 ^ 32)) 255 ≡ modulo x 256 = mask8 (modulo x (2 ^ 32)) ∙ modulo_low x in
+    let fit : from_bits i32 (modulo x 256) ≡ pos (modulo x 256) = grind (modulo_byte x) in
+    ap (λ t. from_bits i32 t) low ∙ fit
+
+or_cong : (x y x' y' : ℕ) → x ≡ x' → y ≡ y' → bit_or x y ≡ bit_or x' y'
+or_cong x y x' y' ex ey = rw (ex, ey) refl
+
+-- `(argb & 0xff00ff00) | (r << 16) | b`, by bytes.
+pub or_ag_r_b : (a r g b : ℕ) → a < 256 → r < 256 → g < 256 → b < 256
+    → bit_or (bit_or (a * 2 ^ 24 + g * 2 ^ 8) (r * 2 ^ 16)) b ≡ a * 2 ^ 24 + r * 2 ^ 16 + g * 2 ^ 8 + b
+or_ag_r_b a r g b ha hr hg hb =
+    let x = a * 2 ^ 24 + g * 2 ^ 8 in
+    let y = r * 2 ^ 16 in
+    let w = bit_or x y in
+    let small : w < 2 ^ 32 = bit_or-lt-two-pow 32 x y omega omega in
+    let bytes = or_byte x y in
+    let b3 : w / 2 ^ 24 ≡ a = bytes.0 ∙ or_cong _ _ a 0 omega omega ∙ bit_or-zero a in
+    let b2 : w / 2 ^ 16 % 256 ≡ r = bytes.1 ∙ or_cong _ _ 0 r omega omega ∙ zero-bit_or r in
+    let b1 : w / 2 ^ 8 % 256 ≡ g = bytes.2 ∙ or_cong _ _ g 0 omega omega ∙ bit_or-zero g in
+    let b0 : w % 256 ≡ 0 = bytes.3 ∙ or_cong _ _ 0 0 omega omega ∙ bit_or-zero 0 in
+    let whole : w ≡ a * 2 ^ 24 + r * 2 ^ 16 + g * 2 ^ 8 = omega (b3, b2, b1, b0, small) in
+    ap (λ t. bit_or t b) whole ∙ join 8 (a * 2 ^ 24 + r * 2 ^ 16 + g * 2 ^ 8) b omega hb
+
+-- One pixel of libwebp's `VP8LTransformColorInverse_C`, with the names of its locals (`nr0`,
+-- `nr2`, `nr3` are `new_red` after each of its assignments, `d1`, `d2`, `d3` the three values of
+-- `ColorTransformDelta`): it is the specification's `inverse_color_pixel`, as `color_pixel`.
+pub color_packed : (g2r g2b r2b v red : ℕ) (green nr0 nb0 d1 nr2 nr3 d2 nb2 d3 nb3 nb4 : ℤ)
+    → v < 2 ^ 32 → g2r < 256 → g2b < 256 → r2b < 256
+    → green ≡ wrap i8 (pos (v / 2 ^ 8))
+    → red ≡ v / 2 ^ 16
+    → nr0 ≡ wrap i32 (pos (bit_and red 255))
+    → nb0 ≡ wrap i32 (pos (bit_and v 255))
+    → d1 ≡ floor_div (wrap i8 (pos g2r) *ℤ green) 32
+    → nr2 ≡ nr0 +ℤ d1
+    → nr3 ≡ bitwise bit_and i32 nr2 (pos 255)
+    → d2 ≡ floor_div (wrap i8 (pos g2b) *ℤ green) 32
+    → nb2 ≡ nb0 +ℤ d2
+    → d3 ≡ floor_div (wrap i8 (pos r2b) *ℤ wrap i8 nr3) 32
+    → nb3 ≡ nb2 +ℤ d3
+    → nb4 ≡ bitwise bit_and i32 nb3 (pos 255)
+    → bit_or (bit_or (bit_and v 0xff00ff00) (modulo nr3 (2 ^ 32) * 2 ^ 16 % 2 ^ 32)) (modulo nb4 (2 ^ 32))
+      ≡ color_pixel g2r g2b r2b v
+unfolding color_transform_delta
+color_packed g2r g2b r2b v red green nr0 nb0 d1 nr2 nr3 d2 nb2 d3 nb3 nb4 hv h1 h2 h3 e_green e_red e_nr0 e_nb0
+    e_d1 e_nr2 e_nr3 e_d2 e_nb2 e_d3 e_nb3 e_nb4 =
+    let g = ch_g v in
+    let new_red = modulo (pos (ch_r v) +ℤ color_transform_delta g2r g) 256 in
+    let new_blue = modulo (pos (ch_b v) +ℤ color_transform_delta g2b g +ℤ color_transform_delta r2b new_red) 256 in
+    let green_is : green ≡ to_int8 g = e_green ∙ cast_i8 (v / 2 ^ 8) ∙ ap to_int8 (sym (ch_g_is v)) in
+    let nr0_is : nr0 ≡ pos (ch_r v) = e_nr0 ∙ ap (λ t. wrap i32 (pos (bit_and t 255))) e_red ∙ cast_byte (v / 2 ^ 16) in
+    let nb0_is : nb0 ≡ pos (ch_b v) = e_nb0 ∙ cast_byte v in
+    let d1_is : d1 ≡ color_transform_delta g2r g =
+        e_d1 ∙ ap (λ t. floor_div (t *ℤ green) 32) (cast_i8_byte g2r h1)
+        ∙ ap (λ t. floor_div (to_int8 g2r *ℤ t) 32) green_is in
+    let nr3_is : nr3 ≡ pos new_red =
+        e_nr3 ∙ and_255 nr2
+        ∙ ap (λ t. pos (modulo t 256)) (e_nr2 ∙ ap (λ t. t +ℤ d1) nr0_is ∙ ap (λ t. pos (ch_r v) +ℤ t) d1_is) in
+    let d2_is : d2 ≡ color_transform_delta g2b g =
+        e_d2 ∙ ap (λ t. floor_div (t *ℤ green) 32) (cast_i8_byte g2b h2)
+        ∙ ap (λ t. floor_div (to_int8 g2b *ℤ t) 32) green_is in
+    let red_small : new_red < 256 = modulo_byte (pos (ch_r v) +ℤ color_transform_delta g2r g) in
+    let d3_is : d3 ≡ color_transform_delta r2b new_red =
+        e_d3 ∙ ap (λ t. floor_div (t *ℤ wrap i8 nr3) 32) (cast_i8_byte r2b h3)
+        ∙ ap (λ t. floor_div (to_int8 r2b *ℤ wrap i8 t) 32) nr3_is
+        ∙ ap (λ t. floor_div (to_int8 r2b *ℤ t) 32) (cast_i8_byte new_red red_small) in
+    let nb4_is : nb4 ≡ pos new_blue =
+        e_nb4 ∙ and_255 nb3
+        ∙ ap (λ t. pos (modulo t 256))
+            (e_nb3 ∙ ap (λ t. t +ℤ d3) (e_nb2 ∙ ap (λ t. t +ℤ d2) nb0_is ∙ ap (λ t. pos (ch_b v) +ℤ t) d2_is)
+             ∙ ap (λ t. pos (ch_b v) +ℤ color_transform_delta g2b g +ℤ t) d3_is) in
+    let blue_small : new_blue < 256 =
+        modulo_byte (pos (ch_b v) +ℤ color_transform_delta g2b g +ℤ color_transform_delta r2b new_red) in
+    let red_out : modulo nr3 (2 ^ 32) * 2 ^ 16 % 2 ^ 32 ≡ new_red * 2 ^ 16 =
+        ap (λ t. modulo t (2 ^ 32) * 2 ^ 16 % 2 ^ 32) nr3_is ∙ omega in
+    let blue_out : modulo nb4 (2 ^ 32) ≡ new_blue = ap (λ t. modulo t (2 ^ 32)) nb4_is ∙ omega in
+    let spec = argb_sum (ch_a v) new_red g new_blue in
+    ap (λ t. bit_or (bit_or (bit_and v 0xff00ff00) t) (modulo nb4 (2 ^ 32))) red_out
+    ∙ ap (λ t. bit_or (bit_or (bit_and v 0xff00ff00) (new_red * 2 ^ 16)) t) blue_out
+    ∙ ap (λ t. bit_or (bit_or t (new_red * 2 ^ 16)) new_blue) (mask_ag v hv)
+    ∙ or_ag_r_b (v / 2 ^ 24) new_red (v / 2 ^ 8 % 256) new_blue omega red_small omega blue_small
+    ∙ omega (spec, ch_a_is v, ch_g_is v, red_small, blue_small)

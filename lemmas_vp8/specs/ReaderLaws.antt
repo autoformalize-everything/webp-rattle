@@ -1,0 +1,720 @@
+-- libwebp's `VP8BitReader` against the reference decoder's `struct bool_decoder`: the arithmetic
+-- that links a value loaded ahead (`value`, `bits`) to the reference decoder's 16-bit `value` and
+-- `bit_count`. No Lean counterpart: the Lean fast decoder keeps the reference representation.
+--
+-- Names. The partition is `buf`; `byte buf i` is its byte `i`, zero past the end ("zeros past
+-- the end" of the specification). At a moment between two operations:
+--   n   bits have left the decoder's 8-bit window (the range was doubled `n` times);
+--   a = n / 8, bc = n % 8 (the reference decoder's `bit_count`); the reference decoder has taken
+--       in the bytes below `a + 2`;
+--   l   bytes have been taken in by libwebp's reader (the zero byte after the end included),
+--       and its `value` holds `e = bits + 8` bits of the window: `n = 8 * l - e`;
+--   g = l - 1 - a: libwebp's reader is `g - 1` bytes ahead of the reference decoder.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.webp_lemmas.specs.BitLaws use Bytes, byte_at as byte_is, byte_lt, le_lt, le_snoc
+from Rattle.webp_lemmas_vp8.specs.BoolLaws use shift_by, shift_by_end, shift_by_far, shift_by_near
+from Rattle.webp_spec_vp8.specs.BoolDecoder use BoolDecoder, byte_at
+from Rattle.webp_spec.specs.Bits use byte, le
+from Rattle.core.specs.Numbers.Bits use LeadingZeros, big_endian, little_endian
+from Rattle.webp_lemmas_vp8.specs.BoolLaws use norm_shift
+from Prim.Native.Nat use log2
+from native.Bits use
+    bit_or_comm, log2_self-le, lt-log2_self, two-pow-le-two-pow, bit_or-add-bit_and, bit_or-mul-two-pow, bit_or-zero, mul-two-pow-bit_or, mul-two-pow-lt-two-pow, two-pow-pos
+from native.List use get_elem?, get_or, get_or-eq_default
+from native.Nat use
+    add-mul-div_right, add-mul-mod_self_right, div-add-mod, div-div-eq-div-mul, div-lt_iff_lt-mul,
+    div-mul-le_self, dvd-mul_right, mod-eq_of_lt, mod-lt, mod-mod_of_dvd, mul-add-div, mul-add-mod_self_left,
+    mul-div-mul_right, mul-le-mul_right, pow-suc, mul-lt-mul_of_pos_right, mul-sub, mul_assoc, mul_comm, mul_right_comm,
+    lt_of_mul-lt-mul_right, le-mul_of_pos_right, pow-add, zero-mul
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Powers of two
+
+pow_mul : (a b c : ℕ) → a + b ≡ c → 2 ^ a * 2 ^ b ≡ 2 ^ c
+pow_mul a b c sum = sym (pow-add 2 a b) ∙ ap (λ e. 2 ^ e) sum
+
+pow8 : (g : ℕ) → 2 ^ (8 * suc g) ≡ 2 ^ (8 * g) * 256
+pow8 g = sym (pow_mul (8 * g) 8 (8 * suc g) omega)
+
+div_step : (x b c : ℕ) → b < 256 → (x * 256 + b) / (c * 256) ≡ x / c
+div_step x b c small =
+    let top : (x * 256 + b) / 256 ≡ x = omega in
+    ap (λ t. (x * 256 + b) / t) (mul_comm c 256)
+    ∙ sym (div-div-eq-div-mul (x * 256 + b) 256 c)
+    ∙ ap (λ t. t / c) top
+
+mod_step : (x b c : ℕ) → 0 < c → b < 256 → (x * 256 + b) % (c * 256) ≡ x % c * 256 + b
+mod_step x b c positive small =
+    let q = x / c in
+    let r = x % c in
+    let whole : c * q + r ≡ x = div-add-mod x c in
+    let less : r < c = mod-lt x positive in
+    let split : x * 256 + b ≡ c * 256 * q + (r * 256 + b) = omega (whole, mul_right_comm c 256 q) in
+    ap (λ t. t % (c * 256)) split
+    ∙ mul-add-mod_self_left (c * 256) q (r * 256 + b)
+    ∙ mod-eq_of_lt omega
+
+-- ---- The partition as a big-endian number
+
+-- The first `m` bytes of the partition (zeros past its end), most significant first.
+unfoldable pub be : List ℕ → ℕ → ℕ
+be buf zero = 0
+be buf (suc m) = be buf m * 256 + byte buf m
+
+pub be_suc : (buf : List ℕ) (m : ℕ) → be buf (suc m) ≡ be buf m * 256 + byte buf m
+unfolding be
+be_suc buf m = refl
+
+-- The low `j` bytes of the first `m + j` are the last ones taken in.
+pub be_split : (buf : List ℕ) → Bytes buf → (m j : ℕ) → be buf (m + j) / 2 ^ (8 * j) ≡ be buf m
+be_split buf bytes m zero =
+    let same : m + 0 ≡ m = omega in
+    let whole : be buf (m + 0) / 1 ≡ be buf (m + 0) = omega in
+    whole ∙ ap (be buf) same
+be_split buf bytes m (suc j) =
+    let next : m + suc j ≡ suc (m + j) = omega in
+    let b = byte buf (m + j) in
+    ap (λ i. be buf i / 2 ^ (8 * suc j)) next
+    ∙ ap (λ t. t / 2 ^ (8 * suc j)) (be_suc buf (m + j))
+    ∙ ap (λ t. (be buf (m + j) * 256 + b) / t) (pow8 j)
+    ∙ div_step (be buf (m + j)) b (2 ^ (8 * j)) (byte_lt buf bytes (m + j))
+    ∙ be_split buf bytes m j
+
+-- Byte `i` of the partition, as a digit of the number.
+pub be_digit : (buf : List ℕ) → Bytes buf → (i j : ℕ) → be buf (suc i + j) / 2 ^ (8 * j) % 256 ≡ byte buf i
+be_digit buf bytes i j =
+    let small = byte_lt buf bytes i in
+    let low : (be buf i * 256 + byte buf i) % 256 ≡ byte buf i = omega in
+    ap (λ t. t % 256) (be_split buf bytes (suc i) j) ∙ ap (λ t. t % 256) (be_suc buf i) ∙ low
+
+-- ---- The two values
+
+-- libwebp's `value` against the reference decoder's `value` (`dv`), in the names above. With
+-- `x = value * 256 + byte buf l` (one more byte than libwebp's reader has taken in, so that the
+-- reference decoder's eight bits of lookahead are always there): the reference value is `x`
+-- without its low `g` bytes, shifted left by `bit_count`; and those low `g` bytes are bytes of the
+-- partition (no decision has touched them).
+abbrev pub Valued : (buf : List ℕ) (value a g bc dv : ℕ) → Type 0
+Valued buf value a g bc dv =
+    ((value * 256 + byte buf (a + 1 + g)) / 2 ^ (8 * g) * 2 ^ bc ≡ dv)
+    × ((value * 256 + byte buf (a + 1 + g)) % 2 ^ (8 * g) ≡ be buf (a + 2 + g) % 2 ^ (8 * g))
+
+pub valued_cong : (buf : List ℕ) (value value' a a' g g' bc bc' dv dv' : ℕ)
+    → value ≡ value' → a ≡ a' → g ≡ g' → bc ≡ bc' → dv ≡ dv'
+    → Valued buf value a g bc dv → Valued buf value' a' g' bc' dv'
+valued_cong buf value value' a a' g g' bc bc' dv dv' p1 p2 p3 p4 p5 h =
+    subst (λ t. Valued buf t a' g' bc' dv') p1
+      (subst (λ t. Valued buf value t g' bc' dv') p2
+        (subst (λ t. Valued buf value a t bc' dv') p3
+          (subst (λ t. Valued buf value a g t dv') p4 (subst (λ t. Valued buf value a g bc t) p5 h))))
+
+-- One more byte taken in: `value = value << 8 | byte` (`VP8LoadFinalBytes`).
+pub valued_load : (buf : List ℕ) → Bytes buf → (value a g bc dv : ℕ) → Valued buf value a g bc dv
+    → Valued buf (value * 256 + byte buf (a + 1 + g)) a (suc g) bc dv
+valued_load buf bytes value a g bc dv h =
+    let x = value * 256 + byte buf (a + 1 + g) in
+    let b = byte buf (a + 1 + suc g) in
+    let small : b < 256 = byte_lt buf bytes (a + 1 + suc g) in
+    let c = 2 ^ (8 * g) in
+    let next : a + 2 + suc g ≡ suc (a + 2 + g) = omega in
+    let last : a + 2 + g ≡ a + 1 + suc g = omega in
+    let taken : be buf (a + 2 + suc g) ≡ be buf (a + 2 + g) * 256 + b =
+        ap (be buf) next ∙ be_suc buf (a + 2 + g) ∙ ap (λ i. be buf (a + 2 + g) * 256 + byte buf i) last in
+    ( ap (λ t. (x * 256 + b) / t * 2 ^ bc) (pow8 g) ∙ ap (λ t. t * 2 ^ bc) (div_step x b c small) ∙ h.0
+    , ap (λ t. (x * 256 + b) % t) (pow8 g)
+      ∙ mod_step x b c (two-pow-pos (8 * g)) small
+      ∙ ap (λ t. t * 256 + b) h.1
+      ∙ sym (mod_step (be buf (a + 2 + g)) b c (two-pow-pos (8 * g)) small)
+      ∙ sym (ap (λ t. (be buf (a + 2 + g) * 256 + b) % t) (pow8 g))
+      ∙ sym (ap (λ t. t % 2 ^ (8 * suc g)) taken)
+    )
+
+-- The decoder's 8-bit window: `value >> bits` is the high byte of the reference value.
+pub valued_hi : (buf : List ℕ) → Bytes buf → (value a g bc dv : ℕ) → Valued buf value a g bc dv
+    → bc ≤ 7 → bc ≤ 8 * g → value / 2 ^ (8 * g - bc) ≡ dv / 256
+valued_hi buf bytes value a g bc dv h seven fits =
+    let vb = byte buf (a + 1 + g) in
+    let small : vb < 256 = byte_lt buf bytes (a + 1 + g) in
+    let x = value * 256 + vb in
+    let c = 2 ^ bc in
+    let c' = 2 ^ (8 - bc) in
+    let m = 2 ^ (8 * g - bc) in
+    let full : c' * c ≡ 256 = pow_mul (8 - bc) bc 8 omega in
+    let wide : 2 ^ (8 * g) * c' ≡ 256 * m = pow_mul (8 * g) (8 - bc) (8 + (8 * g - bc)) omega ∙ sym (pow_mul 8 (8 * g - bc) (8 + (8 * g - bc)) refl) in
+    let top : x / 256 ≡ value = omega in
+    sym
+      ( ap (λ t. t / 256) (sym h.0)
+      ∙ ap (λ t. x / 2 ^ (8 * g) * c / t) (sym full)
+      ∙ mul-div-mul_right (x / 2 ^ (8 * g)) c' (two-pow-pos bc)
+      ∙ div-div-eq-div-mul x (2 ^ (8 * g)) c'
+      ∙ ap (λ t. x / t) wide
+      ∙ sym (div-div-eq-div-mul x 256 m)
+      ∙ ap (λ t. t / m) top
+      )
+
+sub_mul_div : (x t c : ℕ) → 0 < c → t * c ≤ x → (x - t * c) / c ≡ x / c - t
+sub_mul_div x t c positive fits =
+    let back : x - t * c + t * c ≡ x = omega in
+    let whole : x / c ≡ (x - t * c) / c + t =
+        sym (ap (λ y. y / c) back) ∙ add-mul-div_right (x - t * c) t positive in
+    omega
+
+sub_mul_mod : (x t c : ℕ) → t * c ≤ x → (x - t * c) % c ≡ x % c
+sub_mul_mod x t c fits =
+    let back : x - t * c + t * c ≡ x = omega in
+    sym (add-mul-mod_self_right (x - t * c) t c) ∙ ap (λ y. y % c) back
+
+-- The decision for a one: `value -= split << bits` against `value -= split << 8`.
+pub valued_sub : (buf : List ℕ) → Bytes buf → (value a g bc dv s : ℕ) → Valued buf value a g bc dv
+    → bc ≤ 7 → bc ≤ 8 * g → s * 256 ≤ dv
+    → (s * 2 ^ (8 * g - bc) ≤ value) × Valued buf (value - s * 2 ^ (8 * g - bc)) a g bc (dv - s * 256)
+valued_sub buf bytes value a g bc dv s h seven fits one =
+    let vb = byte buf (a + 1 + g) in
+    let x = value * 256 + vb in
+    let c = 2 ^ bc in
+    let c' = 2 ^ (8 - bc) in
+    let m = 2 ^ (8 * g - bc) in
+    let big = 2 ^ (8 * g) in
+    let full : c' * c ≡ 256 = pow_mul (8 - bc) bc 8 omega in
+    let wide : m * 256 ≡ c' * big =
+        mul_comm m 256
+        ∙ pow_mul 8 (8 * g - bc) (8 - bc + 8 * g) omega
+        ∙ sym (pow_mul (8 - bc) (8 * g) (8 - bc + 8 * g) refl) in
+    let hi : value / m ≡ dv / 256 = valued_hi buf bytes value a g bc dv h seven fits in
+    let under : value / m * m ≤ value = div-mul-le_self value m in
+    let enough : s ≤ value / m = omega in
+    let scaled : s * m ≤ value / m * m = mul-le-mul_right {m = s} {n = value / m} m enough in
+    let below : s * m ≤ value = omega in
+    let moved : s * m * 256 ≡ s * c' * big = mul_assoc s m 256 ∙ ap (λ t. s * t) wide ∙ sym (mul_assoc s c' big) in
+    let new : (value - s * m) * 256 + vb ≡ x - s * c' * big = omega in
+    let inside : s * c' * big ≤ x = omega in
+    let scale : s * c' * c ≡ s * 256 = mul_assoc s c' c ∙ ap (λ t. s * t) full in
+    let spread : (x / big - s * c') * c ≡ x / big * c - s * c' * c =
+        mul_comm (x / big - s * c') c ∙ mul-sub c (x / big) (s * c') ∙ ap (λ t. t - c * (s * c')) (mul_comm c (x / big))
+        ∙ ap (λ t. x / big * c - t) (mul_comm c (s * c')) in
+    ( below
+    , ( ap (λ t. t / big * c) new
+        ∙ ap (λ t. t * c) (sub_mul_div x (s * c') big (two-pow-pos (8 * g)) inside)
+        ∙ spread
+        ∙ ap (λ t. t - s * c' * c) h.0
+        ∙ ap (λ t. dv - t) scale
+      , ap (λ t. t % big) new ∙ sub_mul_mod x (s * c') big inside ∙ h.1
+      )
+    )
+
+-- Doublings that stay inside the reference decoder's low byte: `bits -= k` against `value <<= k`.
+pub valued_shift_near : (buf : List ℕ) (value a g bc dv k : ℕ) → Valued buf value a g bc dv
+    → Valued buf value a g (bc + k) (dv * 2 ^ k)
+valued_shift_near buf value a g bc dv k h =
+    let q = (value * 256 + byte buf (a + 1 + g)) / 2 ^ (8 * g) in
+    ( ap (λ t. q * t) (pow-add 2 bc k) ∙ sym (mul_assoc q (2 ^ bc) (2 ^ k)) ∙ ap (λ t. t * 2 ^ k) h.0
+    , h.1
+    )
+
+mod_div : (x c : ℕ) → 0 < c → x % (c * 256) / c ≡ x / c % 256
+mod_div x c positive =
+    let q = x / (c * 256) in
+    let r = x % (c * 256) in
+    let whole : c * 256 * q + r ≡ x = div-add-mod x (c * 256) in
+    let less : r < c * 256 = mod-lt x {m = c * 256} omega in
+    let digit : r / c < 256 = (div-lt_iff_lt-mul {k = c} {x = r} {y = 256} positive).1 (omega (mul_comm 256 c)) in
+    let split : x ≡ c * (256 * q) + r = omega (whole, mul_assoc c 256 q) in
+    let parts : x / c ≡ 256 * q + r / c = ap (λ t. t / c) split ∙ mul-add-div positive (256 * q) r in
+    omega
+
+-- Doublings that pass the reference decoder's byte boundary: it takes in byte `a + 2`, which
+-- libwebp's reader holds already (`g` is at least one).
+pub valued_shift_far : (buf : List ℕ) → Bytes buf → (value a g bc dv k : ℕ)
+    → Valued buf value a (suc g) bc dv → bc ≤ 7 → 8 ≤ bc + k
+    → Valued buf value (suc a) g (bc + k - 8) (bit_or (dv * 2 ^ k) (byte buf (a + 2) * 2 ^ (bc + k - 8)))
+valued_shift_far buf bytes value a g bc dv k h seven wraps =
+    let x = value * 256 + byte buf (a + 1 + suc g) in
+    let index : a + 1 + suc g ≡ suc a + 1 + g = omega in
+    let same : value * 256 + byte buf (suc a + 1 + g) ≡ x = sym (ap (λ i. value * 256 + byte buf i) index) in
+    let c = 2 ^ (8 * g) in
+    let positive : 0 < c = two-pow-pos (8 * g) in
+    let j = bc + k - 8 in
+    let nb = byte buf (a + 2) in
+    let small : nb < 256 = byte_lt buf bytes (a + 2) in
+    let all = be buf (a + 2 + suc g) in
+    let q = x / c / 256 in
+    let top : x / 2 ^ (8 * suc g) ≡ q = ap (λ t. x / t) (pow8 g) ∙ sym (div-div-eq-div-mul x c 256) in
+    let whole : dv ≡ q * 2 ^ bc = sym h.0 ∙ ap (λ t. t * 2 ^ bc) top in
+    let place : a + 2 + suc g ≡ suc (a + 2) + g = omega in
+    let digit : x / c % 256 ≡ nb =
+        sym (mod_div x c positive)
+        ∙ ap (λ t. x % t / c) (sym (pow8 g))
+        ∙ ap (λ t. t / c) h.1
+        ∙ ap (λ t. all % t / c) (pow8 g)
+        ∙ mod_div all c positive
+        ∙ ap (λ i. be buf i / c % 256) place
+        ∙ be_digit buf bytes (a + 2) g in
+    let parts : x / c ≡ q * 256 + nb = omega in
+    let powers : 2 ^ bc * 2 ^ k ≡ 256 * 2 ^ j = pow_mul bc k (bc + k) refl ∙ sym (pow_mul 8 j (bc + k) omega) in
+    let doubled : dv * 2 ^ k ≡ q * 256 * 2 ^ j =
+        ap (λ t. t * 2 ^ k) whole
+        ∙ mul_assoc q (2 ^ bc) (2 ^ k)
+        ∙ ap (λ t. q * t) powers
+        ∙ sym (mul_assoc q 256 (2 ^ j)) in
+    let joined : bit_or (q * 256 * 2 ^ j) (nb * 2 ^ j) ≡ (q * 256 + nb) * 2 ^ j =
+        sym (bit_or-mul-two-pow j (q * 256) nb) ∙ ap (λ t. t * 2 ^ j) (mul-two-pow-bit_or 8 q nb small) in
+    let after : a + 2 + suc g ≡ suc a + 2 + g = omega in
+    ( ap (λ t. t / c * 2 ^ j) same
+      ∙ ap (λ t. t * 2 ^ j) parts
+      ∙ sym joined
+      ∙ ap (λ t. bit_or t (nb * 2 ^ j)) (sym doubled)
+    , ap (λ t. t % c) same
+      ∙ sym (mod-mod_of_dvd c {b = c * 256} x (dvd-mul_right c 256))
+      ∙ ap (λ t. x % t % c) (sym (pow8 g))
+      ∙ ap (λ t. t % c) h.1
+      ∙ ap (λ t. all % t % c) (pow8 g)
+      ∙ mod-mod_of_dvd c {b = c * 256} all (dvd-mul_right c 256)
+      ∙ ap (λ i. be buf i % c) after
+    )
+
+-- The reference value is a multiple of 2 ^ bit_count, so it stays that far below a bound that
+-- is one too.
+valued_room : (buf : List ℕ) (value a g bc dv r : ℕ) → Valued buf value a g bc dv → bc ≤ 8
+    → dv < r * 256 → dv + 2 ^ bc ≤ r * 256
+valued_room buf value a g bc dv r h small below =
+    let q = (value * 256 + byte buf (a + 1 + g)) / 2 ^ (8 * g) in
+    let c = 2 ^ bc in
+    let c' = 2 ^ (8 - bc) in
+    let full : c' * c ≡ 256 = pow_mul (8 - bc) bc 8 omega in
+    let bound : r * 256 ≡ r * c' * c = sym (ap (λ t. r * t) full) ∙ sym (mul_assoc r c' c) in
+    let less : q * c < r * c' * c = omega (h.0) in
+    let fewer : q < r * c' = lt_of_mul-lt-mul_right c less in
+    let more : (q + 1) * c ≤ r * c' * c = mul-le-mul_right {m = q + 1} {n = r * c'} c (omega (fewer)) in
+    omega (h.0)
+
+-- ---- In libwebp's terms: `e = bits + 8` bits of the window in `value`, `l` bytes taken in
+
+-- How the reference decoder `d` stands to a reader that has taken in `l` bytes of `buf` and holds
+-- `e` bits of the window, when `buf` is at `off` in the reference decoder's buffer. All but
+-- `value` and `range`.
+abbrev pub Framed : (buf : List ℕ) (e l : ℕ) (d : BoolDecoder) (off : ℕ) → Type 0
+Framed buf e l d off =
+    (1 ≤ e) × (e ≤ 8 * l) × (l ≤ length buf + 1)
+    × (d.bit_count ≡ (8 * l - e) % 8)
+    × (d.pos ≡ off + min (2 + (8 * l - e) / 8) (length buf))
+    × (d.input_len ≡ length buf - min (2 + (8 * l - e) / 8) (length buf))
+    × ((i : ℕ) → i < length buf → byte_at d.input (off + i) ≡ byte buf i)
+
+-- `Valued` in those terms.
+abbrev pub ValuedAt : (buf : List ℕ) (value e l dv : ℕ) → Type 0
+ValuedAt buf value e l dv =
+    Valued buf value ((8 * l - e) / 8) (l - 1 - (8 * l - e) / 8) ((8 * l - e) % 8) dv
+
+-- `VP8LoadFinalBytes`, its first two cases: one more byte, or the zero byte after the end.
+pub at_load : (buf : List ℕ) → Bytes buf → (value e l dv : ℕ) → 1 ≤ e → e ≤ 8 * l
+    → ValuedAt buf value e l dv → ValuedAt buf (value * 256 + byte buf l) (e + 8) (suc l) dv
+at_load buf bytes value e l dv lo hi h =
+    let a = (8 * l - e) / 8 in
+    let g = l - 1 - a in
+    let bc = (8 * l - e) % 8 in
+    let index : a + 1 + g ≡ l = omega in
+    valued_cong buf (value * 256 + byte buf (a + 1 + g)) (value * 256 + byte buf l) a ((8 * suc l - (e + 8)) / 8)
+        (suc g) (suc l - 1 - (8 * suc l - (e + 8)) / 8) bc ((8 * suc l - (e + 8)) % 8) dv dv
+        (ap (λ i. value * 256 + byte buf i) index) omega omega omega refl
+        (valued_load buf bytes value a g bc dv h)
+
+pub framed_load : (buf : List ℕ) (e l : ℕ) (d : BoolDecoder) (off : ℕ) → l ≤ length buf
+    → Framed buf e l d off → Framed buf (e + 8) (suc l) d off
+framed_load buf e l d off room h =
+    (omega, omega, omega, omega (h.3), omega (h.4), omega (h.5), h.6)
+
+-- The value after `j` more bytes from byte `l` on.
+unfoldable pub loads : (buf : List ℕ) (value l j : ℕ) → ℕ
+loads buf value l zero = value
+loads buf value l (suc j) = loads buf (value * 256 + byte buf l) (suc l) j
+
+-- `VP8LoadNewBytes`: `j` bytes at once.
+pub at_loads : (buf : List ℕ) → Bytes buf → (j value e l dv : ℕ) → 1 ≤ e → e ≤ 8 * l
+    → ValuedAt buf value e l dv → ValuedAt buf (loads buf value l j) (e + 8 * j) (l + j) dv
+unfolding loads
+at_loads buf bytes zero value e l dv lo hi h =
+    valued_cong buf value value ((8 * l - e) / 8) ((8 * (l + 0) - (e + 8 * 0)) / 8)
+        (l - 1 - (8 * l - e) / 8) (l + 0 - 1 - (8 * (l + 0) - (e + 8 * 0)) / 8)
+        ((8 * l - e) % 8) ((8 * (l + 0) - (e + 8 * 0)) % 8) dv dv refl omega omega omega refl h
+at_loads buf bytes (suc j) value e l dv lo hi h =
+    let value' = loads buf (value * 256 + byte buf l) (suc l) j in
+    valued_cong buf value' value' ((8 * (suc l + j) - (e + 8 + 8 * j)) / 8) ((8 * (l + suc j) - (e + 8 * suc j)) / 8)
+        (suc l + j - 1 - (8 * (suc l + j) - (e + 8 + 8 * j)) / 8) (l + suc j - 1 - (8 * (l + suc j) - (e + 8 * suc j)) / 8)
+        ((8 * (suc l + j) - (e + 8 + 8 * j)) % 8) ((8 * (l + suc j) - (e + 8 * suc j)) % 8) dv dv
+        refl omega omega omega refl
+        (at_loads buf bytes j (value * 256 + byte buf l) (e + 8) (suc l) dv omega omega
+            (at_load buf bytes value e l dv lo hi h))
+
+pub framed_loads : (buf : List ℕ) (e l j : ℕ) (d : BoolDecoder) (off : ℕ) → l + j ≤ length buf + 1
+    → Framed buf e l d off → Framed buf (e + 8 * j) (l + j) d off
+framed_loads buf e l j d off room h =
+    (omega, omega, omega, omega (h.3), omega (h.4), omega (h.5), h.6)
+
+-- The decoder's 8-bit window: `value >> bits` is the high byte of the reference value.
+pub at_hi : (buf : List ℕ) → Bytes buf → (value e l dv : ℕ) → 8 ≤ e → e ≤ 8 * l
+    → ValuedAt buf value e l dv → value / 2 ^ (e - 8) ≡ dv / 256
+at_hi buf bytes value e l dv lo hi h =
+    let a = (8 * l - e) / 8 in
+    let g = l - 1 - a in
+    let bc = (8 * l - e) % 8 in
+    let place : 8 * g - bc ≡ e - 8 = omega in
+    sym (ap (λ t. value / 2 ^ t) place) ∙ valued_hi buf bytes value a g bc dv h omega omega
+
+-- The decision for a one.
+pub at_sub : (buf : List ℕ) → Bytes buf → (value e l dv s : ℕ) → 8 ≤ e → e ≤ 8 * l
+    → ValuedAt buf value e l dv → s * 256 ≤ dv
+    → (s * 2 ^ (e - 8) ≤ value) × ValuedAt buf (value - s * 2 ^ (e - 8)) e l (dv - s * 256)
+at_sub buf bytes value e l dv s lo hi h one =
+    let a = (8 * l - e) / 8 in
+    let g = l - 1 - a in
+    let bc = (8 * l - e) % 8 in
+    let place : 8 * g - bc ≡ e - 8 = omega in
+    subst (λ t. (s * 2 ^ t ≤ value) × Valued buf (value - s * 2 ^ t) a g bc (dv - s * 256)) place
+        (valued_sub buf bytes value a g bc dv s h omega omega one)
+
+-- Before a load (`bits < 0`) the value is short: shifting it left by 56 loses nothing.
+pub at_short : (buf : List ℕ) (value e l dv : ℕ) → 1 ≤ e → e ≤ 8 → e ≤ 8 * l → dv < 2 ^ 16
+    → ValuedAt buf value e l dv → value < 256
+at_short buf value e l dv lo hi fits small h =
+    let a = (8 * l - e) / 8 in
+    let bc = (8 * l - e) % 8 in
+    let flat : Valued buf value a 0 bc dv =
+        valued_cong buf value value a a (l - 1 - a) 0 bc bc dv dv refl refl omega refl refl h in
+    let x = value * 256 + byte buf (a + 1 + 0) in
+    let whole : x / 1 ≡ x = omega in
+    let grows : x / 1 ≤ x / 1 * 2 ^ bc = le-mul_of_pos_right {m = 2 ^ bc} (x / 1) (two-pow-pos bc) in
+    omega (flat.0)
+
+-- ---- The normalization: `bits -= shift` against `shift_by`
+
+-- The result of the normalization's shift: the frame, the value, and the invariant of RFC 6386
+-- section 7.3 for the doubled range `r * 2 ^ k`.
+abbrev Shifted : (buf : List ℕ) (value e l : ℕ) (d : BoolDecoder) (off k r : ℕ) → Type 0
+Shifted buf value e l d off k r =
+    Framed buf (e - k) l (shift_by d k) off × ValuedAt buf value (e - k) l (shift_by d k).value
+    × ((shift_by d k).value < r * 2 ^ k * 256)
+
+same_bytes : (buf input input' : List ℕ) (off : ℕ) → input' ≡ input
+    → ((i : ℕ) → i < length buf → byte_at input (off + i) ≡ byte buf i)
+    → (i : ℕ) → i < length buf → byte_at input' (off + i) ≡ byte buf i
+same_bytes buf input input' off same h =
+    subst (λ t. (i : ℕ) → i < length buf → byte_at t (off + i) ≡ byte buf i) (sym same) h
+
+at_shift_near : (buf : List ℕ) → Bytes buf → (value e l : ℕ) (d : BoolDecoder) (off k r : ℕ)
+    → Framed buf e l d off → ValuedAt buf value e l d.value → 8 ≤ e → k ≤ 7
+    → d.value < r * 256 → r * 2 ^ k ≤ 255 → d.bit_count + k < 8
+    → Shifted buf value e l d off k r
+at_shift_near buf bytes value e l d off k r f h lo seven below normal near =
+    let a = (8 * l - e) / 8 in
+    let g = l - 1 - a in
+    let bc = (8 * l - e) % 8 in
+    let dv = d.value in
+    let grows : r ≤ r * 2 ^ k = le-mul_of_pos_right {m = 2 ^ k} r (two-pow-pos k) in
+    let fits : dv * 2 ^ k < 2 ^ 32 = mul-two-pow-lt-two-pow 16 k 32 dv omega omega in
+    let s = shift_by_near d k near in
+    let value_is : (shift_by d k).value ≡ dv * 2 ^ k = s.0 ∙ mod-eq_of_lt fits in
+    let scaled : dv * 2 ^ k < r * 256 * 2 ^ k = mul-lt-mul_of_pos_right {m = dv} {n = r * 256} {k = 2 ^ k} below (two-pow-pos k) in
+    let order = mul_right_comm r 256 (2 ^ k) in
+    ( (omega, omega, omega, omega (s.1, f.3), omega (s.2, f.4), omega (s.3, f.5), same_bytes buf d.input (shift_by d k).input off s.4 f.6)
+    , valued_cong buf value value a ((8 * l - (e - k)) / 8) g (l - 1 - (8 * l - (e - k)) / 8) (bc + k)
+          ((8 * l - (e - k)) % 8) (dv * 2 ^ k) (shift_by d k).value refl omega omega omega (sym value_is)
+          (valued_shift_near buf value a g bc dv k h)
+    , omega
+    )
+
+-- What the two far cases share: the value that `valued_shift_far` gives, and its bound.
+at_far : (buf : List ℕ) → Bytes buf → (value e l : ℕ) (d : BoolDecoder) (off k r : ℕ)
+    → Framed buf e l d off → ValuedAt buf value e l d.value → 8 ≤ e → k ≤ 7
+    → d.value < r * 256 → r * 2 ^ k ≤ 255 → 8 ≤ d.bit_count + k
+    → Valued buf value (suc ((8 * l - e) / 8)) (l - 1 - (8 * l - e) / 8 - 1) ((8 * l - e) % 8 + k - 8)
+        (bit_or (d.value * 2 ^ k) (byte buf ((8 * l - e) / 8 + 2) * 2 ^ ((8 * l - e) % 8 + k - 8)))
+      × (bit_or (d.value * 2 ^ k) (byte buf ((8 * l - e) / 8 + 2) * 2 ^ ((8 * l - e) % 8 + k - 8)) < r * 2 ^ k * 256)
+at_far buf bytes value e l d off k r f h lo seven below normal far =
+    let a = (8 * l - e) / 8 in
+    let g = l - 1 - a in
+    let bc = (8 * l - e) % 8 in
+    let dv = d.value in
+    let j = bc + k - 8 in
+    let nb = byte buf (a + 2) in
+    let small : nb < 256 = byte_lt buf bytes (a + 2) in
+    let ahead : Valued buf value a (suc (g - 1)) bc dv =
+        valued_cong buf value value a a g (suc (g - 1)) bc bc dv dv refl refl (omega (f.3)) refl refl h in
+    let room : dv + 2 ^ bc ≤ r * 256 = valued_room buf value a g bc dv r h omega below in
+    let scaled : (dv + 2 ^ bc) * 2 ^ k ≤ r * 256 * 2 ^ k = mul-le-mul_right {m = dv + 2 ^ bc} {n = r * 256} (2 ^ k) room in
+    let order = mul_right_comm r 256 (2 ^ k) in
+    let part : nb * 2 ^ j < 256 * 2 ^ j = mul-lt-mul_of_pos_right {m = nb} {n = 256} {k = 2 ^ j} small (two-pow-pos j) in
+    let powers : 256 * 2 ^ j ≡ 2 ^ bc * 2 ^ k = pow_mul 8 j (bc + k) (omega (f.3)) ∙ sym (pow_mul bc k (bc + k) refl) in
+    let sum = bit_or-add-bit_and (dv * 2 ^ k) (nb * 2 ^ j) in
+    ( valued_shift_far buf bytes value a (g - 1) bc dv k ahead omega (omega (f.3))
+    , omega
+    )
+
+at_shift_far : (buf : List ℕ) → Bytes buf → (value e l : ℕ) (d : BoolDecoder) (off k r : ℕ)
+    → Framed buf e l d off → ValuedAt buf value e l d.value → 8 ≤ e → k ≤ 7
+    → d.value < r * 256 → r * 2 ^ k ≤ 255 → 8 ≤ d.bit_count + k → 0 < d.input_len
+    → Shifted buf value e l d off k r
+at_shift_far buf bytes value e l d off k r f h lo seven below normal far some =
+    let a = (8 * l - e) / 8 in
+    let g = l - 1 - a in
+    let bc = (8 * l - e) % 8 in
+    let dv = d.value in
+    let j = bc + k - 8 in
+    let nb = byte buf (a + 2) in
+    let small : nb < 256 = byte_lt buf bytes (a + 2) in
+    let grows : r ≤ r * 2 ^ k = le-mul_of_pos_right {m = 2 ^ k} r (two-pow-pos k) in
+    let fits : dv * 2 ^ k < 2 ^ 32 = mul-two-pow-lt-two-pow 16 k 32 dv omega omega in
+    let taken : nb * 2 ^ j < 2 ^ 32 = mul-two-pow-lt-two-pow 8 j 32 nb small omega in
+    let s = shift_by_far d k far (λ none. absurd omega) in
+    let place : d.pos ≡ off + (a + 2) = omega (f.4, f.5) in
+    let there : byte_at d.input d.pos ≡ nb = ap (byte_at d.input) place ∙ f.6 (a + 2) (omega (f.5)) in
+    let shift : d.bit_count + k - 8 ≡ j = omega (f.3) in
+    let value_is : (shift_by d k).value ≡ bit_or (dv * 2 ^ k) (nb * 2 ^ j) =
+        s.0
+        ∙ ap (λ t. bit_or t (byte_at d.input d.pos * 2 ^ (d.bit_count + k - 8) % 2 ^ 32)) (mod-eq_of_lt fits)
+        ∙ ap (λ t. bit_or (dv * 2 ^ k) (t * 2 ^ (d.bit_count + k - 8) % 2 ^ 32)) there
+        ∙ ap (λ t. bit_or (dv * 2 ^ k) (nb * 2 ^ t % 2 ^ 32)) shift
+        ∙ ap (λ t. bit_or (dv * 2 ^ k) t) (mod-eq_of_lt taken) in
+    let both = at_far buf bytes value e l d off k r f h lo seven below normal far in
+    ( (omega, omega, omega, omega (s.1, f.3), omega (s.2, f.4, f.5), omega (s.3, f.5), same_bytes buf d.input (shift_by d k).input off s.4 f.6)
+    , valued_cong buf value value (suc a) ((8 * l - (e - k)) / 8) (g - 1) (l - 1 - (8 * l - (e - k)) / 8) j
+          ((8 * l - (e - k)) % 8) (bit_or (dv * 2 ^ k) (nb * 2 ^ j)) (shift_by d k).value refl (omega (f.3)) (omega (f.3)) (omega (f.3)) (sym value_is)
+          both.0
+    , subst (λ t. t < r * 2 ^ k * 256) (sym value_is) both.1
+    )
+
+at_shift_end : (buf : List ℕ) → Bytes buf → (value e l : ℕ) (d : BoolDecoder) (off k r : ℕ)
+    → Framed buf e l d off → ValuedAt buf value e l d.value → 8 ≤ e → k ≤ 7
+    → d.value < r * 256 → r * 2 ^ k ≤ 255 → 8 ≤ d.bit_count + k → d.input_len ≡ 0
+    → Shifted buf value e l d off k r
+at_shift_end buf bytes value e l d off k r f h lo seven below normal far none =
+    let a = (8 * l - e) / 8 in
+    let g = l - 1 - a in
+    let bc = (8 * l - e) % 8 in
+    let dv = d.value in
+    let j = bc + k - 8 in
+    let nb = byte buf (a + 2) in
+    let grows : r ≤ r * 2 ^ k = le-mul_of_pos_right {m = 2 ^ k} r (two-pow-pos k) in
+    let fits : dv * 2 ^ k < 2 ^ 32 = mul-two-pow-lt-two-pow 16 k 32 dv omega omega in
+    let s = shift_by_end d k far none in
+    let past : nb ≡ 0 = get_or-eq_default buf 0 {n = a + 2} (omega (f.5)) in
+    let value_is : (shift_by d k).value ≡ bit_or (dv * 2 ^ k) (nb * 2 ^ j) =
+        s.0
+        ∙ mod-eq_of_lt fits
+        ∙ sym (bit_or-zero (dv * 2 ^ k))
+        ∙ sym (ap (λ t. bit_or (dv * 2 ^ k) t) (zero-mul (2 ^ j)))
+        ∙ sym (ap (λ t. bit_or (dv * 2 ^ k) (t * 2 ^ j)) past) in
+    let both = at_far buf bytes value e l d off k r f h lo seven below normal far in
+    ( (omega, omega, omega, omega (s.1, f.3), omega (s.2, f.4, f.5), omega (s.3, f.5), same_bytes buf d.input (shift_by d k).input off s.4 f.6)
+    , valued_cong buf value value (suc a) ((8 * l - (e - k)) / 8) (g - 1) (l - 1 - (8 * l - (e - k)) / 8) j
+          ((8 * l - (e - k)) % 8) (bit_or (dv * 2 ^ k) (nb * 2 ^ j)) (shift_by d k).value refl (omega (f.3)) (omega (f.3)) (omega (f.3)) (sym value_is)
+          both.0
+    , subst (λ t. t < r * 2 ^ k * 256) (sym value_is) both.1
+    )
+
+-- The normalization of `bool_get` in libwebp's terms: `bits -= k` and nothing else, against
+-- the reference decoder's `k` doublings (`shift_by`, which is `normalize`).
+pub at_shift : (buf : List ℕ) → Bytes buf → (value e l : ℕ) (d : BoolDecoder) (off k r : ℕ)
+    → Framed buf e l d off → ValuedAt buf value e l d.value → 8 ≤ e → k ≤ 7
+    → d.value < r * 256 → r * 2 ^ k ≤ 255
+    → Framed buf (e - k) l (shift_by d k) off × ValuedAt buf value (e - k) l (shift_by d k).value
+      × ((shift_by d k).value < r * 2 ^ k * 256)
+at_shift buf bytes value e l d off k r f h lo seven below normal =
+    let cases : (d.bit_count + k < 8) ⊎ ((8 ≤ d.bit_count + k) × (0 < d.input_len)) ⊎ ((8 ≤ d.bit_count + k) × (d.input_len ≡ 0)) = omega in
+    elim cases [
+      inl near ↦ at_shift_near buf bytes value e l d off k r f h lo seven below normal near
+    | inr far ↦
+        elim far [
+          inl some ↦ at_shift_far buf bytes value e l d off k r f h lo seven below normal some.0 some.1
+        | inr none ↦ at_shift_end buf bytes value e l d off k r f h lo seven below normal none.0 none.1
+        ]
+    ]
+
+-- ---- The start: `VP8InitBitReader` has taken in `g + 1` bytes, the reference decoder two
+
+pub at_init : (buf : List ℕ) → Bytes buf → (g : ℕ) → ValuedAt buf (be buf (suc g)) (8 * suc g) (suc g) (be buf 2)
+at_init buf bytes g =
+    let index : 0 + 1 + g ≡ suc g = omega in
+    let next : suc (suc g) ≡ 2 + g = omega in
+    let c = 2 ^ (8 * g) in
+    let all : be buf (suc g) * 256 + byte buf (0 + 1 + g) ≡ be buf (2 + g) =
+        ap (λ i. be buf (suc g) * 256 + byte buf i) index ∙ sym (be_suc buf (suc g)) ∙ ap (be buf) next in
+    let plain : be buf (2 + g) / c * 2 ^ 0 ≡ be buf (2 + g) / c = omega in
+    let same : 2 + g ≡ 0 + 2 + g = omega in
+    let start : Valued buf (be buf (suc g)) 0 g 0 (be buf 2) =
+        ( ap (λ t. t / c * 2 ^ 0) all ∙ plain ∙ be_split buf bytes 2 g
+        , ap (λ t. t % c) (all ∙ ap (be buf) same)
+        ) in
+    valued_cong buf (be buf (suc g)) (be buf (suc g)) 0 ((8 * suc g - 8 * suc g) / 8) g
+        (suc g - 1 - (8 * suc g - 8 * suc g) / 8) 0 ((8 * suc g - 8 * suc g) % 8) (be buf 2) (be buf 2)
+        refl omega omega omega refl start
+
+-- ---- `VP8LoadNewBytes`: seven bytes at once
+
+-- Bytes `p` to `p + 6`, most significant first: what `VP8LoadNewBytes` takes in.
+abbrev pub seven : List ℕ → ℕ → ℕ
+seven buf p = loads buf 0 p 7
+
+pub loads_seven : (buf : List ℕ) (value p : ℕ) → loads buf value p 7 ≡ value * 2 ^ 56 + seven buf p
+unfolding loads
+loads_seven buf value p = omega
+
+pub seven_lt : (buf : List ℕ) → Bytes buf → (p : ℕ) → seven buf p < 2 ^ 56
+unfolding loads
+seven_lt buf bytes p =
+    omega (byte_lt buf bytes p, byte_lt buf bytes (suc p), byte_lt buf bytes (suc (suc p)),
+      byte_lt buf bytes (suc (suc (suc p))), byte_lt buf bytes (suc (suc (suc (suc p)))),
+      byte_lt buf bytes (suc (suc (suc (suc (suc p))))), byte_lt buf bytes (suc (suc (suc (suc (suc (suc p)))))))
+
+-- The first seven bytes are the number that `at_init` speaks of.
+pub seven_start : (buf : List ℕ) → seven buf 0 ≡ be buf 7
+unfolding loads be
+seven_start buf = omega
+
+pow_256 : (i : ℕ) → 256 ^ i ≡ 2 ^ (8 * i)
+pow_256 zero = refl
+pow_256 (suc i) = pow-suc 256 i ∙ ap (λ t. t * 256) (pow_256 i) ∙ sym (pow8 i)
+
+-- One turn of the loop that stands for `memcpy` in `VP8LoadNewBytes`.
+pub le_step : (buf : List ℕ) → Bytes buf → (p i v acc : ℕ) → i < 8 → get_elem? buf (p + i) ≡ Some v
+    → acc ≡ le buf p i → bit_or acc (v * 2 ^ (8 * i) % 2 ^ 64) ≡ le buf p (suc i)
+le_step buf bytes p i v acc few at so_far =
+    let small : v < 256 = bytes (p + i) v at in
+    let is_byte : byte buf (p + i) ≡ v = byte_is buf (p + i) v at in
+    let below : le buf p i < 2 ^ (8 * i) = subst (λ t. le buf p i < t) (pow_256 i) (le_lt buf bytes i p) in
+    let fits : v * 2 ^ (8 * i) < 2 ^ 64 = mul-two-pow-lt-two-pow 8 (8 * i) 64 v small omega in
+    let next : le buf p (suc i) ≡ le buf p i + 2 ^ (8 * i) * v =
+        le_snoc buf i p ∙ ap (λ t. le buf p i + t * byte buf (p + i)) (pow_256 i)
+        ∙ ap (λ t. le buf p i + 2 ^ (8 * i) * t) is_byte in
+    ap (λ t. bit_or t (v * 2 ^ (8 * i) % 2 ^ 64)) so_far
+    ∙ ap (λ t. bit_or (le buf p i) t) (mod-eq_of_lt fits)
+    ∙ bit_or_comm (le buf p i) (v * 2 ^ (8 * i))
+    ∙ mul-two-pow-bit_or (8 * i) v (le buf p i) below
+    ∙ omega (next, mul_comm v (2 ^ (8 * i)))
+
+-- `BSwap64` of the eight bytes at `p` read as a little-endian number, without its low byte.
+pub swapped_seven : (buf : List ℕ) → Bytes buf → (p r : ℕ) → r < 2 ^ 64
+    → little_endian 8 r ≡ big_endian 8 (le buf p 8) → r / 2 ^ 8 ≡ seven buf p
+unfolding loads le
+swapped_seven buf bytes p r small swap =
+    let d0 = ap (λ t. get_or t 0 0) swap in
+    let d1 = ap (λ t. get_or t 1 0) swap in
+    let d2 = ap (λ t. get_or t 2 0) swap in
+    let d3 = ap (λ t. get_or t 3 0) swap in
+    let d4 = ap (λ t. get_or t 4 0) swap in
+    let d5 = ap (λ t. get_or t 5 0) swap in
+    let d6 = ap (λ t. get_or t 6 0) swap in
+    let d7 = ap (λ t. get_or t 7 0) swap in
+    omega (byte_lt buf bytes p, byte_lt buf bytes (suc p), byte_lt buf bytes (suc (suc p)),
+      byte_lt buf bytes (suc (suc (suc p))), byte_lt buf bytes (suc (suc (suc (suc p)))),
+      byte_lt buf bytes (suc (suc (suc (suc (suc p))))), byte_lt buf bytes (suc (suc (suc (suc (suc (suc p)))))),
+      byte_lt buf bytes (suc (suc (suc (suc (suc (suc (suc p))))))))
+
+-- ---- `BitsLog2Floor`
+
+code_at : (log r lz : ℕ) → log ≤ 7 → 2 ^ log ≤ r → r < 2 ^ suc log → log + 1 + lz ≡ 32
+    → bit_xor 7 (bit_xor 31 lz) ≡ norm_shift r
+unfolding norm_shift
+code_at zero r lz small lo hi sum =
+    let zeros : lz ≡ 31 = omega in
+    let shift : norm_shift r ≡ 7 = grind in
+    ap (λ t. bit_xor 7 (bit_xor 31 t)) zeros ∙ sym shift
+code_at (suc zero) r lz small lo hi sum =
+    let zeros : lz ≡ 30 = omega in
+    let shift : norm_shift r ≡ 6 = grind in
+    ap (λ t. bit_xor 7 (bit_xor 31 t)) zeros ∙ sym shift
+code_at (suc (suc zero)) r lz small lo hi sum =
+    let zeros : lz ≡ 29 = omega in
+    let shift : norm_shift r ≡ 5 = grind in
+    ap (λ t. bit_xor 7 (bit_xor 31 t)) zeros ∙ sym shift
+code_at (suc (suc (suc zero))) r lz small lo hi sum =
+    let zeros : lz ≡ 28 = omega in
+    let shift : norm_shift r ≡ 4 = grind in
+    ap (λ t. bit_xor 7 (bit_xor 31 t)) zeros ∙ sym shift
+code_at (suc (suc (suc (suc zero)))) r lz small lo hi sum =
+    let zeros : lz ≡ 27 = omega in
+    let shift : norm_shift r ≡ 3 = grind in
+    ap (λ t. bit_xor 7 (bit_xor 31 t)) zeros ∙ sym shift
+code_at (suc (suc (suc (suc (suc zero))))) r lz small lo hi sum =
+    let zeros : lz ≡ 26 = omega in
+    let shift : norm_shift r ≡ 2 = grind in
+    ap (λ t. bit_xor 7 (bit_xor 31 t)) zeros ∙ sym shift
+code_at (suc (suc (suc (suc (suc (suc zero)))))) r lz small lo hi sum =
+    let zeros : lz ≡ 25 = omega in
+    let shift : norm_shift r ≡ 1 = grind in
+    ap (λ t. bit_xor 7 (bit_xor 31 t)) zeros ∙ sym shift
+code_at (suc (suc (suc (suc (suc (suc (suc zero))))))) r lz small lo hi sum =
+    let zeros : lz ≡ 24 = omega in
+    let shift : norm_shift r ≡ 0 = grind in
+    ap (λ t. bit_xor 7 (bit_xor 31 t)) zeros ∙ sym shift
+code_at (suc (suc (suc (suc (suc (suc (suc (suc log)))))))) r lz small lo hi sum = absurd omega
+
+-- libwebp's `7 ^ BitsLog2Floor(range)`, with `BitsLog2Floor(n) = 31 ^ clz(n)`, is `norm_shift`.
+pub shift_code : (r lz : ℕ) → 0 < r → r < 256 → LeadingZeros 32 r lz
+    → bit_xor 7 (bit_xor 31 lz) ≡ norm_shift r
+shift_code r lz lo hi zeros =
+    let log = log2 r in
+    let under : 2 ^ log ≤ r = log2_self-le r lo in
+    let over : r < 2 ^ suc log = lt-log2_self r in
+    let cases : (log ≤ 7) ⊎ (8 ≤ log) = omega in
+    elim cases [
+      inl small ↦ code_at log r lz small under over (zeros.above_one lo)
+    | inr large ↦ absurd (omega (two-pow-le-two-pow 8 log large))
+    ]
+
+-- ---- Moving the statements along equations
+
+pub framed_cong : (buf buf' : List ℕ) (e e' l l' : ℕ) (d : BoolDecoder) (off : ℕ)
+    → buf ≡ buf' → e ≡ e' → l ≡ l' → Framed buf e l d off → Framed buf' e' l' d off
+framed_cong buf buf' e e' l l' d off p1 p2 p3 h =
+    subst (λ t. Framed t e' l' d off) p1
+      (subst (λ t. Framed buf t l' d off) p2 (subst (λ t. Framed buf e t d off) p3 h))
+
+pub valued_at_cong : (buf buf' : List ℕ) (value value' e e' l l' dv : ℕ)
+    → buf ≡ buf' → value ≡ value' → e ≡ e' → l ≡ l' → ValuedAt buf value e l dv → ValuedAt buf' value' e' l' dv
+valued_at_cong buf buf' value value' e e' l l' dv p1 p2 p3 p4 h =
+    subst (λ t. ValuedAt t value' e' l' dv) p1
+      (subst (λ t. ValuedAt buf t e' l' dv) p2
+        (subst (λ t. ValuedAt buf value t l' dv) p3 (subst (λ t. ValuedAt buf value e t dv) p4 h)))
+
+-- ---- What `bool_get` asks, from the frame
+
+pub framed_bit_count : (buf : List ℕ) (e l : ℕ) (d : BoolDecoder) (off : ℕ) → Framed buf e l d off
+    → d.bit_count < 8
+framed_bit_count buf e l d off f = omega (f.3)
+
+-- The byte that the reference decoder takes in next is a byte of the partition.
+pub framed_ahead : (buf : List ℕ) → Bytes buf → (e l : ℕ) (d : BoolDecoder) (off : ℕ) → Framed buf e l d off
+    → d.input_len ≢ 0 → byte_at d.input d.pos < 256
+framed_ahead buf bytes e l d off f some =
+    let a = (8 * l - e) / 8 in
+    let cases : (d.input_len ≡ 0) ⊎ (0 < d.input_len) = omega in
+    elim cases [
+      inl none ↦ absurd (some none)
+    | inr more ↦
+        let place : d.pos ≡ off + (a + 2) = omega (f.4, f.5) in
+        let there : byte_at d.input d.pos ≡ byte buf (a + 2) = ap (byte_at d.input) place ∙ f.6 (a + 2) (omega (f.5)) in
+        omega (there, byte_lt buf bytes (a + 2))
+    ]
+
+-- ---- The loads, as libwebp writes them
+
+-- `byte | (value << 8)` in a `uint64_t`, for a short value.
+pub load_byte_value : (value b : ℕ) → value < 256 → b < 256 → bit_or b (value * 2 ^ 8 % 2 ^ 64) ≡ value * 256 + b
+load_byte_value value b short small =
+    let fits : value * 2 ^ 8 < 2 ^ 64 = omega in
+    ap (λ t. bit_or b t) (mod-eq_of_lt fits) ∙ bit_or_comm b (value * 2 ^ 8) ∙ mul-two-pow-bit_or 8 value b small
+
+-- `bits | (value << 56)` in a `uint64_t`, for a short value.
+pub load_seven_value : (buf : List ℕ) → Bytes buf → (value p : ℕ) → value < 256
+    → bit_or (seven buf p) (value * 2 ^ 56 % 2 ^ 64) ≡ loads buf value p 7
+load_seven_value buf bytes value p short =
+    let fits : value * 2 ^ 56 < 2 ^ 64 = omega in
+    ap (λ t. bit_or (seven buf p) t) (mod-eq_of_lt fits)
+    ∙ bit_or_comm (seven buf p) (value * 2 ^ 56)
+    ∙ mul-two-pow-bit_or 56 value (seven buf p) (seven_lt buf bytes p)
+    ∙ sym (loads_seven buf value p)

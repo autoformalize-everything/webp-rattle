@@ -1,0 +1,214 @@
+-- What `webp_anim_decoder_new` and `webp_anim_decoder_get_next` return: a decoder for every accepted
+-- animation, and after it one canvas a call until the frames are used up.
+
+from Rattle.dec_common.types use VP8StatusCode
+from Rattle.dec_webp.specs.Chunks use next_at, seq_head, seq_le
+from Rattle.dec_webp.specs.Headers use Vp8xTen
+from Rattle.dec_webp.types use webp_dec-WebPDecoderConfig as Config
+from Rattle.demux.specs.Animation use AllShown
+from Rattle.demux.specs.Called use DecodeCall
+from Rattle.demux.specs.Opened use Accepted, AllPacked, Headed, NoReservedFlags
+from Rattle.demux.specs.Run use Call, Ready, Run
+from Rattle.demux.specs.Shows use DecoderShows, Well, animated_frames, split_frame
+from Rattle.demux.types use
+    anim_decode-WebPAnimDecoder as Decoder, demux-ChunkData as ChunkData, demux-Frame as Frame, demux-WebPIterator as Iter
+from Rattle.webp_spec.specs.Container use
+    Chunk, ChunkSeq, Demux, FrameInfo, Frames, Layout, VP8XInfo, is_recon
+from Rattle.webp_spec.specs.Core use ForAll, filter, if◌then◌else◌
+from Rattle.webp_spec.specs.Decode use decode_frames, payload, spec_components
+from Rattle.webp_spec_vp8.specs.Quirks use Quirks as LoopQuirks, lossy_with
+from Rattle.dec_webp.specs.Bitstream use Head
+from Rattle.dec_webp.specs.Decoded use image_head
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, false, inl, inr, length, ltb, refl, take, true, ℕ, ℤ, ◌%◌, ◌*◌, ◌++◌, ◌+◌,
+    ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?
+from std.Option use none-ne-some, some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- `WebPAnimDecoderNew`
+
+-- **An accepted animation gets a decoder.** `Vp8xTen` excludes the files with a longer 'VP8X' chunk
+-- (../FINDINGS.md, 11); `Accepted` (Opened.antt) those of findings 17 and 18.
+abbrev pub NewPasses : List ℕ → Option Decoder → Type 0
+NewPasses d result =
+    (x : VP8XInfo) (bg loops : ℕ) (frames : List FrameInfo) → Demux d (Layout.animated x bg loops frames) → Vp8xTen d
+    → Accepted d x frames → (dec : Decoder) × (result ≡ Some dec)
+
+-- ---- `GetFrame`, `GetFramePayload`, `SetFrame`
+
+-- No frame has number `n`.
+abbrev pub Absent : (frames : List Frame) (n : ℕ) → Type 0
+Absent frames n = (i : ℕ) (fr : Frame) → get_elem? frames i ≡ Some fr → fr.frame_num ≢ n
+
+-- ---- `WebPAnimDecoderGetNext`
+
+-- The call of `webp_decode` for the next frame did not return OK (`DecodeCall`, Called.antt: the bytes of the frame
+-- with the number `next_frame`, the canvas's stride, and the contract of `webp_decode` for this call).
+abbrev pub RefusedCall : Decoder → Type 0
+RefusedCall old =
+    (it : Iter) × (key : Bool) × (cfg1 : Config) × (r : VP8StatusCode) × DecodeCall old it key cfg1 r
+    × (r ≢ VP8StatusCode.Ok)
+
+-- What such a call leaves: no output buffer, and nothing has advanced.
+abbrev pub Refused : (old new : Decoder) → Type 0
+Refused old new =
+    (new.config.output.rgba ≡ []) × (new.next_frame ≡ old.next_frame) × (new.prev_iter ≡ old.prev_iter)
+    × (new.info ≡ old.info) × (new.demux ≡ old.demux) × RefusedCall old
+
+-- After the last frame the result is `None` and the decoder is as before. Otherwise it is `None` only
+-- if the demuxer has no frame with the number `next_frame`, or if `webp_decode` refuses the frame.
+abbrev pub EndStep : (old new : Decoder) → Option ℤ → Type 0
+EndStep old new result =
+    (old.info.frame_count < old.next_frame → (result ≡ None) × (new ≡ old))
+    × (1 ≤ old.next_frame → result ≡ None
+        → (old.info.frame_count < old.next_frame)
+          ⊎ ((old.demux.num_frames < old.next_frame)
+            ⊎ (Absent old.demux.frames old.next_frame ⊎ Refused old new)))
+
+-- ---- The number of frames fits in a `u32`
+
+seq_count : {d : List ℕ} {p stop : ℕ} (cs : List Chunk) → ChunkSeq d p stop cs → p + 8 * length cs ≤ stop
+seq_count [] h = omega (seq_le h)
+seq_count {d} {p} {stop} (c ∷ cs) h =
+    let s = seq_head h in
+    omega (seq_count {d = d} {p = next_at d p} {stop = stop} cs s.1)
+
+keep_le : (b : Bool) (c : Chunk) (cs : List Chunk) (n : ℕ) → length cs ≤ n
+    → length (if b then (c ∷ cs) else cs) ≤ suc n
+keep_le true c cs n h = omega (h)
+keep_le false c cs n h = omega (h)
+
+filter_le : (p : Chunk → Bool) (cs : List Chunk) → length (filter p cs) ≤ length cs
+filter_le p [] = omega
+filter_le p (c ∷ cs) = keep_le (p c) c (filter p cs) (length cs) (filter_le p cs)
+
+end_le : (xs : List Chunk) (a : Chunk) (ys : List Chunk) → length ys ≤ length (xs ++ (a ∷ ys))
+end_le [] a ys = omega
+end_le (x ∷ xs) a ys = omega (end_le xs a ys)
+
+frames_len : {d : List ℕ} {cs : List Chunk} {fs : List FrameInfo} → Frames d cs fs → length fs ≡ length cs
+frames_len Frames.nil = refl
+frames_len (Frames.cons c f cs fs h rest) = ap suc (frames_len rest)
+
+pub frames_few : {d : List ℕ} {x : VP8XInfo} {bg loops : ℕ} {frames : List FrameInfo}
+    → Demux d (Layout.animated x bg loops frames) → length frames < 2 ^ 32
+frames_few {d} (Demux.animated c rest iccps a anmfs frames hr hx hs hc hanim hf hi ha has hne hfr hin) =
+    omega
+      ( seq_count (c ∷ rest) hr.chunks, hr.size_max, filter_le is_recon rest, ap (λ l. length l) hf, end_le iccps a anmfs
+      , frames_len hfr )
+
+-- ---- Frames by number
+
+shown_number : (d : List ℕ) (n : ℕ) (port : List Frame) (fs : List FrameInfo) (i : ℕ) (fr : Frame)
+    → AllShown d n port fs → get_elem? port i ≡ Some fr → (i < length fs) × (fr.frame_num ≡ n + i)
+shown_number d n [] fs i fr h e = absurd (none-ne-some fr e)
+shown_number d n (q ∷ port) [] i fr h e = absurd h
+shown_number d n (q ∷ port) (g ∷ fs) zero fr h e =
+    (omega, omega (h.0.1.0, ap (λ z. z.frame_num) (some-injective q fr e)))
+shown_number d n (q ∷ port) (g ∷ fs) (suc i) fr h e =
+    let r = shown_number d (n + 1) port fs i fr h.1 e in
+    (omega (r.0), omega (r.1))
+
+shown_find : (d : List ℕ) (n : ℕ) (port : List Frame) (fs : List FrameInfo) (j : ℕ) → AllShown d n port fs
+    → j < length fs → (fr : Frame) × (get_elem? port j ≡ Some fr)
+shown_find d n [] [] j h lt = absurd (omega (lt))
+shown_find d n [] (g ∷ fs) j h lt = absurd h
+shown_find d n (q ∷ port) [] j h lt = absurd h
+shown_find d n (q ∷ port) (g ∷ fs) zero h lt = (q, refl)
+shown_find d n (q ∷ port) (g ∷ fs) (suc j) h lt = shown_find d (n + 1) port fs j h.1 (omega (lt))
+
+-- ---- After a run of successful calls
+
+abbrev pub last_of : Decoder → List Decoder → Decoder
+last_of d [] = d
+last_of d (next ∷ rest) = last_of next rest
+
+run_at : (d : Decoder) (after : List Decoder) → Run d after
+    → ((last_of d after).next_frame ≡ d.next_frame + length after) × ((last_of d after).info ≡ d.info)
+      × ((last_of d after).demux ≡ d.demux)
+run_at d [] run = (omega, refl, refl)
+run_at d (next ∷ rest) run =
+    let r = run_at next rest run.1 in
+    (omega (r.0, run.0.3), r.1 ∙ run.0.2, r.2 ∙ run.0.4)
+
+-- There are no more successful calls than frames.
+run_fits : {d : List ℕ} {frames : List FrameInfo} (d0 : Decoder) (after : List Decoder) → Run d0 after
+    → AllShown d 1 d0.demux.frames frames → 1 ≤ d0.next_frame → d0.next_frame ≤ length frames + 1
+    → (last_of d0 after).next_frame ≤ length frames + 1
+run_fits d0 [] run sh one le = le
+run_fits {d} {frames} d0 (next ∷ rest) run sh one le =
+    let it = run.0.1 in
+    let num = it.3 (λ z. absurd (omega (z, one))) in
+    let s = shown_number d 1 d0.demux.frames frames it.0 it.1 sh it.2 in
+    run_fits {d = d} {frames = frames} next rest run.1
+      (subst (λ q. AllShown d 1 q.frames frames) (sym run.0.4) sh) (omega (run.0.3)) (omega (run.0.3, num, s.0, s.1))
+
+same_or_less : (k m : ℕ) → k ≤ m → (k ≡ m) ⊎ (k < m)
+same_or_less zero zero h = inl refl
+same_or_less zero (suc m) h = inr omega
+same_or_less (suc k) zero h = absurd (omega (h))
+same_or_less (suc k) (suc m) h =
+    elim (same_or_less k m (omega (h))) [ inl e ↦ inl (ap suc e) | inr l ↦ inr (omega (l)) ]
+
+-- **The end of an animation.** `d0` is the decoder that `webp_anim_decoder_new` gave for the file `d`,
+-- `after` the decoders after successful calls, and the next call gives `result` and leaves `new`.
+-- There were at most as many calls as frames. After as many, the next call gives `None` and changes
+-- nothing. If it gives `None` earlier, `webp_decode` has refused the next frame.
+pub run_ends : {d : List ℕ} {x : VP8XInfo} {bg loops : ℕ} {frames : List FrameInfo}
+    → Demux d (Layout.animated x bg loops frames) → (d0 : Decoder) → Ready d0 → DecoderShows d d0
+    → (after : List Decoder) → Run d0 after → (new : Decoder) (result : Option ℤ)
+    → EndStep (last_of d0 after) new result
+    → (length after ≤ length frames)
+      × (length after ≡ length frames → (result ≡ None) × (new ≡ last_of d0 after))
+      × (result ≡ None → (length after ≡ length frames) ⊎ Refused (last_of d0 after) new)
+run_ends {d} {x} {bg} {loops} {frames} dem d0 ready shows after run new result step =
+    let s = shows x bg loops frames dem in
+    let few = frames_few dem in
+    let last = last_of d0 after in
+    let r = run_at d0 after run in
+    let next_is : last.next_frame ≡ 1 + length after = omega (r.0, ready.0) in
+    let fits = run_fits {d = d} {frames = frames} d0 after run s.5 (omega (ready.0)) (omega (ready.0)) in
+    let count : last.info.frame_count ≡ length frames = ap (λ i. i.frame_count) r.1 ∙ s.4 ∙ omega (few) in
+    let num : last.demux.num_frames ≡ length frames = ap (λ m. m.num_frames) r.2 ∙ s.6 in
+    let sh : AllShown d 1 last.demux.frames frames = subst (λ q. AllShown d 1 q.frames frames) (sym r.2) s.5 in
+    let le : length after ≤ length frames = omega (fits, next_is) in
+    ( le
+    , (λ all. step.0 (omega (count, next_is, all)))
+    , λ none.
+        elim (same_or_less (length after) (length frames) le) [
+          inl e ↦ inl e
+        | inr lt ↦
+            elim (step.1 (omega (next_is)) none) [
+              inl a ↦ absurd (omega (a, count, next_is, lt))
+            | inr (inl a) ↦ absurd (omega (a, num, next_is, lt))
+            | inr (inr (inl a)) ↦
+                let f = shown_find d 1 last.demux.frames frames (length after) sh lt in
+                let n = shown_number d 1 last.demux.frames frames (length after) f.0 sh f.1 in
+                absurd (a (length after) f.0 f.1 (n.1 ∙ sym next_is))
+            | inr (inr (inr a)) ↦ inr a
+            ]
+        ] )
+
+-- ---- The hypothesis `Headed` holds for every file that the specification decodes
+
+pub decoded_fit : (vq : LoopQuirks) (d : List ℕ) (fs : List FrameInfo) (decoded : List (FrameInfo × List ℕ)) → ForAll Well fs
+    → decode_frames (spec_components (lossy_with vq)) d fs ≡ Some decoded → ForAll (Headed d) fs
+decoded_fit vq d [] decoded w h = tt
+decoded_fit vq d (f ∷ fs) decoded w h =
+    let s = split_frame vq d f fs decoded h in
+    let hd = image_head vq d f.alph f.bits s.0 w.0.2 s.2 in
+    ( ( hd.0
+      , subst (λ n. Head f.bits.tag (payload d f.bits) n f.height hd.0) s.3
+          (subst (λ n. Head f.bits.tag (payload d f.bits) s.0.width n hd.0) s.4 hd.1) )
+    , decoded_fit vq d fs s.1 w.1 s.5 )
+
+-- **A decoder for every file that the specification decodes**, with the conditions on the container
+-- only: no reserved flag bit (finding 17), the image chunks first in each frame (finding 18).
+pub decodes_accepted : (vq : LoopQuirks) {d : List ℕ} {x : VP8XInfo} {bg loops : ℕ} {frames : List FrameInfo}
+    {decoded : List (FrameInfo × List ℕ)} → Demux d (Layout.animated x bg loops frames)
+    → decode_frames (spec_components (lossy_with vq)) d frames ≡ Some decoded → NoReservedFlags x → AllPacked d
+    → Accepted d x frames
+decodes_accepted vq {d} {x} {bg} {loops} {frames} {decoded} dem h flags packed =
+    (flags, packed, decoded_fit vq d frames decoded (animated_frames dem).0 h)

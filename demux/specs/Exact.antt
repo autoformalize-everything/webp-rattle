@@ -1,0 +1,375 @@
+-- **When libwebp's mode of the specification is the specification**: files on which none of its options matters.
+--
+-- * The canvases: `compose_with libwebp_quirks` is `compose` if every frame stores its pixels without blending or is opaque
+--   (`Solid`). ../FINDINGS.md, 12 and 16: otherwise they may differ, in the rounding of the blending and under key frames.
+-- * The lossy images: `lossy_with Quirks.libwebp_quirks` is `lossy` on the chunks of the file (`EdgesAgree`, dec_webp).
+-- * `has_alpha` of the output may still differ (14). It is the only field that can: the frames and the sizes are the same.
+
+from Rattle.dec_webp.specs.Decoded use opt_bind, with_plane
+from Rattle.dec_webp.specs.LossyAgree use EdgesAgree, lossy_agree
+from Rattle.dec_webp.specs.LossyModes use lossy_is_exact
+from Rattle.demux.specs.BlendSpec use opaque_alpha, opaque_color
+from Rattle.demux.specs.CanvasLaws use dispose_byte, dispose_length, in_rect_true, of_fn_at, of_fn_length
+from Rattle.demux.specs.KeyFrame use Covers, covers_in, pixel_in, render_byte, render_length
+from Rattle.demux.specs.Played use frames_of
+from Rattle.demux.specs.Shows use animated_frames
+from Rattle.webp_spec.specs.Anim use blend_alpha, blend_color, compose, compose_go, dispose_frame, in_rect, render_frame
+from Rattle.webp_spec.specs.AnimQuirks use
+    AlphaReport, compose_go_with, compose_with, disposed_canvas, lib_blend_byte, lib_cleared, lib_covers, lib_key_frame, lib_render_frame, libwebp_quirks
+from Rattle.webp_spec.specs.Basic use RGBAImage
+from Rattle.webp_spec.specs.Bits use VP8, VP8L, byte
+from Rattle.webp_spec.specs.Container use Chunk, Demux, FrameInCanvas, FrameInfo, Layout, VP8XInfo, VP8XInfo-alpha
+from Rattle.webp_spec.specs.Core use ForAll, any, if◌then◌else◌, ◌>>=◌
+from Rattle.webp_spec.specs.Decode use 
+    Components, Output, argb_to_rgba, decode_frames, decode_image, decode_layout, is_lossy_frame, payload, spec_components
+from Rattle.webp_spec.specs.DecodeQuirks use decode_layout_with, lib_features_alpha, lib_has_alpha, report_alpha, spec_components_with
+use Rattle.webp_spec.specs.Lossless
+from Rattle.webp_spec_vp8.specs.Quirks use lossy_with
+use Rattle.webp_spec_vp8.specs.Quirks
+from Rattle.webp_spec_vp8.specs.VP8 use lossy
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, length, not, refl, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌,
+    ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use ext_get_or, get_or, length-replicate, replicate
+from std.Bool use false≢true
+from std.List use map, zip
+from std.Option use none-ne-some, some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- The condition on a frame
+
+-- The frame with its pixels: it does not blend, or every pixel has alpha 255.
+abbrev pub Solid : FrameInfo × List ℕ → Type 0
+Solid x = (x.0.blend ≡ false) ⊎ ((q : ℕ) → q < x.0.width * x.0.height → byte x.1 (4 * q + 3) ≡ 255)
+
+-- ---- One byte
+
+and_true : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+and_true true b e = (refl, e)
+and_true false b e = absurd (false≢true e)
+
+bit : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+bit true = inl refl
+bit false = inr refl
+
+abbrev pixel : (W : ℕ) (f : FrameInfo) (k : ℕ) → ℕ
+pixel W f k = (k / 4 / W - f.y) * f.width + (k / 4 % W - f.x)
+
+pixel_small : (W : ℕ) (f : FrameInfo) (k : ℕ) → in_rect f (k / 4 % W) (k / 4 / W) ≡ true → pixel W f k < f.width * f.height
+pixel_small W f k e =
+    let r = in_rect_true f (k / 4 % W) (k / 4 / W) e in
+    small (k / 4 / W - f.y) (k / 4 % W - f.x) f.width f.height (omega (r.2, r.3)) (omega (r.0, r.1))
+  where
+    small : (a b w h : ℕ) → a < h → b < w → a * w + b < w * h
+    small a b w h p q = grind (p, q)
+
+-- libwebp's byte inside the frame, and the specification's.
+abbrev lib_in : (W : ℕ) (D : List ℕ) (f : FrameInfo) (img : List ℕ) (k : ℕ) (blends : Bool) → ℕ
+lib_in W D f img k blends =
+    let s : ℕ → ℕ = λ ch. byte img (4 * pixel W f k + ch) % 256 in
+    let t : ℕ → ℕ = λ ch. byte D (4 * (k / 4) + ch) in
+    cond blends (lib_blend_byte (k % 4) (s (k % 4)) (s 3) (t (k % 4)) (t 3)) (s (k % 4))
+
+abbrev spec_in : (W : ℕ) (D : List ℕ) (f : FrameInfo) (img : List ℕ) (k : ℕ) (blend : Bool) → ℕ
+spec_in W D f img k blend =
+    let s : ℕ → ℕ = λ ch. byte img (4 * pixel W f k + ch) in
+    let t : ℕ → ℕ = λ ch. byte D (4 * (k / 4) + ch) in
+    cond blend ((cond (eqb (k % 4) 3) (blend_alpha (s 3) (t 3)) (blend_color (s (k % 4)) (s 3) (t (k % 4)) (t 3))) % 256)
+      (s (k % 4) % 256)
+
+lib_opaque : (c sc dc da : ℕ) → lib_blend_byte c sc 255 dc da ≡ sc
+unfolding lib_blend_byte
+lib_opaque c sc dc da = refl
+
+spec_opaque : (c dc da : ℕ) (s : ℕ → ℕ) → s 3 ≡ 255
+    → (cond (eqb c 3) (blend_alpha (s 3) da) (blend_color (s c) (s 3) dc da)) % 256 ≡ s c % 256
+spec_opaque c dc da s e =
+    elim (bit (eqb c 3)) [
+      inl y ↦
+        (let at : c ≡ 3 = grind (y) in
+         ap (λ b. (cond b (blend_alpha (s 3) da) (blend_color (s c) (s 3) dc da)) % 256) y
+         ∙ ap (λ a. blend_alpha a da % 256) e ∙ ap (λ v. v % 256) (opaque_alpha da ∙ sym e) ∙ ap (λ c. s c % 256) (sym at))
+    | inr n ↦
+        ap (λ b. (cond b (blend_alpha (s 3) da) (blend_color (s c) (s 3) dc da)) % 256) n
+        ∙ ap (λ a. blend_color (s c) a dc da % 256) e ∙ ap (λ v. v % 256) (opaque_color (s c) dc da)
+    ]
+
+in_same : (W : ℕ) (D : List ℕ) (f : FrameInfo) (img : List ℕ) (k : ℕ) (key cleared : Bool) → Solid (f, img)
+    → in_rect f (k / 4 % W) (k / 4 / W) ≡ true
+    → lib_in W D f img k (not key && f.blend && not cleared) ≡ spec_in W D f img k f.blend
+in_same W D f img k key cleared (inl plain) inside =
+    ap (λ b. lib_in W D f img k (not key && b && not cleared)) plain
+    ∙ ap (λ b. lib_in W D f img k b) (off (not key) (not cleared)) ∙ sym (ap (λ b. spec_in W D f img k b) plain)
+  where
+    off : (a b : Bool) → (a && false && b) ≡ false
+    off a b = grind
+in_same W D f img k key cleared (inr opaque) inside =
+    let s : ℕ → ℕ = λ ch. byte img (4 * pixel W f k + ch) in
+    let t : ℕ → ℕ = λ ch. byte D (4 * (k / 4) + ch) in
+    let full : s 3 ≡ 255 = opaque (pixel W f k) (pixel_small W f k inside) in
+    let lib : (b : Bool) → lib_in W D f img k b ≡ s (k % 4) % 256 =
+        λ b. elim b as (λ b. lib_in W D f img k b ≡ s (k % 4) % 256) [
+          true ↦ ap (λ a. lib_blend_byte (k % 4) (s (k % 4) % 256) (a % 256) (t (k % 4)) (t 3)) full
+                 ∙ lib_opaque (k % 4) (s (k % 4) % 256) (t (k % 4)) (t 3)
+        | false ↦ refl
+        ] in
+    let spec : (b : Bool) → spec_in W D f img k b ≡ s (k % 4) % 256 =
+        λ b. elim b as (λ b. spec_in W D f img k b ≡ s (k % 4) % 256) [
+          true ↦ spec_opaque (k % 4) (t (k % 4)) (t 3) s full
+        | false ↦ refl
+        ] in
+    lib (not key && f.blend && not cleared) ∙ sym (spec f.blend)
+
+-- ---- One frame
+
+abbrev lib_at : (W : ℕ) (D : List ℕ) (prev : Option FrameInfo) (key : Bool) (f : FrameInfo) (img : List ℕ) (k : ℕ) → ℕ
+lib_at W D prev key f img k =
+    cond (in_rect f (k / 4 % W) (k / 4 / W))
+      (lib_in W D f img k (not key && f.blend && not (lib_cleared prev (k / 4 % W) (k / 4 / W)))) (cond key 0 (byte D k))
+
+lib_byte : (W : ℕ) (D : List ℕ) (prev : Option FrameInfo) (key : Bool) (f : FrameInfo) (img : List ℕ) (k : ℕ) → k < length D
+    → byte (lib_render_frame W D prev key f img) k ≡ lib_at W D prev key f img k
+unfolding lib_render_frame
+lib_byte W D prev key f img k lt =
+    let z : 0 + k ≡ k = omega in
+    of_fn_at (lib_at W D prev key f img) (length D) 0 k lt ∙ ap (λ j. lib_at W D prev key f img j) z
+
+lib_length : (W : ℕ) (D : List ℕ) (prev : Option FrameInfo) (key : Bool) (f : FrameInfo) (img : List ℕ)
+    → length (lib_render_frame W D prev key f img) ≡ length D
+unfolding lib_render_frame
+lib_length W D prev key f img = of_fn_length (lib_at W D prev key f img) (length D) 0
+
+-- The canvas `D` is clear outside the frame `f`.
+abbrev ClearAround : (W : ℕ) (D : List ℕ) (f : FrameInfo) → Type 0
+ClearAround W D f = (k : ℕ) → k < length D → in_rect f (k / 4 % W) (k / 4 / W) ≡ false → byte D k ≡ 0
+
+frame_same : (W : ℕ) (D : List ℕ) (prev : Option FrameInfo) (key : Bool) (f : FrameInfo) (img : List ℕ) → Solid (f, img)
+    → (key ≡ true → ClearAround W D f) → lib_render_frame W D prev key f img ≡ render_frame W D f img
+frame_same W D prev key f img solid clear =
+    ext_get_or 0 (lib_render_frame W D prev key f img) (render_frame W D f img)
+      (lib_length W D prev key f img ∙ sym (render_length W D f img))
+      (λ k lt0.
+        let lt : k < length D = omega (lt0, lib_length W D prev key f img) in
+        lib_byte W D prev key f img k lt ∙ at k lt ∙ sym (render_byte W D f img k lt))
+  where
+    at : (k : ℕ) → k < length D
+        → lib_at W D prev key f img k ≡ cond (in_rect f (k / 4 % W) (k / 4 / W)) (spec_in W D f img k f.blend) (byte D k)
+    at k lt =
+        elim (bit (in_rect f (k / 4 % W) (k / 4 / W))) [
+          inl y ↦
+            ap (λ b. cond b (lib_in W D f img k (not key && f.blend && not (lib_cleared prev (k / 4 % W) (k / 4 / W)))) (cond key 0 (byte D k))) y
+            ∙ in_same W D f img k key (lib_cleared prev (k / 4 % W) (k / 4 / W)) solid y
+            ∙ sym (ap (λ b. cond b (spec_in W D f img k f.blend) (byte D k)) y)
+        | inr n ↦
+            ap (λ b. cond b (lib_in W D f img k (not key && f.blend && not (lib_cleared prev (k / 4 % W) (k / 4 / W)))) (cond key 0 (byte D k))) n
+            ∙ around key refl n k lt
+            ∙ sym (ap (λ b. cond b (spec_in W D f img k f.blend) (byte D k)) n)
+        ]
+      where
+        around : (b : Bool) → key ≡ b → in_rect f (k / 4 % W) (k / 4 / W) ≡ false → (j : ℕ) → k < length D → cond key 0 (byte D k) ≡ byte D k
+        around true e n j lt = ap (λ b. cond b 0 (byte D k)) e ∙ sym (clear e k lt n)
+        around false e n j lt = ap (λ b. cond b 0 (byte D k)) e
+
+-- ---- All frames
+
+-- What holds between two frames: the canvas has its size, and it is clear before the first frame, and around the previous
+-- frame if that was a key frame.
+abbrev Between : (W H : ℕ) (canvas : List ℕ) (prev : Option FrameInfo) (prev_key : Bool) → Type 0
+Between W H canvas None prev_key = (length canvas ≡ W * H * 4) × ((k : ℕ) → byte canvas k ≡ 0)
+Between W H canvas (Some p) prev_key =
+    (length canvas ≡ W * H * 4) × (p.x + p.width ≤ W) × (p.y + p.height ≤ H) × (prev_key ≡ true → ClearAround W canvas p)
+
+disposed_size : (W H : ℕ) (canvas : List ℕ) (prev : Option FrameInfo) (prev_key : Bool) → Between W H canvas prev prev_key
+    → length (disposed_canvas W canvas prev) ≡ W * H * 4
+disposed_size W H canvas None prev_key b = b.0
+disposed_size W H canvas (Some p) prev_key b = by p.dispose
+  where
+    by : (d : Bool) → length (if d then dispose_frame W canvas p else canvas) ≡ W * H * 4
+    by true = dispose_length W canvas p ∙ b.0
+    by false = b.0
+
+covers_is : (W H : ℕ) (f : FrameInfo) → f.x + f.width ≤ W → f.y + f.height ≤ H → lib_covers W H f ≡ true → Covers W H f
+covers_is W H f fx fy e =
+    let s = and_true (eqb f.width W) (eqb f.height H) e in
+    let w : f.width ≡ W = grind (s.0) in
+    let h : f.height ≡ H = grind (s.1) in
+    (omega (w, fx), omega (h, fy), w, h)
+
+key_clear : (W H : ℕ) (canvas : List ℕ) (prev : Option FrameInfo) (prev_key : Bool) (f : FrameInfo) (a : Bool) → 1 ≤ W
+    → f.x + f.width ≤ W → f.y + f.height ≤ H → Between W H canvas prev prev_key → lib_key_frame W H prev prev_key f a ≡ true
+    → ClearAround W (disposed_canvas W canvas prev) f
+unfolding lib_key_frame
+key_clear W H canvas None prev_key f a hW fx fy b key k lt out = b.1 k
+key_clear W H canvas (Some p) prev_key f a hW fx fy b key k lt out =
+    let size = disposed_size W H canvas (Some p) prev_key b in
+    let inside : k < W * H * 4 = omega (lt, size) in
+    elim (or_true ((not a || not f.blend) && lib_covers W H f) (p.dispose && (lib_covers W H p || prev_key)) key) [
+      inl one ↦
+        absurd (false≢true (sym out ∙ covers_in W H f k hW (covers_is W H f fx fy (and_true _ (lib_covers W H f) one).1) inside))
+    | inr two ↦
+        (let s = and_true p.dispose (lib_covers W H p || prev_key) two in
+         let lt' : k < length canvas = omega (inside, b.0) in
+         ap (λ d. byte (if d then dispose_frame W canvas p else canvas) k) s.0 ∙ dispose_byte W canvas p k lt'
+         ∙ (elim (bit (in_rect p (k / 4 % W) (k / 4 / W))) [
+              inl y ↦ ap (λ r. cond r 0 (get_or canvas k 0)) y
+            | inr n ↦
+                ap (λ r. cond r 0 (get_or canvas k 0)) n
+                ∙ (elim (or_true (lib_covers W H p) prev_key s.1) [
+                     inl c ↦ absurd (false≢true (sym n ∙ covers_in W H p k hW (covers_is W H p b.1 b.2 c) inside))
+                   | inr pk ↦ b.3 pk k lt' n
+                   ])
+            ]))
+    ]
+  where
+    or_true : (a b : Bool) → (a || b) ≡ true → (a ≡ true) ⊎ (b ≡ true)
+    or_true true b e = inl refl
+    or_true false b e = inr e
+
+go_same : (ha : FrameInfo → Bool) (W H : ℕ) (canvas : List ℕ) (prev : Option FrameInfo) (prev_key : Bool)
+    (xs : List (FrameInfo × List ℕ)) → 1 ≤ W → Between W H canvas prev prev_key → ForAll Solid xs
+    → ForAll (λ y. (y.0.x + y.0.width ≤ W) × (y.0.y + y.0.height ≤ H)) xs
+    → compose_go_with libwebp_quirks ha W H canvas prev prev_key xs ≡ compose_go W canvas prev xs
+unfolding compose_go_with compose_go
+go_same ha W H canvas prev prev_key [] hW b solid fit = refl
+go_same ha W H canvas prev prev_key (x ∷ xs) hW b solid fit =
+    let f = x.0 in
+    let key = lib_key_frame W H prev prev_key f (ha f) in
+    let D = disposed_canvas W canvas prev in
+    let size = disposed_size W H canvas prev prev_key b in
+    let clear : key ≡ true → ClearAround W D f =
+        λ k. key_clear W H canvas prev prev_key f (ha f) hW fit.0.0 fit.0.1 b k in
+    let one : lib_render_frame W D prev key f x.1 ≡ render_frame W D f x.1 = frame_same W D prev key f x.1 solid.0 clear in
+    let shown = render_frame W D f x.1 in
+    let next : Between W H shown (Some f) key =
+        ( render_length W D f x.1 ∙ size, fit.0.0, fit.0.1
+        , (λ k j lt out.
+            let lt' : j < length D = omega (lt, render_length W D f x.1) in
+            render_byte W D f x.1 j lt' ∙ ap (λ r. cond r (spec_in W D f x.1 j f.blend) (byte D j)) out ∙ clear k j lt' out) ) in
+    ap (λ s. s ∷ compose_go_with libwebp_quirks ha W H s (Some f) key xs) one
+    ∙ ap (λ t. shown ∷ t) (go_same ha W H shown (Some f) key xs hW next solid.1 fit.1)
+    ∙ ap (λ D. render_frame W D f x.1 ∷ compose_go W (render_frame W D f x.1) (Some f) xs) (disposed_is prev)
+  where
+    disposed_is : (prev : Option FrameInfo)
+        → disposed_canvas W canvas prev
+          ≡ elim prev [ Some p ↦ if p.dispose then dispose_frame W canvas p else canvas | None ↦ canvas ]
+    disposed_is None = refl
+    disposed_is (Some p) = refl
+
+pub compose_same : (ha : FrameInfo → Bool) (W H : ℕ) (xs : List (FrameInfo × List ℕ)) → 1 ≤ W → ForAll Solid xs
+    → ForAll (λ y. (y.0.x + y.0.width ≤ W) × (y.0.y + y.0.height ≤ H)) xs
+    → compose_with libwebp_quirks ha W H xs ≡ compose W H xs
+unfolding compose_with compose replicate
+compose_same ha W H xs hW solid fit =
+    go_same ha W H (replicate (W * H * 4) 0) None false xs hW (length-replicate {A = ℕ} (W * H * 4) 0, blank (W * H * 4)) solid fit
+  where
+    blank : (n k : ℕ) → get_or {A = ℕ} (replicate n 0) k 0 ≡ 0
+    blank zero k = refl
+    blank (suc n) zero = refl
+    blank (suc n) (suc k) = blank n k
+
+-- ---- The images
+
+-- NAMED HYPOTHESIS on an image chunk, about its bytes alone: no macroblock on which the two tests for the inner edges differ. Empty
+-- for a lossless chunk.
+abbrev pub EdgesPass : List ℕ → Chunk → Type 0
+EdgesPass d bits = eqb bits.tag VP8L ≡ false → EdgesAgree (payload d bits)
+
+abbrev lib_vp8 : List ℕ → Option RGBAImage
+lib_vp8 = lossy_with Quirks.libwebp_quirks
+
+abbrev lib_components : List ℕ → Components
+lib_components d = spec_components_with libwebp_quirks lib_vp8 d
+
+image_same : (d : List ℕ) (alph : Option Chunk) (bits : Chunk) → EdgesPass d bits
+    → decode_image (lib_components d) d alph bits ≡ decode_image (spec_components lossy) d alph bits
+unfolding decode_image
+image_same d alph bits pass = by (eqb bits.tag VP8L) refl
+  where
+    whole : Bool → Option RGBAImage → Option RGBAImage
+    whole t o =
+        if t then (Lossless.decode (payload d bits) >>= λ i. Some (record { width = i.width; height = i.height; rgba = argb_to_rgba i.pixels }))
+        else (o >>= with_plane d alph)
+    by : (t : Bool) → eqb bits.tag VP8L ≡ t
+        → whole (eqb bits.tag VP8L) (lib_vp8 (payload d bits)) ≡ whole (eqb bits.tag VP8L) (lossy (payload d bits))
+    by true e =
+        ap (λ t. whole t (lib_vp8 (payload d bits))) e ∙ sym (ap (λ t. whole t (lossy (payload d bits))) e)
+    by false e = ap (whole (eqb bits.tag VP8L)) (lossy_agree (payload d bits) (pass e))
+
+frames_same : (d : List ℕ) (fs : List FrameInfo) → ForAll (λ f. EdgesPass d f.bits) fs
+    → decode_frames (lib_components d) d fs ≡ decode_frames (spec_components lossy) d fs
+unfolding decode_frames
+frames_same d [] pass = refl
+frames_same d (f ∷ fs) pass =
+    let one = image_same d f.alph f.bits pass.0 in
+    let more = frames_same d fs pass.1 in
+    λ j. (one j >>= λ img.
+      if not (eqb img.width f.width) || not (eqb img.height f.height) then None
+      else (more j >>= λ rest. Some ((f, img.rgba) ∷ rest)))
+
+-- ---- **A file on which no option matters**
+
+-- NAMED HYPOTHESIS on the file alone: libwebp's mode of the specification shows what the specification shows. A lossless still
+-- image always satisfies it. An animation does if every frame is `Solid`, and the 'VP8 ' chunks have no macroblock on which
+-- the tests for the inner edges differ.
+abbrev pub QuirkFree : List ℕ → Layout → Type 0
+QuirkFree d (Layout.still vp8x alph bits) = EdgesPass d bits
+QuirkFree d (Layout.animated x bg loops frames) =
+    ForAll (λ f. EdgesPass d f.bits) frames
+    × ((decoded : List (FrameInfo × List ℕ)) → decode_frames (spec_components lossy) d frames ≡ Some decoded → ForAll Solid decoded)
+
+forall_map : {P : FrameInfo → Type 0} (xs : List (FrameInfo × List ℕ)) → ForAll P (map (λ z. z.0) xs) → ForAll (λ y. P y.0) xs
+forall_map [] h = tt
+forall_map {P} (x ∷ xs) h = (h.0, forall_map {P = P} xs h.1)
+
+exact_frames : (d : List ℕ) (fs : List FrameInfo) (decoded : List (FrameInfo × List ℕ))
+    → decode_frames (spec_components lossy) d fs ≡ Some decoded → fs ≡ map (λ z. z.0) decoded
+exact_frames d fs decoded h =
+    frames_of Quirks.no_quirks d fs decoded (ap (λ v. decode_frames (spec_components v) d fs) lossy_is_exact ∙ h)
+
+-- `decode_layout` after the image, and after the frames.
+abbrev still_rest : (d : List ℕ) (vp8x : Option VP8XInfo) (bits : Chunk) → Option RGBAImage → Option Output
+still_rest d vp8x bits o =
+    o >>= λ img.
+      (elim vp8x [
+          None ↦ if eqb bits.tag VP8L then (Lossless.read_header_only (payload d bits) >>= λ hdr. Some hdr.2) else Some false
+        | Some x ↦
+            if not (eqb img.width x.canvas_width) || not (eqb img.height x.canvas_height) then None else Some (VP8XInfo-alpha x)
+        ]) >>= λ has_alpha.
+      Some (record {
+        width = img.width; height = img.height; animated = false; has_alpha = has_alpha; lossy = eqb bits.tag VP8; loop_count = 0;
+        background = 0; frames = [ (0, img.rgba) ] })
+
+abbrev anim_rest : (x : VP8XInfo) (bg loops : ℕ) (frames : List FrameInfo) (comp : (W H : ℕ) → List (FrameInfo × List ℕ) → List (List ℕ))
+    → Option (List (FrameInfo × List ℕ)) → Option Output
+anim_rest x bg loops frames comp o =
+    o >>= λ decoded.
+      Some (record {
+        width = x.canvas_width; height = x.canvas_height; animated = true; has_alpha = VP8XInfo-alpha x;
+        lossy = any frames is_lossy_frame; loop_count = loops; background = bg;
+        frames = zip (map (λ f. f.duration) frames) (comp x.canvas_width x.canvas_height decoded) })
+
+-- The same file decodes in libwebp's mode, to the same output but for `has_alpha`.
+pub exact_is_lib : {d : List ℕ} (L : Layout) {out : Output} → Demux d L → decode_layout (spec_components lossy) d L ≡ Some out
+    → QuirkFree d L
+    → decode_layout_with libwebp_quirks (lossy_with Quirks.libwebp_quirks) d L
+      ≡ Some (record out { has_alpha = lib_features_alpha d L })
+unfolding decode_layout
+exact_is_lib {d} (Layout.still None alph bits) {out} dem h free =
+    ap (report_alpha AlphaReport.libwebp d (Layout.still None alph bits))
+      (ap (λ o. still_rest d None bits o) (image_same d alph bits free) ∙ h)
+exact_is_lib {d} (Layout.still (Some x) alph bits) {out} dem h free =
+    ap (report_alpha AlphaReport.libwebp d (Layout.still (Some x) alph bits))
+      (ap (λ o. still_rest d (Some x) bits o) (image_same d alph bits free) ∙ h)
+exact_is_lib {d} (Layout.animated x bg loops frames) {out} dem h free =
+    let w = animated_frames dem in
+    let s = opt_bind (decode_frames (spec_components lossy) d frames) _ out h in
+    let fit = forall_map {P = λ f. FrameInCanvas x f} s.0 (subst (ForAll (λ f. FrameInCanvas x f)) (exact_frames d frames s.0 s.1) w.1) in
+    ap (report_alpha AlphaReport.libwebp d (Layout.animated x bg loops frames))
+      (ap (λ o. anim_rest x bg loops frames (compose_with libwebp_quirks (lib_has_alpha d)) o) (frames_same d frames free.0 ∙ s.1)
+       ∙ ap (λ cs. Some (record {
+              width = x.canvas_width; height = x.canvas_height; animated = true; has_alpha = VP8XInfo-alpha x;
+              lossy = any frames is_lossy_frame; loop_count = loops; background = bg;
+              frames = zip (map (λ f. f.duration) frames) cs }))
+          (compose_same (lib_has_alpha d) x.canvas_width x.canvas_height s.0 w.2 (free.1 s.0 s.1) fit)
+       ∙ s.2)

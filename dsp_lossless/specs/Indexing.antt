@@ -1,0 +1,559 @@
+-- libwebp's inverse color indexing (`MapARGB_C`, `MapAlpha_C`, `ColorIndexInverseTransform_C`,
+-- `VP8LColorIndexInverseTransformAlpha`) on a band of rows, against the specification's
+-- `inverse_color_indexing` (`Lossless.antt`, RFC 9649 §3.5.4).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.webp_spec.specs.Lossless use ch_g, inverse_color_indexing, sub_sample_size
+from Rattle.dsp_lossless.specs.AlphaLaws use cell_of
+from Rattle.dsp_lossless.specs.Bands use Holds
+from Rattle.dsp_lossless.specs.PixelLaws use ch_g_is, ch_g_lt
+from Rattle.dsp_lossless.specs.Rows use RowMapped, RowPart, at_get_or
+from Rattle.dsp_lossless.specs.Scan use cell_lt, inverse_color_indexing_at, inverse_color_indexing_length
+from native.Bits use bit_and-two-pow-sub-one, two-pow-pos
+from native.List use
+    get_elem?, get_elem?-eq-get_or, get_or, get_or-append, get_or-append_right, get_or-eq_default,
+    get_or-replicate, get_or-set-ne, get_or-set_same, length-replicate, length-set, replicate, set
+from native.Nat use
+    add-mul, div-add-mod', div-div-eq-div-mul, div-eq_of_lt-le, div-mul-le_self, lt_of_mul-lt-mul_right, mod-lt,
+    mul-le-mul_left, mul-le-mul_right, mul-zero, pow-add, pow-le-pow_right
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- One pixel of `MapARGB_C`: the color of the index in the green channel.
+abbrev pub palette_pixel : List ℕ → ℕ → ℕ
+palette_pixel pal p = get_or pal (ch_g p) 0
+
+-- One pixel of `MapAlpha_C`: the green channel of the color of an index.
+abbrev pub palette_alpha : List ℕ → ℕ → ℕ
+palette_alpha pal b = ch_g (get_or pal b 0)
+
+-- A row function from one buffer into another: after `n` pixels, the `n` at `dst_pos` are `f` of
+-- those of `src` at `src_pos`, and nothing else has changed.
+abbrev pub MapPart : (ℕ → ℕ) → List ℕ → (src_pos : ℕ) → List ℕ → (dst_pos n : ℕ) → List ℕ → Type 0
+MapPart f src src_pos old dst_pos n cur =
+    (length cur ≡ length old)
+    × ((j : ℕ) → j < n → get_or cur (dst_pos + j) 0 ≡ f (get_or src (src_pos + j) 0))
+    × ((k : ℕ) → (k < dst_pos) ⊎ (dst_pos + n ≤ k) → get_or cur k 0 ≡ get_or old k 0)
+
+-- ---- Arithmetic of rows and of the bytes that pack them
+
+-- The next row of a band.
+pub row_next : (w y0 y y' : ℕ) → y0 ≤ y → y' ≡ y + 1 → (y' - y0) * w ≡ (y - y0) * w + w
+row_next w y0 y y' later e =
+    let same : y' - y0 ≡ y - y0 + 1 = omega in
+    ap (λ t. t * w) same ∙ omega (add-mul (y - y0) 1 w)
+
+-- A row of the band at `y`, counted in the image.
+pub row_in_image : (w y0 y : ℕ) → y0 ≤ y → y0 * w + (y - y0) * w ≡ y * w
+row_in_image w y0 y later =
+    let same : y0 + (y - y0) ≡ y = omega in
+    sym (add-mul y0 (y - y0) w) ∙ ap (λ t. t * w) same
+
+-- A row of `w` pixels packed `blk` to a byte takes `(w + blk - 1) / blk` bytes; the byte `xb`
+-- with `xb * blk < w` is one of them.
+pub byte_in_row : (w blk xb : ℕ) → 0 < blk → xb * blk < w → xb < (w + blk - 1) / blk
+byte_in_row w blk xb bpos lt =
+    let q = (w + blk - 1) / blk in
+    let whole : q * blk + (w + blk - 1) % blk ≡ w + blk - 1 = div-add-mod' (w + blk - 1) blk in
+    let rest : (w + blk - 1) % blk < blk = mod-lt (w + blk - 1) bpos in
+    lt_of_mul-lt-mul_right blk {m = xb} {n = q} (omega (whole, rest, lt))
+
+-- The bytes of a row, as libwebp's loops count them: whole bytes while `x + blk ≤ w`, then one
+-- more if pixels are left.
+pub row_bytes : (w blk t x : ℕ) → 0 < blk → x ≡ t * blk → x ≤ w → w < x + blk
+    → (w / blk ≡ t) × (x ≡ w → (w + blk - 1) / blk ≡ t) × (x < w → (w + blk - 1) / blk ≡ t + 1)
+row_bytes w blk t x bpos e le lt =
+    let next : (t + 1) * blk ≡ t * blk + 1 * blk = add-mul t 1 blk in
+    let next2 : (t + 1 + 1) * blk ≡ (t + 1) * blk + 1 * blk = add-mul (t + 1) 1 blk in
+    ( div-eq_of_lt-le {k = t} blk {m = w} (omega (e, le)) (omega (e, lt, next))
+    , (λ full. div-eq_of_lt-le {k = t} blk {m = w + blk - 1} (omega (e, full, bpos)) (omega (e, full, next, bpos)))
+    , (λ more.
+        div-eq_of_lt-le {k = t + 1} blk {m = w + blk - 1} (omega (e, more, next, bpos))
+          (omega (e, lt, next, next2, bpos)))
+    )
+
+-- Unpacking never runs into packed bytes that are still to be read, when the packed band ends
+-- where the unpacked one ends, or later: before byte `xb` of row `r` of `R`, the pixels written
+-- (`r * w + xb * blk`) leave at least as much room as there are bytes left.
+pub room : (w blk R r xb : ℕ) → 0 < blk → r < R → xb < (w + blk - 1) / blk
+    → r * w + xb * blk + R * ((w + blk - 1) / blk) ≤ r * ((w + blk - 1) / blk) + xb + R * w
+room w blk R r xb bpos lt inrow =
+    let bw = (w + blk - 1) / blk in
+    let m = bw - 1 - xb in
+    let e = R - r - 1 in
+    let ceil : bw * blk ≤ w + blk - 1 = div-mul-le_self (w + blk - 1) blk in
+    let bw_is : bw ≡ xb + 1 + m = omega in
+    let c1 : bw * blk ≡ (xb + 1 + m) * blk = ap (λ t. t * blk) bw_is in
+    let split1 : (xb + 1 + m) * blk ≡ (xb + 1) * blk + m * blk = add-mul (xb + 1) m blk in
+    let split2 : (xb + 1) * blk ≡ xb * blk + 1 * blk = add-mul xb 1 blk in
+    let one : 1 ≤ blk = omega in
+    let mb : m * 1 ≤ m * blk = mul-le-mul_left m one in
+    let xbb : xb * 1 ≤ xb * blk = mul-le-mul_left xb one in
+    let row : xb * blk + bw ≤ xb + w = omega (ceil, c1, split1, split2, mb, bw_is) in
+    let bw_le : bw ≤ w = omega (row, xbb) in
+    let R_is : R ≡ r + 1 + e = omega in
+    let Rw : R * w ≡ r * w + 1 * w + e * w =
+        ap (λ t. t * w) R_is ∙ add-mul (r + 1) e w ∙ ap (λ t. t + e * w) (add-mul r 1 w) in
+    let Rb : R * bw ≡ r * bw + 1 * bw + e * bw =
+        ap (λ t. t * bw) R_is ∙ add-mul (r + 1) e bw ∙ ap (λ t. t + e * bw) (add-mul r 1 bw) in
+    let ee : e * bw ≤ e * w = mul-le-mul_left e bw_le in
+    omega (row, Rw, Rb, ee)
+
+-- Packed rows are no wider than unpacked ones.
+pub packed_le : (w bits : ℕ) → sub_sample_size w bits ≤ w
+packed_le w bits =
+    let blk = 2 ^ bits in
+    let bw = sub_sample_size w bits in
+    let bpos : 0 < blk = two-pow-pos bits in
+    let ceil : bw * blk ≤ w + blk - 1 = div-mul-le_self (w + blk - 1) blk in
+    let one : 1 ≤ blk = omega (bpos) in
+    let wide : w * 1 ≤ w * blk = mul-le-mul_left w one in
+    let lt : bw < w + 1 =
+        lt_of_mul-lt-mul_right blk {m = bw} {n = w + 1} (omega (ceil, wide, add-mul w 1 blk, bpos)) in
+    omega (lt)
+
+-- A byte of row `r < R` is inside the packed band.
+pub byte_in_band : (bw R r xb : ℕ) → r < R → xb < bw → r * bw + xb < R * bw
+byte_in_band bw R r xb lt inrow =
+    let rows : (r + 1) * bw ≤ R * bw = mul-le-mul_right bw (omega (lt)) in
+    omega (rows, add-mul r 1 bw, inrow)
+
+-- The pixel-bundling of §3.5.4 for the widths that the format has (`width_bits` is at most 3).
+pub bits_cases : (bits : ℕ) → bits ≤ 3
+    → (8 / 2 ^ bits < 8 → 1 ≤ bits)
+      × (8 / 2 ^ bits ≡ 1 → bits ≡ 3)
+      × (8 / 2 ^ bits ≡ 2 → bits ≡ 2)
+      × ((8 / 2 ^ bits ≢ 1) × (8 / 2 ^ bits ≢ 2) × (8 / 2 ^ bits < 8) → bits ≡ 1)
+      × (8 ≤ 8 / 2 ^ bits → bits ≡ 0)
+bits_cases zero le = ((λ a. absurd omega), (λ a. absurd omega), (λ a. absurd omega), (λ a. absurd omega), (λ a. refl))
+bits_cases (suc zero) le =
+    ((λ a. omega), (λ a. absurd omega), (λ a. absurd omega), (λ a. refl), (λ a. absurd omega))
+bits_cases (suc (suc zero)) le =
+    ((λ a. omega), (λ a. absurd omega), (λ a. refl), (λ a. absurd (a.1 refl)), (λ a. absurd omega))
+bits_cases (suc (suc (suc zero))) le =
+    ((λ a. omega), (λ a. refl), (λ a. absurd omega), (λ a. absurd (a.0 refl)), (λ a. absurd omega))
+bits_cases (suc (suc (suc (suc n)))) le = absurd omega
+
+-- `packed >>= bits_per_pixel`, once more.
+pub shift_more : (g p p' k k' bpp : ℕ) → p ≡ g / 2 ^ (k * bpp) → p' ≡ p / 2 ^ bpp → k' ≡ k + 1
+    → p' ≡ g / 2 ^ (k' * bpp)
+shift_more g p p' k k' bpp e e' ek =
+    let exp : k' * bpp ≡ k * bpp + bpp = ap (λ t. t * bpp) ek ∙ omega (add-mul k 1 bpp) in
+    e' ∙ ap (λ t. t / 2 ^ bpp) e ∙ div-div-eq-div-mul g (2 ^ (k * bpp)) (2 ^ bpp)
+    ∙ ap (λ t. g / t) (sym (pow-add 2 (k * bpp) bpp))
+    ∙ ap (λ t. g / 2 ^ t) (sym exp)
+
+-- ---- One pixel of the specification's transform, as libwebp unpacks it
+
+-- Pixel `x = xb * blk + t` of row `y` comes from the `t`-th field of byte `xb` of the row.
+pub index_at : (w h bits : ℕ) (pal img : List ℕ) (blk bpp y x xb t : ℕ)
+    → blk ≡ 2 ^ bits → bpp ≡ 8 / 2 ^ bits → x < w → y < h → x ≡ xb * blk + t → t < blk
+    → get_or (inverse_color_indexing w h bits pal img) (y * w + x) 0
+      ≡ get_or pal (ch_g (get_or img (y * sub_sample_size w bits + xb) 0) / 2 ^ (t * bpp) % 2 ^ bpp) 0
+index_at w h bits pal img blk bpp y x xb t eb ep xlt ylt ex tlt =
+    let cell = cell_of blk xb t tlt in
+    let col : x / 2 ^ bits ≡ xb = ap (λ q. x / q) (sym eb) ∙ ap (λ q. q / blk) ex ∙ cell.1 in
+    let field : x % 2 ^ bits ≡ t = ap (λ q. x % q) (sym eb) ∙ ap (λ q. q % blk) ex ∙ cell.0 in
+    inverse_color_indexing_at w h bits pal img y x xlt ylt
+    ∙ ap (λ q. get_or pal
+                 (ch_g (get_or img (y * sub_sample_size w bits + q) 0)
+                    / 2 ^ (x % 2 ^ bits * (8 / 2 ^ bits)) % 2 ^ (8 / 2 ^ bits))
+                 0)
+        col
+    ∙ ap (λ q. get_or pal
+                 (ch_g (get_or img (y * sub_sample_size w bits + xb) 0) / 2 ^ (q * (8 / 2 ^ bits))
+                    % 2 ^ (8 / 2 ^ bits))
+                 0)
+        field
+    ∙ ap (λ q. get_or pal (ch_g (get_or img (y * sub_sample_size w bits + xb) 0) / 2 ^ (t * q) % 2 ^ q) 0)
+        (sym ep)
+
+-- ---- The band of the output
+
+-- After `d` pixels of the band that starts at row `y0`: the `d` pixels at `dst0` are `f` of those
+-- of the specification's image (`f` is the identity for ARGB, the green channel for alpha), and
+-- nothing else has changed.
+abbrev pub OutHeld :
+    (f : ℕ → ℕ) (w h bits : ℕ) (pal img : List ℕ) (y0 dst0 : ℕ) (old : List ℕ) (d : ℕ) (cur : List ℕ) → Type 0
+OutHeld f w h bits pal img y0 dst0 old d cur =
+    (length cur ≡ length old)
+    × ((k : ℕ) → k < d
+       → get_or cur (dst0 + k) 0 ≡ f (get_or (inverse_color_indexing w h bits pal img) (y0 * w + k) 0))
+    × ((k : ℕ) → (k < dst0) ⊎ (dst0 + d ≤ k) → get_or cur k 0 ≡ get_or old k 0)
+
+pub held_none : (f : ℕ → ℕ) (w h bits : ℕ) (pal img : List ℕ) (y0 dst0 : ℕ) (old : List ℕ) (d : ℕ) → d ≡ 0
+    → OutHeld f w h bits pal img y0 dst0 old d old
+held_none f w h bits pal img y0 dst0 old d none = (refl, (λ k lt. absurd omega), (λ k side. refl))
+
+pub held_as :
+    (f : ℕ → ℕ) (w h bits : ℕ) (pal img : List ℕ) (y0 dst0 : ℕ) (old : List ℕ) (d d' : ℕ) (cur cur' : List ℕ)
+    → d' ≡ d → cur' ≡ cur
+    → OutHeld f w h bits pal img y0 dst0 old d cur
+    → OutHeld f w h bits pal img y0 dst0 old d' cur'
+held_as f w h bits pal img y0 dst0 old d d' cur cur' ed ec held =
+    subst (λ t. OutHeld f w h bits pal img y0 dst0 old t cur') (sym ed)
+      (subst (λ t. OutHeld f w h bits pal img y0 dst0 old d t) (sym ec) held)
+
+-- One write of the unpacking loops: pixel `x = xb * blk + t` of row `y`, from the byte `g` of the
+-- row's packed bytes, shifted `t` times already; `cm` is the entry of the color map.
+pub index_put :
+    (f : ℕ → ℕ) (w h bits : ℕ) (pal img : List ℕ) (y0 dst0 : ℕ) (old : List ℕ) (d : ℕ) (cur : List ℕ)
+    (blk bpp y x xb t g packed s idx cm c at : ℕ)
+    → OutHeld f w h bits pal img y0 dst0 old d cur
+    → blk ≡ 2 ^ bits → bpp ≡ 8 / 2 ^ bits
+    → y < h → x < w
+    → y0 * w + d ≡ y * w + x
+    → x ≡ xb * blk + t → t < blk
+    → g ≡ ch_g (get_or img (y * sub_sample_size w bits + xb) 0)
+    → packed ≡ g / 2 ^ s → s ≡ t * bpp
+    → idx ≡ bit_and packed (2 ^ bpp - 1)
+    → get_elem? pal idx ≡ Some cm
+    → c ≡ f cm
+    → at ≡ dst0 + d → at < length cur
+    → OutHeld f w h bits pal img y0 dst0 old (d + 1) (set cur at c)
+index_put f w h bits pal img y0 dst0 old d cur blk bpp y x xb t g packed s idx cm c at held eb ep ylt xlt cell ex
+  tlt g_is packed_is s_is idx_is entry c_is at_is inside =
+    let image = inverse_color_indexing w h bits pal img in
+    let idx_spec : idx ≡ ch_g (get_or img (y * sub_sample_size w bits + xb) 0) / 2 ^ (t * bpp) % 2 ^ bpp =
+        idx_is ∙ bit_and-two-pow-sub-one bpp packed
+        ∙ ap (λ q. q % 2 ^ bpp) (packed_is ∙ ap (λ q. g / 2 ^ q) s_is ∙ ap (λ q. q / 2 ^ (t * bpp)) g_is) in
+    let c_spec : c ≡ f (get_or image (y0 * w + d) 0) =
+        c_is
+        ∙ ap f (sym (at_get_or pal idx cm entry) ∙ ap (λ q. get_or pal q 0) idx_spec
+                ∙ sym (index_at w h bits pal img blk bpp y x xb t eb ep xlt ylt ex tlt)
+                ∙ ap (λ q. get_or image q 0) (sym cell)) in
+    let cur' = set cur at c in
+    ( length-set cur at c ∙ held.0
+    , (λ k klt.
+        let cases : (k < d) ⊎ (k ≡ d) = omega in
+        elim cases [
+          inl earlier ↦ get_or-set-ne cur at (dst0 + k) c 0 (omega (at_is, earlier)) ∙ held.1 k earlier
+        | inr here ↦
+            ap (λ q. get_or cur' q 0) (ap (λ q. dst0 + q) here ∙ sym at_is)
+            ∙ get_or-set_same cur at c 0 inside
+            ∙ c_spec
+            ∙ ap (λ q. f (get_or image (y0 * w + q) 0)) (sym here)
+        ])
+    , (λ k side. get_or-set-ne cur at k c 0 (omega (at_is, side)) ∙ held.2 k (omega (side)))
+    )
+
+-- ---- `ColorIndexInverseTransform_C`: both bands in one buffer
+
+-- What a call for the rows `y0 .. y1` of an image `img` of `h` rows is given: the packed rows
+-- are at `src0`; the two bands are apart, or the packed one ends where the unpacked one ends or
+-- later (libwebp moves it there before it unpacks in place); and pixels are bundled as the
+-- format bundles them (`bits ≤ 3`: with more, libwebp's whole-byte loop writes two pixels only).
+abbrev pub IndexGiven : (bits w y0 y1 src0 dst0 : ℕ) → List ℕ → ℕ → List ℕ → Type 0
+IndexGiven bits w y0 y1 src0 dst0 old h img =
+    (y1 ≤ h) × (bits ≤ 3)
+    × ((src0 + (y1 - y0) * sub_sample_size w bits ≤ dst0)
+       ⊎ (dst0 + (y1 - y0) * w ≤ src0 + (y1 - y0) * sub_sample_size w bits))
+    × Holds old src0 img (y0 * sub_sample_size w bits) ((y1 - y0) * sub_sample_size w bits)
+
+-- After `d` pixels of the band.
+abbrev pub IndexDone : List ℕ → (bits w y0 y1 src0 dst0 : ℕ) → List ℕ → ℕ → List ℕ → Type 0
+IndexDone pal bits w y0 y1 src0 dst0 old d cur =
+    (h : ℕ) (img : List ℕ) → IndexGiven bits w y0 y1 src0 dst0 old h img
+    → OutHeld (λ p. p) w h bits pal img y0 dst0 old d cur
+
+-- The whole band.
+abbrev pub IndexBand : List ℕ → (bits w y0 y1 src0 dst0 : ℕ) → List ℕ → List ℕ → Type 0
+IndexBand pal bits w y0 y1 src0 dst0 old new = IndexDone pal bits w y0 y1 src0 dst0 old ((y1 - y0) * w) new
+
+-- A packed byte that is read when at most the pixels before its own are written is the image's.
+pub index_read :
+    (f : ℕ → ℕ) (w h bits : ℕ) (pal img : List ℕ) (y0 y1 src0 dst0 : ℕ) (old : List ℕ) (d : ℕ) (cur : List ℕ)
+    (blk y xb at v : ℕ)
+    → IndexGiven bits w y0 y1 src0 dst0 old h img
+    → OutHeld f w h bits pal img y0 dst0 old d cur
+    → blk ≡ 2 ^ bits
+    → y0 ≤ y → y < y1
+    → xb * blk < w
+    → d ≤ (y - y0) * w + xb * blk
+    → at ≡ src0 + (y - y0) * sub_sample_size w bits + xb
+    → get_elem? cur at ≡ Some v
+    → v ≡ get_or img (y * sub_sample_size w bits + xb) 0
+index_read f w h bits pal img y0 y1 src0 dst0 old d cur blk y xb at v given held eb ge lt inrow done at_is read =
+    let bw = sub_sample_size w bits in
+    let bpos : 0 < blk = subst (λ q. 0 < q) (sym eb) (two-pow-pos bits) in
+    let bw_is : bw ≡ (w + blk - 1) / blk = ap (λ q. (w + q - 1) / q) (sym eb) in
+    let xb_lt : xb < bw = subst (λ q. xb < q) (sym bw_is) (byte_in_row w blk xb bpos inrow) in
+    let r = y - y0 in
+    let R = y1 - y0 in
+    let q_lt : r * bw + xb < R * bw = byte_in_band bw R r xb (omega (ge, lt)) xb_lt in
+    let space : r * w + xb * blk + R * bw ≤ r * bw + xb + R * w =
+        subst (λ q. r * w + xb * blk + R * q ≤ r * q + xb + R * w) (sym bw_is)
+          (room w blk R r xb bpos (omega (ge, lt)) (byte_in_row w blk xb bpos inrow)) in
+    let kept : get_or cur at 0 ≡ get_or old at 0 =
+        held.2 at (elim given.2 [
+                     inl before ↦ inl (omega (before, at_is, q_lt))
+                   | inr after ↦ inr (omega (after, at_is, space, done))
+                   ]) in
+    let here : src0 + (r * bw + xb) ≡ at = omega (at_is) in
+    let there : y0 * bw + (r * bw + xb) ≡ y * bw + xb = omega (row_in_image bw y0 y ge) in
+    sym (at_get_or cur at v read) ∙ kept ∙ ap (λ q. get_or old q 0) (sym here)
+    ∙ given.3 (r * bw + xb) q_lt
+    ∙ ap (λ q. get_or img q 0) there
+
+-- ---- What the loops of the two unpacking functions need
+
+pub part_as : (f : ℕ → ℕ) (old : List ℕ) (src n dst i i' : ℕ) (cur cur' : List ℕ) → i' ≡ i → cur' ≡ cur
+    → RowPart f old src n dst i cur → RowPart f old src n dst i' cur'
+part_as f old src n dst i i' cur cur' ei ec part =
+    subst (λ t. RowPart f old src n dst t cur') (sym ei) (subst (λ t. RowPart f old src n dst i t) (sym ec) part)
+
+-- `pixels_per_byte = 1 << bits` and `bits_per_pixel = 8 >> bits`, for each branch that libwebp
+-- takes on `bits_per_pixel`.
+pub bundles : (bits ppb bpp : ℕ) → bits ≤ 3 → ppb ≡ (1 * 2 ^ bits) % 2 ^ 64 → bpp ≡ 8 / 2 ^ bits
+    → (bpp ≡ 1 → (bits ≡ 3) × (ppb ≡ 8))
+      × (bpp ≡ 2 → (bits ≡ 2) × (ppb ≡ 4))
+      × (bpp ≢ 1 → bpp ≢ 2 → bpp < 8 → (bits ≡ 1) × (ppb ≡ 2) × (bpp ≡ 4))
+      × (8 ≤ bpp → bits ≡ 0)
+      × (ppb ≡ 2 ^ bits) × (0 < ppb)
+bundles zero ppb bpp le ep eb =
+    let p : ppb ≡ 1 = ep in
+    let b : bpp ≡ 8 = eb in
+    ((λ a. absurd omega), (λ a. absurd omega), (λ n1 n2 lt. absurd omega), (λ a. refl), p, omega)
+bundles (suc zero) ppb bpp le ep eb =
+    let p : ppb ≡ 2 = ep in
+    let b : bpp ≡ 4 = eb in
+    ((λ a. absurd omega), (λ a. absurd omega), (λ n1 n2 lt. (refl, p, b)), (λ a. absurd omega), p, omega)
+bundles (suc (suc zero)) ppb bpp le ep eb =
+    let p : ppb ≡ 4 = ep in
+    let b : bpp ≡ 2 = eb in
+    ((λ a. absurd omega), (λ a. (refl, p)), (λ n1 n2 lt. absurd (n2 b)), (λ a. absurd omega), p, omega)
+bundles (suc (suc (suc zero))) ppb bpp le ep eb =
+    let p : ppb ≡ 8 = ep in
+    let b : bpp ≡ 1 = eb in
+    ((λ a. (refl, p)), (λ a. absurd omega), (λ n1 n2 lt. absurd (n1 b)), (λ a. absurd omega), p, omega)
+bundles (suc (suc (suc (suc n)))) ppb bpp le ep eb = absurd omega
+
+-- `bit_mask = (1 << bits_per_pixel) - 1`.
+pub mask_is : (bpp m : ℕ) → bpp < 8 → m ≡ (1 * 2 ^ bpp) % 2 ^ 32 - 1 → m ≡ 2 ^ bpp - 1
+mask_is bpp m lt e =
+    let small : 2 ^ bpp ≤ 2 ^ 7 = pow-le-pow_right {n = 2} omega {i = bpp} {j = 7} (omega (lt)) in
+    let fits : (1 * 2 ^ bpp) % 2 ^ 32 ≡ 2 ^ bpp = omega (small) in
+    e ∙ ap (λ t. t - 1) fits
+
+-- The bytes of a row at the end of libwebp's two loops over it.
+pub row_end : (w bits blk t x : ℕ) → blk ≡ 2 ^ bits → 0 < blk → x ≡ t * blk → x ≤ w → w < x + blk
+    → (x ≡ w → sub_sample_size w bits ≡ t) × (x < w → sub_sample_size w bits ≡ t + 1)
+row_end w bits blk t x eb bpos e le lt =
+    let rows = row_bytes w blk t x bpos e le lt in
+    let same : sub_sample_size w bits ≡ (w + blk - 1) / blk = ap (λ q. (w + q - 1) / q) (sym eb) in
+    ((λ full. same ∙ rows.1 full), (λ more. same ∙ rows.2 more))
+
+-- Inside the byte `xb` of row `y`, whose index bits are `g`.
+abbrev pub InByte : (w h bits : ℕ) (img : List ℕ) (y0 blk bpp y xb g : ℕ) → Type 0
+InByte w h bits img y0 blk bpp y xb g =
+    (blk ≡ 2 ^ bits) × (bpp ≡ 8 / 2 ^ bits) × (y0 ≤ y) × (y < h)
+    × (g ≡ ch_g (get_or img (y * sub_sample_size w bits + xb) 0))
+
+-- One write of the unpacking loops, counted inside its byte.
+pub byte_put :
+    (f : ℕ → ℕ) (w h bits : ℕ) (pal img : List ℕ) (y0 dst0 : ℕ) (old cur : List ℕ)
+    (blk bpp y xb g t packed idx cm c at : ℕ)
+    → InByte w h bits img y0 blk bpp y xb g
+    → OutHeld f w h bits pal img y0 dst0 old ((y - y0) * w + xb * blk + t) cur
+    → t < blk → xb * blk + t < w
+    → packed ≡ g / 2 ^ (t * bpp)
+    → idx ≡ bit_and packed (2 ^ bpp - 1)
+    → get_elem? pal idx ≡ Some cm
+    → c ≡ f cm
+    → at ≡ dst0 + ((y - y0) * w + xb * blk + t) → at < length cur
+    → OutHeld f w h bits pal img y0 dst0 old ((y - y0) * w + xb * blk + (t + 1)) (set cur at c)
+byte_put f w h bits pal img y0 dst0 old cur blk bpp y xb g t packed idx cm c at shape held tlt xlt packed_is idx_is
+  entry c_is at_is inside =
+    let d = (y - y0) * w + xb * blk + t in
+    let cell : y0 * w + d ≡ y * w + (xb * blk + t) = omega (row_in_image w y0 y shape.2) in
+    held_as f w h bits pal img y0 dst0 old (d + 1) ((y - y0) * w + xb * blk + (t + 1)) (set cur at c) (set cur at c)
+      omega refl
+      (index_put f w h bits pal img y0 dst0 old d cur blk bpp y (xb * blk + t) xb t g packed (t * bpp) idx cm c at
+         held shape.0 shape.1 shape.3 xlt cell refl tlt shape.4 packed_is refl idx_is entry c_is at_is inside)
+
+-- ---- No bundling (`bits = 0`): `MapARGB_C`, `MapAlpha_C`
+
+-- Without bundling, pixel `k` of a band is the color of the index at `k`.
+pub unbundled_at : (w h : ℕ) (pal img : List ℕ) (y0 y1 k : ℕ) → y1 ≤ h → k < (y1 - y0) * w
+    → get_or (inverse_color_indexing w h 0 pal img) (y0 * w + k) 0
+      ≡ get_or pal (ch_g (get_or img (y0 * sub_sample_size w 0 + k) 0)) 0
+unbundled_at w h pal img y0 y1 k le klt =
+    let bw_is : sub_sample_size w 0 ≡ w = omega in
+    let image = inverse_color_indexing w h 0 pal img in
+    let wide : (0 < w) ⊎ (w ≡ 0) = omega in
+    let wpos : 0 < w = elim wide [
+          inl p ↦ p
+        | inr z ↦ absurd (omega (klt, ap (λ q. (y1 - y0) * q) z, mul-zero (y1 - y0)))
+        ] in
+    let r = k / w in
+    let x = k % w in
+    let split : r * w + x ≡ k = div-add-mod' k w in
+    let xlt : x < w = mod-lt k wpos in
+    let rlt : r < y1 - y0 = lt_of_mul-lt-mul_right w {m = r} {n = y1 - y0} (omega (split, klt)) in
+    let y = y0 + r in
+    let cell : y0 * w + k ≡ y * w + x = omega (add-mul y0 r w, split) in
+    let at_img : y * sub_sample_size w 0 + x ≡ y0 * sub_sample_size w 0 + k =
+        subst (λ q. y * q + x ≡ y0 * q + k) (sym bw_is) (sym cell) in
+    let g = ch_g (get_or img (y * sub_sample_size w 0 + x) 0) in
+    let whole : g / 2 ^ (0 * 8) % 2 ^ 8 ≡ g = omega (ch_g_lt (get_or img (y * sub_sample_size w 0 + x) 0)) in
+    ap (λ q. get_or image q 0) cell
+    ∙ index_at w h 0 pal img 1 8 y x x 0 refl refl xlt (omega (rlt, le)) omega omega
+    ∙ ap (λ q. get_or pal q 0) whole
+    ∙ ap (λ q. get_or pal (ch_g (get_or img q 0)) 0) at_img
+
+pub map_band0 : (pal : List ℕ) (w y0 y1 src0 dst0 : ℕ) (old new : List ℕ)
+    → RowMapped (palette_pixel pal) old src0 ((y1 - y0) * w) dst0 new
+    → IndexBand pal 0 w y0 y1 src0 dst0 old new
+map_band0 pal w y0 y1 src0 dst0 old new mapped h img given =
+    let n = (y1 - y0) * w in
+    let bw_is : sub_sample_size w 0 ≡ w = omega in
+    let layout : (dst0 ≤ src0) ⊎ (src0 + n ≤ dst0) =
+        elim given.2 [
+          inl before ↦ inr (subst (λ q. src0 + (y1 - y0) * q ≤ dst0) bw_is before)
+        | inr after ↦ inl (omega (subst (λ q. dst0 + n ≤ src0 + (y1 - y0) * q) bw_is after))
+        ] in
+    let m = mapped layout in
+    ( m.0
+    , (λ k klt.
+        m.1 k klt
+        ∙ ap (λ q. get_or pal (ch_g q) 0) (given.3 k (subst (λ q. k < (y1 - y0) * q) (sym bw_is) klt))
+        ∙ sym (unbundled_at w h pal img y0 y1 k given.0 klt))
+    , m.2
+    )
+
+-- `ColorIndexInverseTransform_C` when `bits_per_pixel` is 8.
+pub map_band : (pal : List ℕ) (bits w y0 y1 src0 dst0 : ℕ) (old new : List ℕ)
+    → (bits ≤ 3 → bits ≡ 0)
+    → RowMapped (palette_pixel pal) old src0 ((y1 - y0) * w) dst0 new
+    → IndexBand pal bits w y0 y1 src0 dst0 old new
+map_band pal bits w y0 y1 src0 dst0 old new none mapped h img given =
+    subst (λ b. IndexBand pal b w y0 y1 src0 dst0 old new) (sym (none given.1))
+      (map_band0 pal w y0 y1 src0 dst0 old new mapped) h img given
+
+-- ---- `VP8LColorIndexInverseTransformAlpha`: bytes in, bytes out
+
+-- The alpha plane's decoder keeps of every pixel its green channel only: a byte. What a call for
+-- the rows `y0 .. y1` of an image `img` of `h` rows is given: the bytes at `src0` are the green
+-- channels of the packed rows, and pixels are bundled as the format bundles them.
+abbrev pub AlphaGiven : (bits w y0 y1 : ℕ) → List ℕ → ℕ → ℕ → List ℕ → Type 0
+AlphaGiven bits w y0 y1 src src0 h img =
+    (y1 ≤ h) × (bits ≤ 3)
+    × ((k : ℕ) → k < (y1 - y0) * sub_sample_size w bits
+       → get_or src (src0 + k) 0 ≡ ch_g (get_or img (y0 * sub_sample_size w bits + k) 0))
+
+-- After `d` bytes of the band: they are the green channels of the specification's pixels.
+abbrev pub AlphaDone : List ℕ → (bits w y0 y1 : ℕ) → List ℕ → (src0 dst0 : ℕ) → List ℕ → ℕ → List ℕ → Type 0
+AlphaDone pal bits w y0 y1 src src0 dst0 old d cur =
+    (h : ℕ) (img : List ℕ) → AlphaGiven bits w y0 y1 src src0 h img
+    → OutHeld ch_g w h bits pal img y0 dst0 old d cur
+
+abbrev pub AlphaBand : List ℕ → (bits w y0 y1 : ℕ) → List ℕ → (src0 dst0 : ℕ) → List ℕ → List ℕ → Type 0
+AlphaBand pal bits w y0 y1 src src0 dst0 old new = AlphaDone pal bits w y0 y1 src src0 dst0 old ((y1 - y0) * w) new
+
+-- A byte of the input is the green channel of the image's packed pixel.
+pub alpha_read : (w h bits : ℕ) (img : List ℕ) (y0 y1 : ℕ) (src : List ℕ) (src0 blk y xb at v : ℕ)
+    → AlphaGiven bits w y0 y1 src src0 h img
+    → blk ≡ 2 ^ bits
+    → y0 ≤ y → y < y1
+    → xb * blk < w
+    → at ≡ src0 + (y - y0) * sub_sample_size w bits + xb
+    → get_elem? src at ≡ Some v
+    → v ≡ ch_g (get_or img (y * sub_sample_size w bits + xb) 0)
+alpha_read w h bits img y0 y1 src src0 blk y xb at v given eb ge lt inrow at_is read =
+    let bw = sub_sample_size w bits in
+    let bpos : 0 < blk = subst (λ q. 0 < q) (sym eb) (two-pow-pos bits) in
+    let bw_is : bw ≡ (w + blk - 1) / blk = ap (λ q. (w + q - 1) / q) (sym eb) in
+    let xb_lt : xb < bw = subst (λ q. xb < q) (sym bw_is) (byte_in_row w blk xb bpos inrow) in
+    let r = y - y0 in
+    let q_lt : r * bw + xb < (y1 - y0) * bw = byte_in_band bw (y1 - y0) r xb (omega (ge, lt)) xb_lt in
+    let here : src0 + (r * bw + xb) ≡ at = omega (at_is) in
+    let there : y0 * bw + (r * bw + xb) ≡ y * bw + xb = omega (row_in_image bw y0 y ge) in
+    sym (at_get_or src at v read) ∙ ap (λ q. get_or src q 0) (sym here)
+    ∙ given.2 (r * bw + xb) q_lt
+    ∙ ap (λ q. ch_g (get_or img q 0)) there
+
+-- `MapAlpha_C`'s loop: one byte.
+pub map_step : (f : ℕ → ℕ) (src : List ℕ) (src_pos : ℕ) (old : List ℕ) (dst_pos n : ℕ) (cur : List ℕ) (v c : ℕ)
+    → MapPart f src src_pos old dst_pos n cur
+    → get_elem? src (src_pos + n) ≡ Some v
+    → dst_pos + n < length cur
+    → c ≡ f v
+    → MapPart f src src_pos old dst_pos (n + 1) (set cur (dst_pos + n) c)
+map_step f src src_pos old dst_pos n cur v c part read inside c_is =
+    let cur' = set cur (dst_pos + n) c in
+    ( length-set cur (dst_pos + n) c ∙ part.0
+    , (λ j jlt.
+        let cases : (j < n) ⊎ (j ≡ n) = omega in
+        elim cases [
+          inl earlier ↦ get_or-set-ne cur (dst_pos + n) (dst_pos + j) c 0 (omega (earlier)) ∙ part.1 j earlier
+        | inr here ↦
+            ap (λ q. get_or cur' (dst_pos + q) 0) here
+            ∙ get_or-set_same cur (dst_pos + n) c 0 inside
+            ∙ c_is
+            ∙ ap f (sym (at_get_or src (src_pos + n) v read))
+            ∙ ap (λ q. f (get_or src (src_pos + q) 0)) (sym here)
+        ])
+    , (λ k side. get_or-set-ne cur (dst_pos + n) k c 0 (omega (side)) ∙ part.2 k (omega (side)))
+    )
+
+pub map_as : (f : ℕ → ℕ) (src : List ℕ) (src_pos : ℕ) (old : List ℕ) (dst_pos n n' : ℕ) (cur cur' : List ℕ)
+    → n' ≡ n → cur' ≡ cur → MapPart f src src_pos old dst_pos n cur → MapPart f src src_pos old dst_pos n' cur'
+map_as f src src_pos old dst_pos n n' cur cur' en ec part =
+    subst (λ t. MapPart f src src_pos old dst_pos t cur') (sym en)
+      (subst (λ t. MapPart f src src_pos old dst_pos n t) (sym ec) part)
+
+pub map_alpha_band0 : (pal : List ℕ) (w y0 y1 : ℕ) (src : List ℕ) (src0 dst0 : ℕ) (old new : List ℕ)
+    → MapPart (palette_alpha pal) src src0 old dst0 ((y1 - y0) * w) new
+    → AlphaBand pal 0 w y0 y1 src src0 dst0 old new
+map_alpha_band0 pal w y0 y1 src src0 dst0 old new m h img given =
+    let bw_is : sub_sample_size w 0 ≡ w = omega in
+    ( m.0
+    , (λ k klt.
+        m.1 k klt
+        ∙ ap (λ q. ch_g (get_or pal q 0)) (given.2 k (subst (λ q. k < (y1 - y0) * q) (sym bw_is) klt))
+        ∙ ap ch_g (sym (unbundled_at w h pal img y0 y1 k given.0 klt)))
+    , m.2
+    )
+
+-- `VP8LColorIndexInverseTransformAlpha` when `bits_per_pixel` is 8.
+pub map_alpha_band : (pal : List ℕ) (bits w y0 y1 : ℕ) (src : List ℕ) (src0 dst0 : ℕ) (old new : List ℕ)
+    → (bits ≤ 3 → bits ≡ 0)
+    → MapPart (palette_alpha pal) src src0 old dst0 ((y1 - y0) * w) new
+    → AlphaBand pal bits w y0 y1 src src0 dst0 old new
+map_alpha_band pal bits w y0 y1 src src0 dst0 old new none m h img given =
+    subst (λ b. AlphaBand pal b w y0 y1 src src0 dst0 old new) (sym (none given.1))
+      (map_alpha_band0 pal w y0 y1 src src0 dst0 old new m) h img given
+
+-- ---- The decoder's color table is the palette, with zeros after it
+
+-- libwebp pads the table to `1 << bits_per_pixel` entries with transparent black
+-- (`ExpandColorMap`); the specification reads `get_or palette index 0`. The two agree.
+pub padded_entry : (pal : List ℕ) (pad i : ℕ) → get_or (pal ++ replicate pad 0) i 0 ≡ get_or pal i 0
+padded_entry pal pad i =
+    let cases : (i < length pal) ⊎ (length pal ≤ i) = omega in
+    elim cases [
+      inl inside ↦ get_or-append pal (replicate pad 0) 0 i inside
+    | inr outside ↦
+        let none : get_or pal i 0 ≡ 0 = get_or-eq_default pal 0 {n = i} outside in
+        let far : (i - length pal < pad) ⊎ (pad ≤ i - length pal) = omega in
+        let zeros : length (replicate pad 0) ≡ pad = length-replicate {A = ℕ} pad 0 in
+        let zero_there : get_or (replicate pad 0) (i - length pal) 0 ≡ 0 =
+            elim far [
+              inl near ↦ get_or-replicate 0 0 {i = i - length pal} pad near
+            | inr beyond ↦
+                get_or-eq_default (replicate pad 0) 0 {n = i - length pal}
+                  (omega (beyond, zeros))
+            ] in
+        get_or-append_right pal (replicate pad 0) 0 i outside ∙ zero_there ∙ sym none
+    ]
+
+pub padded_at : (w h bits : ℕ) (pal img : List ℕ) (pad y x : ℕ) → x < w → y < h
+    → get_or (inverse_color_indexing w h bits (pal ++ replicate pad 0) img) (y * w + x) 0
+      ≡ get_or (inverse_color_indexing w h bits pal img) (y * w + x) 0
+padded_at w h bits pal img pad y x xlt ylt =
+    inverse_color_indexing_at w h bits (pal ++ replicate pad 0) img y x xlt ylt
+    ∙ padded_entry pal pad _
+    ∙ sym (inverse_color_indexing_at w h bits pal img y x xlt ylt)

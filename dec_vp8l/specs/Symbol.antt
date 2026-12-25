@@ -1,0 +1,208 @@
+-- `ReadSymbol` against the specification's `read_sym`: a lookup in a table that holds a prefix
+-- code gives the symbol that the specification decodes, and moves the reader past its codeword.
+
+from Rattle.dec_vp8l.specs.Reader use room_less
+from Rattle.utils_vp8l.specs.BitReader use
+    Loaded, Moved, Ready, Room, loaded_moved, loaded_prefetch, position, room_fits, room_moved
+from Rattle.utils_vp8l.specs.Huffman use bits_at, entry_of, value_at
+from Rattle.utils_vp8l.types use bit_reader_utils-VP8LBitReader as BitReader
+from Rattle.utils_vp8l.types use huffman_utils-HTreeRef as HTreeRef
+from Rattle.utils_vp8l.types use huffman_utils-HuffmanCode as HuffmanCode
+from Rattle.utils_vp8l.types use huffman_utils-HuffmanTables as HuffmanTables
+from Rattle.utils_vp8l.types use huffman_utils-HuffmanTablesSegment as HuffmanTablesSegment
+from Rattle.webp_lemmas.specs.BitLaws use Bytes
+from Rattle.webp_lemmas.specs.HuffmanTable use Decodes, lookup, lookup_decode, second
+from Rattle.webp_lemmas.specs.PrefixBuild use build_cases, build_sound
+from Rattle.webp_lemmas.specs.PrefixLaws use matches_iff
+from Rattle.webp_spec.specs.Bits use read_bits_val
+from Rattle.webp_spec.specs.Lossless use read_sym
+from Rattle.webp_spec.specs.Prefix use Code, build
+from native.Bits use bit_and-two-pow-sub-one, two-pow-lt-two-pow
+from native.Nat use mod-eq_of_lt
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use get_elem?, get_or, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The table that starts at entry `at` of `table` holds the code of the lengths `lens`, with
+-- `root` bits in its first level (`Decodes` of lemmas/specs/HuffmanTable.antt).
+abbrev pub TableAt : List HuffmanCode → ℕ → ℕ → List ℕ → Type 0
+TableAt table at root lens = Decodes (λ i. bits_at table (at + i)) (λ i. value_at table (at + i)) root lens
+
+-- The table that `htree` points at (the C's `HuffmanCode*`) holds the code of the lengths `lens`.
+abbrev pub Refers : HuffmanTables → HTreeRef → ℕ → List ℕ → Type 0
+Refers tables htree root lens =
+    (seg : HuffmanTablesSegment) × (get_elem? tables.segments htree.segment ≡ Some seg)
+    × TableAt seg.start htree.offset root lens
+
+-- `htree[index]`.
+abbrev pub CodeAt : HuffmanTables → HTreeRef → ℕ → HuffmanCode → Type 0
+CodeAt tables htree index result =
+    (seg : HuffmanTablesSegment) × (get_elem? tables.segments htree.segment ≡ Some seg)
+    × (get_elem? seg.start (htree.offset + index) ≡ Some result)
+
+-- The reader went `m` bits forward inside its window (`VP8LSetBitPos`): the window, the
+-- specification's position and what is left of the room.
+abbrev pub Advanced : BitReader → BitReader → ℕ → Type 0
+Advanced old new m =
+    Loaded new × (position new ≡ position old + m) × (new.buf.now ≡ old.buf.now)
+    × ((n : ℕ) → Room old n → m ≤ n → Room new (n - m))
+
+-- What `ReadSymbol` gives: where the specification decodes the symbol `s` at the reader's
+-- position, ending at `q`, and the bits of that codeword are in the window, the result is `s`
+-- and the reader is at `q`.
+abbrev pub Decoded : BitReader → BitReader → ℕ → Code → Type 0
+Decoded old new result code =
+    (s q : ℕ) → read_sym code (position old) ≡ Some (s, q) → old.bit_pos + (q - position old) ≤ 64
+    → (result ≡ s) × (position new ≡ q) × Advanced old new (q - position old)
+
+-- `ReadSymbol(table + at, br)`.
+abbrev pub SymbolRead : List HuffmanCode → ℕ → BitReader → BitReader → ℕ → Type 0
+SymbolRead table at old new result =
+    Loaded old → (lens : List ℕ) (code : Code) → TableAt table at 8 lens → build old.buf.now lens ≡ Some code
+    → Decoded old new result code
+
+-- `ReadSymbol(htree, br)` for a table of `tables`.
+abbrev pub SymbolReadAt : HuffmanTables → HTreeRef → BitReader → BitReader → ℕ → Type 0
+SymbolReadAt tables htree old new result =
+    Loaded old → (lens : List ℕ) (code : Code) → Refers tables htree 8 lens → build old.buf.now lens ≡ Some code
+    → Decoded old new result code
+
+-- ---- The specification's side
+
+-- A decoded symbol's codeword: at most 15 bits, and inside the data unless it is empty (the
+-- code of a single symbol).
+pub decode_span : (d lens : List ℕ) (code : Code) → build d lens ≡ Some code → (at s q : ℕ)
+    → code.decode at ≡ Some (s, q)
+    → (at ≤ q) × (q ≤ at + 15) × ((q ≡ at) ⊎ (q ≤ 8 * length d)) × (q ≡ at ⊎ (q ≡ at + get_or lens s 0))
+decode_span d lens code built at s q decoded =
+    let cases = build_cases d lens code built in
+    elim cases.1 [
+      inl one ↦
+        let same : Some (s, q) ≡ Some (one.0, at) = sym decoded ∙ one.2 at in
+        let end_is : q ≡ at = cc same in
+        (omega, omega, inl end_is, inl end_is)
+    | inr many ↦
+        let sound = build_sound d lens code built many.0 at s q decoded in
+        let parts = (matches_iff d lens at s).0 sound.0 in
+        (omega (sound.1), omega (sound.1, cases.0 s), inr (omega (sound.1, parts.1)), inr sound.1)
+    ]
+
+-- With room for 15 bits, the codeword of a symbol that the specification decodes is in the window.
+pub symbol_fits : (br : BitReader) (n : ℕ) → Loaded br → Room br n → 15 ≤ n → (lens : List ℕ) (code : Code)
+    → build br.buf.now lens ≡ Some code → (s q : ℕ) → code.decode (position br) ≡ Some (s, q)
+    → br.bit_pos + (q - position br) ≤ 64
+symbol_fits br n loaded room wide lens code built s q decoded =
+    let span = decode_span br.buf.now lens code built (position br) s q decoded in
+    elim span.2 [
+      inl none ↦ omega (loaded.1)
+    | inr inside ↦ room_fits br n (q - position br) loaded room (omega (span.1)) (omega (span.0, inside))
+    ]
+
+-- ---- The lookup, as the code does it
+
+-- What `lookup` computed, by the level it ended in.
+pub looked_up : (B V : ℕ → ℕ) (root w s l : ℕ) → lookup B V root w ≡ (s, l)
+    → ((B (w % 2 ^ root) ≤ root) × (V (w % 2 ^ root) ≡ s) × (B (w % 2 ^ root) ≡ l))
+      ⊎ ((root < B (w % 2 ^ root)) × (V (second B V root w) ≡ s) × (root + B (second B V root w) ≡ l))
+looked_up B V root w s l found =
+    let i = w % 2 ^ root in
+    let cases : (B i ≤ root) ⊎ (root < B i) = omega in
+    elim cases [
+      inl direct ↦
+        let test : ltb root (B i) ≡ false = grind in
+        let same : (V i, B i) ≡ (s, l) =
+            sym (ap (λ t. cond t (V (second B V root w), root + B (second B V root w)) (V i, B i)) test) ∙ found in
+        inl (direct, ap (λ t. t.0) same, ap (λ t. t.1) same)
+    | inr linked ↦
+        let test : ltb root (B i) ≡ true = grind in
+        let same : (V (second B V root w), root + B (second B V root w)) ≡ (s, l) =
+            sym (ap (λ t. cond t (V (second B V root w), root + B (second B V root w)) (V i, B i)) test) ∙ found in
+        inr (linked, ap (λ t. t.0) same, ap (λ t. t.1) same)
+    ]
+
+-- The window value that `VP8LPrefetchBits` gives looks up, in a table of the code, the symbol
+-- that the specification decodes.
+pub prefetch_lookup : (table : List HuffmanCode) (at root : ℕ) (old : BitReader) → Bytes old.buf.now → Loaded old
+    → (lens : List ℕ) (code : Code) → TableAt table at root lens → build old.buf.now lens ≡ Some code
+    → (s q : ℕ) → code.decode (position old) ≡ Some (s, q) → old.bit_pos + (q - position old) ≤ 64
+    → (w : ℕ) → w ≡ old.val / 2 ^ bit_and old.bit_pos 63 % 2 ^ 32
+    → lookup (λ i. bits_at table (at + i)) (λ i. value_at table (at + i)) root w ≡ (s, q - position old)
+prefetch_lookup table at root old bytes loaded lens code held built s q decoded fits w w_is =
+    let d = old.buf.now in
+    let l = q - position old in
+    let span = decode_span d lens code built (position old) s q decoded in
+    let window : w % 2 ^ l ≡ read_bits_val d (position old) l =
+        ap (λ x. x % 2 ^ l) w_is ∙ loaded_prefetch old bytes loaded l (omega (span.1)) fits in
+    lookup_decode (λ i. bits_at table (at + i)) (λ i. value_at table (at + i)) root d lens code built held
+        (position old) s q w decoded window
+
+-- The first step of `ReadSymbol`: the root entry either is the symbol's, or links to the
+-- second-level table, where the entry that the code then reads is the symbol's.
+pub symbol_first : (table : List HuffmanCode) (at : ℕ) (old : BitReader) → Bytes old.buf.now → Loaded old
+    → (lens : List ℕ) (code : Code) → TableAt table at 8 lens → build old.buf.now lens ≡ Some code
+    → (s q : ℕ) → code.decode (position old) ≡ Some (s, q) → old.bit_pos + (q - position old) ≤ 64
+    → (w : ℕ) → w ≡ old.val / 2 ^ bit_and old.bit_pos 63 % 2 ^ 32
+    → (e0 : HuffmanCode) → get_elem? table (at + bit_and w 255) ≡ Some e0
+    → ((e0.bits ≤ 8) × (e0.value ≡ s) × (e0.bits ≡ q - position old))
+      ⊎ ((8 < e0.bits)
+         × ((e1 : HuffmanCode) (m : ℕ) → e0.bits - 8 < 32 → m ≡ 1 * 2 ^ (e0.bits - 8) % 2 ^ 32 - 1
+            → get_elem? table (at + bit_and w 255 + (e0.value + bit_and (w / 2 ^ 8) m)) ≡ Some e1
+            → (e1.value ≡ s) × (8 + e1.bits ≡ q - position old)))
+symbol_first table at old bytes loaded lens code held built s q decoded fits w w_is e0 at0 =
+    let B : ℕ → ℕ = λ i. bits_at table (at + i) in
+    let V : ℕ → ℕ = λ i. value_at table (at + i) in
+    let found = prefetch_lookup table at 8 old bytes loaded lens code held built s q decoded fits w w_is in
+    let i = w % 2 ^ 8 in
+    let idx : bit_and w 255 ≡ i = bit_and-two-pow-sub-one 8 w in
+    let entry0 = entry_of table (at + bit_and w 255) e0 at0 in
+    let b0 : B i ≡ e0.bits = ap (λ j. bits_at table (at + j)) (sym idx) ∙ entry0.0 in
+    let v0 : V i ≡ e0.value = ap (λ j. value_at table (at + j)) (sym idx) ∙ entry0.1 in
+    elim (looked_up B V 8 w s (q - position old) found) [
+      inl direct ↦ inl (omega (direct.0, b0), sym v0 ∙ direct.1, sym b0 ∙ direct.2)
+    | inr linked ↦
+        inr ( omega (linked.0, b0)
+            , λ e1 m small m_is at1.
+                let plain : 1 * 2 ^ (e0.bits - 8) ≡ 2 ^ (e0.bits - 8) = omega in
+                let one : 1 * 2 ^ (e0.bits - 8) % 2 ^ 32 ≡ 2 ^ (e0.bits - 8) =
+                    ap (λ x. x % 2 ^ 32) plain ∙ mod-eq_of_lt (two-pow-lt-two-pow (e0.bits - 8) 32 small) in
+                let mask : bit_and (w / 2 ^ 8) m ≡ w / 2 ^ 8 % 2 ^ (e0.bits - 8) =
+                    ap (λ x. bit_and (w / 2 ^ 8) x) (m_is ∙ ap (λ x. x - 1) one)
+                    ∙ bit_and-two-pow-sub-one (e0.bits - 8) (w / 2 ^ 8) in
+                let sec : second B V 8 w ≡ bit_and w 255 + (e0.value + bit_and (w / 2 ^ 8) m) =
+                    ap (λ b. i + V i + w / 2 ^ 8 % 2 ^ (b - 8)) b0
+                    ∙ ap (λ v. i + v + w / 2 ^ 8 % 2 ^ (e0.bits - 8)) v0
+                    ∙ ap (λ x. i + e0.value + x) (sym mask)
+                    ∙ ap (λ j. j + e0.value + bit_and (w / 2 ^ 8) m) (sym idx)
+                    ∙ omega in
+                let here : at + second B V 8 w ≡ at + bit_and w 255 + (e0.value + bit_and (w / 2 ^ 8) m) =
+                    ap (λ x. at + x) sec ∙ omega in
+                let entry1 = entry_of table (at + bit_and w 255 + (e0.value + bit_and (w / 2 ^ 8) m)) e1 at1 in
+                let b1 : B (second B V 8 w) ≡ e1.bits = ap (λ j. bits_at table j) here ∙ entry1.0 in
+                let v1 : V (second B V 8 w) ≡ e1.value = ap (λ j. value_at table j) here ∙ entry1.1 in
+                (sym v1 ∙ linked.1, omega (b1, linked.2))
+            )
+    ]
+
+-- ---- Moving the reader
+
+-- `VP8LSetBitPos(br, br->bit_pos + m)` inside the window.
+pub moved_advanced : (old new : BitReader) (m : ℕ) → Loaded old → Moved old (old.bit_pos + m) new
+    → old.bit_pos + m ≤ 64 → Advanced old new m
+moved_advanced old new m loaded moved fits =
+    let went = loaded_moved old new m loaded moved fits in
+    (went.0, went.1, went.2, λ n room le. room_moved old new n m moved room le)
+
+-- Two moves are one.
+pub moved_twice : (old mid new : BitReader) (a b : ℕ) → Moved old (old.bit_pos + a) mid
+    → Moved mid (mid.bit_pos + b) new → Moved old (old.bit_pos + (a + b)) new
+moved_twice old mid new a b first then =
+    ( omega (then.0, first.0)
+    , then.1 ∙ first.1
+    , then.2 ∙ first.2
+    , then.3 ∙ first.3
+    , then.4 ∙ first.4
+    )

@@ -1,0 +1,375 @@
+-- `WebPGetFeatures` against the specification's output (spec/specs/Decode.antt).
+--
+-- Lean's `info_of_decodes` (WebP/Proofs/Info.lean) says that `WebP.info` gives the canvas size
+-- and the flags of the `Output` of a file that decodes. Here is as much of that as holds for
+-- libwebp's `WebPGetFeatures` (`FeaturesOf`), `WebPGetInfo` (`InfoOf`) and `WebPParseHeaders`
+-- (`HeadersRead`). The lossy decoder is `lossy_with vq` of the crate `webp_spec_vp8`, for any `vq`
+-- (`lossy` is the case `no_quirks`).
+
+from Rattle.dec_common.types use VP8StatusCode
+from Rattle.dec_webp.specs.Bitstream use Head
+from Rattle.dec_webp.specs.Chunks use scan
+from Rattle.dec_webp.specs.Decoded use image_head
+from Rattle.dec_webp.specs.LossyModes use lossy_is_exact
+from Rattle.dec_webp.specs.Headers use
+    AlphFlagged, Finds, HeadersOf, Vp8xTen, alpha_flag, bool_clash, demux_facts, features_animated, features_still,
+    has_chunk, ok_not_error
+from Rattle.dec_webp.specs.Opening use FitsCanvas, Opens
+from Rattle.dec_webp.types use
+    webp_dec-WebPBitstreamFeatures as Features, webp_dec-WebPHeaderStructure as Headers
+from Rattle.webp_spec.specs.AnimQuirks use AlphaReport, libwebp_quirks
+from Rattle.webp_spec.specs.Basic use RGBAImage
+from Rattle.webp_spec.specs.Bits use ALPH, VP8L, u32
+from Rattle.webp_spec.specs.Container use
+    Chunk, Demux, FrameInfo, Layout, VP8XInfo, VP8XInfo-alpha, is_bitstream
+from Rattle.webp_spec.specs.DecodeQuirks use
+    Decodes_with, decode_layout_with, has_alph, lib_alpha_hint, lib_features_alpha, report_alpha,
+    spec_components_with, vp8x_alpha
+from Rattle.webp_spec.specs.Lossless use read_header_only
+from Rattle.webp_spec_vp8.specs.Quirks use Quirks, lossy_with, no_quirks
+from Rattle.webp_spec_vp8.specs.VP8 use lossy
+from RattleOwnership.References use MutValue
+from Rattle.webp_spec.specs.Core use if◌then◌else◌, ◌>>=◌
+from Rattle.webp_spec.specs.Decode use
+    Components, Decodes, Output, decode_frames, decode_image, decode_layout, payload, spec_components
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.Bool use false≢true
+from std.Option use none-ne-some, some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- What `decode_layout` says of its output
+
+bind_some : {A B : Type 0} (o : Option A) (k : A → Option B) (b : B) → (o >>= k) ≡ Some b
+    → (a : A) × (o ≡ Some a) × (k a ≡ Some b)
+bind_some None k b h = absurd (none-ne-some b h)
+bind_some (Some a) k b h = (a, refl, h)
+
+guard_some : (c v a : Bool) → (if c then None else Some v) ≡ Some a → (c ≡ false) × (v ≡ a)
+guard_some true v a h = absurd (none-ne-some a h)
+guard_some false v a h = (refl, some-injective v a h)
+
+else_some : (c : Bool) (x y : Option Bool) (a : Bool) → c ≡ false → (if c then x else y) ≡ Some a → y ≡ Some a
+else_some true x y a nc h = absurd (false≢true (sym nc))
+else_some false x y a nc h = h
+
+same_size : (w h cw ch : ℕ) → (not (eqb w cw) || not (eqb h ch)) ≡ false → (w ≡ cw) × (h ≡ ch)
+same_size w h cw ch e = grind
+
+-- An animation that decodes: the canvas size and the alpha flag of 'VP8X'.
+pub anim_output : (C : Components) (d : List ℕ) (x : VP8XInfo) (bg loops : ℕ) (frames : List FrameInfo)
+    (out : Output) → decode_layout C d (Layout.animated x bg loops frames) ≡ Some out
+    → (out.width ≡ x.canvas_width) × (out.height ≡ x.canvas_height) × (out.animated ≡ true)
+      × (out.has_alpha ≡ VP8XInfo-alpha x)
+unfolding decode_layout
+anim_output C d x bg loops frames out h =
+    let s = bind_some (decode_frames C d frames) _ out h in
+    let e = some-injective _ out s.2 in
+    ( sym (ap (λ o. o.width) e), sym (ap (λ o. o.height) e), sym (ap (λ o. o.animated) e)
+    , sym (ap (λ o. o.has_alpha) e) )
+
+-- An extended still image that decodes: the same, and the bitstream has the canvas size.
+pub still_output : (C : Components) (d : List ℕ) (x : VP8XInfo) (alph : Option Chunk) (bits : Chunk)
+    (out : Output) → decode_layout C d (Layout.still (Some x) alph bits) ≡ Some out
+    → (out.width ≡ x.canvas_width) × (out.height ≡ x.canvas_height) × (out.animated ≡ false)
+      × (out.has_alpha ≡ VP8XInfo-alpha x)
+unfolding decode_layout
+still_output C d x alph bits out h =
+    let s1 = bind_some (decode_image C d alph bits) _ out h in
+    let img = s1.0 in
+    let s2 =
+        bind_some
+          (if not (eqb img.width x.canvas_width) || not (eqb img.height x.canvas_height) then None
+           else Some (VP8XInfo-alpha x))
+          _ out s1.2 in
+    let g =
+        guard_some (not (eqb img.width x.canvas_width) || not (eqb img.height x.canvas_height)) (VP8XInfo-alpha x)
+          s2.0 s2.1 in
+    let sz = same_size img.width img.height x.canvas_width x.canvas_height g.0 in
+    let e = some-injective _ out s2.2 in
+    ( sym (ap (λ o. o.width) e) ∙ sz.0, sym (ap (λ o. o.height) e) ∙ sz.1, sym (ap (λ o. o.animated) e)
+    , sym (ap (λ o. o.has_alpha) e) ∙ sym g.1 )
+
+-- A simple still image that decodes: not animated, and no alpha if it is lossy.
+pub simple_output : (C : Components) (d : List ℕ) (alph : Option Chunk) (bits : Chunk) (out : Output)
+    → decode_layout C d (Layout.still None alph bits) ≡ Some out
+    → (out.animated ≡ false) × (eqb bits.tag VP8L ≡ false → out.has_alpha ≡ false)
+unfolding decode_layout
+simple_output C d alph bits out h =
+    let s1 = bind_some (decode_image C d alph bits) _ out h in
+    let s2 = bind_some _ _ out s1.2 in
+    let e = some-injective _ out s2.2 in
+    ( sym (ap (λ o. o.animated) e)
+    , (λ nl. sym (ap (λ o. o.has_alpha) e) ∙ sym (some-injective false s2.0 (else_some _ _ _ s2.0 nl s2.1))) )
+
+pub head_hint : (tag : ℕ) (pay : List ℕ) (w h : ℕ) (a : Bool) → Head tag pay w h a → eqb tag VP8L ≡ true
+    → read_header_only pay ≡ Some (w, h, a)
+head_hint tag pay w h a hd il =
+    elim hd [ inl l ↦ l.1 | inr y ↦ absurd (bool_clash (eqb tag VP8L) il (ap (λ t. eqb t VP8L) y.0)) ]
+
+-- The alpha bit that the specification reports for a simple lossless file.
+simple_hint : (pay : List ℕ) (tag w h : ℕ) (a b : Bool) → Head tag pay w h a → eqb tag VP8L ≡ true
+    → (if eqb tag VP8L then (read_header_only pay >>= λ hdr. Some hdr.2) else Some false) ≡ Some b → b ≡ a
+simple_hint pay tag w h a b hd il q =
+    let q1 : (if true then (read_header_only pay >>= λ hdr. Some hdr.2) else Some false) ≡ Some b =
+        subst (λ c. (if c then (read_header_only pay >>= λ hdr. Some hdr.2) else Some false) ≡ Some b) il q in
+    let got : Option (ℕ × ℕ × Bool) = Some (w, h, a) in
+    let q2 : (got >>= λ hdr. Some hdr.2) ≡ Some b =
+        subst (λ o. (o >>= λ hdr. Some hdr.2) ≡ Some b) (head_hint tag pay w h a hd il) q1 in
+    sym (some-injective a b q2)
+
+-- A still image that decodes: the specification reads the header of the bitstream chunk, the
+-- output has its size, that is the canvas size if there is a canvas, and for a simple lossless
+-- file the output has its alpha bit.
+pub still_decoded : (vq : Quirks) (d : List ℕ) (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk) (out : Output)
+    → is_bitstream bits.tag ≡ true
+    → decode_layout (spec_components (lossy_with vq)) d (Layout.still vp8x alph bits) ≡ Some out
+    → (a : Bool) × Head bits.tag (payload d bits) out.width out.height a × FitsCanvas vp8x out.width out.height
+      × (out.animated ≡ false) × (vp8x ≡ None → eqb bits.tag VP8L ≡ true → out.has_alpha ≡ a)
+unfolding decode_layout
+still_decoded vq d (Some x) alph bits out tg h =
+    let s1 = bind_some (decode_image (spec_components (lossy_with vq)) d alph bits) _ out h in
+    let img = s1.0 in
+    let hd = image_head vq d alph bits img tg s1.1 in
+    let s2 =
+        bind_some
+          (if not (eqb img.width x.canvas_width) || not (eqb img.height x.canvas_height) then None
+           else Some (VP8XInfo-alpha x))
+          _ out s1.2 in
+    let e = some-injective _ out s2.2 in
+    let o = still_output (spec_components (lossy_with vq)) d x alph bits out h in
+    ( hd.0
+    , subst (λ z. Head bits.tag (payload d bits) z.width z.height hd.0) e hd.1
+    , (λ y ey.
+        let same = some-injective x y ey in
+        (o.0 ∙ ap (λ z. z.canvas_width) same, o.1 ∙ ap (λ z. z.canvas_height) same))
+    , o.2
+    , (λ n. absurd (none-ne-some x (sym n))) )
+still_decoded vq d None alph bits out tg h =
+    let s1 = bind_some (decode_image (spec_components (lossy_with vq)) d alph bits) _ out h in
+    let img = s1.0 in
+    let hd = image_head vq d alph bits img tg s1.1 in
+    let s2 = bind_some _ _ out s1.2 in
+    let e = some-injective _ out s2.2 in
+    ( hd.0
+    , subst (λ z. Head bits.tag (payload d bits) z.width z.height hd.0) e hd.1
+    , (λ y ey. absurd (none-ne-some y ey))
+    , sym (ap (λ z. z.animated) e)
+    , (λ n il. sym (ap (λ z. z.has_alpha) e) ∙ simple_hint (payload d bits) bits.tag img.width img.height hd.0 s2.0 hd.1 il s2.1) )
+
+-- ---- The claims
+
+-- libwebp's `has_alpha` is the specification's, for an extended still image (the specification
+-- reports the alpha flag of 'VP8X'): a lossy image with an 'ALPH' chunk has the flag set, and the
+-- flag of a lossless one says whether the bitstream header has `alpha_is_used` set or there is an
+-- 'ALPH' chunk. Nothing is asked for a simple file or an animation. (PROOFS-STATUS.md: files on
+-- which the two differ are valid.)
+abbrev pub AlphaMatches : List ℕ → Layout → Type 0
+AlphaMatches d (Layout.still None alph bits) = ⊤
+AlphaMatches d (Layout.still (Some x) alph bits) =
+    (eqb bits.tag VP8L ≡ false → AlphFlagged (Some x) alph)
+    × (eqb bits.tag VP8L ≡ true → (w h : ℕ) (a : Bool) → read_header_only (payload d bits) ≡ Some (w, h, a)
+        → VP8XInfo-alpha x ≡ (a || has_chunk alph))
+AlphaMatches d (Layout.animated x bg loops frames) = ⊤
+
+-- **`WebPGetFeatures` on a file that decodes**: status OK, and the size, `has_animation` and
+-- `has_alpha` of the output of the specification in the libwebp mode (`libwebp_quirks`; its
+-- `has_alpha` is `lib_features_alpha`, not from RFC 9649). No hypothesis on the alpha flag.
+abbrev pub FeaturesOf : List ℕ → Features → VP8StatusCode → Type 0
+FeaturesOf d f r =
+    (vq : Quirks) (out : Output) → Decodes_with libwebp_quirks (lossy_with vq) d out → Vp8xTen d
+    → (r ≡ VP8StatusCode.Ok) × (f.width ≡ out.width) × (f.height ≡ out.height) × (f.has_animation ≡ out.animated)
+      × (f.has_alpha ≡ out.has_alpha)
+
+-- The same against RFC 9649's output (Lean `info_of_decodes`): here `has_alpha` is the
+-- specification's under `AlphaMatches` only.
+abbrev pub FeaturesOfExact : List ℕ → Features → VP8StatusCode → Type 0
+FeaturesOfExact d f r =
+    (out : Output) → (dc : Decodes lossy d out) → Vp8xTen d
+    → (r ≡ VP8StatusCode.Ok) × (f.width ≡ out.width) × (f.height ≡ out.height) × (f.has_animation ≡ out.animated)
+      × (AlphaMatches d dc.0 → f.has_alpha ≡ out.has_alpha)
+
+-- `WebPGetInfo`: the size of the bitstream header of a still image, the canvas size of an
+-- animation.
+abbrev pub InfoLayout : List ℕ → Layout → Option (ℕ × ℕ) → Type 0
+InfoLayout d (Layout.still vp8x alph bits) result =
+    (w h : ℕ) (a : Bool) → Head bits.tag (payload d bits) w h a → FitsCanvas vp8x w h → result ≡ Some (w, h)
+InfoLayout d (Layout.animated x bg loops frames) result = result ≡ Some (x.canvas_width, x.canvas_height)
+
+abbrev pub InfoOpens : List ℕ → Option (ℕ × ℕ) → Type 0
+InfoOpens d result = (L : Layout) → Demux d L → Vp8xTen d → InfoLayout d L result
+
+abbrev pub InfoOf : List ℕ → Option (ℕ × ℕ) → Type 0
+InfoOf d result = (out : Output) → Decodes lossy d out → Vp8xTen d → result ≡ Some (out.width, out.height)
+
+-- `WebPParseHeaders`. A still image: status OK where the specification reads the bitstream
+-- header, and the header structure then describes the layout's chunks. An animation: always
+-- refused, with UNSUPPORTED_FEATURE; but BITSTREAM_ERROR if at least eight bytes follow the RIFF
+-- payload in the file.
+abbrev pub HeadersLayout : List ℕ → Layout → Headers → VP8StatusCode → Type 0
+HeadersLayout d (Layout.still vp8x alph bits) h r =
+    (r ≡ VP8StatusCode.Ok → HeadersOf d alph bits h)
+    × ((w ht : ℕ) (a : Bool) → Head bits.tag (payload d bits) w ht a → FitsCanvas vp8x w ht → r ≡ VP8StatusCode.Ok)
+HeadersLayout d (Layout.animated x bg loops frames) h r =
+    (length d < 16 + u32 d 4 → r ≡ VP8StatusCode.UnsupportedFeature)
+    × (16 + u32 d 4 ≤ length d → r ≡ VP8StatusCode.BitstreamError)
+
+abbrev pub HeadersRead : List ℕ → Headers → VP8StatusCode → Type 0
+HeadersRead d h r = (L : Layout) → Demux d L → Vp8xTen d → HeadersLayout d L h r
+
+-- ---- The proofs
+
+scan_tag : (cs : List Chunk) (a alph : Option Chunk) (bits : Chunk) → scan cs a ≡ Some (alph, bits)
+    → is_bitstream bits.tag ≡ true
+scan_tag [] a alph bits h = absurd (none-ne-some (alph, bits) h)
+scan_tag (c ∷ cs) a alph bits h =
+    at_head (is_bitstream c.tag) refl h (λ n. scan_tag cs (cond (eqb c.tag ALPH) (Some c) a) alph bits n)
+  where
+    at_head : (t : Bool) → is_bitstream c.tag ≡ t
+        → cond t (Some (a, c)) (scan cs (cond (eqb c.tag ALPH) (Some c) a)) ≡ Some (alph, bits)
+        → (scan cs (cond (eqb c.tag ALPH) (Some c) a) ≡ Some (alph, bits) → is_bitstream bits.tag ≡ true)
+        → is_bitstream bits.tag ≡ true
+    at_head true e q k =
+        let p = some-injective (a, c) (alph, bits) q in
+        sym (ap (λ z. is_bitstream z.1.tag) p) ∙ e
+    at_head false e q k = k q
+
+-- The bitstream chunk of a still image; a simple file has no 'ALPH' chunk.
+pub still_bits : {d : List ℕ} {vp8x : Option VP8XInfo} {alph : Option Chunk} {bits : Chunk}
+    → Demux d (Layout.still vp8x alph bits) → Vp8xTen d
+    → (is_bitstream bits.tag ≡ true) × (vp8x ≡ None → alph ≡ None)
+still_bits {d} {vp8x} {alph} {bits} dm ten =
+    elim (demux_facts dm ten).1 [
+      inl s ↦ (ap (λ c. is_bitstream c.tag) s.2 ∙ s.3, (λ e. s.1))
+    | inr x ↦ (scan_tag x.0.0 x.0.1 alph bits x.0.3, (λ e. absurd (none-ne-some _ (sym e ∙ x.3))))
+    ]
+
+either : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+either true = inl refl
+either false = inr refl
+
+no_more : (b : Bool) → (b || false) ≡ b
+no_more true = refl
+no_more false = refl
+
+pub features_of : (vq : Quirks) {d : List ℕ} {f : Features} {r : VP8StatusCode} (out : Output) (L : Layout) → Finds d None f r
+    → Opens d None f r → Vp8xTen d → Demux d L → decode_layout (spec_components (lossy_with vq)) d L ≡ Some out
+    → (r ≡ VP8StatusCode.Ok) × (f.width ≡ out.width) × (f.height ≡ out.height) × (f.has_animation ≡ out.animated)
+      × (AlphaMatches d L → f.has_alpha ≡ out.has_alpha)
+features_of vq {d} {f} {r} out (Layout.animated x bg loops frames) fn op ten dm h =
+    let a = features_animated fn dm ten in
+    let o = anim_output (spec_components (lossy_with vq)) d x bg loops frames out h in
+    (a.0, a.2 ∙ sym o.0, a.3 ∙ sym o.1, a.1 ∙ sym o.2, (λ z. a.4 ∙ sym o.3))
+features_of vq {d} {f} {r} out (Layout.still (Some x) alph bits) fn op ten dm h =
+    let dec = still_decoded vq d (Some x) alph bits out (still_bits dm ten).0 h in
+    let q = op (Layout.still (Some x) alph bits) dm ten out.width out.height dec.0 dec.1 dec.2 in
+    let s = features_still fn dm ten q.0 in
+    let o = still_output (spec_components (lossy_with vq)) d x alph bits out h in
+    ( q.0, q.1, q.2, s.0 ∙ sym dec.3
+    , (λ m.
+        elim (either (eqb bits.tag VP8L)) [
+          inl il ↦
+            q.3 il
+              ∙ sym (m.1 il out.width out.height dec.0 (head_hint bits.tag (payload d bits) out.width out.height dec.0 dec.1 il))
+              ∙ sym o.3
+        | inr nl ↦ s.3 nl (m.0 nl) ∙ sym o.3
+        ]) )
+features_of vq {d} {f} {r} out (Layout.still None alph bits) fn op ten dm h =
+    let sb = still_bits dm ten in
+    let dec = still_decoded vq d None alph bits out sb.0 h in
+    let q = op (Layout.still None alph bits) dm ten out.width out.height dec.0 dec.1 dec.2 in
+    let s = features_still fn dm ten q.0 in
+    let o = simple_output (spec_components (lossy_with vq)) d alph bits out h in
+    let no_chunk : has_chunk alph ≡ false = ap has_chunk (sb.1 refl) in
+    ( q.0, q.1, q.2, s.0 ∙ sym dec.3
+    , (λ m.
+        elim (either (eqb bits.tag VP8L)) [
+          inl il ↦ q.3 il ∙ ap (λ t. dec.0 || t) no_chunk ∙ no_more dec.0 ∙ sym (dec.4 refl il)
+        | inr nl ↦
+            s.3 nl (λ t. absurd (bool_clash (has_chunk alph) t no_chunk)) ∙ sym (o.1 nl)
+        ]) )
+
+pub features_of_exact : {d : List ℕ} {f : Features} {r : VP8StatusCode} → Finds d None f r → Opens d None f r
+    → FeaturesOfExact d f r
+features_of_exact {d} {f} {r} fn op = 
+    λ out dc ten. features_of no_quirks out dc.0 fn op ten dc.1
+      (subst (λ vp8. decode_layout (spec_components vp8) d dc.0 ≡ Some out) (sym lossy_is_exact) dc.2)
+
+-- ---- The libwebp mode
+
+unreport : (d : List ℕ) (L : Layout) (o : Option Output) (out : Output)
+    → report_alpha AlphaReport.libwebp d L o ≡ Some out
+    → (o1 : Output) × (o ≡ Some o1) × (record o1 { has_alpha = lib_features_alpha d L } ≡ out)
+unreport d L None out h = absurd (none-ne-some out h)
+unreport d L (Some o) out h = (o, refl, some-injective _ out h)
+
+-- What `WebPGetFeatures` reports for a still image that decodes is `lib_features_alpha`.
+still_alpha : (d : List ℕ) (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk) (g a : Bool)
+    → (eqb bits.tag VP8L ≡ true → g ≡ (a || has_chunk alph))
+    → (eqb bits.tag VP8L ≡ true → lib_alpha_hint (payload d bits) ≡ a)
+    → (eqb bits.tag VP8L ≡ false → g ≡ (alpha_flag vp8x || has_chunk alph))
+    → g ≡ lib_features_alpha d (Layout.still vp8x alph bits)
+unfolding lib_features_alpha
+still_alpha d vp8x alph bits g a less hint lossy_ =
+    let hd = lib_alpha_hint (payload d bits) in
+    let fl = vp8x_alpha vp8x in
+    let sa = sym (same_alph alph) in
+    elim (either (eqb bits.tag VP8L)) [
+      inl il ↦
+        less il ∙ ap (λ v. (a || v)) sa ∙ ap (λ u. (u || has_alph alph)) (sym (hint il))
+          ∙ sym (ap (λ c. (cond c hd fl || has_alph alph)) il)
+    | inr nl ↦
+        lossy_ nl ∙ ap (λ v. (alpha_flag vp8x || v)) sa ∙ ap (λ u. (u || has_alph alph)) (same_flag vp8x)
+          ∙ sym (ap (λ c. (cond c hd fl || has_alph alph)) nl)
+    ]
+  where
+    same_alph : (o : Option Chunk) → has_alph o ≡ has_chunk o
+    same_alph None = refl
+    same_alph (Some c) = refl
+    same_flag : (o : Option VP8XInfo) → alpha_flag o ≡ vp8x_alpha o
+    same_flag None = refl
+    same_flag (Some x) = refl
+
+hint_of : (pay : List ℕ) (w h : ℕ) (a : Bool) → read_header_only pay ≡ Some (w, h, a) → lib_alpha_hint pay ≡ a
+unfolding lib_alpha_hint
+hint_of pay w h a e = ap (λ o. elim o [ Some t ↦ t.2 | None ↦ false ]) e
+
+-- A still image decodes to the same output with either way of assembling canvases.
+still_same : (vq : Quirks) (d : List ℕ) (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk)
+    → decode_layout (spec_components_with libwebp_quirks (lossy_with vq) d) d (Layout.still vp8x alph bits)
+      ≡ decode_layout (spec_components (lossy_with vq)) d (Layout.still vp8x alph bits)
+unfolding decode_layout decode_image
+still_same vq d vp8x alph bits = refl
+
+pub features_of_decodes : {d : List ℕ} {f : Features} {r : VP8StatusCode} → Finds d None f r → Opens d None f r
+    → FeaturesOf d f r
+unfolding lib_features_alpha
+features_of_decodes {d} {f} {r} fn op vq out dc ten = go dc.0 dc.1 dc.2
+  where
+    go : (L : Layout) → Demux d L → decode_layout_with libwebp_quirks (lossy_with vq) d L ≡ Some out
+        → (r ≡ VP8StatusCode.Ok) × (f.width ≡ out.width) × (f.height ≡ out.height) × (f.has_animation ≡ out.animated)
+          × (f.has_alpha ≡ out.has_alpha)
+    go (Layout.animated x bg loops frames) dm h =
+        let L = Layout.animated x bg loops frames in
+        let C = spec_components_with libwebp_quirks (lossy_with vq) d in
+        let u = unreport d L (decode_layout C d L) out h in
+        let a = features_animated fn dm ten in
+        let o = anim_output C d x bg loops frames u.0 u.1 in
+        ( a.0, a.2 ∙ sym o.0 ∙ ap (λ z. z.width) u.2, a.3 ∙ sym o.1 ∙ ap (λ z. z.height) u.2
+        , a.1 ∙ sym o.2 ∙ ap (λ z. z.animated) u.2, a.4 ∙ ap (λ z. z.has_alpha) u.2 )
+    go (Layout.still vp8x alph bits) dm h =
+        let L = Layout.still vp8x alph bits in
+        let u = unreport d L (decode_layout (spec_components_with libwebp_quirks (lossy_with vq) d) d L) out h in
+        let e = sym (still_same vq d vp8x alph bits) ∙ u.1 in
+        let dec = still_decoded vq d vp8x alph bits u.0 (still_bits dm ten).0 e in
+        let q = op L dm ten u.0.width u.0.height dec.0 dec.1 dec.2 in
+        let s = (fn L dm ten).1 q.0 in
+        ( q.0, q.1 ∙ ap (λ z. z.width) u.2, q.2 ∙ ap (λ z. z.height) u.2, s.0 ∙ sym dec.3 ∙ ap (λ z. z.animated) u.2
+        , still_alpha d vp8x alph bits f.has_alpha dec.0 q.3
+            (λ il. hint_of (payload d bits) u.0.width u.0.height dec.0
+                (head_hint bits.tag (payload d bits) u.0.width u.0.height dec.0 dec.1 il))
+            s.3
+          ∙ ap (λ z. z.has_alpha) u.2 )

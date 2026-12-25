@@ -1,0 +1,254 @@
+-- `VP8LInverseTransform`: one transform on a band of rows, against the specification's
+-- `Transform-inverse`, one step of `apply_inverse_transforms` (`Lossless.antt`, RFC 9649 §3.5).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.dsp_lossless.types use lossless-VP8LImageTransformType as Kind
+from Rattle.webp_spec.specs.Lossless use
+    Transform, Transform-inverse, add_green_pixel, apply_inverse_transforms, inverse_color, inverse_color_indexing,
+    inverse_predictor, inverse_subtract_green, sub_sample_size
+from Rattle.dsp_lossless.specs.Bands use ColorBand, Holds, PredBand, inverse_subtract_green_at
+from Rattle.dsp_lossless.specs.Indexing use IndexBand, IndexGiven, packed_le, row_in_image
+from Rattle.dsp_lossless.specs.Rows use RowMapped
+from Rattle.dsp_lossless.specs.Unfilter use CopyPart
+from native.List use get_or
+from native.Nat use add-mul, mul-le-mul_left, mul-le-mul_right
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Subtract green
+
+-- `VP8LAddGreenToBlueAndRed_C` on the rows `y0 .. y1` of an image `img` of `h` rows.
+abbrev pub GreenBand : (w y0 y1 in0 out0 : ℕ) → List ℕ → List ℕ → Type 0
+GreenBand w y0 y1 in0 out0 old new =
+    (h : ℕ) (img : List ℕ) → y1 ≤ h → h * w ≤ length img
+    → (out0 ≤ in0) ⊎ (in0 + (y1 - y0) * w ≤ out0)
+    → Holds old in0 img (y0 * w) ((y1 - y0) * w)
+    → (length new ≡ length old)
+      × Holds new out0 (inverse_subtract_green img) (y0 * w) ((y1 - y0) * w)
+      × ((k : ℕ) → (k < out0) ⊎ (out0 + (y1 - y0) * w ≤ k) → get_or new k 0 ≡ get_or old k 0)
+
+-- ---- Predictor, with the row that the next band needs
+
+-- `PredictorInverseTransform_C`, then the copy of the band's last row to just before `out0`
+-- unless the band is the image's last (`y1 = ysize`): there the next band's first row finds the
+-- row above it.
+abbrev pub PredStep : List ℕ → (bits w ysize y0 y1 in0 out0 : ℕ) → List ℕ → List ℕ → Type 0
+PredStep sub bits w ysize y0 y1 in0 out0 old new =
+    (h : ℕ) (img : List ℕ) → y1 ≤ h → h * w ≤ length img
+    → (1 ≤ bits) × (1 ≤ w) × (y0 < y1)
+    → (out0 ≤ in0) ⊎ (in0 + (y1 - y0) * w ≤ out0)
+    → Holds old in0 img (y0 * w) ((y1 - y0) * w)
+    → (1 ≤ y0 → Holds old (out0 - w) (inverse_predictor w h bits sub img) ((y0 - 1) * w) w)
+    → (length new ≡ length old)
+      × Holds new out0 (inverse_predictor w h bits sub img) (y0 * w) ((y1 - y0) * w)
+      × (y1 ≡ ysize
+         → (k : ℕ) → (k < out0) ⊎ (out0 + (y1 - y0) * w ≤ k) → get_or new k 0 ≡ get_or old k 0)
+      × (y1 ≢ ysize
+         → (w ≤ out0)
+           × Holds new (out0 - w) (inverse_predictor w h bits sub img) ((y1 - 1) * w) w
+           × ((k : ℕ) → (k < out0 - w) ⊎ (out0 + (y1 - y0) * w ≤ k) → get_or new k 0 ≡ get_or old k 0))
+
+-- ---- Color indexing, with the move of the packed band
+
+-- `ColorIndexInverseTransform_C` as `VP8LInverseTransform` calls it: in place (`in0 = out0`) it
+-- first moves the packed rows to the end of the unpacked band.
+abbrev pub IndexStep : List ℕ → (bits w y0 y1 in0 out0 : ℕ) → List ℕ → List ℕ → Type 0
+IndexStep pal bits w y0 y1 in0 out0 old new =
+    (h : ℕ) (img : List ℕ) → y1 ≤ h → bits ≤ 3
+    → (in0 ≡ out0)
+      ⊎ ((in0 + (y1 - y0) * sub_sample_size w bits ≤ out0)
+         ⊎ (out0 + (y1 - y0) * w ≤ in0 + (y1 - y0) * sub_sample_size w bits))
+    → Holds old in0 img (y0 * sub_sample_size w bits) ((y1 - y0) * sub_sample_size w bits)
+    → (length new ≡ length old)
+      × Holds new out0 (inverse_color_indexing w h bits pal img) (y0 * w) ((y1 - y0) * w)
+      × ((k : ℕ) → (k < out0) ⊎ (out0 + (y1 - y0) * w ≤ k) → get_or new k 0 ≡ get_or old k 0)
+
+-- ---- The dispatcher
+
+-- What `VP8LInverseTransform` does with a transform of each kind.
+abbrev pub TransformBand : Kind → List ℕ → (bits w ysize y0 y1 in0 out0 : ℕ) → List ℕ → List ℕ → Type 0
+TransformBand Kind.PredictorTransform sub bits w ysize y0 y1 in0 out0 old new =
+    PredStep sub bits w ysize y0 y1 in0 out0 old new
+TransformBand Kind.CrossColorTransform sub bits w ysize y0 y1 in0 out0 old new =
+    ColorBand sub bits w y0 y1 in0 out0 old new
+TransformBand Kind.SubtractGreenTransform sub bits w ysize y0 y1 in0 out0 old new =
+    GreenBand w y0 y1 in0 out0 old new
+TransformBand Kind.ColorIndexingTransform sub bits w ysize y0 y1 in0 out0 old new =
+    IndexStep sub bits w y0 y1 in0 out0 old new
+
+-- ---- The arms of the dispatcher
+
+pub green_rows : (w y0 y1 in0 out0 : ℕ) (old new : List ℕ)
+    → RowMapped add_green_pixel old in0 ((y1 - y0) * w) out0 new
+    → GreenBand w y0 y1 in0 out0 old new
+green_rows w y0 y1 in0 out0 old new row h img inside fits apart held =
+    let m = row apart in
+    ( m.0
+    , (λ k lt.
+        let cases : (y0 ≤ y1) ⊎ (y1 < y0) = omega in
+        let in_img : y0 * w + k < length img =
+            elim cases [
+              inl le ↦ omega (lt, row_in_image w y0 y1 le, mul-le-mul_right w inside, fits)
+            | inr gt ↦
+                let none : y1 - y0 ≡ 0 = omega (gt) in
+                absurd (omega (lt, ap (λ t. t * w) none))
+            ] in
+        m.1 k lt
+        ∙ ap (λ p. add_green_pixel p) (held k lt)
+        ∙ sym (inverse_subtract_green_at img (y0 * w + k) in_img))
+    , m.2
+    )
+
+-- The image's last band: no row is carried over.
+pub pred_last : (sub : List ℕ) (bits w ysize y0 y1 in0 out0 : ℕ) (old new : List ℕ)
+    → y1 ≡ ysize
+    → PredBand sub bits w y0 y1 in0 out0 old new
+    → PredStep sub bits w ysize y0 y1 in0 out0 old new
+pred_last sub bits w ysize y0 y1 in0 out0 old new last band h img inside fits real apart held above =
+    let b = band h img inside fits real apart held above in
+    (b.0, b.1, (λ e. b.2), (λ ne. absurd (ne last)))
+
+-- Another band: `copy_within(last..last + width, out - width)` carries its last row over.
+pub pred_carried : (sub : List ℕ) (bits w ysize y0 y1 in0 out0 last : ℕ) (old mid new : List ℕ)
+    → y1 ≢ ysize → w ≤ out0 → 1 ≤ y1 - y0
+    → last ≡ out0 + (y1 - y0 - 1) * w
+    → PredBand sub bits w y0 y1 in0 out0 old mid
+    → CopyPart mid last mid (out0 - w) w new
+    → PredStep sub bits w ysize y0 y1 in0 out0 old new
+pred_carried sub bits w ysize y0 y1 in0 out0 last old mid new ne room rows last_is band copied h img inside fits
+  real apart held above =
+    let b = band h img inside fits real apart held above in
+    let image = inverse_predictor w h bits sub img in
+    let whole : y1 - y0 ≡ y1 - y0 - 1 + 1 = omega (rows) in
+    let split : (y1 - y0) * w ≡ (y1 - y0 - 1) * w + w =
+        ap (λ t. t * w) whole ∙ omega (add-mul (y1 - y0 - 1) 1 w) in
+    let before : y1 - y0 - 1 ≡ y1 - 1 - y0 = omega in
+    let row : y0 * w + (y1 - y0 - 1) * w ≡ (y1 - 1) * w =
+        ap (λ t. y0 * w + t * w) before ∙ row_in_image w y0 (y1 - 1) (omega (rows)) in
+    ( copied.0 ∙ b.0
+    , (λ k lt. copied.2 (out0 + k) (inr (omega (room))) ∙ b.1 k lt)
+    , (λ e. absurd (ne e))
+    , (λ other.
+        ( room
+        , (λ i lt.
+            let from : last + i ≡ out0 + ((y1 - y0 - 1) * w + i) = omega (last_is) in
+            let at_row : y0 * w + ((y1 - y0 - 1) * w + i) ≡ (y1 - 1) * w + i = omega (row) in
+            copied.1 i lt
+            ∙ ap (λ t. get_or mid t 0) from
+            ∙ b.1 ((y1 - y0 - 1) * w + i) (omega (split, lt))
+            ∙ ap (λ t. get_or image t 0) at_row)
+        , (λ k side. copied.2 k (omega (side, room)) ∙ b.2 k (omega (side)))
+        ))
+    )
+
+-- In place with bundled pixels: `copy_within(out..out + in_stride, src)` moves the packed rows
+-- to the end of the band, then they are unpacked from there.
+pub index_moved : (pal : List ℕ) (bits w y0 y1 in0 out0 src : ℕ) (old mid new : List ℕ)
+    → in0 ≡ out0
+    → src ≡ out0 + (y1 - y0) * w - (y1 - y0) * sub_sample_size w bits
+    → CopyPart old out0 old src ((y1 - y0) * sub_sample_size w bits) mid
+    → IndexBand pal bits w y0 y1 src out0 mid new
+    → IndexStep pal bits w y0 y1 in0 out0 old new
+index_moved pal bits w y0 y1 in0 out0 src old mid new same src_is copied band h img inside le layout held =
+    let bw = sub_sample_size w bits in
+    let fits : (y1 - y0) * bw ≤ (y1 - y0) * w = mul-le-mul_left (y1 - y0) (packed_le w bits) in
+    let ends : src + (y1 - y0) * bw ≡ out0 + (y1 - y0) * w = omega (src_is, fits) in
+    let moved : Holds mid src img (y0 * bw) ((y1 - y0) * bw) =
+        λ k lt. copied.1 k lt ∙ ap (λ t. get_or old (t + k) 0) (sym same) ∙ held k lt in
+    let given : IndexGiven bits w y0 y1 src out0 mid h img = (inside, le, inr (omega (ends)), moved) in
+    let b = band h img given in
+    ( b.0 ∙ copied.0
+    , b.1
+    , (λ k side. b.2 k side ∙ copied.2 k (omega (side, ends)))
+    )
+
+-- Otherwise the packed rows are unpacked from where they are.
+pub index_direct : (pal : List ℕ) (bits w y0 y1 in0 out0 : ℕ) (old new : List ℕ)
+    → (in0 ≡ out0 → bits ≡ 0)
+    → IndexBand pal bits w y0 y1 in0 out0 old new
+    → IndexStep pal bits w y0 y1 in0 out0 old new
+index_direct pal bits w y0 y1 in0 out0 old new unbundled band h img inside le layout held =
+    let bw = sub_sample_size w bits in
+    let lay : (in0 + (y1 - y0) * bw ≤ out0) ⊎ (out0 + (y1 - y0) * w ≤ in0 + (y1 - y0) * bw) =
+        elim layout [
+          inl same ↦
+            let plain : sub_sample_size w 0 ≡ w = omega in
+            let bw_is : bw ≡ w = subst (λ b. sub_sample_size w b ≡ w) (sym (unbundled same)) plain in
+            inr (omega (same, ap (λ t. (y1 - y0) * t) bw_is))
+        | inr apart ↦ apart
+        ] in
+    let given : IndexGiven bits w y0 y1 in0 out0 old h img = (inside, le, lay, held) in
+    let b = band h img given in
+    (b.0, b.1, b.2)
+
+-- ---- One step of `apply_inverse_transforms`
+
+-- The specification's transform that a `VP8LTransform` of the decoder stands for.
+abbrev pub spec_transform : Kind → (w bits : ℕ) → List ℕ → Transform
+spec_transform Kind.PredictorTransform w bits sub = Transform.predictor w bits sub
+spec_transform Kind.CrossColorTransform w bits sub = Transform.color w bits sub
+spec_transform Kind.SubtractGreenTransform w bits sub = Transform.subtract_green
+spec_transform Kind.ColorIndexingTransform w bits sub = Transform.color_indexing w bits sub
+
+-- The width of the rows that a transform reads: only color indexing reads bundled pixels.
+abbrev pub in_width : Kind → (w bits : ℕ) → ℕ
+in_width Kind.PredictorTransform w bits = w
+in_width Kind.CrossColorTransform w bits = w
+in_width Kind.SubtractGreenTransform w bits = w
+in_width Kind.ColorIndexingTransform w bits = sub_sample_size w bits
+
+-- What each kind needs of a call, besides the rows `y0 .. y1` of `img` at `in0`.
+abbrev pub StepGiven : Kind → List ℕ → (bits w y0 y1 in0 out0 : ℕ) → List ℕ → ℕ → List ℕ → Type 0
+StepGiven Kind.PredictorTransform sub bits w y0 y1 in0 out0 old h img =
+    (h * w ≤ length img) × ((1 ≤ bits) × (1 ≤ w) × (y0 < y1))
+    × ((out0 ≤ in0) ⊎ (in0 + (y1 - y0) * w ≤ out0))
+    × (1 ≤ y0 → Holds old (out0 - w) (inverse_predictor w h bits sub img) ((y0 - 1) * w) w)
+StepGiven Kind.CrossColorTransform sub bits w y0 y1 in0 out0 old h img =
+    (h * w ≤ length img) × ((out0 ≤ in0) ⊎ (in0 + (y1 - y0) * w ≤ out0))
+StepGiven Kind.SubtractGreenTransform sub bits w y0 y1 in0 out0 old h img =
+    (h * w ≤ length img) × ((out0 ≤ in0) ⊎ (in0 + (y1 - y0) * w ≤ out0))
+StepGiven Kind.ColorIndexingTransform sub bits w y0 y1 in0 out0 old h img =
+    (bits ≤ 3)
+    × ((in0 ≡ out0)
+       ⊎ ((in0 + (y1 - y0) * sub_sample_size w bits ≤ out0)
+          ⊎ (out0 + (y1 - y0) * w ≤ in0 + (y1 - y0) * sub_sample_size w bits)))
+
+-- After a call of `VP8LInverseTransform` on the rows `y0 .. y1` of `img`, the band at `out0`
+-- holds those rows of the specification's `Transform-inverse` of the whole image; outside the
+-- band, and the row before it (the predictor's carried row), nothing has changed.
+pub transform_step : (kind : Kind) (sub : List ℕ) (bits w ysize y0 y1 in0 out0 : ℕ) (old new : List ℕ)
+    → TransformBand kind sub bits w ysize y0 y1 in0 out0 old new
+    → (h : ℕ) (img : List ℕ) → y1 ≤ h
+    → StepGiven kind sub bits w y0 y1 in0 out0 old h img
+    → Holds old in0 img (y0 * in_width kind w bits) ((y1 - y0) * in_width kind w bits)
+    → (length new ≡ length old)
+      × Holds new out0 (Transform-inverse h (spec_transform kind w bits sub) img) (y0 * w) ((y1 - y0) * w)
+      × ((k : ℕ) → (k < out0 - w) ⊎ (out0 + (y1 - y0) * w ≤ k) → get_or new k 0 ≡ get_or old k 0)
+unfolding Transform-inverse
+transform_step Kind.PredictorTransform sub bits w ysize y0 y1 in0 out0 old new band h img inside given held =
+    let b = band h img inside given.0 given.1 given.2 held given.3 in
+    let cases : (y1 ≡ ysize) ⊎ ((y1 < ysize) ⊎ (ysize < y1)) = omega in
+    let kept : (k : ℕ) → (k < out0 - w) ⊎ (out0 + (y1 - y0) * w ≤ k) → get_or new k 0 ≡ get_or old k 0 =
+        elim cases [
+          inl last ↦ (λ k side. b.2 last k (omega (side)))
+        | inr other ↦ (b.3 (λ e. absurd (omega (e, other)))).2
+        ] in
+    (b.0, b.1, kept)
+transform_step Kind.CrossColorTransform sub bits w ysize y0 y1 in0 out0 old new band h img inside given held =
+    let b = band h img inside given.0 given.1 held in
+    (b.0, b.1, (λ k side. b.2 k (omega (side))))
+transform_step Kind.SubtractGreenTransform sub bits w ysize y0 y1 in0 out0 old new band h img inside given held =
+    let b = band h img inside given.0 given.1 held in
+    (b.0, b.1, (λ k side. b.2 k (omega (side))))
+transform_step Kind.ColorIndexingTransform sub bits w ysize y0 y1 in0 out0 old new band h img inside given held =
+    let b = band h img inside given.0 given.1 held in
+    (b.0, b.1, (λ k side. b.2 k (omega (side))))
+
+-- The step itself: the first transform of the list is undone last.
+pub apply_step : (h : ℕ) (t : Transform) (ts : List Transform) (img : List ℕ)
+    → apply_inverse_transforms h (t ∷ ts) img ≡ Transform-inverse h t (apply_inverse_transforms h ts img)
+unfolding apply_inverse_transforms
+apply_step h t ts img = refl

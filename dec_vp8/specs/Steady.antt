@@ -1,0 +1,141 @@
+-- What every read of the specification's decoder keeps, its programs for the frame header keep: for a predicate
+-- `Q` that `bool_get` keeps. Used for the partition's bytes (`input`) and for `Spent`.
+
+from Rattle.webp_spec_vp8.specs.Basics use bool_to_nat, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.BoolDecoder use
+    BoolDecoder, BoolM, bool_get, for_count_m, get, get_bit, get_int, get_uint, maybe_get_int, pure, spec_prims, ◌>>=◌
+from Rattle.webp_spec_vp8.specs.Header use
+    decode_entropy_header, decode_loopfilter_header, decode_quantizer_header, decode_reference_header, decode_segmentation_header
+from Rattle.webp_spec_vp8.specs.Tables use k_coeff_entropy_update_probs, k_default_coeff_probs
+from native.List use get_or, set
+from Prim.Native.Nat use suc, zero
+from std.Path use ap, subst, sym, ◌∙◌
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+mod _ (Q : BoolDecoder → Type 0) (step : (p : ℕ) (d : BoolDecoder) → Q d → Q (bool_get d p).1) where
+
+  abbrev pub Steady : {A : Type 0} → BoolM A → Type 0
+  Steady m = (d : BoolDecoder) → Q d → Q (m d).1
+
+  pub st_if : {A : Type 0} (b : Bool) (x y : BoolM A) → Steady x → Steady y → Steady (if b then x else y)
+  st_if true x y a b = a
+  st_if false x y a b = b
+
+  pub st_for : {S : Type 0} (f : ℕ → S → BoolM S) → ((i : ℕ) (s : S) → Steady (f i s)) → (n i : ℕ) (s : S) → Steady (for_count_m n i s f)
+  unfolding for_count_m
+  st_for f k zero i s d x = x
+  st_for f k (suc n) i s d x = st_for f k n (suc i) (f i s d).0 (f i s d).1 (k i s d x)
+
+  pub st_get : (p : ℕ) → Steady (get spec_prims p)
+  unfolding spec_prims
+  st_get p = step p
+
+  pub st_uint : (n : ℕ) → Steady (get_uint spec_prims n)
+  unfolding get_uint
+  st_uint n = st_for _ (λ k z. st_get 128) (n - 0) 0 0
+
+  pub st_bind : {A B : Type 0} (m : BoolM A) (f : A → BoolM B) → Steady m → ((x : A) → Steady (f x)) → Steady (m >>= f)
+  st_bind m f a b d q = b (m d).0 (m d).1 (a d q)
+
+  pub st_int : (n : ℕ) → Steady (get_int spec_prims n)
+  unfolding get_int
+  st_int n d q = st_get 128 (get_uint spec_prims n d).1 (st_uint n d q)
+
+  pub st_maybe : (n : ℕ) → Steady (maybe_get_int spec_prims n)
+  unfolding maybe_get_int get_int
+  st_maybe n d q =
+      let r = get_bit spec_prims d in
+      st_if r.0 (get_int spec_prims n) (pure (pos 0))
+        (λ e x. (let u = get_uint spec_prims n e in st_get 128 u.1 (st_uint n e x))) (λ e x. x) r.1 (st_get 128 d q)
+
+  pub st_quant : Steady (decode_quantizer_header spec_prims)
+  unfolding decode_quantizer_header
+  st_quant d q =
+      let a = get_uint spec_prims 7 d in
+      let b = maybe_get_int spec_prims 4 a.1 in
+      let c = maybe_get_int spec_prims 4 b.1 in
+      let e = maybe_get_int spec_prims 4 c.1 in
+      let f = maybe_get_int spec_prims 4 e.1 in
+      st_maybe 4 f.1 (st_maybe 4 e.1 (st_maybe 4 c.1 (st_maybe 4 b.1 (st_maybe 4 a.1 (st_uint 7 d q)))))
+
+  -- `n` values, each read by `m`, in a list.
+  values : {A : Type 0} (m : BoolM A) → ℕ → List A → BoolM (List A)
+  values m i l = m >>= λ x. pure (l ++ [ x ])
+
+  st_values : {A : Type 0} (m : BoolM A) → Steady m → (n : ℕ) (l : List A) → Steady (for_count_m n 0 l (λ _ l. m >>= λ x. pure (l ++ [ x ])))
+  st_values m s n l = st_for (λ _ l. m >>= λ x. pure (l ++ [ x ])) (λ i l. s) n 0 l
+
+  st_prob : Steady {A = ℕ} (get_bit spec_prims >>= λ b. if b then get_uint spec_prims 8 else pure 255)
+  st_prob d q =
+      let r = get_bit spec_prims d in
+      st_if r.0 (get_uint spec_prims 8) (pure 255) (st_uint 8) (λ e x. x) r.1 (st_get 128 d q)
+
+  pub st_segment : Steady (decode_segmentation_header spec_prims)
+  unfolding decode_segmentation_header
+  st_segment d q =
+      st_if (get_bit spec_prims d).0 _ _
+        (λ e x.
+          st_if (get_bit spec_prims e).0 _ _ (λ e x. st_values _ st_prob 3 [] e x) (λ e x. x) _
+            (st_if (get_bit spec_prims (get_bit spec_prims e).1).0 _ _
+              (λ e x. st_values _ (st_maybe 6) 4 [] _ (st_values _ (st_maybe 7) 4 [] _ (st_get 128 e x)))
+              (λ e x. x) _ (st_get 128 _ (st_get 128 e x))))
+        (λ e x. x) _ (st_get 128 d q)
+
+  -- The deltas of the loop filter.
+  zero_four : List ℤ
+  zero_four = [ pos 0, pos 0, pos 0, pos 0 ]
+
+  abbrev Two : Type 0
+  Two = List ℤ × List ℤ
+
+  abbrev four_six : BoolM (List ℤ)
+  four_six = for_count_m 4 0 [] (λ _ l. maybe_get_int spec_prims 6 >>= λ x. pure (l ++ [ x ]))
+
+  abbrev no_deltas : BoolM Two
+  no_deltas = pure {A = Two} ([ pos 0, pos 0, pos 0, pos 0 ], [ pos 0, pos 0, pos 0, pos 0 ])
+
+  abbrev new_deltas : BoolM Two
+  new_deltas = four_six >>= λ a. four_six >>= λ b. pure {A = Two} (a, b)
+
+  abbrev deltas : BoolM Two
+  deltas = get_bit spec_prims >>= λ update. if update then new_deltas else no_deltas
+
+  st_four : Steady four_six
+  st_four = st_values (maybe_get_int spec_prims 6) (st_maybe 6) 4 []
+
+  st_deltas : Steady deltas
+  st_deltas d q =
+      let r = get_bit spec_prims d in
+      st_if r.0 new_deltas no_deltas (λ e x. st_four (four_six e).1 (st_four e x)) (λ e x. x) r.1 (st_get 128 d q)
+
+  pub st_filter : Steady (decode_loopfilter_header spec_prims)
+  unfolding decode_loopfilter_header
+  st_filter d q =
+      let a = get_bit spec_prims d in
+      let b = get_uint spec_prims 6 a.1 in
+      let c = get_uint spec_prims 3 b.1 in
+      let e = get_bit spec_prims c.1 in
+      st_if e.0 deltas no_deltas st_deltas (λ e x. x) e.1 (st_get 128 c.1 (st_uint 3 b.1 (st_uint 6 a.1 (st_get 128 d q))))
+
+  one_prob : ℕ → List ℕ → BoolM (List ℕ)
+  one_prob n l =
+      get spec_prims (get_or k_coeff_entropy_update_probs n 0) >>= λ b.
+        if b then (get_uint spec_prims 8 >>= λ x. pure (set l n x)) else pure l
+
+  st_one : (n : ℕ) (l : List ℕ) → Steady (one_prob n l)
+  unfolding one_prob
+  st_one n l d q =
+      let p = get_or k_coeff_entropy_update_probs n 0 in
+      let r = get spec_prims p d in
+      st_if r.0 (get_uint spec_prims 8 >>= λ x. pure (set l n x)) (pure l) (st_uint 8) (λ e x. x) r.1 (st_get p d q)
+
+  pub st_entropy : Steady (decode_entropy_header spec_prims)
+  unfolding decode_entropy_header one_prob
+  st_entropy d q =
+      let a = for_count_m (4 * 8 * 3 * 11 - 0) 0 k_default_coeff_probs one_prob d in
+      let b = get_bit spec_prims a.1 in
+      st_if b.0 (get_uint spec_prims 8) (pure 0) (st_uint 8) (λ e x. x) b.1
+        (st_get 128 a.1 (st_for one_prob st_one (4 * 8 * 3 * 11 - 0) 0 k_default_coeff_probs d q))

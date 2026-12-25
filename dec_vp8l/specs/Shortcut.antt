@@ -1,0 +1,571 @@
+-- The literal shortcuts of a group (`is_trivial_literal`, `is_trivial_code`, `literal_arb`, the
+-- packed table): what the port computes, and that it is what four `ReadSymbol` calls give
+-- (P10b; notes/P10b.md, section C).
+
+from Rattle.dec_vp8l.specs.Symbol use CodeAt
+from Rattle.dsp_lossless.specs.PixelLaws use pack_argb
+from Rattle.utils_vp8l.specs.BitReader use Loaded, Moved, Room, position
+from Rattle.utils_vp8l.specs.Huffman use bits_at, entry_of, value_at
+from Rattle.utils_vp8l.types use bit_reader_utils-VP8LBitReader as BitReader
+from Rattle.utils_vp8l.types use huffman_utils-HTreeGroup as HTreeGroup
+from Rattle.utils_vp8l.types use huffman_utils-HTreeRef as HTreeRef
+from Rattle.utils_vp8l.types use huffman_utils-HuffmanCode as HuffmanCode
+from Rattle.utils_vp8l.types use huffman_utils-HuffmanCode32 as HuffmanCode32
+from Rattle.utils_vp8l.types use huffman_utils-HuffmanTables as HuffmanTables
+from Rattle.utils_vp8l.types use huffman_utils-HuffmanTablesSegment as HuffmanTablesSegment
+from Rattle.webp_lemmas.specs.BitLaws use mod_mod_two_pow
+from Rattle.webp_lemmas.specs.HuffmanFill use rev_bits_none
+from Rattle.webp_lemmas.specs.HuffmanTable use Decodes, div_mod_two_pow
+from Rattle.webp_lemmas.specs.PrefixBuild use build_cases, build_sound, coded_at, coded_lt, coded_single
+from Rattle.webp_lemmas.specs.PrefixKeys use msb_eq_iff_key, read_bits_val_lt, rev_bits
+from Rattle.webp_lemmas.specs.PrefixKraft use codeword_lt, first_code_suc_used, kraft_complete, used, used_suc, used_zero
+from Rattle.webp_lemmas.specs.PrefixLaws use count_eq_rank, matches_iff, pos_of_ne, rank, rank_lt_count, rank_suc, rank_zero
+from Rattle.webp_lemmas.specs.PrefixOrder use codeword_at
+from Rattle.webp_spec.specs.Bits use read_bits_val
+from Rattle.webp_spec.specs.Lossless use argb
+from Rattle.webp_spec.specs.Prefix use Code, build, coded, codeword, count, first_code
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other, at_set_same, has_some
+from native.List use length-set, length-take
+from native.Bits use bit_or_assoc, bit_or_comm, two-pow-pos, zero-bit_or
+from native.Nat use add-mul-div_left, div-eq_of_lt, pow-suc, zero-mod
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use get_elem?, get_or, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- The symbol with the codeword 0
+
+-- The least length in use, from `l` up.
+least_len : (lens : List ℕ) (fuel l hi : ℕ) → fuel ≡ hi - l → 1 ≤ l → l ≤ hi → 1 ≤ count lens hi
+    → ((m : ℕ) → 1 ≤ m → m < l → count lens m ≡ 0)
+    → (m : ℕ) × (1 ≤ m) × (1 ≤ count lens m) × ((k : ℕ) → 1 ≤ k → k < m → count lens k ≡ 0)
+least_len lens zero l hi e one le has none =
+    let same : hi ≡ l = omega in
+    (l, one, subst (λ x. 1 ≤ count lens x) same has, none)
+least_len lens (suc fuel) l hi e one le has none =
+    let cases : (count lens l ≡ 0) ⊎ (1 ≤ count lens l) = omega in
+    elim cases [
+      inl z ↦
+        let side : (l ≡ hi) ⊎ (l < hi) = omega in
+        elim side [
+          inl same ↦ absurd (omega (subst (λ x. count lens x ≡ 0) same z, has))
+        | inr more ↦
+            least_len lens fuel (suc l) hi omega omega omega has
+              (λ m a b.
+                let part : (m < l) ⊎ (m ≡ l) = omega in
+                elim part [ inl lt ↦ none m a lt | inr same ↦ subst (λ x. count lens x ≡ 0) (sym same) z ])
+        ]
+    | inr p ↦ (l, one, p, none)
+    ]
+
+used_none : (lens : List ℕ) (m l : ℕ) → ((k : ℕ) → 1 ≤ k → k < m → count lens k ≡ 0) → l < m → used lens l ≡ 0
+used_none lens m zero none lt = used_zero lens
+used_none lens m (suc l) none lt =
+    omega (used_suc lens l, used_none lens m l none omega, none (suc l) omega lt)
+
+-- The first symbol of the length `m`.
+first_sym : (lens : List ℕ) (m n : ℕ) → 1 ≤ rank lens m n
+    → (s : ℕ) × (s < n) × (get_or lens s 0 ≡ m) × (rank lens m s ≡ 0)
+first_sym lens m zero has = absurd (omega (rank_zero lens m, has))
+first_sym lens m (suc n) has =
+    let cases : (1 ≤ rank lens m n) ⊎ (rank lens m n ≡ 0) = omega in
+    elim cases [
+      inl more ↦ let f = first_sym lens m n more in (f.0, omega (f.1), f.2, f.3)
+    | inr none ↦
+        let here : get_or lens n 0 ≡ m = grind (rank_suc lens m n) in
+        (n, omega, here, none)
+    ]
+
+-- A code with a symbol has the codeword 0: the first symbol of the least length.
+pub zero_word : (lens : List ℕ) (s : ℕ) → 1 ≤ get_or lens s 0
+    → (z : ℕ) × (1 ≤ get_or lens z 0) × (codeword lens z ≡ 0)
+zero_word lens s has =
+    let hi = get_or lens s 0 in
+    let inside = coded_lt lens s has in
+    let counted : 1 ≤ count lens hi = omega (rank_lt_count lens s inside) in
+    let least = least_len lens (hi - 1) 1 hi omega omega has counted (λ m a b. absurd omega) in
+    let m = least.0 in
+    let ranked : 1 ≤ rank lens m (length lens) = omega (count_eq_rank lens m, least.2) in
+    let f = first_sym lens m (length lens) ranked in
+    let before : m ≡ suc (m - 1) = omega (least.1) in
+    let first : first_code lens m ≡ 0 =
+        omega (ap (first_code lens) before ∙ first_code_suc_used lens (m - 1),
+               used_none lens m (m - 1) least.3 (omega (least.1))) in
+    (f.0, omega (f.2, least.1), omega (codeword_at lens m f.0 f.1 f.2, first, f.3))
+
+-- A table of a code of two symbols or more: its first entry takes a bit.
+pub many_first : (B V : ℕ → ℕ) (root : ℕ) (lens : List ℕ) → Decodes B V root lens → 2 ≤ length (coded lens)
+    → 1 ≤ B 0
+many_first B V root lens table many =
+    let got = has_some (coded lens) 0 (omega (many)) in
+    let z = zero_word lens got.0 (coded_at lens 0 got.0 got.1).0 in
+    let l = get_or lens z.0 0 in
+    let key : rev_bits l (codeword lens z.0) ≡ 0 = ap (rev_bits l) z.2 ∙ rev_bits_none l in
+    let entries = table.1 many z.0 z.1 in
+    let depth : (l ≤ root) ⊎ (root < l) = omega in
+    elim depth [
+      inl short ↦
+        let found = entries.0 short 0 (two-pow-pos root) (zero-mod (2 ^ l) ∙ sym key) in
+        omega (found.0, z.1)
+    | inr long ↦
+        let at = entries.1 long in
+        let low : rev_bits l (codeword lens z.0) % 2 ^ root ≡ 0 = ap (λ k. k % 2 ^ root) key ∙ zero-mod (2 ^ root) in
+        omega (at.2, ap B low, long, z.1)
+    ]
+
+-- A table whose first entry takes no bit is of a code of one symbol: the specification decodes
+-- that symbol, the first entry's, at any position and reads nothing.
+pub trivial_at : (B V : ℕ → ℕ) (root : ℕ) (d lens : List ℕ) (code : Code) → build d lens ≡ Some code
+    → Decodes B V root lens → B 0 ≡ 0
+    → (V 0 < length lens) × ((at : ℕ) → code.decode at ≡ Some (V 0, at))
+trivial_at B V root d lens code built table none =
+    let cases = build_cases d lens code built in
+    elim cases.1 [
+      inl one ↦
+        let entry = table.0 one.0 one.1 0 (two-pow-pos root) in
+        ( omega (entry.1, (coded_single lens one.0 one.1).1)
+        , λ at. one.2 at ∙ ap (λ v. Some (v, at)) (sym entry.1) )
+    | inr many ↦ absurd (omega (many_first B V root lens table many.0, none))
+    ]
+
+-- A decoded symbol is of the alphabet.
+pub decode_lt : (d lens : List ℕ) (code : Code) → build d lens ≡ Some code → (at s q : ℕ)
+    → code.decode at ≡ Some (s, q) → s < length lens
+decode_lt d lens code built at s q decoded =
+    let cases = build_cases d lens code built in
+    elim cases.1 [
+      inl one ↦
+        let same : Some (s, q) ≡ Some (one.0, at) = sym decoded ∙ one.2 at in
+        let sym_is : s ≡ one.0 = cc same in
+        omega (sym_is, (coded_single lens one.0 one.1).1)
+    | inr many ↦
+        let sound = build_sound d lens code built many.0 at s q decoded in
+        let parts = (matches_iff d lens at s).0 sound.0 in
+        coded_lt lens s (pos_of_ne (get_or lens s 0) parts.0)
+    ]
+
+-- The root entry of a short codeword: any root index that ends in the stream's bits.
+pub entry_decode : (B V : ℕ → ℕ) (root : ℕ) (d lens : List ℕ) (code : Code) → build d lens ≡ Some code
+    → Decodes B V root lens → (at s q i : ℕ) → code.decode at ≡ Some (s, q)
+    → i < 2 ^ root → get_or lens s 0 ≤ root → i % 2 ^ (q - at) ≡ read_bits_val d at (q - at)
+    → (B i ≡ q - at) × (V i ≡ s) × (q - at ≤ get_or lens s 0) × (at ≤ q)
+entry_decode B V root d lens code built table at s q i decoded small fits window =
+    let cases = build_cases d lens code built in
+    elim cases.1 [
+      inl one ↦
+        let same : Some (s, q) ≡ Some (one.0, at) = sym decoded ∙ one.2 at in
+        let sym_is : s ≡ one.0 = cc same in
+        let end_is : q ≡ at = cc same in
+        let entry = table.0 one.0 one.1 i small in
+        (omega (entry.0, end_is), entry.1 ∙ sym sym_is, omega (end_is), omega (end_is))
+    | inr many ↦
+        let l = get_or lens s 0 in
+        let c = codeword lens s in
+        let sound = build_sound d lens code built many.0 at s q decoded in
+        let parts = (matches_iff d lens at s).0 sound.0 in
+        let full = (kraft_complete lens cases.0 many.1).1 in
+        let has : 1 ≤ l = pos_of_ne l parts.0 in
+        let tiny : c < 2 ^ l = codeword_lt lens full s has (cases.0 s) in
+        let key : read_bits_val d at l ≡ rev_bits l c = (msb_eq_iff_key d at l c tiny).0 parts.2 in
+        let width : q - at ≡ l = omega (sound.1) in
+        let ends : i % 2 ^ l ≡ rev_bits l c =
+            sym (ap (λ n. i % 2 ^ n) width) ∙ window ∙ ap (read_bits_val d at) width ∙ key in
+        let found = (table.1 many.0 s has).0 fits i small ends in
+        (found.0 ∙ sym width, found.1, omega (width), omega (sound.1))
+    ]
+
+-- ---- The window
+
+pub rbv_add : (d : List ℕ) (at n m : ℕ)
+    → read_bits_val d at (n + m) ≡ read_bits_val d at n + 2 ^ n * read_bits_val d (at + n) m
+unfolding read_bits_val
+rbv_add d at zero m =
+    let same : at + 0 ≡ at = omega in
+    grind (ap (λ p. read_bits_val d p m) same)
+rbv_add d at (suc n) m =
+    let moved : suc at + n ≡ at + suc n = omega in
+    let rest : read_bits_val d (suc at) (n + m) ≡ read_bits_val d (suc at) n + 2 ^ n * read_bits_val d (at + suc n) m =
+        rbv_add d (suc at) n m ∙ ap (λ p. read_bits_val d (suc at) n + 2 ^ n * read_bits_val d p m) moved in
+    grind (rest, pow-suc 2 n)
+
+-- The low `n` bits of `x` are the stream's bits at `at`.
+abbrev pub Window : List ℕ → ℕ → ℕ → ℕ → Type 0
+Window d at x n = (m : ℕ) → m ≤ n → x % 2 ^ m ≡ read_bits_val d at m
+
+pub window_cut : (d : List ℕ) (at x n k : ℕ) → Window d at x n → n ≤ k → Window d at (x % 2 ^ k) n
+window_cut d at x n k win le = λ m small. mod_mod_two_pow x m k omega ∙ win m small
+
+pub window_shift : (d : List ℕ) (at x n l : ℕ) → Window d at x n → l ≤ n → Window d (at + l) (x / 2 ^ l) (n - l)
+window_shift d at x n l win le = λ m small.
+    let whole = win (l + m) omega in
+    let split = rbv_add d at l m in
+    let low = read_bits_val_lt d l at in
+    let cut : (read_bits_val d at l + 2 ^ l * read_bits_val d (at + l) m) / 2 ^ l ≡ read_bits_val d (at + l) m =
+        add-mul-div_left (read_bits_val d at l) (read_bits_val d (at + l) m) (two-pow-pos l)
+        ∙ ap (λ v. v + read_bits_val d (at + l) m) (div-eq_of_lt low) ∙ omega in
+    div_mod_two_pow x l m ∙ ap (λ v. v / 2 ^ l) (whole ∙ split) ∙ cut
+
+-- ---- Pixels
+
+abbrev pub shl32 : ℕ → ℕ → ℕ
+shl32 v n = v * 2 ^ n % 2 ^ 32
+
+-- `literal_arb | (green << 8)`.
+pub lit_green : (a r g b : ℕ) → a < 256 → r < 256 → g < 256 → b < 256
+    → bit_or (bit_or (bit_or (shl32 a 24) (shl32 r 16)) b) (shl32 g 8) ≡ argb a r g b
+lit_green a r g b ha hr hg hb =
+    bit_or_assoc (bit_or (shl32 a 24) (shl32 r 16)) b (shl32 g 8)
+    ∙ ap (λ x. bit_or (bit_or (shl32 a 24) (shl32 r 16)) x) (bit_or_comm b (shl32 g 8))
+    ∙ sym (bit_or_assoc (bit_or (shl32 a 24) (shl32 r 16)) (shl32 g 8) b)
+    ∙ pack_argb a r g b ha hr hg hb
+
+-- The word of a packed entry, in the order `AccumulateHCode` is called: green, red, blue, alpha.
+abbrev pub packed_word : ℕ → ℕ → ℕ → ℕ → ℕ
+packed_word g r b a = bit_or (bit_or (bit_or (bit_or 0 (shl32 g 8)) (shl32 r 16)) (shl32 b 0)) (shl32 a 24)
+
+pub packed_argb : (a r g b : ℕ) → a < 256 → r < 256 → g < 256 → b < 256 → packed_word g r b a ≡ argb a r g b
+packed_argb a r g b ha hr hg hb =
+    let eb : shl32 b 0 ≡ b = omega in
+    let ga : bit_or (shl32 g 8) (shl32 r 16) ≡ bit_or (shl32 r 16) (shl32 g 8) = bit_or_comm (shl32 g 8) (shl32 r 16) in
+    ap (λ x. bit_or (bit_or (bit_or x (shl32 r 16)) (shl32 b 0)) (shl32 a 24)) (zero-bit_or (shl32 g 8))
+    ∙ ap (λ x. bit_or (bit_or (bit_or (shl32 g 8) (shl32 r 16)) x) (shl32 a 24)) eb
+    ∙ bit_or_comm (bit_or (bit_or (shl32 g 8) (shl32 r 16)) b) (shl32 a 24)
+    ∙ sym (bit_or_assoc (shl32 a 24) (bit_or (shl32 g 8) (shl32 r 16)) b)
+    ∙ ap (λ x. bit_or (bit_or (shl32 a 24) x) b) ga
+    ∙ ap (λ x. bit_or x b) (sym (bit_or_assoc (shl32 a 24) (shl32 r 16) (shl32 g 8)))
+    ∙ pack_argb a r g b ha hr hg hb
+
+-- ---- The greatest length
+
+unfoldable pub top_len : List ℕ → ℕ
+top_len [] = 0
+top_len (x ∷ rest) = max x (top_len rest)
+
+pub top_ge : (lens : List ℕ) (s : ℕ) → get_or lens s 0 ≤ top_len lens
+unfolding top_len
+top_ge [] s = omega
+top_ge (x ∷ rest) zero = grind
+top_ge (x ∷ rest) (suc s) = grind (top_ge rest s)
+
+pub top_has : (lens : List ℕ) → (s : ℕ) × (get_or lens s 0 ≡ top_len lens)
+unfolding top_len
+top_has [] = (0, refl)
+top_has (x ∷ rest) =
+    let r = top_has rest in
+    let cases : (top_len rest ≤ x) ⊎ (x < top_len rest) = omega in
+    elim cases [ inl a ↦ (0, grind) | inr b ↦ (suc r.0, grind (r.1)) ]
+
+-- The greatest length, as a loop finds it: a bound that is reached.
+pub top_is : (lens : List ℕ) (m : ℕ) → ((s : ℕ) → get_or lens s 0 ≤ m) → (s : ℕ) → get_or lens s 0 ≡ m
+    → top_len lens ≡ m
+top_is lens m bound s at =
+    let h = top_has lens in
+    omega (top_ge lens s, at, bound h.0, h.1)
+
+unfoldable pub sum_to : (ℕ → ℕ) → ℕ → ℕ
+sum_to f zero = 0
+sum_to f (suc n) = sum_to f n + f n
+
+-- ---- The packed table, as `BuildPackedTable` fills it
+
+-- The entry of the index `c` when the green symbol is a literal: red, blue and alpha follow.
+abbrev pub Reds : HuffmanTables → List HTreeRef → ℕ → HuffmanCode → HuffmanCode32 → Type 0
+Reds tables htrees c h0 e =
+    (r1 : HTreeRef) × (r2 : HTreeRef) × (r3 : HTreeRef)
+    × (get_elem? htrees 1 ≡ Some r1) × (get_elem? htrees 2 ≡ Some r2) × (get_elem? htrees 3 ≡ Some r3)
+    × (h1 : HuffmanCode) × (h2 : HuffmanCode) × (h3 : HuffmanCode)
+    × CodeAt tables r1 (c / 2 ^ h0.bits) h1
+    × CodeAt tables r2 (c / 2 ^ h0.bits / 2 ^ h1.bits) h2
+    × CodeAt tables r3 (c / 2 ^ h0.bits / 2 ^ h1.bits / 2 ^ h2.bits) h3
+    × (e.bits ≡ h0.bits + h1.bits + h2.bits + h3.bits)
+    × (e.value ≡ packed_word h0.value h1.value h2.value h3.value)
+
+-- The entry of the index `c`: the green entry alone when its symbol is no literal (marked by
+-- `BITS_SPECIAL_MARKER`), else the four entries together.
+abbrev pub Entry : HuffmanTables → List HTreeRef → ℕ → HuffmanCode32 → Type 0
+Entry tables htrees c e =
+    (r0 : HTreeRef) × (get_elem? htrees 0 ≡ Some r0) × (h0 : HuffmanCode) × CodeAt tables r0 c h0
+    × (((256 ≤ h0.value) × (e.bits ≡ h0.bits + 256) × (e.value ≡ h0.value))
+       ⊎ ((h0.value < 256) × Reds tables htrees c h0 e))
+
+-- The first `n` entries are filled.
+abbrev pub Fill : HuffmanTables → List HTreeRef → List HuffmanCode32 → ℕ → Type 0
+Fill tables htrees packed n =
+    (length packed ≡ 64)
+    × ((c : ℕ) → c < n → (e : HuffmanCode32) × (get_elem? packed c ≡ Some e) × Entry tables htrees c e)
+
+-- As the loop's body computes it.
+pub rest_of : (tables : HuffmanTables) (htrees : List HTreeRef) (c : ℕ) (h0 : HuffmanCode) (e : HuffmanCode32)
+    (r1 r2 r3 : HTreeRef) (h1 h2 h3 : HuffmanCode) (n0 n1 n2 i1 i2 i3 w0 w1 w2 w3 b0 b1 b2 b3 : ℕ)
+    → get_elem? htrees 1 ≡ Some r1 → get_elem? htrees 2 ≡ Some r2 → get_elem? htrees 3 ≡ Some r3
+    → n0 ≡ h0.bits → i1 ≡ c / 2 ^ n0 → CodeAt tables r1 i1 h1
+    → n1 ≡ h1.bits → i2 ≡ i1 / 2 ^ n1 → CodeAt tables r2 i2 h2
+    → n2 ≡ h2.bits → i3 ≡ i2 / 2 ^ n2 → CodeAt tables r3 i3 h3
+    → b0 ≡ 0 + h0.bits → b1 ≡ b0 + h1.bits → b2 ≡ b1 + h2.bits → b3 ≡ b2 + h3.bits
+    → w0 ≡ bit_or 0 (h0.value * 2 ^ 8 % 2 ^ 32) → w1 ≡ bit_or w0 (h1.value * 2 ^ 16 % 2 ^ 32)
+    → w2 ≡ bit_or w1 (h2.value * 2 ^ 0 % 2 ^ 32) → w3 ≡ bit_or w2 (h3.value * 2 ^ 24 % 2 ^ 32)
+    → e.bits ≡ b3 → e.value ≡ w3 → Reds tables htrees c h0 e
+rest_of tables htrees c h0 e r1 r2 r3 h1 h2 h3 n0 n1 n2 i1 i2 i3 w0 w1 w2 w3 b0 b1 b2 b3 g1 g2 g3 pn0 pi1 c1
+    pn1 pi2 c2 pn2 pi3 c3 pb0 pb1 pb2 pb3 pw0 pw1 pw2 pw3 pe pv =
+    let e1 : i1 ≡ c / 2 ^ h0.bits = pi1 ∙ ap (λ n. c / 2 ^ n) pn0 in
+    let e2 : i2 ≡ c / 2 ^ h0.bits / 2 ^ h1.bits =
+        pi2 ∙ ap (λ n. i1 / 2 ^ n) pn1 ∙ ap (λ i. i / 2 ^ h1.bits) e1 in
+    let e3 : i3 ≡ c / 2 ^ h0.bits / 2 ^ h1.bits / 2 ^ h2.bits =
+        pi3 ∙ ap (λ n. i2 / 2 ^ n) pn2 ∙ ap (λ i. i / 2 ^ h2.bits) e2 in
+    let word : e.value ≡ packed_word h0.value h1.value h2.value h3.value =
+        pv ∙ pw3
+        ∙ ap (λ x. bit_or x (h3.value * 2 ^ 24 % 2 ^ 32))
+            (pw2 ∙ ap (λ x. bit_or x (h2.value * 2 ^ 0 % 2 ^ 32))
+               (pw1 ∙ ap (λ x. bit_or x (h1.value * 2 ^ 16 % 2 ^ 32)) pw0)) in
+    ( r1, r2, r3, g1, g2, g3, h1, h2, h3
+    , subst (λ i. CodeAt tables r1 i h1) e1 c1
+    , subst (λ i. CodeAt tables r2 i h2) e2 c2
+    , subst (λ i. CodeAt tables r3 i h3) e3 c3
+    , omega (pe, pb0, pb1, pb2, pb3)
+    , word )
+
+-- One more entry.
+pub fill_step : (tables : HuffmanTables) (htrees : List HTreeRef) (packed old new packed' : List HuffmanCode32)
+    (c0 : ℕ) (e : HuffmanCode32)
+    → Fill tables htrees packed c0 → old ≡ packed → new ≡ set old c0 e → new ≡ packed' → c0 < 64
+    → Entry tables htrees c0 e → Fill tables htrees packed' (suc c0)
+fill_step tables htrees packed old new packed' c0 e fill before stored after small entry =
+    let is : packed' ≡ set packed c0 e = sym after ∙ stored ∙ ap (λ x. set x c0 e) before in
+    ( ap length is ∙ length-set packed c0 e ∙ fill.0
+    , λ c lt.
+        let side : (c < c0) ⊎ (c ≡ c0) = omega in
+        elim side [
+          inl below ↦
+            let was = fill.1 c below in
+            ( was.0
+            , ap (λ x. get_elem? x c) is ∙ at_set_other packed c0 c e (λ same. absurd omega) ∙ was.1
+            , was.2 )
+        | inr same ↦
+            ( e
+            , ap (λ x. get_elem? x c) is ∙ ap (λ i. get_elem? (set packed c0 e) i) same
+              ∙ at_set_same packed c0 e (omega (fill.0))
+            , subst (λ i. Entry tables htrees i e) (sym same) entry )
+        ] )
+
+-- ---- `ReadPackedSymbols`
+
+-- The entry at the low six bits of the window: a whole literal pixel (stored at `dst`, the
+-- result is `PACKED_NON_LITERAL_CODE`, 0), or the green symbol alone, which is the result.
+abbrev pub PackedRead : List HuffmanCode32 → BitReader → BitReader → List ℕ → List ℕ → ℕ → ℕ → Type 0
+PackedRead packed old new before after dst result =
+    (e : HuffmanCode32)
+    × (get_elem? packed (bit_and (old.val / 2 ^ (bit_and old.bit_pos 63) % 2 ^ 32) 63) ≡ Some e)
+    × (((e.bits < 256) × Moved old (old.bit_pos + e.bits) new × (after ≡ set before dst e.value) × (result ≡ 0))
+       ⊎ ((256 ≤ e.bits) × Moved old (old.bit_pos + e.bits - 256) new × (after ≡ before)
+          × (result ≡ e.value)))
+
+-- ---- The loops of `ReadHuffmanCodesHelper` that compute the shortcuts
+
+pub sum_same : (f g : ℕ → ℕ) (n : ℕ) → ((k : ℕ) → k < n → f k ≡ g k) → sum_to f n ≡ sum_to g n
+unfolding sum_to
+sum_same f g zero same = refl
+sum_same f g (suc n) same = omega (sum_same f g n (λ k lt. same k omega), same n omega)
+
+pub sum_suc : (f : ℕ → ℕ) (n : ℕ) → sum_to f (suc n) ≡ sum_to f n + f n
+unfolding sum_to
+sum_suc f n = refl
+
+get_or_take : (cl : List ℕ) (n s : ℕ) → get_or (take n cl) s 0 ≡ cond (ltb s n) (get_or cl s 0) 0
+get_or_take [] n s = grind
+get_or_take (x ∷ rest) zero s = grind
+get_or_take (x ∷ rest) (suc n) zero = grind
+get_or_take (x ∷ rest) (suc n) (suc s) = grind (get_or_take rest n s)
+
+-- The greatest of the first `n` lengths, as the loop over `code_lengths[0..n)` finds it.
+abbrev pub TopLoop : List ℕ → ℕ → ℕ → Type 0
+TopLoop cl k local = ((s : ℕ) → s < k → get_or cl s 0 ≤ local) × ((s : ℕ) × (s < k) × (get_or cl s 0 ≡ local))
+
+pub top_take : (cl : List ℕ) (n local : ℕ) → TopLoop cl n local → top_len (take n cl) ≡ local
+top_take cl n local loop =
+    top_is (take n cl) local
+      (λ s. let cases : (s < n) ⊎ (n ≤ s) = omega in
+            elim cases [ inl lt ↦ grind (get_or_take cl n s, loop.0 s lt) | inr ge ↦ grind (get_or_take cl n s) ])
+      loop.1.0 (grind (get_or_take cl n loop.1.0, loop.1.1, loop.1.2))
+
+pub take_le : {A : Type 0} → (n : ℕ) (l : List A) → length (take n l) ≤ n
+take_le n l = omega (length-take n l)
+
+-- The first entries' bits, and the greatest lengths of the four codes of a literal.
+abbrev pub firsts : (ℕ → List HuffmanCode) → ℕ → ℕ
+firsts P k = bits_at (P k) 0
+
+abbrev pub tops : (ℕ → List ℕ) → ℕ → ℕ
+tops L k = cond (ltb k 4) (top_len (L k)) 0
+
+-- Before the `j`-th code of a group: `is_trivial_literal`, `total_size` and `max_bits` so far,
+-- for the lengths `L k` and the tables `P k` of the codes read.
+abbrev pub Scan : (ℕ → List ℕ) → (ℕ → List HuffmanCode) → ℕ → Bool → ℕ → ℕ → Type 0
+Scan L P j triv total maxb =
+    ((k : ℕ) → k < j → 1 ≤ k → length (L k) ≤ cond (eqb k 4) 40 256)
+    × (triv ≡ true → (k : ℕ) → k < j → 1 ≤ k → k ≤ 3 → firsts P k ≡ 0)
+    × (triv ≡ false → (k : ℕ) × (k < j) × (1 ≤ k) × (k ≤ 3) × (1 ≤ firsts P k))
+    × (total ≡ sum_to (firsts P) j)
+    × (maxb ≡ sum_to (tops L) j)
+
+pub scan_none : (L : ℕ → List ℕ) (P : ℕ → List HuffmanCode) → Scan L P 0 true 0 0
+unfolding sum_to
+scan_none L P =
+    ( (λ k lt a. absurd (omega (lt))), (λ e k lt a b. absurd (omega (lt))), (λ e. absurd (cc e)), refl, refl )
+
+-- One more code: `if (is_trivial_literal && kLiteralMap[j] == 1) is_trivial_literal = (htrees[j]->bits == 0);
+-- total_size += htrees[j]->bits; if (j <= ALPHA) max_bits += local_max_bits`.
+pub scan_add : (L L' : ℕ → List ℕ) (P P' : ℕ → List HuffmanCode) (j : ℕ) (lens : List ℕ) (part : List HuffmanCode)
+    (triv triv' : Bool) (total total' maxb maxb' fb : ℕ)
+    → Scan L P j triv total maxb
+    → ((k : ℕ) → k < j → L' k ≡ L k) → ((k : ℕ) → k < j → P' k ≡ P k) → L' j ≡ lens → P' j ≡ part
+    → (1 ≤ j → length lens ≤ cond (eqb j 4) 40 256)
+    → bits_at part 0 ≡ fb
+    → (((1 ≤ j) × (j ≤ 3) × (triv ≡ true) × (triv' ≡ eqb fb 0))
+       ⊎ (((j ≡ 0) ⊎ (4 ≤ j) ⊎ (triv ≡ false)) × (triv' ≡ triv)))
+    → total' ≡ total + fb
+    → (((j ≤ 3) × (maxb' ≡ maxb + top_len lens)) ⊎ ((4 ≤ j) × (maxb' ≡ maxb)))
+    → Scan L' P' (suc j) triv' total' maxb'
+scan_add L L' P P' j lens part triv triv' total total' maxb maxb' fb scan sl sp lj pj len first tv tot mx =
+    let f_same : (k : ℕ) → k < j → firsts P' k ≡ firsts P k = λ k lt. ap (λ p. bits_at p 0) (sp k lt) in
+    let f_here : firsts P' j ≡ fb = ap (λ p. bits_at p 0) pj ∙ first in
+    let t_same : (k : ℕ) → k < j → tops L' k ≡ tops L k = λ k lt. ap (λ l. cond (ltb k 4) (top_len l) 0) (sl k lt) in
+    let t_here : tops L' j ≡ cond (ltb j 4) (top_len lens) 0 = ap (λ l. cond (ltb j 4) (top_len l) 0) lj in
+    ( (λ k lt a.
+        let side : (k < j) ⊎ (k ≡ j) = omega in
+        elim side [
+          inl below ↦ subst (λ x. length x ≤ cond (eqb k 4) 40 256) (sym (sl k below)) (scan.0 k below a)
+        | inr here ↦
+            subst (λ x. length (L' x) ≤ cond (eqb x 4) 40 256) (sym here)
+              (subst (λ x. length x ≤ cond (eqb j 4) 40 256) (sym lj) (len (omega (a, here))))
+        ])
+    , (λ e k lt a b.
+        let side : (k < j) ⊎ (k ≡ j) = omega in
+        elim tv [
+          inl lit ↦
+            elim side [
+              inl below ↦ f_same k below ∙ scan.1 lit.2 k below a b
+            | inr here ↦
+                let none : fb ≡ 0 = grind (sym lit.3 ∙ e) in
+                ap (firsts P') here ∙ f_here ∙ none
+            ]
+        | inr other ↦
+            let was : triv ≡ true = sym other.1 ∙ e in
+            elim side [
+              inl below ↦ f_same k below ∙ scan.1 was k below a b
+            | inr here ↦
+                elim other.0 [
+                  inl z ↦ absurd (omega (z, here, a))
+                | inr rest ↦ elim rest [ inl four ↦ absurd (omega (four, here, b)) | inr f ↦ absurd (cc (sym was ∙ f)) ]
+                ]
+            ]
+        ])
+    , (λ e.
+        elim tv [
+          inl lit ↦
+            let some : 1 ≤ fb = grind (sym lit.3 ∙ e) in
+            (j, omega, lit.0, lit.1, omega (f_here, some))
+        | inr other ↦
+            let w = scan.2 (sym other.1 ∙ e) in
+            (w.0, omega (w.1), w.2, w.3, omega (f_same w.0 w.1, w.4))
+        ])
+    , omega (sum_suc (firsts P') j, sum_same (firsts P') (firsts P) j f_same, f_here, scan.3, tot)
+    , elim mx [
+        inl low ↦
+          let here : tops L' j ≡ top_len lens = t_here ∙ grind (low.0) in
+          omega (sum_suc (tops L') j, sum_same (tops L') (tops L) j t_same, here, scan.4, low.1)
+      | inr high ↦
+          let here : tops L' j ≡ 0 = t_here ∙ grind (high.0) in
+          omega (sum_suc (tops L') j, sum_same (tops L') (tops L) j t_same, here, scan.4, high.1)
+      ] )
+
+-- ---- What a group's shortcuts say of its tables
+
+abbrev pub idx1 : (ℕ → List HuffmanCode) → ℕ → ℕ
+idx1 P c = c / 2 ^ bits_at (P 0) c
+
+abbrev pub idx2 : (ℕ → List HuffmanCode) → ℕ → ℕ
+idx2 P c = idx1 P c / 2 ^ bits_at (P 1) (idx1 P c)
+
+abbrev pub idx3 : (ℕ → List HuffmanCode) → ℕ → ℕ
+idx3 P c = idx2 P c / 2 ^ bits_at (P 2) (idx2 P c)
+
+-- The packed entry of the index `c`, from the four root tables.
+abbrev pub EntryOf : (ℕ → List HuffmanCode) → ℕ → HuffmanCode32 → Type 0
+EntryOf P c e =
+    ((256 ≤ value_at (P 0) c) × (e.bits ≡ bits_at (P 0) c + 256) × (e.value ≡ value_at (P 0) c))
+    ⊎ ((value_at (P 0) c < 256)
+       × (e.bits ≡ bits_at (P 0) c + bits_at (P 1) (idx1 P c) + bits_at (P 2) (idx2 P c) + bits_at (P 3) (idx3 P c))
+       × (e.value ≡ packed_word (value_at (P 0) c) (value_at (P 1) (idx1 P c)) (value_at (P 2) (idx2 P c))
+                      (value_at (P 3) (idx3 P c))))
+
+-- `(alpha << 24) | (red << 16) | blue` of the first entries.
+abbrev pub arb_of : (ℕ → List HuffmanCode) → ℕ
+arb_of P = bit_or (bit_or (shl32 (value_at (P 3) 0) 24) (shl32 (value_at (P 1) 0) 16)) (value_at (P 2) 0)
+
+-- The five things `ReadHuffmanCodesHelper` computes for a group besides its trees, exactly:
+-- `is_trivial_literal` (red, blue and alpha take no bit), `is_trivial_code` (no code takes a
+-- bit, and the green symbol is a literal), `literal_arb`, whether there is a packed table
+-- (`!is_trivial_code && max_bits < HUFFMAN_PACKED_BITS`) and its entries.
+abbrev pub Shortcuts : HTreeGroup → (ℕ → List ℕ) → (ℕ → List HuffmanCode) → Type 0
+Shortcuts hg L P =
+    ((k : ℕ) → 1 ≤ k → k ≤ 4 → length (L k) ≤ cond (eqb k 4) 40 256)
+    × (hg.is_trivial_literal ≡ true → (k : ℕ) → 1 ≤ k → k ≤ 3 → firsts P k ≡ 0)
+    × (hg.is_trivial_literal ≡ false → (k : ℕ) × (1 ≤ k) × (k ≤ 3) × (1 ≤ firsts P k))
+    × (hg.is_trivial_code ≡ true
+       → (hg.is_trivial_literal ≡ true) × (sum_to (firsts P) 5 ≡ 0) × (value_at (P 0) 0 < 256)
+         × (hg.literal_arb ≡ bit_or (arb_of P) (shl32 (value_at (P 0) 0) 8)))
+    × (hg.is_trivial_code ≡ false
+       → ((hg.is_trivial_literal ≡ false) ⊎ (1 ≤ sum_to (firsts P) 5) ⊎ (256 ≤ value_at (P 0) 0))
+         × (hg.is_trivial_literal ≡ true → hg.literal_arb ≡ arb_of P))
+    × ((hg.is_trivial_code ≡ true) ⊎ (6 ≤ sum_to (tops L) 5) → hg.packed_table ≡ [])
+    × (hg.is_trivial_code ≡ false → sum_to (tops L) 5 < 6
+       → (length hg.packed_table ≡ 64)
+         × ((c : ℕ) → c < 64 → (e : HuffmanCode32) × (get_elem? hg.packed_table c ≡ Some e) × EntryOf P c e))
+
+-- ---- The loops' steps, as the port's facts give them
+
+-- `kLiteralMap`.
+abbrev pub K_LIT : List ℕ
+K_LIT = 0 ∷ 1 ∷ 1 ∷ 1 ∷ 0 ∷ []
+
+pub literal_map : (j v : ℕ) → j < 5 → get_elem? K_LIT j ≡ Some v
+    → ((v ≡ 1) × (1 ≤ j) × (j ≤ 3)) ⊎ ((v ≡ 0) × ((j ≡ 0) ⊎ (4 ≤ j)))
+literal_map zero v lt at = inr (cc (at), inl refl)
+literal_map (suc zero) v lt at = inl (cc (at), omega, omega)
+literal_map (suc (suc zero)) v lt at = inl (cc (at), omega, omega)
+literal_map (suc (suc (suc zero))) v lt at = inl (cc (at), omega, omega)
+literal_map (suc (suc (suc (suc zero)))) v lt at = inr (cc (at), inr omega)
+literal_map (suc (suc (suc (suc (suc j))))) v lt at = absurd omega
+
+get_or_some : (cl : List ℕ) (k v : ℕ) → get_elem? cl k ≡ Some v → get_or cl k 0 ≡ v
+get_or_some [] k v at = absurd (cc (at))
+get_or_some (x ∷ rest) zero v at = cc (at)
+get_or_some (x ∷ rest) (suc k) v at = get_or_some rest k v at
+
+pub top_start : (cl : List ℕ) (v : ℕ) → get_elem? cl 0 ≡ Some v → TopLoop cl 1 v
+top_start cl v at =
+    let here = get_or_some cl 0 v at in
+    ( (λ s lt. let z : s ≡ 0 = omega in omega (ap (λ i. get_or cl i 0) z, here))
+    , (0, omega, here) )
+
+pub top_next : (cl : List ℕ) (k local v new : ℕ) → TopLoop cl k local → get_elem? cl k ≡ Some v
+    → (((local < v) × (new ≡ v)) ⊎ ((v ≤ local) × (new ≡ local))) → TopLoop cl (suc k) new
+top_next cl k local v new loop at which =
+    let here = get_or_some cl k v at in
+    elim which [
+      inl more ↦
+        ( (λ s lt.
+            let side : (s < k) ⊎ (s ≡ k) = omega in
+            elim side [ inl below ↦ omega (loop.0 s below, more.0, more.1)
+                      | inr same ↦ omega (ap (λ i. get_or cl i 0) same, here, more.1) ])
+        , (k, omega, here ∙ sym more.1) )
+    | inr less ↦
+        ( (λ s lt.
+            let side : (s < k) ⊎ (s ≡ k) = omega in
+            elim side [ inl below ↦ omega (loop.0 s below, less.1)
+                      | inr same ↦ omega (ap (λ i. get_or cl i 0) same, here, less.0, less.1) ])
+        , (loop.1.0, omega (loop.1.1), loop.1.2 ∙ sym less.1) )
+    ]

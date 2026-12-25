@@ -1,0 +1,120 @@
+//! `src/utils/bit_reader_inl_utils.h`: specific inlined methods for the boolean decoder
+//! (`VP8GetBit()` ...).
+
+use crate::bit_reader_utils::{vp8_load_final_bytes, VP8BitReader, BITS, SIZEOF_LBIT_T};
+use crate::tables::{K_VP8_LOG2_RANGE, K_VP8_NEW_RANGE};
+
+/// `BitsLog2Floor` of `src/utils/utils.h`: returns `(int)floor(log2(n))`. n must be > 0.
+fn bits_log2_floor(n: u32) -> u32
+    ensures { specs.Log2Floor n result }
+{
+    31 ^ n.leading_zeros()
+}
+
+/// `VP8LoadNewBytes`: makes sure br->value has at least BITS bits worth of data.
+pub fn vp8_load_new_bytes(br: &mut VP8BitReader<'_>)
+    ensures { specs.Loads br.old br.new }
+{
+    // Read 'BITS' bits at a time if possible.
+    if br.pos < br.buf_max {
+        // convert memory type to register type (with some zero'ing!)
+        // The C copies sizeof(lbit_t) = 8 bytes into `in_bits` with memcpy, which on x86-64
+        // reads them as a little-endian number, and then swaps them (BSwap64, since
+        // WORDS_BIGENDIAN is not defined).
+        let mut in_bits: u64 = 0;
+        let mut i = 0;
+        'bytes: while i < SIZEOF_LBIT_T {
+            in_bits |= (br.buf[br.pos + i] as u64) << (8 * i);
+            i += 1;
+        }
+        br.pos += (BITS >> 3) as usize;
+        let mut bits: u64 = in_bits.swap_bytes();
+        bits >>= 64 - BITS;
+        br.value = bits | (br.value << BITS);
+        br.bits += BITS;
+    } else {
+        vp8_load_final_bytes(br); // no need to be inlined
+    }
+}
+
+/// `VP8GetBit`: read a bit with proba 'prob'.
+pub fn vp8_get_bit(br: &mut VP8BitReader<'_>, prob: u32) -> u32
+    ensures { specs.GetsBit br.old prob br.new result }
+{
+    // Don't move this declaration! It makes a big speed difference to store
+    // 'range' *before* calling VP8LoadNewBytes(), even if this function doesn't
+    // alter br->range value.
+    let mut range: u32 = br.range;
+    if br.bits < 0 {
+        vp8_load_new_bytes(br);
+    }
+    let pos = br.bits as u32;
+    let split: u32 = (range * prob) >> 8;
+    let value: u32 = (br.value >> pos) as u32; // (range_t): the low 32 bits
+    let bit = value > split;
+    if bit {
+        range -= split;
+        br.value -= ((split + 1) as u64) << pos;
+    } else {
+        range = split + 1;
+    }
+    let shift = 7 ^ bits_log2_floor(range);
+    range <<= shift;
+    br.bits -= shift as i32;
+    br.range = range - 1;
+    bit as u32
+}
+
+/// `VP8GetSigned`: simplified version of VP8GetBit() for prob=0x80 (note shift is always 1
+/// here). Returns `v` or `-v`.
+///
+/// The C marks this function `WEBP_UBSAN_IGNORE_UNSIGNED_OVERFLOW`: its unsigned arithmetic
+/// wraps on purpose (`split - value`, `range += mask`, `value -= ..`), so those are
+/// `wrapping_*` here.
+pub fn vp8_get_signed(br: &mut VP8BitReader<'_>, v: i32) -> i32
+    ensures { specs.GetsSign br.old v br.new result }
+{
+    if br.bits < 0 {
+        vp8_load_new_bytes(br);
+    }
+    let pos = br.bits as u32;
+    let split: u32 = br.range >> 1;
+    let value: u32 = (br.value >> pos) as u32; // (range_t): the low 32 bits
+    let mask: i32 = (split.wrapping_sub(value) as i32) >> 31; // -1 or 0
+    br.bits -= 1;
+    br.range = br.range.wrapping_add(mask as u32);
+    br.range |= 1;
+    br.value = br.value.wrapping_sub((((split + 1) & (mask as u32)) as u64) << pos);
+    (v ^ mask) - mask
+}
+
+/// `VP8GetBitAlt`: an alternate version of `VP8GetBit`, which `GetCoeffsAlt` of
+/// `src/dec/vp8_dec.c` uses. (The plain C path never takes it: it needs `kSlowSSSE3`.)
+pub fn vp8_get_bit_alt(br: &mut VP8BitReader<'_>, prob: u32) -> u32 {
+    // Don't move this declaration! It makes a big speed difference to store
+    // 'range' *before* calling VP8LoadNewBytes(), even if this function doesn't
+    // alter br->range value.
+    let mut range: u32 = br.range;
+    if br.bits < 0 {
+        vp8_load_new_bytes(br);
+    }
+    let pos = br.bits as u32;
+    let split: u32 = (range * prob) >> 8;
+    let value: u32 = (br.value >> pos) as u32; // (range_t): the low 32 bits
+    let bit: u32;
+    if value > split {
+        range -= split + 1;
+        br.value -= ((split + 1) as u64) << pos;
+        bit = 1;
+    } else {
+        range = split;
+        bit = 0;
+    }
+    if range <= 0x7e {
+        let shift = K_VP8_LOG2_RANGE[range as usize];
+        range = K_VP8_NEW_RANGE[range as usize] as u32;
+        br.bits -= shift as i32;
+    }
+    br.range = range;
+    bit
+}

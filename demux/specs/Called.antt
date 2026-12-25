@@ -1,0 +1,107 @@
+-- The call of `webp_decode` that `webp_anim_decoder_get_next` makes for a frame: which frame, which bytes, which
+-- output buffer, and what the contract of `webp_decode` says of the buffer and the status that this very call left.
+
+from Rattle.dec_common.types use VP8StatusCode, WebPCspMode, WebPDecBuffer
+from Rattle.dec_webp.specs.FrameData use FrameLossless, FrameLossy
+from Rattle.dec_webp.specs.Into use LosslessOk
+from Rattle.dec_webp.types use webp_dec-WebPDecoderConfig as Config
+from Rattle.demux.specs.Quirks use key_of
+from Rattle.webp_lemmas.specs.BitLaws use Bytes
+from Rattle.demux.specs.Step use CanvasStep, passed, start_canvas
+from Rattle.demux.types use
+    anim_decode-WebPAnimDecoder as Decoder, demux-ChunkData as ChunkData, demux-Frame as Frame, demux-WebPIterator as Iter
+from RattleGenerated.Prelude use
+    Bool, List, Option, Some, [], cond, drop, length, ltb, min, take, true, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌≡◌, ◌≢◌
+from native.List use get_elem?
+
+-- ---- The demuxer's frame behind an iterator
+
+-- `SynthesizeFrame`: the iterator's fields are the frame's.
+abbrev pub FromFrame : Frame → Iter → Type 0
+FromFrame fr it =
+    (it.frame_num ≡ fr.frame_num) × (it.x_offset ≡ fr.x_offset) × (it.y_offset ≡ fr.y_offset)
+    × (it.width ≡ fr.width) × (it.height ≡ fr.height) × (it.has_alpha ≡ fr.has_alpha)
+    × (it.blend_method ≡ fr.blend_method) × (it.dispose_method ≡ fr.dispose_method)
+
+-- `GetFrame`: index `i` of `frames` holds a frame with number `n`.
+abbrev pub FrameAt : (frames : List Frame) (n i : ℕ) → Type 0
+FrameAt frames n i = (fr : Frame) × (get_elem? frames i ≡ Some fr) × (fr.frame_num ≡ n)
+
+-- `WebPDemuxGetFrame(dmux, n, iter)` when it succeeds: the iterator is of one of the demuxer's
+-- frames, the one with number `n` (`n = 0` asks for the last frame: then nothing is said of the
+-- number).
+abbrev pub IterFrame : (frames : List Frame) (n : ℕ) (it : Iter) → Type 0
+IterFrame frames n it =
+    (i : ℕ) × (fr : Frame) × (get_elem? frames i ≡ Some fr) × (n ≢ 0 → fr.frame_num ≡ n) × FromFrame fr it
+
+-- The frame's bytes in the file: from its 'ALPH' chunk, if it has one, to the end of its bitstream
+-- chunk.
+abbrev pub FragmentOf : Frame → (p n : ℕ) → Type 0
+FragmentOf fr p n =
+    (im al : ChunkData) × (get_elem? fr.img_components 0 ≡ Some im) × (get_elem? fr.img_components 1 ≡ Some al)
+    × (p ≡ cond (ltb 0 al.size) al.offset im.offset)
+    × (n ≡ im.size
+            + cond (ltb 0 al.size) (al.size + cond (ltb 0 im.offset) (im.offset - (al.offset + al.size)) 0) 0)
+
+abbrev pub IterReady : (frames : List Frame) (n : ℕ) (it : Iter) → Type 0
+IterReady frames n it =
+    (i : ℕ) × (fr : Frame) × (get_elem? frames i ≡ Some fr) × (n ≢ 0 → fr.frame_num ≡ n)
+    × FragmentOf fr it.fragment_offset it.fragment_size
+
+-- ---- The call
+
+-- `WebPDecode` paints RGBA into memory of the caller (`ApplyDecoderOptions`).
+abbrev pub PaintsRgba : Config → Type 0
+PaintsRgba cfg = (cfg.output.colorspace ≡ WebPCspMode.Rgba) × (cfg.is_external_memory ≡ true)
+
+-- The contract of `webp_decode`: what its clauses say of the bytes `d`, the configuration before (`cfg0`) and after
+-- (`cfg1`) and the status `r`. (This is the text of its `ensures`; a clause that is added there belongs here too.)
+abbrev pub DecodeAllows : (d : List ℕ) (cfg0 cfg1 : Config) → VP8StatusCode → Type 0
+DecodeAllows d cfg0 cfg1 r =
+    (cfg0.output.colorspace ≡ WebPCspMode.Rgba → LosslessOk d cfg0.is_external_memory cfg0.output r)
+    × (cfg0.output.colorspace ≡ WebPCspMode.Rgba
+        → FrameLossless d cfg0.is_external_memory cfg0.output cfg1.output r)
+    × (cfg0.output.colorspace ≡ WebPCspMode.Rgba → FrameLossy d cfg0.is_external_memory cfg0.output cfg1.output r)
+    × (cfg1.is_external_memory ≡ cfg0.is_external_memory)
+
+-- The bytes of the frame `it`.
+abbrev pub frame_bytes : Decoder → Iter → List ℕ
+frame_bytes old it = take it.fragment_size (drop it.fragment_offset old.demux.mem.buf.now)
+
+-- The output buffer for the frame `it`: the canvas's stride, and the bytes of the start canvas from the frame's
+-- offset on (`passed`, Step.antt).
+abbrev pub handed_config : Decoder → Iter → (key : Bool) → Config
+handed_config old it key =
+    let W = old.info.canvas_width in
+    let init = start_canvas key old.curr_frame old.prev_frame_disposed W old.info.canvas_height in
+    let off = it.y_offset * (W * 4) + it.x_offset * 4 in
+    let size = it.height * (W * 4) in
+    record old.config {
+      output = record old.config.output { stride = W * 4; rgba = passed init off (min size (length init - off)) size } }
+
+-- How many bytes of the buffer are in the canvas (`in_canvas` of the function).
+abbrev pub room_left : Decoder → Iter → (key : Bool) → ℕ
+room_left old it key =
+    let W = old.info.canvas_width in
+    min (it.height * (W * 4))
+      (length (start_canvas key old.curr_frame old.prev_frame_disposed W old.info.canvas_height)
+        - (it.y_offset * (W * 4) + it.x_offset * 4))
+
+-- The call of `webp_decode` for the next frame, in the decoder state `old`: `it` is the frame with the number
+-- `next_frame`, `key` the key-frame decision, `cfg1` the configuration and `r` the status that the call left.
+pub record DecodeCall (old : Decoder) (it : Iter) (key : Bool) (cfg1 : Config) (r : VP8StatusCode) : Type 0 where
+  pub frame : IterFrame old.demux.frames old.next_frame it
+  pub ready : IterReady old.demux.frames old.next_frame it
+  pub decided : key ≡ key_of it old.prev_iter old.prev_frame_was_keyframe old.info.canvas_width old.info.canvas_height
+  pub allows : DecodeAllows (frame_bytes old it) (handed_config old it key) cfg1 r
+  pub bytes : Bytes cfg1.output.rgba
+
+-- The clause `canvas` of `webp_anim_decoder_get_next`, for a successful call: the call of `webp_decode` returned OK,
+-- and the canvas is made from the very buffer that it left (`CanvasStep`, Step.antt). The configuration stays as it
+-- was left, without the buffer.
+abbrev pub DecodesFrame : (old new : Decoder) → Type 0
+DecodesFrame old new =
+    (cfg1 : Config) × DecodeCall old new.prev_iter new.prev_frame_was_keyframe cfg1 VP8StatusCode.Ok
+    × CanvasStep old.info.canvas_width old.info.canvas_height old.curr_frame old.prev_frame_disposed old.prev_iter
+        new.prev_iter new.prev_frame_was_keyframe cfg1.output.rgba new.curr_frame
+    × (new.config ≡ record cfg1 { output = record cfg1.output { rgba = [] } })

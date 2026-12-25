@@ -1,0 +1,142 @@
+-- `decode_into` and `webp_decode`: what the contracts of the headers, the buffer and the decoders give
+-- together, and what is still asked of the decoders.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.dec_common.types use VP8Io, VP8StatusCode, WebPCspMode, WebPDecBuffer
+from Rattle.dec_vp8l.types use vp8l_dec-VP8LDecoder as Decoder
+from Rattle.dec_webp.specs.Bitstream use Head
+from Rattle.dec_webp.specs.Buffer use Allocable, Allocates, Fresh, Usable, allocated_holds, new_buffer
+from Rattle.dec_webp.specs.Calls use AllTrue, Put, Puts, output_is_picture, packed_rows, picture, set_up, torn_down
+from Rattle.dec_webp.specs.Chunks use alpha_len, alpha_off
+from Rattle.dec_webp.specs.Decoded use lossless_head
+from Rattle.dec_webp.specs.Emit use RestKept, RowsAre
+from Rattle.dec_webp.specs.Features use HeadersRead
+from Rattle.dec_webp.specs.Headers use HeadersOf, Vp8xTen
+from Rattle.dec_webp.specs.Opening use FitsCanvas
+from Rattle.dec_webp.types use
+    webp_dec-WebPDecParams as Params, webp_dec-WebPHeaderStructure as Headers
+from Rattle.webp_spec.specs.Basic use RGBAImage
+from Rattle.webp_spec.specs.Bits use VP8, VP8L
+from Rattle.webp_spec.specs.Container use Chunk, Demux, Layout, VP8XInfo
+from Rattle.webp_spec.specs.Core use if◌then◌else◌, ◌>>=◌
+from Rattle.webp_spec.specs.Decode use argb_to_rgba, payload, set_alpha
+from Rattle.webp_spec.specs.Lossless use Image, Transform
+use Rattle.webp_spec.specs.Lossless
+from Rattle.webp_spec_vp8.specs.Frame use Frame
+from Rattle.webp_spec_vp8.specs.ToRGBA use frame_to_rgba
+from native.List use drop-take, get_or, length-replicate
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The colorspace that the port writes.
+abbrev pub mode_rgba : WebPCspMode
+mode_rgba = WebPCspMode.Rgba
+
+-- ---- The bytes for the decoders
+
+-- For a still image of the specification the alpha data are the payload of its 'ALPH' chunk, and there
+-- are none without one.
+abbrev pub GivesAlpha : (d : List ℕ) (alpha : Option (List ℕ)) → Type 0
+GivesAlpha d alpha =
+    (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk) → Demux d (Layout.still vp8x alph bits)
+    → Vp8xTen d → alpha ≡ elim alph [ None ↦ None | Some a ↦ Some (payload d a) ]
+
+pub gives_alpha : (d : List ℕ) (h : Headers) (r : VP8StatusCode) (alpha : Option (List ℕ)) → HeadersRead d h r
+    → r ≡ VP8StatusCode.Ok
+    → alpha ≡ elim h.alpha_data [ None ↦ None | Some p ↦ Some (drop p (take (p + h.alpha_data_size) d)) ]
+    → GivesAlpha d alpha
+gives_alpha d h r alpha read ok cut vp8x None bits dm ten =
+    let of : HeadersOf d None bits h = (read (Layout.still vp8x None bits) dm ten).0 ok in
+    cut ∙ ap (λ o. elim o as (λ _. Option (List ℕ)) [ None ↦ None | Some p ↦ Some (drop p (take (p + h.alpha_data_size) d)) ]) of.3
+gives_alpha d h r alpha read ok cut vp8x (Some a) bits dm ten =
+    let of : HeadersOf d (Some a) bits h = (read (Layout.still vp8x (Some a) bits) dm ten).0 ok in
+    cut
+    ∙ ap (λ o. elim o as (λ _. Option (List ℕ)) [ None ↦ None | Some p ↦ Some (drop p (take (p + h.alpha_data_size) d)) ]) of.3
+    ∙ ap (λ s. Some (drop a.off (take (a.off + s) d))) of.4
+    ∙ ap (λ l. Some l) (drop-take a.off (a.off + a.size) d)
+
+-- NAMED HYPOTHESIS: the output can take the picture. Either the library allocates the buffer and the
+-- picture is within its limits, or the buffer is there and large enough.
+abbrev pub Provided : (external : Bool) (b : WebPDecBuffer) (w h : ℕ) → Type 0
+Provided external b w h =
+    (Fresh external b × Allocable w h)
+    ⊎ (((external ≡ true) ⊎ (1 ≤ length b.rgba)) × (1 ≤ h) × Usable w h b.stride b.rgba)
+
+pub provided_ok : (w h : ℕ) (external : Bool) (b0 b1 : WebPDecBuffer) (r : VP8StatusCode)
+    → Allocates w h external b0 b1 r → Provided external b0 w h → r ≡ VP8StatusCode.Ok
+provided_ok w h external b0 b1 r post room =
+    elim room [ inl fresh ↦ (post.0 fresh.0).0.1 fresh.1 | inr given ↦ (post.1 given.0).0.1 (given.1, given.2) ]
+
+-- A lossless still image of the specification is decoded with status OK.
+abbrev pub LosslessOk : (d : List ℕ) (external : Bool) (b : WebPDecBuffer) → VP8StatusCode → Type 0
+LosslessOk d external b r =
+    (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk) (img : Image)
+    → Demux d (Layout.still vp8x alph bits) → Vp8xTen d → bits.tag ≡ VP8L
+    → Lossless.decode (payload d bits) ≡ Some img → FitsCanvas vp8x img.width img.height
+    → Provided external b img.width img.height → r ≡ VP8StatusCode.Ok
+
+-- The headers of such an image: status OK and the lossless branch.
+pub lossless_headers : (d : List ℕ) (h : Headers) (r : VP8StatusCode) → HeadersRead d h r
+    → (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk) (img : Image)
+    → Demux d (Layout.still vp8x alph bits) → Vp8xTen d → bits.tag ≡ VP8L
+    → Lossless.decode (payload d bits) ≡ Some img → FitsCanvas vp8x img.width img.height
+    → (r ≡ VP8StatusCode.Ok) × (h.is_lossless ≡ true)
+lossless_headers d h r read vp8x alph bits img dm ten tag decodes fits =
+    let both = read (Layout.still vp8x alph bits) dm ten in
+    let head : Head bits.tag (payload d bits) img.width img.height img.alpha_hint =
+        inl (tag, lossless_head (payload d bits) img decodes) in
+    let ok = both.1 img.width img.height img.alpha_hint head fits in
+    let of : HeadersOf d alph bits h = both.0 ok in
+    let t : eqb bits.tag VP8L ≡ true = ap (λ n. eqb n VP8L) tag in
+    (ok, of.2 ∙ t)
+
+-- ---- The output, from what the decoders are asked for
+
+-- What `decode_into` asks of the lossy decoder for a payload `pay` and alpha data `alpha`: the frame and
+-- the plane are those of the specification (`f`, `plane`), and `vp8_decode` called `setup` (which left
+-- `io`), then `put` for the rows in the calls `calls`, then `teardown`.
+pub record LossyRun (f : Frame) (plane : Option (List ℕ)) (p0 p1 : Params) : Type 0 where
+  pub io : VP8Io
+  pub fancy : io.fancy_upsampling ≡ true
+  pub calls : List Put
+  pub last : Params
+  pub puts : Puts f plane (set_up io p0) 0 calls last
+  pub torn : p1 ≡ torn_down last
+
+-- With it and an accepted buffer, the buffer holds the specification's picture in its rows, and the other
+-- bytes are as they were.
+pub lossy_output : (f : Frame) (plane : Option (List ℕ)) (external : Bool) (b0 : WebPDecBuffer) (p0 p1 : Params)
+    (r : VP8StatusCode) → Allocates f.width f.height external b0 p0.output r → r ≡ VP8StatusCode.Ok
+    → LossyRun f plane p0 p1
+    → (p1.output ≡ record p0.output { rgba = p1.output.rgba }) × (p1.status ≡ VP8StatusCode.Ok)
+      × RowsAre p1.output.rgba (picture f plane) p0.output.stride f.width 0 f.height
+      × RestKept p0.output.rgba p1.output.rgba p0.output.stride f.width 0 f.height
+lossy_output f plane external b0 p0 p1 r post ok run =
+    let held = allocated_holds f.width f.height external b0 p0.output r post ok in
+    let all = output_is_picture f plane run.io p0 run.calls run.last held.2 run.fancy held.3.1 run.puts in
+    let out : p1.output ≡ run.last.output = ap (λ p. p.output) run.torn in
+    let l : p1.output.rgba ≡ run.last.output.rgba = ap (λ b. b.rgba) out in
+    ( out ∙ all.1 ∙ ap (λ l. record p0.output { rgba = l }) (sym l), ap (λ p. p.status) run.torn ∙ all.4
+    , subst (λ l. RowsAre l (picture f plane) p0.output.stride f.width 0 f.height) (sym l) all.2
+    , subst (λ l. RestKept p0.output.rgba l p0.output.stride f.width 0 f.height) (sym l) all.3 )
+
+-- Into a buffer that the library allocates: the whole buffer is the specification's picture.
+pub lossy_fresh : (f : Frame) (plane : Option (List ℕ)) (external : Bool) (b0 : WebPDecBuffer) (p0 p1 : Params)
+    (r : VP8StatusCode) → Fresh external b0 → Allocates f.width f.height external b0 p0.output r
+    → r ≡ VP8StatusCode.Ok → LossyRun f plane p0 p1
+    → p1.output ≡ record b0 { width = f.width; height = f.height; stride = 4 * f.width; rgba = picture f plane }
+lossy_fresh f plane external b0 p0 p1 r fresh post ok run =
+    let out = lossy_output f plane external b0 p0 p1 r post ok run in
+    let is : p0.output ≡ new_buffer b0 f.width f.height = (post.0 fresh).1 ok in
+    let size : Allocable f.width f.height = (post.0 fresh).0.0 ok in
+    let s : p0.output.stride ≡ 4 * f.width = ap (λ b. b.stride) is in
+    let len : length p1.output.rgba ≡ 4 * f.width * f.height =
+        out.3.0 ∙ ap (λ b. length b.rgba) is ∙ length-replicate {A = ℕ} (4 * f.width * f.height) 0 in
+    let whole : p1.output.rgba ≡ picture f plane =
+        packed_rows f plane p1.output.rgba size.0 size.1 len
+          (subst (λ s. RowsAre p1.output.rgba (picture f plane) s f.width 0 f.height) s out.2) in
+    out.0 ∙ ap (λ b. record b { rgba = p1.output.rgba }) is
+    ∙ ap (λ l. record b0 { width = f.width; height = f.height; stride = 4 * f.width; rgba = l }) whole

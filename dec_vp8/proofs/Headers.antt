@@ -1,0 +1,662 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Headers ⦃this_target : ThisTarget⦄ where
+
+-- `VP8GetHeaders`: every early return contradicts a hypothesis, and the last return is the chain of
+-- the parsers (`to_filter`, `to_parts`, `to_end` in specs/Headers.antt).
+
+from Rattle.dec_vp8.crate.needs use
+    tree_dec-vp8_reset_proba-returns-goal, vp8_dec-reset_segment_header-returns-goal, vp8_dec-vp8_get_headers-returns-goal,
+    vp8_dec-vp8_get_headers-returns-clause-sizes-goal,
+    vp8_dec-vp8_get_headers-returns-then-len-lt4-goal,
+    vp8_dec-vp8_get_headers-returns-then-profile-gt3-goal,
+    vp8_dec-vp8_get_headers-returns-then-not-show-goal,
+    vp8_dec-vp8_get_headers-returns-then-len-lt7-goal,
+    vp8_dec-vp8_get_headers-returns-then-not-vp8_check_signature-goal,
+    vp8_dec-vp8_get_headers-returns-then-partition_length-len-goal,
+    vp8_dec-vp8_get_headers-returns-then-not-vp8_init_bit_reader-goal,
+    vp8_dec-vp8_get_headers-returns-then-not-parse_segment_header-goal,
+    vp8_dec-vp8_get_headers-returns-then-not-parse_filter_header-goal,
+    vp8_dec-vp8_get_headers-returns-then-not-status_is_ok-goal,
+    vp8_dec-vp8_get_headers-returns-then-not-key_frame-goal
+from Rattle.dec_vp8.specs.Headers use
+    Accepted, FirstPart, GetsHeaders, HeadFacts, SameHeaders, accepted, built, d_parts, first_part, head_facts, opens,
+    at_start, goes_end, goes_filter, goes_parts, goes_segment, last_filter, last_parts, last_quant, refused, refused_open, reset_segment, reset_segments, rest_part, signed, to_end, to_filter, to_parts
+from Rattle.dec_vp8.specs.Info use Bytes, IsSignature, byte_is, height_of, tag_of, width_of
+from Rattle.dec_vp8.specs.Filter use FilterVals, FreshDeltas, ParsesFilter
+from Rattle.dec_vp8.specs.Segment use ParsesSegment, SegVals
+from Rattle.dec_vp8.specs.Partitions use LastNotEmpty, NoFirstFF, ParsesPartitions, SameParts
+from Rattle.dec_vp8.specs.Quant use Dequants, ParsesQuant, still_open
+from Rattle.dec_vp8.specs.Proba use ParsesProba
+from Rattle.dec_vp8.specs.Dry use Dry, not_both
+from Rattle.webp_spec_vp8.specs.Dixie use Headers
+from Rattle.dec_vp8.specs.Residuals use AllProbs
+from Rattle.webp_spec_vp8.specs.BoolDecoder use byte_at
+from Rattle.utils_vp8.specs use GetsOne, Inits, Part, Rel
+from Rattle.utils_vp8.types use bit_reader_utils-VP8BitReader as VP8BitReader
+from Rattle.dec_common.types use VP8StatusCode
+from Rattle.core.specs.Lemmas.Auto use auto
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, get_or-drop, length-drop, lengths, replicate, set
+from native.Bits use bit_and-two-pow-sub-one
+from std.Path use ap, subst, sym, ◌∙◌
+
+shut_is : (x : Bool) → false ≡ not x → x ≡ true
+shut_is true e = refl
+shut_is false e = absurd (grind (e))
+
+pic_is : (dat buf : List ℕ) (hi lo j k : ℕ) → buf ≡ drop 3 dat → get_elem? buf j ≡ Some hi → get_elem? buf k ≡ Some lo
+    → bit_and (bit_or (hi * 2 ^ 8 % 2 ^ 32) lo) 16383 % 2 ^ 16
+      ≡ bit_and (bit_or (byte_at dat (3 + j) * 2 ^ 8 % 2 ^ 32) (byte_at dat (3 + k))) 16383
+pic_is dat buf hi lo j k is a b =
+    let h : hi ≡ byte_at dat (3 + j) = byte_is buf j hi a ∙ ap (λ l. byte_at l j) is ∙ get_or-drop 3 dat j 0 in
+    let l : lo ≡ byte_at dat (3 + k) = byte_is buf k lo b ∙ ap (λ l. byte_at l k) is ∙ get_or-drop 3 dat k 0 in
+    let x = bit_or (hi * 2 ^ 8 % 2 ^ 32) lo in
+    let small : bit_and x 16383 % 2 ^ 16 ≡ bit_and x 16383 = omega (bit_and-two-pow-sub-one 14 x) in
+    small ∙ ap (λ t. bit_and (bit_or (t * 2 ^ 8 % 2 ^ 32) lo) 16383) h
+    ∙ ap (λ t. bit_and (bit_or (byte_at dat (3 + j) * 2 ^ 8 % 2 ^ 32) t) 16383) l
+
+tr : {A : Type 0} (P : A → Type 0) {x y : A} → x ≡ y → P y → P x
+tr P e p = subst P (sym e) p
+
+pub tree_dec-vp8_reset_proba-returns {𝓁} : tree_dec-vp8_reset_proba-returns-goal {𝓁}
+unfolding replicate
+tree_dec-vp8_reset_proba-returns known = known.end-proba
+
+pub vp8_dec-reset_segment_header-returns {𝓁} : vp8_dec-reset_segment_header-returns-goal {𝓁}
+unfolding replicate
+vp8_dec-reset_segment_header-returns known = known.end-hdr
+
+pub vp8_dec-vp8_get_headers-returns-then-len-lt4 {𝓁} : vp8_dec-vp8_get_headers-returns-then-len-lt4-goal {𝓁}
+vp8_dec-vp8_get_headers-returns-then-len-lt4 known =
+    let dat = known.args.data.now in
+    let bytes : Bytes dat = λ i lt. known.ranges.data-items i (byte_at dat i) (get_elem?-eq-get_or dat 0 lt) in
+    subst (λ r. GetsHeaders known.args.dec.old dat known.args.dec.new r) (sym known.vp8_set_error.ensures.value)
+      (refused known.args.dec.old known.args.dec.new dat bytes
+        (λ H acc hf fresh no_ff parts_ff last.
+          absurd (omega (hf.4, known.if-len-lt4.is, known.len.ensures.value))))
+
+pub vp8_dec-vp8_get_headers-returns-then-profile-gt3 {𝓁} : vp8_dec-vp8_get_headers-returns-then-profile-gt3-goal {𝓁}
+vp8_dec-vp8_get_headers-returns-then-profile-gt3 known =
+    let dat = known.args.data.now in
+    let bytes : Bytes dat = λ i lt. known.ranges.data-items i (byte_at dat i) (get_elem?-eq-get_or dat 0 lt) in
+    let tag : known.bits.result ≡ tag_of (byte_at dat) =
+        known.bits.is
+        ∙ ap (λ x. bit_or (bit_or x (known.element-buf-2.value * 2 ^ 8 % 2 ^ 32)) (known.element-buf-3.value * 2 ^ 16 % 2 ^ 32))
+            (byte_is dat 0 _ known.element-buf.is)
+        ∙ ap (λ x. bit_or (bit_or (byte_at dat 0) (x * 2 ^ 8 % 2 ^ 32)) (known.element-buf-3.value * 2 ^ 16 % 2 ^ 32))
+            (byte_is dat 1 _ known.element-buf-2.is)
+        ∙ ap (λ x. bit_or (bit_or (byte_at dat 0) (byte_at dat 1 * 2 ^ 8 % 2 ^ 32)) (x * 2 ^ 16 % 2 ^ 32))
+            (byte_is dat 2 _ known.element-buf-3.is) in
+    subst (λ r. GetsHeaders known.args.dec.old dat known.args.dec.new r) (sym known.vp8_set_error-then-profile-gt3.ensures.value)
+      (refused known.args.dec.old known.args.dec.new dat bytes
+        (λ H acc hf fresh no_ff parts_ff last.
+          absurd (omega (hf.0.4, known.if-profile-gt3.is, ap (λ x. bit_and (x / 2 ^ 1) 7) tag))))
+
+pub vp8_dec-vp8_get_headers-returns-then-not-show {𝓁} : vp8_dec-vp8_get_headers-returns-then-not-show-goal {𝓁}
+vp8_dec-vp8_get_headers-returns-then-not-show known =
+    let dat = known.args.data.now in
+    let bytes : Bytes dat = λ i lt. known.ranges.data-items i (byte_at dat i) (get_elem?-eq-get_or dat 0 lt) in
+    let tag : known.bits.result ≡ tag_of (byte_at dat) =
+        known.bits.is
+        ∙ ap (λ x. bit_or (bit_or x (known.element-buf-2.value * 2 ^ 8 % 2 ^ 32)) (known.element-buf-3.value * 2 ^ 16 % 2 ^ 32))
+            (byte_is dat 0 _ known.element-buf.is)
+        ∙ ap (λ x. bit_or (bit_or (byte_at dat 0) (x * 2 ^ 8 % 2 ^ 32)) (known.element-buf-3.value * 2 ^ 16 % 2 ^ 32))
+            (byte_is dat 1 _ known.element-buf-2.is)
+        ∙ ap (λ x. bit_or (bit_or (byte_at dat 0) (byte_at dat 1 * 2 ^ 8 % 2 ^ 32)) (x * 2 ^ 16 % 2 ^ 32))
+            (byte_is dat 2 _ known.element-buf-3.is) in
+    subst (λ r. GetsHeaders known.args.dec.old dat known.args.dec.new r) (sym known.vp8_set_error-then-not-show.ensures.value)
+      (refused known.args.dec.old known.args.dec.new dat bytes
+        (λ H acc hf fresh no_ff parts_ff last.
+          hf.0.5 (sym (ap (λ x. bit_and (x / 2 ^ 4) 1) tag) ∙ known.if-not-show.is)))
+
+pub vp8_dec-vp8_get_headers-returns-then-len-lt7 {𝓁} : vp8_dec-vp8_get_headers-returns-then-len-lt7-goal {𝓁}
+vp8_dec-vp8_get_headers-returns-then-len-lt7 known =
+    let dat = known.args.data.now in
+    let bytes : Bytes dat = λ i lt. known.ranges.data-items i (byte_at dat i) (get_elem?-eq-get_or dat 0 lt) in
+    let tag : known.bits.result ≡ tag_of (byte_at dat) =
+        known.bits.is
+        ∙ ap (λ x. bit_or (bit_or x (known.element-buf-2.value * 2 ^ 8 % 2 ^ 32)) (known.element-buf-3.value * 2 ^ 16 % 2 ^ 32))
+            (byte_is dat 0 _ known.element-buf.is)
+        ∙ ap (λ x. bit_or (bit_or (byte_at dat 0) (x * 2 ^ 8 % 2 ^ 32)) (known.element-buf-3.value * 2 ^ 16 % 2 ^ 32))
+            (byte_is dat 1 _ known.element-buf-2.is)
+        ∙ ap (λ x. bit_or (bit_or (byte_at dat 0) (byte_at dat 1 * 2 ^ 8 % 2 ^ 32)) (x * 2 ^ 16 % 2 ^ 32))
+            (byte_is dat 2 _ known.element-buf-3.is) in
+    let buf3 : known.checked_subslice-buf.result.now ≡ drop 3 dat = known.checked_subslice-buf.ensures.picks in
+    subst (λ r. GetsHeaders known.args.dec.old dat known.args.dec.new r) (sym known.vp8_set_error-then-len-lt7.ensures.value)
+      (refused known.args.dec.old known.args.dec.new dat bytes
+        (λ H acc hf fresh no_ff parts_ff last.
+          absurd (omega (hf.4, known.if-len-lt7.is, known.len-then-key_frame.ensures.value, ap length buf3, length-drop 3 dat))))
+
+pub vp8_dec-vp8_get_headers-returns-then-not-vp8_check_signature {𝓁} : vp8_dec-vp8_get_headers-returns-then-not-vp8_check_signature-goal {𝓁}
+vp8_dec-vp8_get_headers-returns-then-not-vp8_check_signature known =
+    let dat = known.args.data.now in
+    let bytes : Bytes dat = λ i lt. known.ranges.data-items i (byte_at dat i) (get_elem?-eq-get_or dat 0 lt) in
+    let tag : known.bits.result ≡ tag_of (byte_at dat) =
+        known.bits.is
+        ∙ ap (λ x. bit_or (bit_or x (known.element-buf-2.value * 2 ^ 8 % 2 ^ 32)) (known.element-buf-3.value * 2 ^ 16 % 2 ^ 32))
+            (byte_is dat 0 _ known.element-buf.is)
+        ∙ ap (λ x. bit_or (bit_or (byte_at dat 0) (x * 2 ^ 8 % 2 ^ 32)) (known.element-buf-3.value * 2 ^ 16 % 2 ^ 32))
+            (byte_is dat 1 _ known.element-buf-2.is)
+        ∙ ap (λ x. bit_or (bit_or (byte_at dat 0) (byte_at dat 1 * 2 ^ 8 % 2 ^ 32)) (x * 2 ^ 16 % 2 ^ 32))
+            (byte_is dat 2 _ known.element-buf-3.is) in
+    let buf3 : known.checked_subslice-buf.result.now ≡ drop 3 dat = known.checked_subslice-buf.ensures.picks in
+    subst (λ r. GetsHeaders known.args.dec.old dat known.args.dec.new r) (sym known.vp8_set_error-then-not-vp8_check_signature.ensures.value)
+      (refused known.args.dec.old known.args.dec.new dat bytes
+        (λ H acc hf fresh no_ff parts_ff last.
+          signed dat known.checked_subslice-buf.result.now buf3 (omega (hf.4)) hf.0
+            (subst (λ r. IsSignature known.checked_subslice-buf.result.now r) known.if-not-vp8_check_signature.is
+              known.vp8_check_signature.ensures.value)))
+
+pub vp8_dec-vp8_get_headers-returns-then-partition_length-len {𝓁} : vp8_dec-vp8_get_headers-returns-then-partition_length-len-goal {𝓁}
+vp8_dec-vp8_get_headers-returns-then-partition_length-len known =
+    let dat = known.args.data.now in
+    let bytes : Bytes dat = λ i lt. known.ranges.data-items i (byte_at dat i) (get_elem?-eq-get_or dat 0 lt) in
+    let tag : known.bits.result ≡ tag_of (byte_at dat) =
+        known.bits.is
+        ∙ ap (λ x. bit_or (bit_or x (known.element-buf-2.value * 2 ^ 8 % 2 ^ 32)) (known.element-buf-3.value * 2 ^ 16 % 2 ^ 32))
+            (byte_is dat 0 _ known.element-buf.is)
+        ∙ ap (λ x. bit_or (bit_or (byte_at dat 0) (x * 2 ^ 8 % 2 ^ 32)) (known.element-buf-3.value * 2 ^ 16 % 2 ^ 32))
+            (byte_is dat 1 _ known.element-buf-2.is)
+        ∙ ap (λ x. bit_or (bit_or (byte_at dat 0) (byte_at dat 1 * 2 ^ 8 % 2 ^ 32)) (x * 2 ^ 16 % 2 ^ 32))
+            (byte_is dat 2 _ known.element-buf-3.is) in
+    let buf3 : known.checked_subslice-buf.result.now ≡ drop 3 dat = known.checked_subslice-buf.ensures.picks in
+    subst (λ r. GetsHeaders known.args.dec.old dat known.args.dec.new r) (sym known.vp8_set_error-then-partition_length-len.ensures.value)
+      (refused known.args.dec.old known.args.dec.new dat bytes
+        (λ H acc hf fresh no_ff parts_ff last.
+          let key0 : bit_and known.bits.result 1 ≡ 0 = ap (λ x. bit_and x 1) tag ∙ hf.0.3 in
+          let size : known.partition_length.result ≡ H.hdr.part0_sz =
+              known.partition_length.is ∙ ap (λ x. x / 2 ^ 5) tag ∙ sym hf.3 in
+          let key : (known.if-key_frame.buf.now ≡ drop 7 (drop 3 dat)) × (known.if-key_frame.dec-segment_hdr ≡ reset_segment)
+          × (known.if-key_frame.dec-proba.segments ≡ reset_segments) =
+              elim known.if-key_frame.branch [
+                inl way ↦ ( ap (λ b. b.now) way.buf-is ∙ way.checked_subslice-buf-then-key_frame.ensures.picks ∙ ap (drop 7) buf3
+            , way.dec-segment_hdr-is ∙ way.reset_segment_header.ensures.value
+            , ap (λ p. p.segments) (way.dec-proba-is ∙ way.vp8_reset_proba.ensures.value) )
+              | inr way ↦ absurd (way.if-key_frame.is key0)
+              ] in
+          let fits : known.partition_length.result + 10 < length dat = omega (hf.4, size) in
+          absurd (omega (known.if-partition_length-len.is, known.len-2.ensures.value, fits, ap length key.0,
+            length-drop 7 (drop 3 dat), length-drop 3 dat))))
+
+pub vp8_dec-vp8_get_headers-returns-then-not-vp8_init_bit_reader {𝓁} : vp8_dec-vp8_get_headers-returns-then-not-vp8_init_bit_reader-goal {𝓁}
+vp8_dec-vp8_get_headers-returns-then-not-vp8_init_bit_reader known =
+    let dat = known.args.data.now in
+    let bytes : Bytes dat = λ i lt. known.ranges.data-items i (byte_at dat i) (get_elem?-eq-get_or dat 0 lt) in
+    let tag : known.bits.result ≡ tag_of (byte_at dat) =
+        known.bits.is
+        ∙ ap (λ x. bit_or (bit_or x (known.element-buf-2.value * 2 ^ 8 % 2 ^ 32)) (known.element-buf-3.value * 2 ^ 16 % 2 ^ 32))
+            (byte_is dat 0 _ known.element-buf.is)
+        ∙ ap (λ x. bit_or (bit_or (byte_at dat 0) (x * 2 ^ 8 % 2 ^ 32)) (known.element-buf-3.value * 2 ^ 16 % 2 ^ 32))
+            (byte_is dat 1 _ known.element-buf-2.is)
+        ∙ ap (λ x. bit_or (bit_or (byte_at dat 0) (byte_at dat 1 * 2 ^ 8 % 2 ^ 32)) (x * 2 ^ 16 % 2 ^ 32))
+            (byte_is dat 2 _ known.element-buf-3.is) in
+    let buf3 : known.checked_subslice-buf.result.now ≡ drop 3 dat = known.checked_subslice-buf.ensures.picks in
+    subst (λ r. GetsHeaders known.args.dec.old dat known.args.dec.new r) (sym known.vp8_set_error-then-not-vp8_init_bit_reader.ensures.value)
+      (refused known.args.dec.old known.args.dec.new dat bytes
+        (λ H acc hf fresh no_ff parts_ff last.
+          let key0 : bit_and known.bits.result 1 ≡ 0 = ap (λ x. bit_and x 1) tag ∙ hf.0.3 in
+          let size : known.partition_length.result ≡ H.hdr.part0_sz =
+              known.partition_length.is ∙ ap (λ x. x / 2 ^ 5) tag ∙ sym hf.3 in
+          let key : (known.if-key_frame.buf.now ≡ drop 7 (drop 3 dat)) × (known.if-key_frame.dec-segment_hdr ≡ reset_segment)
+          × (known.if-key_frame.dec-proba.segments ≡ reset_segments) =
+              elim known.if-key_frame.branch [
+                inl way ↦ ( ap (λ b. b.now) way.buf-is ∙ way.checked_subslice-buf-then-key_frame.ensures.picks ∙ ap (drop 7) buf3
+            , way.dec-segment_hdr-is ∙ way.reset_segment_header.ensures.value
+            , ap (λ p. p.segments) (way.dec-proba-is ∙ way.vp8_reset_proba.ensures.value) )
+              | inr way ↦ absurd (way.if-key_frame.is key0)
+              ] in
+          let fits : known.partition_length.result + 10 < length dat = omega (hf.4, size) in
+          let first = first_part dat known.if-key_frame.buf.now known.checked_subslice.result.now known.partition_length.result
+              key.0 known.checked_subslice.ensures.picks fits in
+          opens dat known.checked_subslice.result.now known.partition_length.result known.borrow-vp8_init_bit_reader.new
+            bytes first fits
+            (subst (λ r. Inits known.checked_subslice.result.now known.borrow-vp8_init_bit_reader.new r)
+              known.if-not-vp8_init_bit_reader.is known.vp8_init_bit_reader.ensures.value)
+            (λ two. no_ff (omega (two, size)))))
+
+pub vp8_dec-vp8_get_headers-returns-then-not-parse_segment_header {𝓁} : vp8_dec-vp8_get_headers-returns-then-not-parse_segment_header-goal {𝓁}
+vp8_dec-vp8_get_headers-returns-then-not-parse_segment_header known =
+    let dat = known.args.data.now in
+    let bytes : Bytes dat = λ i lt. known.ranges.data-items i (byte_at dat i) (get_elem?-eq-get_or dat 0 lt) in
+    let tag : known.bits.result ≡ tag_of (byte_at dat) =
+        known.bits.is
+        ∙ ap (λ x. bit_or (bit_or x (known.element-buf-2.value * 2 ^ 8 % 2 ^ 32)) (known.element-buf-3.value * 2 ^ 16 % 2 ^ 32))
+            (byte_is dat 0 _ known.element-buf.is)
+        ∙ ap (λ x. bit_or (bit_or (byte_at dat 0) (x * 2 ^ 8 % 2 ^ 32)) (known.element-buf-3.value * 2 ^ 16 % 2 ^ 32))
+            (byte_is dat 1 _ known.element-buf-2.is)
+        ∙ ap (λ x. bit_or (bit_or (byte_at dat 0) (byte_at dat 1 * 2 ^ 8 % 2 ^ 32)) (x * 2 ^ 16 % 2 ^ 32))
+            (byte_is dat 2 _ known.element-buf-3.is) in
+    let buf3 : known.checked_subslice-buf.result.now ≡ drop 3 dat = known.checked_subslice-buf.ensures.picks in
+    subst (λ r. GetsHeaders known.args.dec.old dat known.args.dec.new r) (sym known.vp8_set_error-then-not-parse_segment_header.ensures.value)
+      (refused_open known.args.dec.old known.args.dec.new dat bytes
+        (λ H acc hf fresh.
+          let key0 : bit_and known.bits.result 1 ≡ 0 = ap (λ x. bit_and x 1) tag ∙ hf.0.3 in
+          let size : known.partition_length.result ≡ H.hdr.part0_sz =
+              known.partition_length.is ∙ ap (λ x. x / 2 ^ 5) tag ∙ sym hf.3 in
+          let key : (known.if-key_frame.buf.now ≡ drop 7 (drop 3 dat)) × (known.if-key_frame.dec-segment_hdr ≡ reset_segment)
+          × (known.if-key_frame.dec-proba.segments ≡ reset_segments) =
+              elim known.if-key_frame.branch [
+                inl way ↦ ( ap (λ b. b.now) way.buf-is ∙ way.checked_subslice-buf-then-key_frame.ensures.picks ∙ ap (drop 7) buf3
+            , way.dec-segment_hdr-is ∙ way.reset_segment_header.ensures.value
+            , ap (λ p. p.segments) (way.dec-proba-is ∙ way.vp8_reset_proba.ensures.value) )
+              | inr way ↦ absurd (way.if-key_frame.is key0)
+              ] in
+          let fits : known.partition_length.result + 10 < length dat = omega (hf.4, size) in
+          let first = first_part dat known.if-key_frame.buf.now known.checked_subslice.result.now known.partition_length.result
+              key.0 known.checked_subslice.ensures.picks fits in
+          let size' : known.partition_length.result ≡ acc.0.part0_sz = size ∙ sym (ap (λ x. x.hdr.part0_sz) acc.7) in
+          let first' : FirstPart dat known.checked_subslice.result.now acc.0.part0_sz =
+              subst (λ n. FirstPart dat known.checked_subslice.result.now n) size' first in
+          let init : Inits known.checked_subslice.result.now known.borrow-vp8_init_bit_reader.new true =
+              subst (λ r. Inits known.checked_subslice.result.now known.borrow-vp8_init_bit_reader.new r)
+                known.if-not-vp8_init_bit_reader.is known.vp8_init_bit_reader.ensures.value in
+          let gets : (b1 : VP8BitReader) × (c1 : ℕ) × (c2 : ℕ) × GetsOne known.borrow-vp8_init_bit_reader.new b1 c1
+                × GetsOne b1 known.if-key_frame-2.dec-br c2 =
+              elim known.if-key_frame-2.branch [
+                inl way ↦
+                  ( way.borrow-vp8_get.new, way.vp8_get.result, way.vp8_get-then-key_frame.result, way.vp8_get.ensures.value
+                  , subst (λ b. GetsOne way.borrow-vp8_get.new b way.vp8_get-then-key_frame.result) (sym way.dec-br-is)
+                      way.vp8_get-then-key_frame.ensures.value )
+              | inr way ↦ absurd (way.if-key_frame-2.is key0)
+              ] in
+          ( (λ open_ parts_ff last. absurd (not_both known.borrow-parse_segment_header.new.eof (sym (ap (λ d. d.br.eof) known.vp8_set_error-then-not-parse_segment_header.ensures.kept) ∙ open_)
+                (shut_is known.borrow-parse_segment_header.new.eof (sym known.if-not-parse_segment_header.is ∙ known.parse_segment_header.ensures.value.2))))
+          , (λ some shut.
+              let g3 = goes_segment dat known.checked_subslice.result.now known.borrow-vp8_init_bit_reader.new gets.0
+                  known.if-key_frame-2.dec-br known.borrow-parse_segment_header.new gets.1 gets.2 known.if-key_frame.dec-segment_hdr
+                  known.borrow-parse_segment_header-2.new known.if-key_frame.dec-proba.segments
+                  known.borrow-parse_segment_header-3.new.segments known.parse_segment_header.result acc.0 gets.3 gets.4
+                  known.parse_segment_header.ensures.value in
+              let begins = at_start dat known.checked_subslice.result.now acc.0 known.borrow-vp8_init_bit_reader.new first' init (omega (some, size, size')) in
+              last_filter dat H acc
+                ((g3.1 begins.1).1 begins.0 (sym (ap (λ d. d.br.eof) known.vp8_set_error-then-not-parse_segment_header.ensures.kept) ∙ shut))) )))
+
+pub vp8_dec-vp8_get_headers-returns-then-not-parse_filter_header {𝓁} : vp8_dec-vp8_get_headers-returns-then-not-parse_filter_header-goal {𝓁}
+vp8_dec-vp8_get_headers-returns-then-not-parse_filter_header known =
+    let dat = known.args.data.now in
+    let bytes : Bytes dat = λ i lt. known.ranges.data-items i (byte_at dat i) (get_elem?-eq-get_or dat 0 lt) in
+    let tag : known.bits.result ≡ tag_of (byte_at dat) =
+        known.bits.is
+        ∙ ap (λ x. bit_or (bit_or x (known.element-buf-2.value * 2 ^ 8 % 2 ^ 32)) (known.element-buf-3.value * 2 ^ 16 % 2 ^ 32))
+            (byte_is dat 0 _ known.element-buf.is)
+        ∙ ap (λ x. bit_or (bit_or (byte_at dat 0) (x * 2 ^ 8 % 2 ^ 32)) (known.element-buf-3.value * 2 ^ 16 % 2 ^ 32))
+            (byte_is dat 1 _ known.element-buf-2.is)
+        ∙ ap (λ x. bit_or (bit_or (byte_at dat 0) (byte_at dat 1 * 2 ^ 8 % 2 ^ 32)) (x * 2 ^ 16 % 2 ^ 32))
+            (byte_is dat 2 _ known.element-buf-3.is) in
+    let buf3 : known.checked_subslice-buf.result.now ≡ drop 3 dat = known.checked_subslice-buf.ensures.picks in
+    subst (λ r. GetsHeaders known.args.dec.old dat known.args.dec.new r) (sym known.vp8_set_error-then-not-parse_filter_header.ensures.value)
+      (refused_open known.args.dec.old known.args.dec.new dat bytes
+        (λ H acc hf fresh.
+          let key0 : bit_and known.bits.result 1 ≡ 0 = ap (λ x. bit_and x 1) tag ∙ hf.0.3 in
+          let size : known.partition_length.result ≡ H.hdr.part0_sz =
+              known.partition_length.is ∙ ap (λ x. x / 2 ^ 5) tag ∙ sym hf.3 in
+          let key : (known.if-key_frame.buf.now ≡ drop 7 (drop 3 dat)) × (known.if-key_frame.dec-segment_hdr ≡ reset_segment)
+          × (known.if-key_frame.dec-proba.segments ≡ reset_segments) =
+              elim known.if-key_frame.branch [
+                inl way ↦ ( ap (λ b. b.now) way.buf-is ∙ way.checked_subslice-buf-then-key_frame.ensures.picks ∙ ap (drop 7) buf3
+            , way.dec-segment_hdr-is ∙ way.reset_segment_header.ensures.value
+            , ap (λ p. p.segments) (way.dec-proba-is ∙ way.vp8_reset_proba.ensures.value) )
+              | inr way ↦ absurd (way.if-key_frame.is key0)
+              ] in
+          let fits : known.partition_length.result + 10 < length dat = omega (hf.4, size) in
+          let first = first_part dat known.if-key_frame.buf.now known.checked_subslice.result.now known.partition_length.result
+              key.0 known.checked_subslice.ensures.picks fits in
+          let size' : known.partition_length.result ≡ acc.0.part0_sz = size ∙ sym (ap (λ x. x.hdr.part0_sz) acc.7) in
+          let first' : FirstPart dat known.checked_subslice.result.now acc.0.part0_sz =
+              subst (λ n. FirstPart dat known.checked_subslice.result.now n) size' first in
+          let init : Inits known.checked_subslice.result.now known.borrow-vp8_init_bit_reader.new true =
+              subst (λ r. Inits known.checked_subslice.result.now known.borrow-vp8_init_bit_reader.new r)
+                known.if-not-vp8_init_bit_reader.is known.vp8_init_bit_reader.ensures.value in
+          let gets : (b1 : VP8BitReader) × (c1 : ℕ) × (c2 : ℕ) × GetsOne known.borrow-vp8_init_bit_reader.new b1 c1
+                × GetsOne b1 known.if-key_frame-2.dec-br c2 =
+              elim known.if-key_frame-2.branch [
+                inl way ↦
+                  ( way.borrow-vp8_get.new, way.vp8_get.result, way.vp8_get-then-key_frame.result, way.vp8_get.ensures.value
+                  , subst (λ b. GetsOne way.borrow-vp8_get.new b way.vp8_get-then-key_frame.result) (sym way.dec-br-is)
+                      way.vp8_get-then-key_frame.ensures.value )
+              | inr way ↦ absurd (way.if-key_frame-2.is key0)
+              ] in
+          let fresh' : FreshDeltas known.borrow-set_ok.new.filter_hdr =
+              subst (λ h. FreshDeltas h) (sym (ap (λ d. d.filter_hdr) known.set_ok.ensures.value)) fresh in
+          ( (λ open_ parts_ff last. absurd (not_both known.borrow-parse_filter_header.new.br.eof (sym (ap (λ d. d.br.eof) known.vp8_set_error-then-not-parse_filter_header.ensures.kept) ∙ open_)
+                (shut_is known.borrow-parse_filter_header.new.br.eof (sym known.if-not-parse_filter_header.is ∙ known.parse_filter_header.ensures.value.2))))
+          , (λ some shut.
+              let g3 = goes_segment dat known.checked_subslice.result.now known.borrow-vp8_init_bit_reader.new gets.0
+                  known.if-key_frame-2.dec-br known.borrow-parse_segment_header.new gets.1 gets.2 known.if-key_frame.dec-segment_hdr
+                  known.borrow-parse_segment_header-2.new known.if-key_frame.dec-proba.segments
+                  known.borrow-parse_segment_header-3.new.segments known.parse_segment_header.result acc.0 gets.3 gets.4
+                  known.parse_segment_header.ensures.value in
+              let g4 = goes_filter dat known.borrow-vp8_init_bit_reader.new known.borrow-parse_segment_header.new
+                  known.borrow-parse_filter_header.new.br known.borrow-set_ok.new.filter_hdr known.borrow-parse_filter_header.new.filter_hdr
+                  known.borrow-parse_filter_header.new.filter_type known.parse_filter_header.result acc.0 g3
+                  known.parse_filter_header.ensures.value fresh' in
+              let begins = at_start dat known.checked_subslice.result.now acc.0 known.borrow-vp8_init_bit_reader.new first' init (omega (some, size, size')) in
+              last_parts dat H acc
+                ((g4.1 begins.1).1 begins.0 (sym (ap (λ d. d.br.eof) known.vp8_set_error-then-not-parse_filter_header.ensures.kept) ∙ shut))) )))
+
+pub vp8_dec-vp8_get_headers-returns-then-not-status_is_ok {𝓁} : vp8_dec-vp8_get_headers-returns-then-not-status_is_ok-goal {𝓁}
+vp8_dec-vp8_get_headers-returns-then-not-status_is_ok known =
+    let dat = known.args.data.now in
+    let bytes : Bytes dat = λ i lt. known.ranges.data-items i (byte_at dat i) (get_elem?-eq-get_or dat 0 lt) in
+    let tag : known.bits.result ≡ tag_of (byte_at dat) =
+        known.bits.is
+        ∙ ap (λ x. bit_or (bit_or x (known.element-buf-2.value * 2 ^ 8 % 2 ^ 32)) (known.element-buf-3.value * 2 ^ 16 % 2 ^ 32))
+            (byte_is dat 0 _ known.element-buf.is)
+        ∙ ap (λ x. bit_or (bit_or (byte_at dat 0) (x * 2 ^ 8 % 2 ^ 32)) (known.element-buf-3.value * 2 ^ 16 % 2 ^ 32))
+            (byte_is dat 1 _ known.element-buf-2.is)
+        ∙ ap (λ x. bit_or (bit_or (byte_at dat 0) (byte_at dat 1 * 2 ^ 8 % 2 ^ 32)) (x * 2 ^ 16 % 2 ^ 32))
+            (byte_is dat 2 _ known.element-buf-3.is) in
+    let buf3 : known.checked_subslice-buf.result.now ≡ drop 3 dat = known.checked_subslice-buf.ensures.picks in
+    subst (λ r. GetsHeaders known.args.dec.old dat known.args.dec.new r) (sym known.vp8_set_error-then-not-status_is_ok.ensures.value)
+      (refused_open known.args.dec.old known.args.dec.new dat bytes
+        (λ H acc hf fresh.
+          let key0 : bit_and known.bits.result 1 ≡ 0 = ap (λ x. bit_and x 1) tag ∙ hf.0.3 in
+          let size : known.partition_length.result ≡ H.hdr.part0_sz =
+              known.partition_length.is ∙ ap (λ x. x / 2 ^ 5) tag ∙ sym hf.3 in
+          let key : (known.if-key_frame.buf.now ≡ drop 7 (drop 3 dat)) × (known.if-key_frame.dec-segment_hdr ≡ reset_segment)
+          × (known.if-key_frame.dec-proba.segments ≡ reset_segments) =
+              elim known.if-key_frame.branch [
+                inl way ↦ ( ap (λ b. b.now) way.buf-is ∙ way.checked_subslice-buf-then-key_frame.ensures.picks ∙ ap (drop 7) buf3
+            , way.dec-segment_hdr-is ∙ way.reset_segment_header.ensures.value
+            , ap (λ p. p.segments) (way.dec-proba-is ∙ way.vp8_reset_proba.ensures.value) )
+              | inr way ↦ absurd (way.if-key_frame.is key0)
+              ] in
+          let fits : known.partition_length.result + 10 < length dat = omega (hf.4, size) in
+          let first = first_part dat known.if-key_frame.buf.now known.checked_subslice.result.now known.partition_length.result
+              key.0 known.checked_subslice.ensures.picks fits in
+          let size' : known.partition_length.result ≡ acc.0.part0_sz = size ∙ sym (ap (λ x. x.hdr.part0_sz) acc.7) in
+          let first' : FirstPart dat known.checked_subslice.result.now acc.0.part0_sz =
+              subst (λ n. FirstPart dat known.checked_subslice.result.now n) size' first in
+          let init : Inits known.checked_subslice.result.now known.borrow-vp8_init_bit_reader.new true =
+              subst (λ r. Inits known.checked_subslice.result.now known.borrow-vp8_init_bit_reader.new r)
+                known.if-not-vp8_init_bit_reader.is known.vp8_init_bit_reader.ensures.value in
+          let gets : (b1 : VP8BitReader) × (c1 : ℕ) × (c2 : ℕ) × GetsOne known.borrow-vp8_init_bit_reader.new b1 c1
+                × GetsOne b1 known.if-key_frame-2.dec-br c2 =
+              elim known.if-key_frame-2.branch [
+                inl way ↦
+                  ( way.borrow-vp8_get.new, way.vp8_get.result, way.vp8_get-then-key_frame.result, way.vp8_get.ensures.value
+                  , subst (λ b. GetsOne way.borrow-vp8_get.new b way.vp8_get-then-key_frame.result) (sym way.dec-br-is)
+                      way.vp8_get-then-key_frame.ensures.value )
+              | inr way ↦ absurd (way.if-key_frame-2.is key0)
+              ] in
+          let fresh' : FreshDeltas known.borrow-set_ok.new.filter_hdr =
+              subst (λ h. FreshDeltas h) (sym (ap (λ d. d.filter_hdr) known.set_ok.ensures.value)) fresh in
+          ( (λ open_ parts_ff last.
+            let open5 : known.borrow-parse_partitions.new.br.eof ≡ false =
+                sym (ap (λ d. d.br.eof) known.vp8_set_error-then-not-status_is_ok.ensures.kept) ∙ open_ in
+            let open4 = still_open known.borrow-parse_filter_header.new.br known.borrow-parse_partitions.new.br
+                known.parse_partitions-status.ensures.value.1 open5 in
+            let filt = to_filter dat known.checked_subslice.result.now H known.borrow-vp8_init_bit_reader.new gets.0
+                known.if-key_frame-2.dec-br known.borrow-parse_segment_header.new known.borrow-parse_filter_header.new.br
+                gets.1 gets.2 known.if-key_frame.dec-segment_hdr known.borrow-parse_segment_header-2.new
+                known.if-key_frame.dec-proba.segments known.borrow-parse_segment_header-3.new.segments
+                known.borrow-set_ok.new.filter_hdr known.borrow-parse_filter_header.new.filter_hdr
+                known.borrow-parse_filter_header.new.filter_type known.parse_segment_header.result
+                known.parse_filter_header.result acc first' init gets.3 gets.4 known.parse_segment_header.ensures.value
+                known.parse_filter_header.ensures.value fresh' open4 in
+            let rest = rest_part dat known.if-key_frame.buf.now known.checked_subslice-buf-2.result.now
+                known.partition_length.result key.0 known.checked_subslice-buf-2.ensures.picks fits in
+            let parts = to_parts dat known.checked_subslice-buf-2.result.now H known.borrow-parse_filter_header.new.br
+                known.borrow-parse_partitions.new.br known.borrow-parse_partitions.new.num_parts_minus_one
+                known.borrow-parse_partitions.new.parts known.parse_partitions-status.result acc filt.0
+                (subst (λ n. Part dat (10 + n) known.checked_subslice-buf-2.result.now) size' rest.0)
+                (rest.1 ∙ ap (λ n. length dat - 10 - n) size') known.parse_partitions-status.ensures.value open5 in
+            known.status_is_ok.ensures.no known.if-not-status_is_ok.is
+              (parts.2 (subst (λ x. NoFirstFF dat x.parts) (sym acc.7) parts_ff)
+                (subst (λ x. LastNotEmpty x.parts) (sym acc.7) last)))
+          , (λ some shut.
+              let g3 = goes_segment dat known.checked_subslice.result.now known.borrow-vp8_init_bit_reader.new gets.0
+                  known.if-key_frame-2.dec-br known.borrow-parse_segment_header.new gets.1 gets.2 known.if-key_frame.dec-segment_hdr
+                  known.borrow-parse_segment_header-2.new known.if-key_frame.dec-proba.segments
+                  known.borrow-parse_segment_header-3.new.segments known.parse_segment_header.result acc.0 gets.3 gets.4
+                  known.parse_segment_header.ensures.value in
+              let g4 = goes_filter dat known.borrow-vp8_init_bit_reader.new known.borrow-parse_segment_header.new
+                  known.borrow-parse_filter_header.new.br known.borrow-set_ok.new.filter_hdr known.borrow-parse_filter_header.new.filter_hdr
+                  known.borrow-parse_filter_header.new.filter_type known.parse_filter_header.result acc.0 g3
+                  known.parse_filter_header.ensures.value fresh' in
+              let g5 = goes_parts dat known.checked_subslice-buf-2.result.now known.borrow-vp8_init_bit_reader.new
+                  known.borrow-parse_filter_header.new.br known.borrow-parse_partitions.new.br
+                  known.borrow-parse_partitions.new.num_parts_minus_one known.borrow-parse_partitions.new.parts
+                  known.parse_partitions-status.result acc.0 g4 known.parse_partitions-status.ensures.value in
+              let begins = at_start dat known.checked_subslice.result.now acc.0 known.borrow-vp8_init_bit_reader.new first' init (omega (some, size, size')) in
+              last_quant dat H acc
+                ((g5.1 begins.1).1 begins.0 (sym (ap (λ d. d.br.eof) known.vp8_set_error-then-not-status_is_ok.ensures.kept) ∙ shut))) )))
+
+pub vp8_dec-vp8_get_headers-returns-then-not-key_frame {𝓁} : vp8_dec-vp8_get_headers-returns-then-not-key_frame-goal {𝓁}
+vp8_dec-vp8_get_headers-returns-then-not-key_frame known =
+    let dat = known.args.data.now in
+    let bytes : Bytes dat = λ i lt. known.ranges.data-items i (byte_at dat i) (get_elem?-eq-get_or dat 0 lt) in
+    let tag : known.bits.result ≡ tag_of (byte_at dat) =
+        known.bits.is
+        ∙ ap (λ x. bit_or (bit_or x (known.element-buf-2.value * 2 ^ 8 % 2 ^ 32)) (known.element-buf-3.value * 2 ^ 16 % 2 ^ 32))
+            (byte_is dat 0 _ known.element-buf.is)
+        ∙ ap (λ x. bit_or (bit_or (byte_at dat 0) (x * 2 ^ 8 % 2 ^ 32)) (known.element-buf-3.value * 2 ^ 16 % 2 ^ 32))
+            (byte_is dat 1 _ known.element-buf-2.is)
+        ∙ ap (λ x. bit_or (bit_or (byte_at dat 0) (byte_at dat 1 * 2 ^ 8 % 2 ^ 32)) (x * 2 ^ 16 % 2 ^ 32))
+            (byte_is dat 2 _ known.element-buf-3.is) in
+    let buf3 : known.checked_subslice-buf.result.now ≡ drop 3 dat = known.checked_subslice-buf.ensures.picks in
+    subst (λ r. GetsHeaders known.args.dec.old dat known.args.dec.new r) (sym known.vp8_set_error-then-not-key_frame.ensures.value)
+      (refused known.args.dec.old known.args.dec.new dat bytes
+        (λ H acc hf fresh no_ff parts_ff last.
+          let key0 : bit_and known.bits.result 1 ≡ 0 = ap (λ x. bit_and x 1) tag ∙ hf.0.3 in
+          let kept : known.borrow-vp8_parse_quant.new.frm_hdr.key_frame ≡ eqb (bit_and known.bits.result 1) 0 =
+              ap (λ d. d.frm_hdr.key_frame) known.vp8_parse_quant.ensures.rest
+              ∙ ap (λ d. d.frm_hdr.key_frame) known.parse_partitions-status.ensures.kept
+              ∙ ap (λ d. d.frm_hdr.key_frame) known.parse_filter_header.ensures.kept in
+          absurd (grind (sym known.if-not-key_frame.is ∙ kept ∙ ap (λ x. eqb x 0) key0))))
+
+pub vp8_dec-vp8_get_headers-returns {𝓁} : vp8_dec-vp8_get_headers-returns-goal {𝓁}
+vp8_dec-vp8_get_headers-returns known =
+    let dat = known.args.data.now in
+    let bytes : Bytes dat = λ i lt. known.ranges.data-items i (byte_at dat i) (get_elem?-eq-get_or dat 0 lt) in
+    let tag : known.bits.result ≡ tag_of (byte_at dat) =
+        known.bits.is
+        ∙ ap (λ x. bit_or (bit_or x (known.element-buf-2.value * 2 ^ 8 % 2 ^ 32)) (known.element-buf-3.value * 2 ^ 16 % 2 ^ 32))
+            (byte_is dat 0 _ known.element-buf.is)
+        ∙ ap (λ x. bit_or (bit_or (byte_at dat 0) (x * 2 ^ 8 % 2 ^ 32)) (known.element-buf-3.value * 2 ^ 16 % 2 ^ 32))
+            (byte_is dat 1 _ known.element-buf-2.is)
+        ∙ ap (λ x. bit_or (bit_or (byte_at dat 0) (byte_at dat 1 * 2 ^ 8 % 2 ^ 32)) (x * 2 ^ 16 % 2 ^ 32))
+            (byte_is dat 2 _ known.element-buf-3.is) in
+    let buf3 : known.checked_subslice-buf.result.now ≡ drop 3 dat = known.checked_subslice-buf.ensures.picks in
+    λ H e fresh.
+      ( (λ open_. ( (λ no_ff parts_ff last. refl)
+      , (λ t.
+          let acc = accepted dat H e in
+          let hf = head_facts dat H bytes acc in
+          let key0 : bit_and known.bits.result 1 ≡ 0 = ap (λ x. bit_and x 1) tag ∙ hf.0.3 in
+          let size : known.partition_length.result ≡ H.hdr.part0_sz =
+              known.partition_length.is ∙ ap (λ x. x / 2 ^ 5) tag ∙ sym hf.3 in
+          let key : (known.if-key_frame.buf.now ≡ drop 7 (drop 3 dat)) × (known.if-key_frame.dec-segment_hdr ≡ reset_segment)
+          × (known.if-key_frame.dec-proba.segments ≡ reset_segments)
+          × (known.if-key_frame.dec-pic_hdr-width ≡ width_of (byte_at dat))
+          × (known.if-key_frame.dec-pic_hdr-height ≡ height_of (byte_at dat))
+          × (known.if-key_frame.dec-mb_w ≡ (known.if-key_frame.dec-pic_hdr-width + 15) / 16)
+          × (known.if-key_frame.dec-mb_h ≡ (known.if-key_frame.dec-pic_hdr-height + 15) / 16) =
+              elim known.if-key_frame.branch [
+                inl way ↦ ( ap (λ b. b.now) way.buf-is ∙ way.checked_subslice-buf-then-key_frame.ensures.picks ∙ ap (drop 7) buf3
+            , way.dec-segment_hdr-is ∙ way.reset_segment_header.ensures.value
+            , ap (λ p. p.segments) (way.dec-proba-is ∙ way.vp8_reset_proba.ensures.value)
+            , way.dec-pic_hdr-width-is
+              ∙ pic_is dat _ _ _ 4 3 buf3 way.element-buf-4.is way.element-buf-5.is
+            , way.dec-pic_hdr-height-is
+              ∙ pic_is dat _ _ _ 6 5 buf3 way.element-buf-6.is way.element-buf-7.is
+            , way.dec-mb_w-is ∙ ap (λ x. (x + 15) / 16) (sym way.dec-pic_hdr-width-is)
+            , way.dec-mb_h-is ∙ ap (λ x. (x + 15) / 16) (sym way.dec-pic_hdr-height-is) )
+              | inr way ↦ absurd (way.if-key_frame.is key0)
+              ] in
+          let fits : known.partition_length.result + 10 < length dat = omega (hf.4, size) in
+          let first = first_part dat known.if-key_frame.buf.now known.checked_subslice.result.now known.partition_length.result
+              key.0 known.checked_subslice.ensures.picks fits in
+          let size' : known.partition_length.result ≡ acc.0.part0_sz = size ∙ sym (ap (λ x. x.hdr.part0_sz) acc.7) in
+          let end_br : known.args.dec.new.br ≡ known.borrow-vp8_parse_proba.new.br = ap (λ d. d.br) known.end-dec in
+          let open8 : known.borrow-vp8_parse_proba.new.br.eof ≡ false = sym (ap (λ b. b.eof) end_br) ∙ open_ in
+          let open7 = still_open known.borrow-vp8_get-2.new known.borrow-vp8_parse_proba.new.br
+              known.vp8_parse_proba.ensures.value.1 open8 in
+          let open6 = still_open known.borrow-vp8_parse_quant.new.br known.borrow-vp8_get-2.new
+              known.vp8_get-2.ensures.value.1 open7 in
+          let open5 = still_open known.borrow-parse_partitions.new.br known.borrow-vp8_parse_quant.new.br
+              known.vp8_parse_quant.ensures.value.1 open6 in
+          let open4 = still_open known.borrow-parse_filter_header.new.br known.borrow-parse_partitions.new.br
+              known.parse_partitions-status.ensures.value.1 open5 in
+          let first' : FirstPart dat known.checked_subslice.result.now acc.0.part0_sz =
+              subst (λ n. FirstPart dat known.checked_subslice.result.now n) size' first in
+          let init : Inits known.checked_subslice.result.now known.borrow-vp8_init_bit_reader.new true =
+              subst (λ r. Inits known.checked_subslice.result.now known.borrow-vp8_init_bit_reader.new r)
+                known.if-not-vp8_init_bit_reader.is known.vp8_init_bit_reader.ensures.value in
+          let gets : (b1 : VP8BitReader) × (c1 : ℕ) × (c2 : ℕ) × GetsOne known.borrow-vp8_init_bit_reader.new b1 c1
+                × GetsOne b1 known.if-key_frame-2.dec-br c2 =
+              elim known.if-key_frame-2.branch [
+                inl way ↦
+                  ( way.borrow-vp8_get.new, way.vp8_get.result, way.vp8_get-then-key_frame.result, way.vp8_get.ensures.value
+                  , subst (λ b. GetsOne way.borrow-vp8_get.new b way.vp8_get-then-key_frame.result) (sym way.dec-br-is)
+                      way.vp8_get-then-key_frame.ensures.value )
+              | inr way ↦ absurd (way.if-key_frame-2.is key0)
+              ] in
+          let fresh' : FreshDeltas known.borrow-set_ok.new.filter_hdr =
+              subst (λ h. FreshDeltas h) (sym (ap (λ d. d.filter_hdr) known.set_ok.ensures.value)) fresh in
+          let filt = to_filter dat known.checked_subslice.result.now H known.borrow-vp8_init_bit_reader.new gets.0
+              known.if-key_frame-2.dec-br known.borrow-parse_segment_header.new known.borrow-parse_filter_header.new.br
+              gets.1 gets.2 known.if-key_frame.dec-segment_hdr known.borrow-parse_segment_header-2.new
+              known.if-key_frame.dec-proba.segments known.borrow-parse_segment_header-3.new.segments
+              known.borrow-set_ok.new.filter_hdr known.borrow-parse_filter_header.new.filter_hdr
+              known.borrow-parse_filter_header.new.filter_type known.parse_segment_header.result
+              known.parse_filter_header.result acc first' init gets.3 gets.4 known.parse_segment_header.ensures.value
+              known.parse_filter_header.ensures.value fresh' open4 in
+          let rest = rest_part dat known.if-key_frame.buf.now known.checked_subslice-buf-2.result.now
+              known.partition_length.result key.0 known.checked_subslice-buf-2.ensures.picks fits in
+          let parts = to_parts dat known.checked_subslice-buf-2.result.now H known.borrow-parse_filter_header.new.br
+              known.borrow-parse_partitions.new.br known.borrow-parse_partitions.new.num_parts_minus_one
+              known.borrow-parse_partitions.new.parts known.parse_partitions-status.result acc filt.0
+              (subst (λ n. Part dat (10 + n) known.checked_subslice-buf-2.result.now) size' rest.0)
+              (rest.1 ∙ ap (λ n. length dat - 10 - n) size') known.parse_partitions-status.ensures.value open5 in
+          let fin = to_end dat H known.borrow-parse_partitions.new.br known.borrow-vp8_parse_quant.new.br
+              known.borrow-vp8_get-2.new known.borrow-vp8_parse_proba.new.br known.vp8_get-2.result
+              known.borrow-parse_partitions.new.segment_hdr known.borrow-vp8_parse_quant.new.dqm
+              known.borrow-vp8_parse_proba.new.proba.bands known.borrow-vp8_parse_proba.new.proba.bands_ptr
+              known.borrow-vp8_parse_proba.new.use_skip_proba known.borrow-vp8_parse_proba.new.skip_p acc parts.0
+              known.vp8_parse_quant.ensures.value known.vp8_get-2.ensures.value known.vp8_parse_proba.ensures.value open8 in
+          let hw : acc.0.w ≡ width_of (byte_at dat) = ap (λ x. x.hdr.w) acc.7 ∙ hf.1 in
+          let hh : acc.0.h ≡ height_of (byte_at dat) = ap (λ x. x.hdr.h) acc.7 ∙ hf.2 in
+          subst (λ x. SameHeaders dat x known.args.dec.new) acc.7
+            ( (ap (λ d. d.pic_hdr.width) known.end-dec ∙ ap (λ d. d.pic_hdr.width) known.vp8_parse_proba.ensures.kept ∙ ap (λ d. d.pic_hdr.width) known.vp8_parse_quant.ensures.rest ∙ ap (λ d. d.pic_hdr.width) known.parse_partitions-status.ensures.kept ∙ ap (λ d. d.pic_hdr.width) known.parse_filter_header.ensures.kept) ∙ key.3 ∙ sym hw
+            , (ap (λ d. d.pic_hdr.height) known.end-dec ∙ ap (λ d. d.pic_hdr.height) known.vp8_parse_proba.ensures.kept ∙ ap (λ d. d.pic_hdr.height) known.vp8_parse_quant.ensures.rest ∙ ap (λ d. d.pic_hdr.height) known.parse_partitions-status.ensures.kept ∙ ap (λ d. d.pic_hdr.height) known.parse_filter_header.ensures.kept) ∙ key.4 ∙ sym hh
+            , (ap (λ d. d.mb_w) known.end-dec ∙ ap (λ d. d.mb_w) known.vp8_parse_proba.ensures.kept ∙ ap (λ d. d.mb_w) known.vp8_parse_quant.ensures.rest ∙ ap (λ d. d.mb_w) known.parse_partitions-status.ensures.kept ∙ ap (λ d. d.mb_w) known.parse_filter_header.ensures.kept) ∙ key.5 ∙ ap (λ x. (x + 15) / 16) (key.3 ∙ sym hw)
+            , (ap (λ d. d.mb_h) known.end-dec ∙ ap (λ d. d.mb_h) known.vp8_parse_proba.ensures.kept ∙ ap (λ d. d.mb_h) known.vp8_parse_quant.ensures.rest ∙ ap (λ d. d.mb_h) known.parse_partitions-status.ensures.kept ∙ ap (λ d. d.mb_h) known.parse_filter_header.ensures.kept) ∙ key.6 ∙ ap (λ x. (x + 15) / 16) (key.4 ∙ sym hh)
+            , (tr (λ x. Rel x (built dat acc.0 acc.1).bool) end_br
+                  fin.0)
+            , (tr (λ x. SegVals (built dat acc.0 acc.1).seg reset_segment reset_segments x known.args.dec.new.proba.segments) (ap (λ d. d.segment_hdr) known.end-dec ∙ ap (λ d. d.segment_hdr) known.vp8_parse_proba.ensures.kept ∙ ap (λ d. d.segment_hdr) known.vp8_parse_quant.ensures.rest ∙ ap (λ d. d.segment_hdr) known.parse_partitions-status.ensures.kept ∙ ap (λ d. d.segment_hdr) known.parse_filter_header.ensures.kept)
+                  (tr (λ x. SegVals (built dat acc.0 acc.1).seg reset_segment reset_segments known.borrow-parse_segment_header-2.new x) (ap (λ d. d.proba.segments) known.end-dec ∙ ap (λ d. d.proba.segments) known.vp8_parse_proba.ensures.kept ∙ ap (λ d. d.proba.segments) known.vp8_parse_quant.ensures.rest ∙ ap (λ d. d.proba.segments) known.parse_partitions-status.ensures.kept ∙ ap (λ d. d.proba.segments) known.parse_filter_header.ensures.kept)
+                  (subst (λ x. SegVals (built dat acc.0 acc.1).seg x reset_segments known.borrow-parse_segment_header-2.new known.borrow-parse_segment_header-3.new.segments) key.1
+                  (subst (λ x. SegVals (built dat acc.0 acc.1).seg known.if-key_frame.dec-segment_hdr x known.borrow-parse_segment_header-2.new known.borrow-parse_segment_header-3.new.segments) key.2 filt.1))))
+            , (tr (λ x. FilterVals (built dat acc.0 acc.1).lf x known.args.dec.new.filter_type) (ap (λ d. d.filter_hdr) known.end-dec ∙ ap (λ d. d.filter_hdr) known.vp8_parse_proba.ensures.kept ∙ ap (λ d. d.filter_hdr) known.vp8_parse_quant.ensures.rest ∙ ap (λ d. d.filter_hdr) known.parse_partitions-status.ensures.kept)
+                  (tr (λ x. FilterVals (built dat acc.0 acc.1).lf known.borrow-parse_filter_header.new.filter_hdr x) (ap (λ d. d.filter_type) known.end-dec ∙ ap (λ d. d.filter_type) known.vp8_parse_proba.ensures.kept ∙ ap (λ d. d.filter_type) known.vp8_parse_quant.ensures.rest ∙ ap (λ d. d.filter_type) known.parse_partitions-status.ensures.kept)
+                  filt.2))
+            , parts.1 ∙ ap (λ n. n + 1) (sym (ap (λ d. d.num_parts_minus_one) known.end-dec ∙ ap (λ d. d.num_parts_minus_one) known.vp8_parse_proba.ensures.kept ∙ ap (λ d. d.num_parts_minus_one) known.vp8_parse_quant.ensures.rest))
+            , (tr (λ x. SameParts dat acc.1 x) (ap (λ d. d.parts) known.end-dec ∙ ap (λ d. d.parts) known.vp8_parse_proba.ensures.kept ∙ ap (λ d. d.parts) known.vp8_parse_quant.ensures.rest)
+                  (parts.3 (known.status_is_ok.ensures.yes known.if-not-status_is_ok.is)))
+            , (tr (λ x. Dequants (built dat acc.0 acc.1).seg (built dat acc.0 acc.1).quant x known.args.dec.new.dqm) (ap (λ d. d.segment_hdr) known.end-dec ∙ ap (λ d. d.segment_hdr) known.vp8_parse_proba.ensures.kept ∙ ap (λ d. d.segment_hdr) known.vp8_parse_quant.ensures.rest)
+                  (tr (λ x. Dequants (built dat acc.0 acc.1).seg (built dat acc.0 acc.1).quant known.borrow-parse_partitions.new.segment_hdr x) (ap (λ d. d.dqm) known.end-dec ∙ ap (λ d. d.dqm) known.vp8_parse_proba.ensures.kept)
+                  fin.1))
+            , (tr (λ x. AllProbs (built dat acc.0 acc.1).ent.coeff_probs x known.args.dec.new.proba.bands_ptr) (ap (λ d. d.proba.bands) known.end-dec)
+                  (tr (λ x. AllProbs (built dat acc.0 acc.1).ent.coeff_probs known.borrow-vp8_parse_proba.new.proba.bands x) (ap (λ d. d.proba.bands_ptr) known.end-dec)
+                  fin.2))
+            , (ap (λ d. d.use_skip_proba) known.end-dec) ∙ fin.3
+            , (λ on. (ap (λ d. d.skip_p) known.end-dec) ∙ fin.4 (sym (ap (λ d. d.use_skip_proba) known.end-dec) ∙ on))
+            , (ap (λ d. d.ready) known.end-dec) )) ))
+      , (λ some no_ff parts_ff last shut.
+          let acc = accepted dat H e in
+          let hf = head_facts dat H bytes acc in
+          let key0 : bit_and known.bits.result 1 ≡ 0 = ap (λ x. bit_and x 1) tag ∙ hf.0.3 in
+          let size : known.partition_length.result ≡ H.hdr.part0_sz =
+              known.partition_length.is ∙ ap (λ x. x / 2 ^ 5) tag ∙ sym hf.3 in
+          let key : (known.if-key_frame.buf.now ≡ drop 7 (drop 3 dat)) × (known.if-key_frame.dec-segment_hdr ≡ reset_segment)
+          × (known.if-key_frame.dec-proba.segments ≡ reset_segments)
+          × (known.if-key_frame.dec-pic_hdr-width ≡ width_of (byte_at dat))
+          × (known.if-key_frame.dec-pic_hdr-height ≡ height_of (byte_at dat))
+          × (known.if-key_frame.dec-mb_w ≡ (known.if-key_frame.dec-pic_hdr-width + 15) / 16)
+          × (known.if-key_frame.dec-mb_h ≡ (known.if-key_frame.dec-pic_hdr-height + 15) / 16) =
+              elim known.if-key_frame.branch [
+                inl way ↦ ( ap (λ b. b.now) way.buf-is ∙ way.checked_subslice-buf-then-key_frame.ensures.picks ∙ ap (drop 7) buf3
+            , way.dec-segment_hdr-is ∙ way.reset_segment_header.ensures.value
+            , ap (λ p. p.segments) (way.dec-proba-is ∙ way.vp8_reset_proba.ensures.value)
+            , way.dec-pic_hdr-width-is
+              ∙ pic_is dat _ _ _ 4 3 buf3 way.element-buf-4.is way.element-buf-5.is
+            , way.dec-pic_hdr-height-is
+              ∙ pic_is dat _ _ _ 6 5 buf3 way.element-buf-6.is way.element-buf-7.is
+            , way.dec-mb_w-is ∙ ap (λ x. (x + 15) / 16) (sym way.dec-pic_hdr-width-is)
+            , way.dec-mb_h-is ∙ ap (λ x. (x + 15) / 16) (sym way.dec-pic_hdr-height-is) )
+              | inr way ↦ absurd (way.if-key_frame.is key0)
+              ] in
+          let fits : known.partition_length.result + 10 < length dat = omega (hf.4, size) in
+          let first = first_part dat known.if-key_frame.buf.now known.checked_subslice.result.now known.partition_length.result
+              key.0 known.checked_subslice.ensures.picks fits in
+          let size' : known.partition_length.result ≡ acc.0.part0_sz = size ∙ sym (ap (λ x. x.hdr.part0_sz) acc.7) in
+          let end_br : known.args.dec.new.br ≡ known.borrow-vp8_parse_proba.new.br = ap (λ d. d.br) known.end-dec in
+          let first' : FirstPart dat known.checked_subslice.result.now acc.0.part0_sz =
+              subst (λ n. FirstPart dat known.checked_subslice.result.now n) size' first in
+          let init : Inits known.checked_subslice.result.now known.borrow-vp8_init_bit_reader.new true =
+              subst (λ r. Inits known.checked_subslice.result.now known.borrow-vp8_init_bit_reader.new r)
+                known.if-not-vp8_init_bit_reader.is known.vp8_init_bit_reader.ensures.value in
+          let gets : (b1 : VP8BitReader) × (c1 : ℕ) × (c2 : ℕ) × GetsOne known.borrow-vp8_init_bit_reader.new b1 c1
+                × GetsOne b1 known.if-key_frame-2.dec-br c2 =
+              elim known.if-key_frame-2.branch [
+                inl way ↦
+                  ( way.borrow-vp8_get.new, way.vp8_get.result, way.vp8_get-then-key_frame.result, way.vp8_get.ensures.value
+                  , subst (λ b. GetsOne way.borrow-vp8_get.new b way.vp8_get-then-key_frame.result) (sym way.dec-br-is)
+                      way.vp8_get-then-key_frame.ensures.value )
+              | inr way ↦ absurd (way.if-key_frame-2.is key0)
+              ] in
+          let fresh' : FreshDeltas known.borrow-set_ok.new.filter_hdr =
+              subst (λ h. FreshDeltas h) (sym (ap (λ d. d.filter_hdr) known.set_ok.ensures.value)) fresh in
+          let g3 = goes_segment dat known.checked_subslice.result.now known.borrow-vp8_init_bit_reader.new gets.0
+                  known.if-key_frame-2.dec-br known.borrow-parse_segment_header.new gets.1 gets.2 known.if-key_frame.dec-segment_hdr
+                  known.borrow-parse_segment_header-2.new known.if-key_frame.dec-proba.segments
+                  known.borrow-parse_segment_header-3.new.segments known.parse_segment_header.result acc.0 gets.3 gets.4
+                  known.parse_segment_header.ensures.value in
+          let g4 = goes_filter dat known.borrow-vp8_init_bit_reader.new known.borrow-parse_segment_header.new
+                  known.borrow-parse_filter_header.new.br known.borrow-set_ok.new.filter_hdr known.borrow-parse_filter_header.new.filter_hdr
+                  known.borrow-parse_filter_header.new.filter_type known.parse_filter_header.result acc.0 g3
+                  known.parse_filter_header.ensures.value fresh' in
+          let g5 = goes_parts dat known.checked_subslice-buf-2.result.now known.borrow-vp8_init_bit_reader.new
+                  known.borrow-parse_filter_header.new.br known.borrow-parse_partitions.new.br
+                  known.borrow-parse_partitions.new.num_parts_minus_one known.borrow-parse_partitions.new.parts
+                  known.parse_partitions-status.result acc.0 g4 known.parse_partitions-status.ensures.value in
+          let g8 = goes_end dat known.borrow-vp8_init_bit_reader.new known.borrow-parse_partitions.new.br known.borrow-vp8_parse_quant.new.br
+                  known.borrow-vp8_get-2.new known.borrow-vp8_parse_proba.new.br known.vp8_get-2.result
+                  known.borrow-parse_partitions.new.segment_hdr known.borrow-vp8_parse_quant.new.dqm
+                  known.borrow-vp8_parse_proba.new.proba.bands known.borrow-vp8_parse_proba.new.proba.bands_ptr
+                  known.borrow-vp8_parse_proba.new.use_skip_proba known.borrow-vp8_parse_proba.new.skip_p acc.0 g5
+                  known.vp8_parse_quant.ensures.value known.vp8_get-2.ensures.value known.vp8_parse_proba.ensures.value in
+          let begins = at_start dat known.checked_subslice.result.now acc.0 known.borrow-vp8_init_bit_reader.new first' init (omega (some, size, size')) in
+          subst (λ (x : Headers). Dry x.bool) acc.7 ((g8.1 begins.1).1 begins.0 (sym (ap (λ b. b.eof) end_br) ∙ shut))) )
+
+-- The sizes, whatever the reader did: a frame that is no key frame has been refused before.
+pub vp8_dec-vp8_get_headers-returns-clause-sizes {𝓁} : vp8_dec-vp8_get_headers-returns-clause-sizes-goal {𝓁}
+vp8_dec-vp8_get_headers-returns-clause-sizes known = λ t.
+    let dat = known.args.data.now in
+    let buf3 : known.checked_subslice-buf.result.now ≡ drop 3 dat = known.checked_subslice-buf.ensures.picks in
+    let key0 : bit_and known.bits.result 1 ≡ 0 =
+        (let on : eqb (bit_and known.bits.result 1) 0 ≡ true =
+             sym (ap (λ d. d.frm_hdr.key_frame) known.vp8_parse_quant.ensures.rest
+                  ∙ ap (λ d. d.frm_hdr.key_frame) known.parse_partitions-status.ensures.kept
+                  ∙ ap (λ d. d.frm_hdr.key_frame) known.parse_filter_header.ensures.kept)
+             ∙ known.if-not-key_frame.is in
+         grind (on)) in
+    let key : (known.if-key_frame.dec-pic_hdr-width ≡ width_of (byte_at dat))
+        × (known.if-key_frame.dec-pic_hdr-height ≡ height_of (byte_at dat))
+        × (known.if-key_frame.dec-mb_h ≡ (known.if-key_frame.dec-pic_hdr-height + 15) / 16) =
+        elim known.if-key_frame.branch [
+          inl way ↦
+            ( way.dec-pic_hdr-width-is ∙ pic_is dat _ _ _ 4 3 buf3 way.element-buf-4.is way.element-buf-5.is
+            , way.dec-pic_hdr-height-is ∙ pic_is dat _ _ _ 6 5 buf3 way.element-buf-6.is way.element-buf-7.is
+            , way.dec-mb_h-is ∙ ap (λ x. (x + 15) / 16) (sym way.dec-pic_hdr-height-is) )
+        | inr way ↦ absurd (way.if-key_frame.is key0)
+        ] in
+    ( (ap (λ d. d.pic_hdr.width) known.end-dec ∙ ap (λ d. d.pic_hdr.width) known.vp8_parse_proba.ensures.kept ∙ ap (λ d. d.pic_hdr.width) known.vp8_parse_quant.ensures.rest ∙ ap (λ d. d.pic_hdr.width) known.parse_partitions-status.ensures.kept ∙ ap (λ d. d.pic_hdr.width) known.parse_filter_header.ensures.kept) ∙ key.0
+    , (ap (λ d. d.pic_hdr.height) known.end-dec ∙ ap (λ d. d.pic_hdr.height) known.vp8_parse_proba.ensures.kept ∙ ap (λ d. d.pic_hdr.height) known.vp8_parse_quant.ensures.rest ∙ ap (λ d. d.pic_hdr.height) known.parse_partitions-status.ensures.kept ∙ ap (λ d. d.pic_hdr.height) known.parse_filter_header.ensures.kept) ∙ key.1
+    , (ap (λ d. d.mb_h) known.end-dec ∙ ap (λ d. d.mb_h) known.vp8_parse_proba.ensures.kept ∙ ap (λ d. d.mb_h) known.vp8_parse_quant.ensures.rest ∙ ap (λ d. d.mb_h) known.parse_partitions-status.ensures.kept ∙ ap (λ d. d.mb_h) known.parse_filter_header.ensures.kept) ∙ key.2 ∙ ap (λ x. (x + 15) / 16) key.1 )

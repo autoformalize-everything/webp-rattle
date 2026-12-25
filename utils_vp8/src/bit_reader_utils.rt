@@ -1,0 +1,145 @@
+//! `src/utils/bit_reader_utils.h` and `src/utils/bit_reader_utils.c`: the VP8 boolean decoder's
+//! non-inlined methods. (The VP8L bit reader of the same C files is in the crate `utils_vp8l`.)
+
+use crate::bit_reader_inl_utils::{vp8_get_bit, vp8_load_new_bytes};
+
+// The Boolean decoder needs to maintain infinite precision on the 'value'
+// field. However, since 'range' is only 8bit, we only need an active window of
+// 8 bits for 'value". Left bits (MSB) gets zeroed and shifted away when
+// 'value' falls below 128, 'range' is updated, and fresh bits read from the
+// bitstream are brought in as LSB. To avoid reading the fresh bits one by one
+// (slow), we cache BITS of them ahead. The total of (BITS + 8) bits must fit
+// into a natural register (with type bit_t). To fetch BITS bits from bitstream
+// we use a type lbit_t.
+//
+// BITS can be any multiple of 8 from 8 to 56 (inclusive).
+// Pick values that fit natural register size.
+
+/// `BITS` for x86 64bit. Then `bit_t` (the natural register type for storing 'value', which is
+/// BITS+8 bits) is `uint64_t`, here `u64`, and `range_t` (the register for 'range', which is
+/// 8bits only) is `uint32_t`, here `u32`.
+pub const BITS: i32 = 56;
+
+/// `sizeof(lbit_t)`: `lbit_t`, the natural type for memory I/O, is `uint64_t` when `BITS > 32`.
+pub const SIZEOF_LBIT_T: usize = 8;
+
+/// `VP8BitReader`.
+#[derive(Clone, Copy, Debug)]
+pub struct VP8BitReader<'a> {
+    // boolean decoder
+    /// current value
+    pub value: u64,
+    /// current range minus 1. In [127, 254] interval.
+    pub range: u32,
+    /// number of valid bits left
+    pub bits: i32,
+    // read buffer
+    /// The whole read buffer: the C's `[start, buf_end)`.
+    pub buf: &'a [u8],
+    /// next byte to be read: the C's `buf`, as an index in `buf`
+    pub pos: usize,
+    /// max packed-read position on buffer: the C's `buf_max`, as an index in `buf`
+    pub buf_max: usize,
+    /// true if input is exhausted
+    pub eof: bool,
+}
+
+impl<'a> VP8BitReader<'a> {
+    /// A bit reader as `calloc` or `memset(&dec->br, 0, sizeof(dec->br))` leaves it: everything
+    /// zero, and no buffer (the C's NULL pointers are an empty slice).
+    pub fn new() -> VP8BitReader<'a> {
+        VP8BitReader { value: 0, range: 0, bits: 0, buf: &[], pos: 0, buf_max: 0, eof: false }
+    }
+}
+
+/// `VP8BitReaderSetBuffer`: sets the working read buffer.
+pub fn vp8_bit_reader_set_buffer<'a>(br: &mut VP8BitReader<'a>, start: &'a [u8])
+    ensures { specs.SetsBuffer br.old start.now br.new }
+{
+    let size = start.len();
+    br.buf = start;
+    br.pos = 0;
+    // br->buf_end = start + size is `br.buf.len()`.
+    br.buf_max = if size >= SIZEOF_LBIT_T { size - SIZEOF_LBIT_T + 1 } else { 0 };
+}
+
+/// `VP8InitBitReader`: initialize the bit reader and the boolean decoder. Returns false in case
+/// of error. (A partition of one byte is never an error, even 0xff, unlike in libwebp: see
+/// `vp8_load_final_bytes`.)
+pub fn vp8_init_bit_reader<'a>(br: &mut VP8BitReader<'a>, start: &'a [u8]) -> bool
+    ensures { specs.Inits start.now br.new result }
+{
+    assert!(start.len() < (1usize << 31)); // limit ensured by format and upstream checks
+    br.range = 255 - 1;
+    br.value = 0;
+    br.bits = -8; // to load the very first 8bits
+    br.eof = false;
+    vp8_bit_reader_set_buffer(br, start);
+    vp8_load_new_bytes(br);
+    // RFC 6386 Section 7.2:
+    // https://datatracker.ietf.org/doc/html/rfc6386#section-7.2
+    // "the condition Value < Range is maintained at all times by the decoder.
+    // In particular, the bits shifted out of value as it is doubled are always
+    // zero."
+    // Here br->range stores Range - 1 (initially 254), so the initial 8-bit
+    // value must be <= br->range (i.e. start[0] != 0xff).
+    (br.value >> (br.bits as u32)) <= br.range as u64
+}
+
+/// `VP8LoadFinalBytes`: special case for the tail byte-reading.
+pub fn vp8_load_final_bytes(br: &mut VP8BitReader<'_>)
+    ensures { specs.LoadsFinal br.old br.new }
+{
+    // DEVIATION from libwebp, chosen by the user (FINDINGS.md, VP8 table, 12): a partition of
+    // one byte. RFC 6386's reference decoder (`init_bool_decoder`) ignores the byte and reads
+    // zeros for ever; libwebp reads the byte, and then reports the end of the partition. Here
+    // it is as in the RFC: the byte is not looked at, zeros come in, and `eof` stays false.
+    // (`pos` stays 0 and `value` 0. A reader loads only when `bits < 0`, so `bits` stays below 8.)
+    if br.buf.len() == 1 {
+        br.bits += 8;
+        br.value <<= 8;
+    } else
+    // Only read 8bits at a time
+    if br.pos < br.buf.len() {
+        br.bits += 8;
+        br.value = (br.buf[br.pos] as u64) | (br.value << 8);
+        br.pos += 1;
+    } else if !br.eof {
+        br.value <<= 8;
+        br.bits += 8;
+        br.eof = true;
+    } else {
+        br.bits = 0; // This is to avoid undefined behaviour with shifts.
+    }
+}
+
+//------------------------------------------------------------------------------
+// Higher-level calls
+
+/// `VP8GetValue`: return the next value made of 'num_bits' bits.
+pub fn vp8_get_value(br: &mut VP8BitReader<'_>, num_bits: u32) -> u32
+    ensures { specs.GetsValue br.old num_bits br.new result }
+{
+    let mut bits = num_bits;
+    let mut v: u32 = 0;
+    'bits: while bits > 0 {
+        bits -= 1;
+        v |= vp8_get_bit(br, 0x80) << bits;
+    }
+    v
+}
+
+/// `VP8Get`: the C's macro for `VP8GetValue(br, 1)`.
+pub fn vp8_get(br: &mut VP8BitReader<'_>) -> u32
+    ensures { specs.GetsOne br.old br.new result }
+{
+    vp8_get_value(br, 1)
+}
+
+/// `VP8GetSignedValue`: return the next value with sign-extension.
+pub fn vp8_get_signed_value(br: &mut VP8BitReader<'_>, num_bits: u32) -> i32
+    ensures { specs.GetsSignedValue br.old num_bits br.new result }
+{
+    let value = vp8_get_value(br, num_bits) as i32;
+    if vp8_get(br) != 0 { -value } else { value }
+}

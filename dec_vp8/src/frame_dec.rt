@@ -1,0 +1,805 @@
+//! `src/dec/frame_dec.c`: frame-reconstruction function. Memory allocation.
+//!
+//! Not ported: dithering (`VP8InitDithering`, `Dither8x8`, `DitherRow`), threads
+//! (`VP8GetThreadMethod`, the `mt_method > 0` halves of `VP8ProcessRow`, `VP8ExitCritical` and
+//! `InitThreadContext`).
+
+use crate::common_dec::{
+    B_DC_PRED, B_DC_PRED_NOLEFT, B_DC_PRED_NOTOP, B_DC_PRED_NOTOPLEFT, NUM_MB_SEGMENTS,
+};
+use crate::tables::{K_FILTER_EXTRA_ROWS, K_SCAN};
+use crate::vp8_dec::{vp8_init_scanline, vp8_set_error};
+use crate::vp8i_dec::{
+    VP8Decoder, VP8FInfo, VP8MBData, VP8TopSamples, VP8MB, U_OFF, V_OFF, YUV_SIZE, Y_OFF,
+};
+use crate::vp8_decompress_alpha_rows;
+use dec_common::{VP8Io, VP8IoHooks, VP8StatusCode};
+use dsp_dec::{
+    vp8_dsp_init, vp8_h_filter16, vp8_h_filter16i, vp8_h_filter8, vp8_h_filter8i, vp8_pred_chroma8,
+    vp8_pred_luma16, vp8_pred_luma4, vp8_simple_h_filter16, vp8_simple_h_filter16i,
+    vp8_simple_v_filter16, vp8_simple_v_filter16i, vp8_transform, vp8_transform_ac3,
+    vp8_transform_dc, vp8_transform_dc_uv, vp8_transform_uv, vp8_v_filter16, vp8_v_filter16i,
+    vp8_v_filter8, vp8_v_filter8i, BPS,
+};
+
+//------------------------------------------------------------------------------
+// Main reconstruction function.
+
+/// `CheckMode`.
+fn check_mode(mb_x: usize, mb_y: usize, mode: u8) -> u8
+    ensures { result ≡ specs.checked_mode mb_x mb_y mode }
+{
+    if mode == B_DC_PRED {
+        if mb_x == 0 {
+            return if mb_y == 0 { B_DC_PRED_NOTOPLEFT } else { B_DC_PRED_NOLEFT };
+        } else {
+            return if mb_y == 0 { B_DC_PRED_NOTOP } else { B_DC_PRED };
+        }
+    }
+    mode
+}
+
+/// `Copy32b`, within one buffer: `memcpy(buf + dst, buf + src, 4)`.
+fn copy_32b(buf: &mut [u8], dst: usize, src: usize)
+    ensures { buf.new ≡ specs.copied_in 4 dst src buf.old }
+{
+    let mut i = 0;
+    'bytes: while i < 4 {
+        buf[dst + i] = buf[src + i];
+        i += 1;
+    }
+}
+
+/// `memcpy(dst + dst_off, src + src_off, n)`, between two buffers.
+fn copy_bytes(dst: &mut [u8], dst_off: usize, src: &[u8], src_off: usize, n: usize)
+    ensures { dst.new ≡ specs.copied_from n dst.old dst_off src.now src_off }
+{
+    let mut i = 0;
+    'bytes: while i < n {
+        dst[dst_off + i] = src[src_off + i];
+        i += 1;
+    }
+}
+
+/// `memcpy(buf + dst, buf + src, n)`, within one buffer. The two areas don't overlap.
+fn copy_within(buf: &mut [u8], dst: usize, src: usize, n: usize)
+    ensures { buf.new ≡ specs.copied_in n dst src buf.old }
+{
+    let mut i = 0;
+    'bytes: while i < n {
+        buf[dst + i] = buf[src + i];
+        i += 1;
+    }
+}
+
+/// `memset(buf + at, v, n)`.
+fn fill(buf: &mut [u8], at: usize, v: u8, n: usize)
+    ensures { buf.new ≡ specs.filled n at v buf.old }
+{
+    let mut i = 0;
+    'bytes: while i < n {
+        buf[at + i] = v;
+        i += 1;
+    }
+}
+
+/// `DoTransform`. `dst`, `off` is the C's `dst`.
+fn do_transform(bits: u32, src: &[i16], dst: &mut [u8], off: usize)
+    ensures {
+        (c : List ℤ) → specs.StandsFor (bits / 2 ^ 30) src.now c
+        → specs.CodeFits (bits / 2 ^ 30) c → specs.ColumnsFit c 0
+        → dst.new ≡ specs.idct_add dst.old off 32 c 0
+    }
+{
+    match bits >> 30 {
+        3 => vp8_transform(src, dst, off, false),
+        2 => vp8_transform_ac3(src, dst, off),
+        1 => vp8_transform_dc(src, dst, off),
+        _ => {}
+    }
+}
+
+/// `DoUVTransform`. `dst`, `off` is the C's `dst`.
+fn do_uv_transform(bits: u32, src: &[i16], dst: &mut [u8], off: usize)
+    ensures {
+        (c : List ℤ) → specs.StandsFor (bit_and bits 255) src.now c
+        → specs.CodesFit bits c → specs.FourFit c 0
+        → dst.new ≡ specs.idct_add_four dst.old off c 0
+    }
+{
+    if (bits & 0xff) != 0 {
+        // any non-zero coeff at all?
+        if (bits & 0xaa) != 0 {
+            // any non-zero AC coefficient?
+            vp8_transform_uv(src, dst, off); // note we don't use the AC3 variant for U/V
+        } else {
+            vp8_transform_dc_uv(src, dst, off);
+        }
+    }
+}
+
+/// `ReconstructRow`. The C's `ctx` is `&dec->thread_ctx`, and `ctx->mb_data` is `dec->mb_data`
+/// (no threads).
+///
+/// The C's `y_dst`, `u_dst` and `v_dst` point into the work area `dec->yuv_b`, with the borders
+/// (left, top-left, top, top-right samples) at negative offsets from them. Here they are the
+/// indices `Y_OFF`, `U_OFF` and `V_OFF` in `dec.yuv_b`.
+fn reconstruct_row(dec: &mut VP8Decoder<'_>)
+    ensures { specs.Reconstructs dec.old dec.new }
+    ensures kept { specs.KeptRow dec.old dec.new }
+{
+    let mb_y = dec.thread_ctx.mb_y;
+    let cache_id = dec.thread_ctx.id;
+    let y_dst = Y_OFF;
+    let u_dst = U_OFF;
+    let v_dst = V_OFF;
+
+    // Initialize left-most block.
+    let mut j = 0;
+    'left: while j < 16 {
+        dec.yuv_b[y_dst + j * BPS - 1] = 129;
+        j += 1;
+    }
+    j = 0;
+    'uvleft: while j < 8 {
+        dec.yuv_b[u_dst + j * BPS - 1] = 129;
+        dec.yuv_b[v_dst + j * BPS - 1] = 129;
+        j += 1;
+    }
+
+    // Init top-left sample on left column too.
+    if mb_y > 0 {
+        dec.yuv_b[y_dst - 1 - BPS] = 129;
+        dec.yuv_b[u_dst - 1 - BPS] = 129;
+        dec.yuv_b[v_dst - 1 - BPS] = 129;
+    } else {
+        // we only need to do this init once at block (0,0).
+        // Afterward, it remains valid for the whole topmost row.
+        fill(&mut dec.yuv_b, y_dst - BPS - 1, 127, 16 + 4 + 1);
+        fill(&mut dec.yuv_b, u_dst - BPS - 1, 127, 8 + 1);
+        fill(&mut dec.yuv_b, v_dst - BPS - 1, 127, 8 + 1);
+    }
+
+    // Reconstruct one row.
+    let mut mb_x = 0;
+    'mb: while mb_x < dec.mb_w {
+        let block = &dec.mb_data[mb_x];
+
+        // Rotate in the left samples from previously decoded block. We move four
+        // pixels at a time for alignment reason, and because of in-loop filter.
+        if mb_x > 0 {
+            // The C's loop runs from j = -1: the row above the block is `row` 0 here.
+            let mut row = 0;
+            'rotate: while row < 17 {
+                let at = y_dst - BPS + row * BPS; // &y_dst[j * BPS], j = row - 1
+                copy_32b(&mut dec.yuv_b, at - 4, at + 12);
+                row += 1;
+            }
+            row = 0;
+            'uvrotate: while row < 9 {
+                let u_at = u_dst - BPS + row * BPS; // &u_dst[j * BPS], j = row - 1
+                let v_at = v_dst - BPS + row * BPS;
+                copy_32b(&mut dec.yuv_b, u_at - 4, u_at + 4);
+                copy_32b(&mut dec.yuv_b, v_at - 4, v_at + 4);
+                row += 1;
+            }
+        }
+        {
+            // bring top samples into the cache
+            // The C's `top_yuv = dec->yuv_t + mb_x`: `top_yuv[0]` is `dec.yuv_t[mb_x]`.
+            let coeffs = &block.coeffs;
+            let mut bits = block.non_zero_y;
+
+            if mb_y > 0 {
+                copy_bytes(&mut dec.yuv_b, y_dst - BPS, &dec.yuv_t[mb_x].y, 0, 16);
+                copy_bytes(&mut dec.yuv_b, u_dst - BPS, &dec.yuv_t[mb_x].u, 0, 8);
+                copy_bytes(&mut dec.yuv_b, v_dst - BPS, &dec.yuv_t[mb_x].v, 0, 8);
+            }
+
+            // predict and add residuals
+            if block.is_i4x4 {
+                // 4x4
+                // The C's `top_right` is a `uint32_t*`; here it is the index of its 4 bytes.
+                let top_right = y_dst - BPS + 16;
+
+                if mb_y > 0 {
+                    if mb_x >= dec.mb_w - 1 {
+                        // on rightmost border
+                        let v = dec.yuv_t[mb_x].y[15];
+                        fill(&mut dec.yuv_b, top_right, v, 4);
+                    } else {
+                        copy_bytes(&mut dec.yuv_b, top_right, &dec.yuv_t[mb_x + 1].y, 0, 4);
+                    }
+                }
+                // replicate the top-right pixels below
+                // (top_right[BPS] = top_right[2 * BPS] = top_right[3 * BPS] = top_right[0], in
+                // units of 4 bytes)
+                copy_32b(&mut dec.yuv_b, top_right + 4 * BPS, top_right);
+                copy_32b(&mut dec.yuv_b, top_right + 2 * 4 * BPS, top_right);
+                copy_32b(&mut dec.yuv_b, top_right + 3 * 4 * BPS, top_right);
+
+                // predict and add residuals for all 4x4 blocks in turn.
+                let mut n = 0;
+                'b4: while n < 16 {
+                    let dst = y_dst + K_SCAN[n] as usize;
+                    vp8_pred_luma4(block.imodes[n] as usize, &mut dec.yuv_b, dst);
+                    do_transform(bits, &coeffs[n * 16..], &mut dec.yuv_b, dst);
+                    n += 1;
+                    bits <<= 2;
+                }
+            } else {
+                // 16x16
+                let pred_func = check_mode(mb_x, mb_y, block.imodes[0]);
+                vp8_pred_luma16(pred_func as usize, &mut dec.yuv_b, y_dst);
+                if bits != 0 {
+                    let mut n = 0;
+                    'b16: while n < 16 {
+                        do_transform(bits, &coeffs[n * 16..], &mut dec.yuv_b, y_dst + K_SCAN[n] as usize);
+                        n += 1;
+                        bits <<= 2;
+                    }
+                }
+            }
+            {
+                // Chroma
+                let bits_uv = block.non_zero_uv;
+                let pred_func = check_mode(mb_x, mb_y, block.uvmode);
+                vp8_pred_chroma8(pred_func as usize, &mut dec.yuv_b, u_dst);
+                vp8_pred_chroma8(pred_func as usize, &mut dec.yuv_b, v_dst);
+                do_uv_transform(bits_uv >> 0, &coeffs[16 * 16..], &mut dec.yuv_b, u_dst);
+                do_uv_transform(bits_uv >> 8, &coeffs[20 * 16..], &mut dec.yuv_b, v_dst);
+            }
+
+            // stash away top samples for next block
+            if mb_y < dec.mb_h - 1 {
+                copy_bytes(&mut dec.yuv_t[mb_x].y, 0, &dec.yuv_b, y_dst + 15 * BPS, 16);
+                copy_bytes(&mut dec.yuv_t[mb_x].u, 0, &dec.yuv_b, u_dst + 7 * BPS, 8);
+                copy_bytes(&mut dec.yuv_t[mb_x].v, 0, &dec.yuv_b, v_dst + 7 * BPS, 8);
+            }
+        }
+        // Transfer reconstructed samples from yuv_b cache to final destination.
+        {
+            let y_offset = cache_id * 16 * dec.cache_y_stride;
+            let uv_offset = cache_id * 8 * dec.cache_uv_stride;
+            let y_out = dec.cache_y_off + mb_x * 16 + y_offset;
+            let u_out = dec.cache_u_off + mb_x * 8 + uv_offset;
+            let v_out = dec.cache_v_off + mb_x * 8 + uv_offset;
+            j = 0;
+            'out: while j < 16 {
+                copy_bytes(&mut dec.cache_y, y_out + j * dec.cache_y_stride, &dec.yuv_b, y_dst + j * BPS, 16);
+                j += 1;
+            }
+            j = 0;
+            'uvout: while j < 8 {
+                copy_bytes(&mut dec.cache_u, u_out + j * dec.cache_uv_stride, &dec.yuv_b, u_dst + j * BPS, 8);
+                copy_bytes(&mut dec.cache_v, v_out + j * dec.cache_uv_stride, &dec.yuv_b, v_dst + j * BPS, 8);
+                j += 1;
+            }
+        }
+        mb_x += 1;
+    }
+}
+
+//------------------------------------------------------------------------------
+// Filtering
+
+// kFilterExtraRows[] = How many extra lines are needed on the MB boundary
+// for caching, given a filtering level.
+// Simple filter:  up to 2 luma samples are read and 1 is written.
+// Complex filter: up to 4 luma samples are read and 3 are written. Same for
+//                 U/V, so it's 8 samples total (because of the 2x upsampling).
+// (The table is `K_FILTER_EXTRA_ROWS` in `tables.rt`.)
+
+/// `DoFilter`. The C's `ctx->f_info` is `dec->f_info` (no threads).
+fn do_filter(dec: &mut VP8Decoder<'_>, mb_x: usize, mb_y: usize)
+    ensures {
+        specs.FiltersMb dec.old.f_info dec.old.filter_type mb_x mb_y dec.old.thread_ctx.id dec.old.cache_y_stride
+            dec.old.cache_uv_stride dec.old.cache_y_off dec.old.cache_u_off dec.old.cache_v_off dec.old.cache_y
+            dec.old.cache_u dec.old.cache_v dec.new.cache_y dec.new.cache_u dec.new.cache_v
+    }
+    ensures inside { mb_x < length dec.old.f_info }
+    ensures kept {
+        dec.new ≡ record dec.old { cache_y = dec.new.cache_y; cache_u = dec.new.cache_u; cache_v = dec.new.cache_v }
+    }
+{
+    let cache_id = dec.thread_ctx.id;
+    let y_bps = dec.cache_y_stride;
+    let f_info = dec.f_info[mb_x];
+    let y_dst = dec.cache_y_off + cache_id * 16 * y_bps + mb_x * 16;
+    let ilevel = f_info.f_ilevel as u32;
+    let limit = f_info.f_limit as u32;
+    if limit == 0 {
+        return;
+    }
+    assert!(limit >= 3);
+    if dec.filter_type == 1 {
+        // simple
+        if mb_x > 0 {
+            vp8_simple_h_filter16(&mut dec.cache_y, y_dst, y_bps, limit + 4);
+        }
+        if f_info.f_inner {
+            vp8_simple_h_filter16i(&mut dec.cache_y, y_dst, y_bps, limit);
+        }
+        if mb_y > 0 {
+            vp8_simple_v_filter16(&mut dec.cache_y, y_dst, y_bps, limit + 4);
+        }
+        if f_info.f_inner {
+            vp8_simple_v_filter16i(&mut dec.cache_y, y_dst, y_bps, limit);
+        }
+    } else {
+        // complex
+        let uv_bps = dec.cache_uv_stride;
+        let u_dst = dec.cache_u_off + cache_id * 8 * uv_bps + mb_x * 8;
+        let v_dst = dec.cache_v_off + cache_id * 8 * uv_bps + mb_x * 8;
+        let hev_thresh = f_info.hev_thresh as u32;
+        if mb_x > 0 {
+            vp8_h_filter16(&mut dec.cache_y, y_dst, y_bps, limit + 4, ilevel, hev_thresh);
+            vp8_h_filter8(&mut dec.cache_u, u_dst, &mut dec.cache_v, v_dst, uv_bps, limit + 4, ilevel, hev_thresh);
+        }
+        if f_info.f_inner {
+            vp8_h_filter16i(&mut dec.cache_y, y_dst, y_bps, limit, ilevel, hev_thresh);
+            vp8_h_filter8i(&mut dec.cache_u, u_dst, &mut dec.cache_v, v_dst, uv_bps, limit, ilevel, hev_thresh);
+        }
+        if mb_y > 0 {
+            vp8_v_filter16(&mut dec.cache_y, y_dst, y_bps, limit + 4, ilevel, hev_thresh);
+            vp8_v_filter8(&mut dec.cache_u, u_dst, &mut dec.cache_v, v_dst, uv_bps, limit + 4, ilevel, hev_thresh);
+        }
+        if f_info.f_inner {
+            vp8_v_filter16i(&mut dec.cache_y, y_dst, y_bps, limit, ilevel, hev_thresh);
+            vp8_v_filter8i(&mut dec.cache_u, u_dst, &mut dec.cache_v, v_dst, uv_bps, limit, ilevel, hev_thresh);
+        }
+    }
+}
+
+/// `FilterRow`: filter the decoded macroblock row (if needed).
+fn filter_row(dec: &mut VP8Decoder<'_>)
+    ensures {
+        specs.FiltersRow dec.old.f_info dec.old.filter_type dec.old.tl_mb_x (dec.old.br_mb_x - dec.old.tl_mb_x)
+            dec.old.thread_ctx.mb_y dec.old.thread_ctx.id dec.old.cache_y_stride dec.old.cache_uv_stride
+            dec.old.cache_y_off dec.old.cache_u_off dec.old.cache_v_off dec.old.cache_y dec.old.cache_u dec.old.cache_v
+            dec.new.cache_y dec.new.cache_u dec.new.cache_v
+    }
+    ensures kept {
+        dec.new ≡ record dec.old { cache_y = dec.new.cache_y; cache_u = dec.new.cache_u; cache_v = dec.new.cache_v }
+    }
+{
+    let mb_y = dec.thread_ctx.mb_y;
+    assert!(dec.thread_ctx.filter_row);
+    let mut mb_x = dec.tl_mb_x;
+    'mb: while mb_x < dec.br_mb_x {
+        do_filter(dec, mb_x, mb_y);
+        mb_x += 1;
+    }
+}
+
+//------------------------------------------------------------------------------
+// Precompute the filtering strength for each segment and each i4x4/i16x16 mode.
+
+/// `PrecomputeFilterStrengths`.
+fn precompute_filter_strengths(dec: &mut VP8Decoder<'_>)
+    ensures { specs.Precomputes dec.old.filter_type dec.old.filter_hdr dec.old.segment_hdr dec.new.fstrengths }
+    ensures kept { dec.new ≡ record dec.old { fstrengths = dec.new.fstrengths } }
+{
+    if dec.filter_type > 0 {
+        let hdr = &dec.filter_hdr;
+        let mut s = 0;
+        'seg: while s < NUM_MB_SEGMENTS {
+            // First, compute the initial level
+            let mut base_level: i32;
+            if dec.segment_hdr.use_segment {
+                base_level = dec.segment_hdr.filter_strength[s] as i32;
+                if !dec.segment_hdr.absolute_delta {
+                    base_level += hdr.level;
+                }
+            } else {
+                base_level = hdr.level;
+            }
+            let mut i4x4 = 0;
+            'kind: while i4x4 <= 1 {
+                let info = &mut dec.fstrengths[s][i4x4];
+                let mut level = base_level;
+                if hdr.use_lf_delta {
+                    level += hdr.ref_lf_delta[0];
+                    if i4x4 != 0 {
+                        level += hdr.mode_lf_delta[0];
+                    }
+                }
+                level = if level < 0 {
+                    0
+                } else if level > 63 {
+                    63
+                } else {
+                    level
+                };
+                if level > 0 {
+                    let mut ilevel = level;
+                    if hdr.sharpness > 0 {
+                        if hdr.sharpness > 4 {
+                            ilevel >>= 2;
+                        } else {
+                            ilevel >>= 1;
+                        }
+                        if ilevel > 9 - hdr.sharpness {
+                            ilevel = 9 - hdr.sharpness;
+                        }
+                    }
+                    if ilevel < 1 {
+                        ilevel = 1;
+                    }
+                    info.f_ilevel = ilevel as u8;
+                    info.f_limit = (2 * level + ilevel) as u8;
+                    info.hev_thresh = if level >= 40 {
+                        2
+                    } else if level >= 15 {
+                        1
+                    } else {
+                        0
+                    };
+                } else {
+                    info.f_limit = 0; // no filtering
+                }
+                info.f_inner = i4x4 != 0;
+                i4x4 += 1;
+            }
+            s += 1;
+        }
+    }
+}
+
+//------------------------------------------------------------------------------
+// This function is called after a row of macroblocks is finished decoding.
+// It also takes into account the following restrictions:
+//  * In case of in-loop filtering, we must hold off sending some of the bottom
+//    pixels as they are yet unfiltered. They will be when the next macroblock
+//    row is decoded. Meanwhile, we must preserve them by rotating them in the
+//    cache area. This doesn't hold for the very bottom row of the uncropped
+//    picture of course.
+//  * we must clip the remaining pixels against the cropping area. The VP8Io
+//    struct must have the following fields set correctly before calling put():
+
+/// The C's macro `MACROBLOCK_VPOS(mb_y)`: vertical position of a MB.
+fn macroblock_vpos(mb_y: usize) -> usize
+    ensures { result ≡ mb_y * 16 }
+{
+    mb_y * 16
+}
+
+/// `FinishRow`: finalize and transmit a complete row. Return false in case of user-abort.
+///
+/// The C sets `io->y`, `io->u`, `io->v` and `io->a` to pointers into the caches and the alpha
+/// plane before it calls `io->put`. Here they are the indices `io_y`, `io_u`, `io_v` and `io_a`,
+/// and `put` gets the buffers from those indices on.
+fn finish_row<'a, H: VP8IoHooks>(dec: &mut VP8Decoder<'a>, io: &mut VP8Io, hooks: &mut H) -> bool
+    ensures { specs.FinishesRow dec.old dec.new result }
+    ensures kept { specs.KeptFinish dec.old dec.new result }
+    ensures hands { specs.HandsRow H-VP8IoHooks.Puts dec.old io.old io.new hooks.old hooks.new result }
+    ensures alpha { specs.AlphaRow H-VP8IoHooks.Puts dec.old dec.new io.old io.new hooks.old hooks.new result }
+{
+    let mut ok = true;
+    let cache_id = dec.thread_ctx.id;
+    let extra_y_rows = K_FILTER_EXTRA_ROWS[dec.filter_type] as usize;
+    let ysize = extra_y_rows * dec.cache_y_stride;
+    let uvsize = (extra_y_rows / 2) * dec.cache_uv_stride;
+    let y_offset = cache_id * 16 * dec.cache_y_stride;
+    let uv_offset = cache_id * 8 * dec.cache_uv_stride;
+    let ydst = dec.cache_y_off - ysize + y_offset;
+    let udst = dec.cache_u_off - uvsize + uv_offset;
+    let vdst = dec.cache_v_off - uvsize + uv_offset;
+    let mb_y = dec.thread_ctx.mb_y;
+    let is_first_row = mb_y == 0;
+    let is_last_row = mb_y >= dec.br_mb_y - 1;
+
+    // (dec->mt_method == 2: ReconstructRow in the worker, not ported.)
+
+    if dec.thread_ctx.filter_row {
+        filter_row(dec);
+    }
+
+    // (dec->dither: DitherRow, not ported.)
+
+    // (The C tests io->put != NULL here. The hooks are always there.)
+    {
+        let mut y_start = macroblock_vpos(mb_y);
+        let mut y_end = macroblock_vpos(mb_y + 1);
+        let mut io_y: usize;
+        let mut io_u: usize;
+        let mut io_v: usize;
+        if !is_first_row {
+            y_start -= extra_y_rows;
+            io_y = ydst;
+            io_u = udst;
+            io_v = vdst;
+        } else {
+            io_y = dec.cache_y_off + y_offset;
+            io_u = dec.cache_u_off + uv_offset;
+            io_v = dec.cache_v_off + uv_offset;
+        }
+
+        if !is_last_row {
+            y_end -= extra_y_rows;
+        }
+        if y_end > io.crop_bottom {
+            y_end = io.crop_bottom; // make sure we don't overflow on last row.
+        }
+        // If dec->alpha_data is not NULL, we have some alpha plane present.
+        let mut io_a: Option<usize> = None;
+        if let Some(alpha_data) = dec.alpha_data {
+            if y_start < y_end {
+                io_a = vp8_decompress_alpha_rows(&mut dec.alpha, alpha_data, io, y_start, y_end - y_start);
+                if io_a.is_none() {
+                    // The C's VP8DecompressAlphaRows may have called VP8SetError itself, with
+                    // a status of its own, before it returned NULL: that one stays.
+                    let alpha_status = dec.alpha.status();
+                    if alpha_status != VP8StatusCode::Ok {
+                        vp8_set_error(dec, alpha_status, "Could not decode alpha data.");
+                    }
+                    return vp8_set_error(dec, VP8StatusCode::BitstreamError, "Could not decode alpha data.");
+                }
+            }
+        }
+        if y_start < io.crop_top {
+            let delta_y = io.crop_top - y_start;
+            y_start = io.crop_top;
+            assert!((delta_y & 1) == 0);
+            if y_start < y_end {
+                io_y += dec.cache_y_stride * delta_y;
+                io_u += dec.cache_uv_stride * (delta_y >> 1);
+                io_v += dec.cache_uv_stride * (delta_y >> 1);
+                if let Some(a) = io_a {
+                    io_a = Some(a + io.width * delta_y);
+                }
+            }
+        }
+        if y_start < y_end {
+            io_y += io.crop_left;
+            io_u += io.crop_left >> 1;
+            io_v += io.crop_left >> 1;
+            if let Some(a) = io_a {
+                io_a = Some(a + io.crop_left);
+            }
+            io.mb_y = y_start - io.crop_top;
+            io.mb_w = io.crop_right - io.crop_left;
+            io.mb_h = y_end - y_start;
+            let a: Option<&[u8]> = match io_a {
+                Some(off) => Some(&dec.alpha.alpha_plane()[off..]),
+                None => None,
+            };
+            ok = hooks.put(io, &dec.cache_y[io_y..], &dec.cache_u[io_u..], &dec.cache_v[io_v..], a);
+        }
+    }
+    // rotate top samples if needed
+    if cache_id + 1 == dec.num_caches {
+        if !is_last_row {
+            copy_within(&mut dec.cache_y, dec.cache_y_off - ysize, ydst + 16 * dec.cache_y_stride, ysize);
+            copy_within(&mut dec.cache_u, dec.cache_u_off - uvsize, udst + 8 * dec.cache_uv_stride, uvsize);
+            copy_within(&mut dec.cache_v, dec.cache_v_off - uvsize, vdst + 8 * dec.cache_uv_stride, uvsize);
+        }
+    }
+
+    ok
+}
+
+//------------------------------------------------------------------------------
+
+/// `VP8ProcessRow`: process the last decoded row (filtering + output). Only the
+/// single-thread path (`dec->mt_method == 0`) is ported.
+pub fn vp8_process_row<H: VP8IoHooks>(dec: &mut VP8Decoder<'_>, io: &mut VP8Io, hooks: &mut H) -> bool
+    ensures { specs.ProcessesRow H-VP8IoHooks.Puts dec.old dec.new io.old io.new hooks.old hooks.new result }
+    ensures typed { specs.TypedRow dec.old }
+{
+    let filter_row = (dec.filter_type > 0) && (dec.mb_y >= dec.tl_mb_y) && (dec.mb_y <= dec.br_mb_y);
+    // ctx->id and ctx->f_info are already set
+    dec.thread_ctx.mb_y = dec.mb_y;
+    dec.thread_ctx.filter_row = filter_row;
+    reconstruct_row(dec);
+    finish_row(dec, io, hooks)
+}
+
+//------------------------------------------------------------------------------
+// Finish setting up the decoding parameter once user's setup() is called.
+
+/// `VP8EnterCritical`: call io->setup() and finish setting up scan parameters. After this call
+/// returns, one must always call VP8ExitCritical() with the same parameters. Both functions
+/// should be used in pair. Returns VP8_STATUS_OK if ok, otherwise sets and returns the error
+/// status on *dec.
+pub fn vp8_enter_critical<H: VP8IoHooks>(
+    dec: &mut VP8Decoder<'_>,
+    io: &mut VP8Io,
+    hooks: &mut H,
+) -> VP8StatusCode
+    ensures { result ≡ specs.status_ok → specs.Entered dec.old io.new dec.new }
+    ensures failed { result ≢ specs.status_ok → dec.new.status ≢ specs.status_ok }
+    ensures sets { specs.SetsUp H-VP8IoHooks.Sets hooks.old io.old result hooks.new io.new }
+{
+    // Call setup() first. This may trigger additional decoding features on 'io'.
+    // Note: Afterward, we must call teardown() no matter what.
+    // A more precise reason is reported in WebPDecParams::status.
+    if !hooks.setup(io) {
+        vp8_set_error(dec, VP8StatusCode::InvalidParam, "Frame setup failed");
+        return dec.status;
+    }
+
+    // Disable filtering per user request
+    if io.bypass_filtering {
+        dec.filter_type = 0;
+    }
+
+    // Define the area where we can skip in-loop filtering, in case of cropping.
+    //
+    // 'Simple' filter reads two luma samples outside of the macroblock
+    // and filters one. It doesn't filter the chroma samples. Hence, we can
+    // avoid doing the in-loop filtering before crop_top/crop_left position.
+    // For the 'Complex' filter, 3 samples are read and up to 3 are filtered.
+    // Means: there's a dependency chain that goes all the way up to the
+    // top-left corner of the picture (MB #0). We must filter all the previous
+    // macroblocks.
+    {
+        let extra_pixels = K_FILTER_EXTRA_ROWS[dec.filter_type] as usize;
+        if dec.filter_type == 2 {
+            // For complex filter, we need to preserve the dependency chain.
+            dec.tl_mb_x = 0;
+            dec.tl_mb_y = 0;
+        } else {
+            // For simple filter, we can filter only the cropped region.
+            // We include 'extra_pixels' on the other side of the boundary, since
+            // vertical or horizontal filtering of the previous macroblock can
+            // modify some abutting pixels.
+            // (The C computes `(io->crop_left - extra_pixels) >> 4` as an int and then replaces
+            // a negative result by 0.)
+            dec.tl_mb_x = if io.crop_left < extra_pixels { 0 } else { (io.crop_left - extra_pixels) >> 4 };
+            dec.tl_mb_y = if io.crop_top < extra_pixels { 0 } else { (io.crop_top - extra_pixels) >> 4 };
+        }
+        // We need some 'extra' pixels on the right/bottom.
+        dec.br_mb_y = (io.crop_bottom + 15 + extra_pixels) >> 4;
+        dec.br_mb_x = (io.crop_right + 15 + extra_pixels) >> 4;
+        if dec.br_mb_x > dec.mb_w {
+            dec.br_mb_x = dec.mb_w;
+        }
+        if dec.br_mb_y > dec.mb_h {
+            dec.br_mb_y = dec.mb_h;
+        }
+    }
+    precompute_filter_strengths(dec);
+    VP8StatusCode::Ok
+}
+
+/// `VP8ExitCritical`: must always be called in pair with VP8EnterCritical(). Returns false in
+/// case of error.
+pub fn vp8_exit_critical<H: VP8IoHooks>(_dec: &mut VP8Decoder<'_>, io: &mut VP8Io, hooks: &mut H) -> bool
+    ensures { (result ≡ true) × (_dec.new ≡ _dec.old) × (io.new ≡ io.old) }
+    ensures tears { H-VP8IoHooks.Tears hooks.old io.old hooks.new }
+{
+    let ok = true;
+    // (dec->mt_method > 0: syncing the worker is not ported.)
+
+    hooks.teardown(io);
+    ok
+}
+
+//------------------------------------------------------------------------------
+
+/// `ST_CACHE_LINES`: 1 cache row only for single-threaded case.
+const ST_CACHE_LINES: usize = 1;
+
+/// `InitThreadContext`: initialize multi/single-thread worker. Only the single-thread case is
+/// ported.
+fn init_thread_context(dec: &mut VP8Decoder<'_>) -> bool
+    ensures { (result ≡ true) × (dec.new ≡ record dec.old { cache_id = 0; num_caches = 1 }) }
+{
+    dec.cache_id = 0;
+    dec.num_caches = ST_CACHE_LINES;
+    true
+}
+
+//------------------------------------------------------------------------------
+// Memory setup
+
+/// `AllocateMemory`.
+///
+/// The C computes the total size `needed` of one block of memory, fails with
+/// VP8_STATUS_OUT_OF_MEMORY if that does not fit `size_t` or if `WebPSafeMalloc` refuses it,
+/// and carves the block into the buffers. Here every buffer is a `Vec` of the size that the C
+/// gives it. The two failures are not ported: `needed` is far below 2^34
+/// (`WEBP_MAX_ALLOCABLE_MEMORY`) for every picture, since `mb_w` is at most 1024 and the alpha
+/// window is at most the picture's 16383 x 16383 bytes, and a failing `malloc` has no
+/// counterpart (a failing allocation aborts).
+///
+/// The C does not clear the block (and keeps an older, large enough one): only `mb_info` and
+/// `intra_t` are initialized. Here all buffers start as zero.
+///
+/// The alpha plane (`alpha_size` bytes at the end of the C's block, `dec->alpha_plane`) is
+/// allocated by the alpha decoder, in `dec.alpha`.
+fn allocate_memory(dec: &mut VP8Decoder<'_>, _io: &VP8Io) -> bool
+    ensures { result ≡ true }
+    ensures buffers { dec.old.num_caches ≡ 1 → specs.Inited dec.old dec.new }
+{
+    let num_caches = dec.num_caches;
+    let mb_w = dec.mb_w;
+    let intra_pred_mode_size = 4 * mb_w;
+    // top_size = sizeof(VP8TopSamples) * mb_w
+    // mb_info_size = (mb_w + 1) * sizeof(VP8MB)
+    // f_info_size = (dec->filter_type > 0) ? mb_w * sizeof(VP8FInfo) : 0
+    // yuv_size = YUV_SIZE
+    // mb_data_size = mb_w * sizeof(*dec->mb_data)
+    let cache_y_stride = 16 * mb_w;
+    // cache_height = (16 * num_caches + kFilterExtraRows[dec->filter_type]) * 3 / 2
+    // cache_size = cache_y_stride * cache_height: the three caches below, with their extra rows
+
+    dec.intra_t = vec![0u8; intra_pred_mode_size];
+
+    dec.yuv_t = vec![VP8TopSamples { y: [0; 16], u: [0; 8], v: [0; 8] }; mb_w];
+
+    // dec->mb_info = ((VP8MB*)mem) + 1
+    dec.mb_info = vec![VP8MB { nz: 0, nz_dc: 0 }; mb_w + 1];
+
+    dec.f_info = if dec.filter_type > 0 {
+        vec![VP8FInfo { f_limit: 0, f_ilevel: 0, f_inner: false, hev_thresh: 0 }; mb_w]
+    } else {
+        Vec::new()
+    };
+    dec.thread_ctx.id = 0;
+
+    dec.yuv_b = vec![0u8; YUV_SIZE];
+
+    dec.mb_data = vec![VP8MBData::new(); mb_w];
+
+    dec.cache_y_stride = cache_y_stride;
+    dec.cache_uv_stride = 8 * mb_w;
+    {
+        let extra_rows = K_FILTER_EXTRA_ROWS[dec.filter_type] as usize;
+        let extra_y = extra_rows * dec.cache_y_stride;
+        let extra_uv = (extra_rows / 2) * dec.cache_uv_stride;
+        // dec->cache_y = mem + extra_y;
+        // dec->cache_u = dec->cache_y + 16 * num_caches * dec->cache_y_stride + extra_uv;
+        // dec->cache_v = dec->cache_u + 8 * num_caches * dec->cache_uv_stride + extra_uv;
+        dec.cache_y = vec![0u8; extra_y + 16 * num_caches * dec.cache_y_stride];
+        dec.cache_y_off = extra_y;
+        dec.cache_u = vec![0u8; extra_uv + 8 * num_caches * dec.cache_uv_stride];
+        dec.cache_u_off = extra_uv;
+        dec.cache_v = vec![0u8; extra_uv + 8 * num_caches * dec.cache_uv_stride];
+        dec.cache_v_off = extra_uv;
+        dec.cache_id = 0;
+    }
+
+    // note: left/top-info is initialized once for all.
+    // (memset(dec->mb_info - 1, 0, mb_info_size): done by the allocation above.)
+    vp8_init_scanline(dec); // initialize left too.
+
+    // initialize top
+    fill(&mut dec.intra_t, 0, B_DC_PRED, intra_pred_mode_size);
+
+    true
+}
+
+/// `InitIo`. The C also sets `io->y`, `io->u`, `io->v` (to the caches) and `io->a` (to NULL),
+/// which `VP8Io` does not hold here: `put` gets them as arguments.
+fn init_io(dec: &mut VP8Decoder<'_>, io: &mut VP8Io)
+    ensures { dec.new ≡ dec.old }
+    ensures given {
+        io.new ≡ record io.old { mb_y = 0; y_stride = dec.old.cache_y_stride; uv_stride = dec.old.cache_uv_stride }
+    }
+{
+    // prepare 'io'
+    io.mb_y = 0;
+    io.y_stride = dec.cache_y_stride;
+    io.uv_stride = dec.cache_uv_stride;
+}
+
+/// `VP8InitFrame`.
+pub fn vp8_init_frame(dec: &mut VP8Decoder<'_>, io: &mut VP8Io) -> bool
+    ensures { result ≡ true }
+    ensures buffers { specs.Inited dec.old dec.new }
+    ensures given {
+        io.new ≡ record io.old { mb_y = 0; y_stride = dec.new.cache_y_stride; uv_stride = dec.new.cache_uv_stride }
+    }
+{
+    if !init_thread_context(dec) {
+        return false; // call first. Sets dec->num_caches.
+    }
+    if !allocate_memory(dec, io) {
+        return false;
+    }
+    init_io(dec, io);
+    vp8_dsp_init(); // Init critical function pointers and look-up tables.
+    true
+}

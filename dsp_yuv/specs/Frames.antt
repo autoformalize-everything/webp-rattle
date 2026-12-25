@@ -1,0 +1,388 @@
+-- The specification's `upsample_line_pair`, which reads a frame's planes and writes a row of
+-- pixels by its index, is `upsample_rows` (what the port computes on the rows that it is given)
+-- wherever those rows are the frame's.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.dsp_yuv.specs.Upsample use
+    bottom_even, bottom_odd, diag03, diag12, edge, first_step, for_count_snoc, last_step, pair_step, top_even,
+    top_odd, upsample_rows
+from Rattle.dsp_yuv.specs.Yuv use put_at, put_rgb, put_rgba_at
+from Rattle.webp_spec_vp8.specs.Basics use basics_computes, for_count, for_range, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.Frame use Frame
+from Rattle.webp_spec_vp8.specs.ToRGBA use
+    clip8, mul_hi, put_rgba, rd_plane, upsample_line_pair, wr_plane, yuv_to_b, yuv_to_g, yuv_to_r
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- The specification's `upsample_line_pair` in three parts
+
+-- Its readers `Y`, `U`, `V`.
+abbrev pub luma : Frame → (r x : ℕ) → ℕ
+luma f r x = rd_plane f.y (r * f.width + x)
+
+abbrev pub chroma_u : Frame → (r x : ℕ) → ℕ
+chroma_u f r x = rd_plane f.u (r * ((f.width + 1) / 2) + x)
+
+abbrev pub chroma_v : Frame → (r x : ℕ) → ℕ
+chroma_v f r x = rd_plane f.v (r * ((f.width + 1) / 2) + x)
+
+-- What it does before its loop.
+abbrev pub frame_first : (f : Frame) (out : List ℕ) (top_y : ℕ) (bot_y : Option ℕ) (tu cu : ℕ) → List ℕ
+frame_first f out top_y bot_y tu cu =
+    let len : ℕ = f.width in
+    let tl_u : ℕ = chroma_u f tu 0 in
+    let tl_v : ℕ = chroma_v f tu 0 in
+    let l_u : ℕ = chroma_u f cu 0 in
+    let l_v : ℕ = chroma_v f cu 0 in
+    let out : List ℕ =
+      put_rgba out (top_y * len) (luma f top_y 0) ((3 * tl_u + l_u + 2) / 2 ^ 2)
+        ((3 * tl_v + l_v + 2) / 2 ^ 2) in
+    elim bot_y [
+      | None ↦ out
+      | Some by' ↦
+        put_rgba out (by' * len) (luma f by' 0) ((3 * l_u + tl_u + 2) / 2 ^ 2)
+          ((3 * l_v + tl_v + 2) / 2 ^ 2)
+    ]
+
+-- One turn of its loop, on the state `(out, tl_u, tl_v, l_u, l_v)`.
+abbrev pub frame_step : (f : Frame) (top_y : ℕ) (bot_y : Option ℕ) (tu cu : ℕ)
+    → ℕ → List ℕ × ℕ × ℕ × ℕ × ℕ → List ℕ × ℕ × ℕ × ℕ × ℕ
+frame_step f top_y bot_y tu cu x st =
+    let len : ℕ = f.width in
+    let out : List ℕ = st.0 in
+    let tl_u : ℕ = st.1 in
+    let tl_v : ℕ = st.2 in
+    let l_u : ℕ = st.3 in
+    let l_v : ℕ = st.4 in
+    let t_u : ℕ = chroma_u f tu x in
+    let t_v : ℕ = chroma_v f tu x in
+    let c_u : ℕ = chroma_u f cu x in
+    let c_v : ℕ = chroma_v f cu x in
+    let avg_u : ℕ = tl_u + t_u + l_u + c_u + 8 in
+    let avg_v : ℕ = tl_v + t_v + l_v + c_v + 8 in
+    let d12_u : ℕ = (avg_u + 2 * (t_u + l_u)) / 2 ^ 3 in
+    let d12_v : ℕ = (avg_v + 2 * (t_v + l_v)) / 2 ^ 3 in
+    let d03_u : ℕ = (avg_u + 2 * (tl_u + c_u)) / 2 ^ 3 in
+    let d03_v : ℕ = (avg_v + 2 * (tl_v + c_v)) / 2 ^ 3 in
+    let out : List ℕ =
+      put_rgba out (top_y * len + 2 * x - 1) (luma f top_y (2 * x - 1)) ((d12_u + tl_u) / 2 ^ 1)
+        ((d12_v + tl_v) / 2 ^ 1) in
+    let out : List ℕ =
+      put_rgba out (top_y * len + 2 * x) (luma f top_y (2 * x)) ((d03_u + t_u) / 2 ^ 1)
+        ((d03_v + t_v) / 2 ^ 1) in
+    let out : List ℕ =
+      elim bot_y [
+        | None ↦ out
+        | Some by' ↦
+          (let out : List ℕ =
+              put_rgba out (by' * len + 2 * x - 1) (luma f by' (2 * x - 1)) ((d03_u + l_u) / 2 ^ 1)
+                ((d03_v + l_v) / 2 ^ 1) in
+            put_rgba out (by' * len + 2 * x) (luma f by' (2 * x)) ((d12_u + c_u) / 2 ^ 1)
+              ((d12_v + c_v) / 2 ^ 1))
+      ] in
+    (out, t_u, t_v, c_u, c_v)
+
+-- What it does after its loop, for an even width.
+abbrev pub frame_end : (f : Frame) (top_y : ℕ) (bot_y : Option ℕ) → List ℕ × ℕ × ℕ × ℕ × ℕ → List ℕ
+frame_end f top_y bot_y st =
+    let len : ℕ = f.width in
+    let out : List ℕ = st.0 in
+    let tl_u : ℕ = st.1 in
+    let tl_v : ℕ = st.2 in
+    let l_u : ℕ = st.3 in
+    let l_v : ℕ = st.4 in
+    let out : List ℕ =
+      put_rgba out (top_y * len + len - 1) (luma f top_y (len - 1)) ((3 * tl_u + l_u + 2) / 2 ^ 2)
+        ((3 * tl_v + l_v + 2) / 2 ^ 2) in
+    elim bot_y as (λ _. List ℕ) [
+      | None ↦ out
+      | Some by' ↦
+        put_rgba out (by' * len + len - 1) (luma f by' (len - 1)) ((3 * l_u + tl_u + 2) / 2 ^ 2)
+          ((3 * l_v + tl_v + 2) / 2 ^ 2)
+    ]
+
+-- What it does after its loop.
+abbrev pub frame_last : (f : Frame) (top_y : ℕ) (bot_y : Option ℕ) → List ℕ × ℕ × ℕ × ℕ × ℕ → List ℕ
+frame_last f top_y bot_y st = if eqb (f.width % 2) 0 then frame_end f top_y bot_y st else st.0
+
+-- `upsample_line_pair` is these three, one after the other.
+pub line_pair_parts : (f : Frame) (out : List ℕ) (top_y : ℕ) (bot_y : Option ℕ) (tu cu : ℕ)
+    → upsample_line_pair f out top_y bot_y tu cu
+      ≡ frame_last f top_y bot_y
+          (for_count ((f.width - 1) / 2 ^ 1 + 1 - 1) 1
+            (frame_first f out top_y bot_y tu cu, chroma_u f tu 0, chroma_v f tu 0, chroma_u f cu 0, chroma_v f cu 0)
+            (frame_step f top_y bot_y tu cu))
+unfolding upsample_line_pair
+line_pair_parts f out top_y bot_y tu cu = refl
+
+-- ---- Its loop without the state
+
+-- The state before the turn `j + 1`: the buffer and the chroma samples at `j`.
+abbrev pub state : (f : Frame) (tu cu : ℕ) (out : List ℕ) (j : ℕ) → List ℕ × ℕ × ℕ × ℕ × ℕ
+state f tu cu out j = (out, chroma_u f tu j, chroma_v f tu j, chroma_u f cu j, chroma_v f cu j)
+
+-- What a turn does to the buffer.
+abbrev pub frame_out : (f : Frame) (top_y : ℕ) (bot_y : Option ℕ) (tu cu : ℕ) (x : ℕ) (out : List ℕ) → List ℕ
+frame_out f top_y bot_y tu cu x out = (frame_step f top_y bot_y tu cu x (state f tu cu out (x - 1))).0
+
+pub frame_loop : (f : Frame) (top_y : ℕ) (bot_y : Option ℕ) (tu cu : ℕ) (n i : ℕ) (out : List ℕ)
+    → for_count n i (state f tu cu out (i - 1)) (frame_step f top_y bot_y tu cu)
+      ≡ state f tu cu (for_count n i out (frame_out f top_y bot_y tu cu)) (i + n - 1)
+unfolding for_count
+frame_loop f top_y bot_y tu cu zero i out =
+    let same : i - 1 ≡ i + 0 - 1 = omega in
+    ap (state f tu cu out) same
+frame_loop f top_y bot_y tu cu (suc n) i out =
+    let here : i ≡ suc i - 1 = omega in
+    let there : suc i + n - 1 ≡ i + suc n - 1 = omega in
+    let next = frame_out f top_y bot_y tu cu i out in
+    ap (λ j. for_count n (suc i) (state f tu cu next j) (frame_step f top_y bot_y tu cu)) here
+    ∙ frame_loop f top_y bot_y tu cu n (suc i) next
+    ∙ ap (state f tu cu (for_count n (suc i) next (frame_out f top_y bot_y tu cu))) there
+
+-- Two loops whose turns do the same do the same.
+pub for_count_ext : {S : Type 0} (n i : ℕ) (s : S) (f g : ℕ → S → S)
+    → ((j : ℕ) → i ≤ j → j < i + n → (t : S) → f j t ≡ g j t) → for_count n i s f ≡ for_count n i s g
+unfolding for_count
+for_count_ext zero i s f g same = refl
+for_count_ext (suc n) i s f g same =
+    ap (λ t. for_count n (suc i) t f) (same i omega omega s)
+    ∙ for_count_ext n (suc i) (g i s) f g (λ j low high t. same j omega omega t)
+
+-- ---- The rows of a frame
+
+-- `row` holds the `n` samples of `plane` from `start`.
+abbrev pub RowOf : (plane : List ℕ) (start n : ℕ) (row : List ℕ) → Type 0
+RowOf plane start n row = (x : ℕ) → x < n → rd_plane row x ≡ rd_plane plane (start + x)
+
+-- The bottom row of a call, if it has one, is the row `b` of the frame's luma, and its pixels
+-- go to the row `b` of the picture.
+abbrev pub BottomOf : (f : Frame) (by : Option ℕ) (bottom_y : Option (List ℕ)) (bd : ℕ) → Type 0
+BottomOf f None None bd = ⊤
+BottomOf f (Some b) (Some row) bd = RowOf f.y (b * f.width) f.width row × (bd ≡ 4 * (b * f.width))
+BottomOf f None (Some row) bd = ⊥
+BottomOf f (Some b) None bd = ⊥
+
+-- The arguments of a call of the upsampler are the rows of the frame `f` that
+-- `upsample_line_pair f out ty by tu cu` reads, and its two offsets are those of the rows `ty`
+-- and `by` of a picture of `4 * f.width` bytes a row. The frame is not empty.
+abbrev pub RowsOf : (f : Frame) (ty : ℕ) (by : Option ℕ) (tu cu : ℕ) (top_y : List ℕ)
+    (bottom_y : Option (List ℕ)) (top_u top_v cur_u cur_v : List ℕ) (td bd : ℕ) → Type 0
+RowsOf f ty by tu cu top_y bottom_y top_u top_v cur_u cur_v td bd =
+    (1 ≤ f.width)
+    × RowOf f.y (ty * f.width) f.width top_y
+    × RowOf f.u (tu * ((f.width + 1) / 2)) ((f.width + 1) / 2) top_u
+    × RowOf f.v (tu * ((f.width + 1) / 2)) ((f.width + 1) / 2) top_v
+    × RowOf f.u (cu * ((f.width + 1) / 2)) ((f.width + 1) / 2) cur_u
+    × RowOf f.v (cu * ((f.width + 1) / 2)) ((f.width + 1) / 2) cur_v
+    × (td ≡ 4 * (ty * f.width))
+    × BottomOf f by bottom_y bd
+
+-- ---- Congruences
+
+cong2 : (g : ℕ → ℕ → ℕ) {a a' b b' : ℕ} → a ≡ a' → b ≡ b' → g a b ≡ g a' b'
+cong2 g {a} {a'} {b} {b'} p q = ap (λ x. g x b) p ∙ ap (g a') q
+
+cong4 : (g : ℕ → ℕ → ℕ → ℕ → ℕ) {a a' b b' c c' d d' : ℕ} → a ≡ a' → b ≡ b' → c ≡ c' → d ≡ d'
+    → g a b c d ≡ g a' b' c' d'
+cong4 g {a} {a'} {b} {b'} {c} {c'} {d} {d'} p q r s =
+    ap (λ x. g x b c d) p ∙ ap (λ x. g a' x c d) q ∙ ap (λ x. g a' b' x d) r ∙ ap (g a' b' c') s
+
+-- A pixel that the specification writes by its index is the pixel that the port writes at its offset.
+put_link : (out : List ℕ) {out' : List ℕ} (i : ℕ) {o y y' u u' v v' : ℕ} → out ≡ out' → o ≡ 4 * i → y' ≡ y
+    → u' ≡ u → v' ≡ v → put_rgba out i y u v ≡ put_at out' o y' u' v'
+put_link out {out'} i {o} {y} {y'} {u} {u'} {v} {v'} eout eo ey eu ev =
+    ap (λ l. put_rgba l i y u v) eout
+    ∙ put_rgba_at out' i y u v
+    ∙ sym (ap (λ p. put_at out' p y u v) eo)
+    ∙ sym (ap (λ p. put_at out' o p u v) ey)
+    ∙ sym (ap (λ p. put_at out' o y' p v) eu)
+    ∙ sym (ap (λ p. put_at out' o y' u' p) ev)
+
+-- ---- The three parts on rows
+
+-- The first pixel of the top row.
+first_top : (f : Frame) (ty tu cu : ℕ) (top_y top_u top_v cur_u cur_v : List ℕ) (td bd : ℕ) (out : List ℕ)
+    → 1 ≤ f.width
+    → RowOf f.y (ty * f.width) f.width top_y
+    → RowOf f.u (tu * ((f.width + 1) / 2)) ((f.width + 1) / 2) top_u
+    → RowOf f.v (tu * ((f.width + 1) / 2)) ((f.width + 1) / 2) top_v
+    → RowOf f.u (cu * ((f.width + 1) / 2)) ((f.width + 1) / 2) cur_u
+    → RowOf f.v (cu * ((f.width + 1) / 2)) ((f.width + 1) / 2) cur_v
+    → td ≡ 4 * (ty * f.width)
+    → frame_first f out ty None tu cu ≡ first_step top_y None top_u top_v cur_u cur_v td bd out
+first_top f ty tu cu top_y top_u top_v cur_u cur_v td bd out wide ry ru rv rcu rcv etd =
+    put_link out (ty * f.width) refl etd (ry 0 omega) (cong2 edge (ru 0 omega) (rcu 0 omega))
+      (cong2 edge (rv 0 omega) (rcv 0 omega))
+    ∙ unfold first_step in refl
+
+pub first_link : (f : Frame) (out : List ℕ) (ty : ℕ) (by : Option ℕ) (tu cu : ℕ) (top_y : List ℕ)
+    (bottom_y : Option (List ℕ)) (top_u top_v cur_u cur_v : List ℕ) (td bd : ℕ)
+    → RowsOf f ty by tu cu top_y bottom_y top_u top_v cur_u cur_v td bd
+    → frame_first f out ty by tu cu ≡ first_step top_y bottom_y top_u top_v cur_u cur_v td bd out
+first_link f out ty None tu cu top_y None top_u top_v cur_u cur_v td bd rows =
+    first_top f ty tu cu top_y top_u top_v cur_u cur_v td bd out rows.0 rows.1 rows.2 rows.3 rows.4 rows.5 rows.6
+first_link f out ty (Some b) tu cu top_y (Some row) top_u top_v cur_u cur_v td bd rows =
+    put_link (frame_first f out ty None tu cu) (b * f.width)
+      (first_top f ty tu cu top_y top_u top_v cur_u cur_v td bd out rows.0 rows.1 rows.2 rows.3 rows.4 rows.5 rows.6)
+      rows.7.1 (rows.7.0 0 (omega (rows.0))) (cong2 edge (rows.4 0 (omega (rows.0))) (rows.2 0 (omega (rows.0))))
+      (cong2 edge (rows.5 0 (omega (rows.0))) (rows.3 0 (omega (rows.0))))
+    ∙ unfold first_step in refl
+first_link f out ty None tu cu top_y (Some row) top_u top_v cur_u cur_v td bd rows = absurd rows.7
+first_link f out ty (Some b) tu cu top_y None top_u top_v cur_u cur_v td bd rows = absurd rows.7
+
+-- The two pixels that a turn writes into the top row.
+step_top : (f : Frame) (ty tu cu : ℕ) (top_y top_u top_v cur_u cur_v : List ℕ) (td bd x : ℕ) (out : List ℕ)
+    → RowOf f.y (ty * f.width) f.width top_y
+    → RowOf f.u (tu * ((f.width + 1) / 2)) ((f.width + 1) / 2) top_u
+    → RowOf f.v (tu * ((f.width + 1) / 2)) ((f.width + 1) / 2) top_v
+    → RowOf f.u (cu * ((f.width + 1) / 2)) ((f.width + 1) / 2) cur_u
+    → RowOf f.v (cu * ((f.width + 1) / 2)) ((f.width + 1) / 2) cur_v
+    → td ≡ 4 * (ty * f.width) → 1 ≤ x → x ≤ (f.width - 1) / 2 ^ 1
+    → frame_out f ty None tu cu x out ≡ pair_step top_y None top_u top_v cur_u cur_v td bd x out
+step_top f ty tu cu top_y top_u top_v cur_u cur_v td bd x out ry ru rv rcu rcv etd ge le =
+    let w = f.width in
+    let o1 : td + (2 * x - 1) * 4 ≡ 4 * (ty * w + 2 * x - 1) = omega (etd, ge) in
+    let o2 : td + 2 * x * 4 ≡ 4 * (ty * w + 2 * x) = omega (etd) in
+    put_link
+      (put_rgba out (ty * w + 2 * x - 1) (luma f ty (2 * x - 1))
+        ((diag12 (chroma_u f tu (x - 1)) (chroma_u f tu x) (chroma_u f cu (x - 1)) (chroma_u f cu x)
+          + chroma_u f tu (x - 1)) / 2 ^ 1)
+        ((diag12 (chroma_v f tu (x - 1)) (chroma_v f tu x) (chroma_v f cu (x - 1)) (chroma_v f cu x)
+          + chroma_v f tu (x - 1)) / 2 ^ 1))
+      (ty * w + 2 * x)
+      (put_link out (ty * w + 2 * x - 1) refl o1 (ry (2 * x - 1) omega)
+        (cong4 (λ tl t l c. (diag12 tl t l c + tl) / 2 ^ 1) (ru (x - 1) omega) (ru x omega) (rcu (x - 1) omega)
+          (rcu x omega))
+        (cong4 (λ tl t l c. (diag12 tl t l c + tl) / 2 ^ 1) (rv (x - 1) omega) (rv x omega) (rcv (x - 1) omega)
+          (rcv x omega)))
+      o2 (ry (2 * x) omega)
+      (cong4 (λ tl t l c. (diag03 tl t l c + t) / 2 ^ 1) (ru (x - 1) omega) (ru x omega) (rcu (x - 1) omega)
+        (rcu x omega))
+      (cong4 (λ tl t l c. (diag03 tl t l c + t) / 2 ^ 1) (rv (x - 1) omega) (rv x omega) (rcv (x - 1) omega)
+        (rcv x omega))
+    ∙ unfold pair_step in refl
+
+pub step_link : (f : Frame) (ty : ℕ) (by : Option ℕ) (tu cu : ℕ) (top_y : List ℕ)
+    (bottom_y : Option (List ℕ)) (top_u top_v cur_u cur_v : List ℕ) (td bd x : ℕ) (out : List ℕ)
+    → RowsOf f ty by tu cu top_y bottom_y top_u top_v cur_u cur_v td bd
+    → 1 ≤ x → x ≤ (f.width - 1) / 2 ^ 1
+    → frame_out f ty by tu cu x out ≡ pair_step top_y bottom_y top_u top_v cur_u cur_v td bd x out
+step_link f ty None tu cu top_y None top_u top_v cur_u cur_v td bd x out rows ge le =
+    step_top f ty tu cu top_y top_u top_v cur_u cur_v td bd x out rows.1 rows.2 rows.3 rows.4 rows.5 rows.6 ge le
+step_link f ty (Some b) tu cu top_y (Some row) top_u top_v cur_u cur_v td bd x out rows ge le =
+    let w = f.width in
+    let ru = rows.2 in
+    let rv = rows.3 in
+    let rcu = rows.4 in
+    let rcv = rows.5 in
+    let o3 : bd + (2 * x - 1) * 4 ≡ 4 * (b * w + 2 * x - 1) = omega (rows.7.1, ge) in
+    let o4 : bd + 2 * x * 4 ≡ 4 * (b * w + 2 * x) = omega (rows.7.1) in
+    put_link
+      (put_rgba (frame_out f ty None tu cu x out) (b * w + 2 * x - 1) (luma f b (2 * x - 1))
+        ((diag03 (chroma_u f tu (x - 1)) (chroma_u f tu x) (chroma_u f cu (x - 1)) (chroma_u f cu x)
+          + chroma_u f cu (x - 1)) / 2 ^ 1)
+        ((diag03 (chroma_v f tu (x - 1)) (chroma_v f tu x) (chroma_v f cu (x - 1)) (chroma_v f cu x)
+          + chroma_v f cu (x - 1)) / 2 ^ 1))
+      (b * w + 2 * x)
+      (put_link (frame_out f ty None tu cu x out) (b * w + 2 * x - 1)
+        (step_top f ty tu cu top_y top_u top_v cur_u cur_v td bd x out rows.1 rows.2 rows.3 rows.4 rows.5 rows.6
+          ge le)
+        o3 (rows.7.0 (2 * x - 1) omega)
+        (cong4 (λ tl t l c. (diag03 tl t l c + l) / 2 ^ 1) (ru (x - 1) omega) (ru x omega) (rcu (x - 1) omega)
+          (rcu x omega))
+        (cong4 (λ tl t l c. (diag03 tl t l c + l) / 2 ^ 1) (rv (x - 1) omega) (rv x omega) (rcv (x - 1) omega)
+          (rcv x omega)))
+      o4 (rows.7.0 (2 * x) omega)
+      (cong4 (λ tl t l c. (diag12 tl t l c + c) / 2 ^ 1) (ru (x - 1) omega) (ru x omega) (rcu (x - 1) omega)
+        (rcu x omega))
+      (cong4 (λ tl t l c. (diag12 tl t l c + c) / 2 ^ 1) (rv (x - 1) omega) (rv x omega) (rcv (x - 1) omega)
+        (rcv x omega))
+    ∙ unfold pair_step in refl
+step_link f ty None tu cu top_y (Some row) top_u top_v cur_u cur_v td bd x out rows ge le = absurd rows.7
+step_link f ty (Some b) tu cu top_y None top_u top_v cur_u cur_v td bd x out rows ge le = absurd rows.7
+
+-- The last pixel of the top row of an even width.
+end_top : (f : Frame) (ty tu cu : ℕ) (top_y top_u top_v cur_u cur_v : List ℕ) (td bd : ℕ) (out : List ℕ)
+    → 1 ≤ f.width
+    → RowOf f.y (ty * f.width) f.width top_y
+    → RowOf f.u (tu * ((f.width + 1) / 2)) ((f.width + 1) / 2) top_u
+    → RowOf f.v (tu * ((f.width + 1) / 2)) ((f.width + 1) / 2) top_v
+    → RowOf f.u (cu * ((f.width + 1) / 2)) ((f.width + 1) / 2) cur_u
+    → RowOf f.v (cu * ((f.width + 1) / 2)) ((f.width + 1) / 2) cur_v
+    → td ≡ 4 * (ty * f.width)
+    → frame_end f ty None (state f tu cu out ((f.width - 1) / 2 ^ 1))
+      ≡ last_step top_y None top_u top_v cur_u cur_v td bd f.width out
+end_top f ty tu cu top_y top_u top_v cur_u cur_v td bd out wide ry ru rv rcu rcv etd =
+    let w = f.width in
+    let last = (w - 1) / 2 ^ 1 in
+    let o : td + (w - 1) * 4 ≡ 4 * (ty * w + w - 1) = omega (etd, wide) in
+    put_link out (ty * w + w - 1) refl o (ry (w - 1) omega) (cong2 edge (ru last omega) (rcu last omega))
+      (cong2 edge (rv last omega) (rcv last omega))
+    ∙ unfold last_step in refl
+
+pub end_link : (f : Frame) (out : List ℕ) (ty : ℕ) (by : Option ℕ) (tu cu : ℕ) (top_y : List ℕ)
+    (bottom_y : Option (List ℕ)) (top_u top_v cur_u cur_v : List ℕ) (td bd : ℕ)
+    → RowsOf f ty by tu cu top_y bottom_y top_u top_v cur_u cur_v td bd
+    → frame_end f ty by (state f tu cu out ((f.width - 1) / 2 ^ 1))
+      ≡ last_step top_y bottom_y top_u top_v cur_u cur_v td bd f.width out
+end_link f out ty None tu cu top_y None top_u top_v cur_u cur_v td bd rows =
+    end_top f ty tu cu top_y top_u top_v cur_u cur_v td bd out rows.0 rows.1 rows.2 rows.3 rows.4 rows.5 rows.6
+end_link f out ty (Some b) tu cu top_y (Some row) top_u top_v cur_u cur_v td bd rows =
+    let w = f.width in
+    let last = (w - 1) / 2 ^ 1 in
+    let wide : 1 ≤ w = rows.0 in
+    let o : bd + (w - 1) * 4 ≡ 4 * (b * w + w - 1) = omega (rows.7.1, wide) in
+    put_link (frame_end f ty None (state f tu cu out last)) (b * w + w - 1)
+      (end_top f ty tu cu top_y top_u top_v cur_u cur_v td bd out rows.0 rows.1 rows.2 rows.3 rows.4 rows.5 rows.6)
+      o (rows.7.0 (w - 1) omega) (cong2 edge (rows.4 last omega) (rows.2 last omega))
+      (cong2 edge (rows.5 last omega) (rows.3 last omega))
+    ∙ unfold last_step in refl
+end_link f out ty None tu cu top_y (Some row) top_u top_v cur_u cur_v td bd rows = absurd rows.7
+end_link f out ty (Some b) tu cu top_y None top_u top_v cur_u cur_v td bd rows = absurd rows.7
+
+-- ---- The theorem
+
+-- `upsample_line_pair` on a frame is `upsample_rows` on the frame's rows.
+pub line_pair_rows : (f : Frame) (out : List ℕ) (ty : ℕ) (by : Option ℕ) (tu cu : ℕ) (top_y : List ℕ)
+    (bottom_y : Option (List ℕ)) (top_u top_v cur_u cur_v : List ℕ) (td bd : ℕ)
+    → RowsOf f ty by tu cu top_y bottom_y top_u top_v cur_u cur_v td bd
+    → upsample_line_pair f out ty by tu cu
+      ≡ upsample_rows top_y bottom_y top_u top_v cur_u cur_v out td bd f.width
+line_pair_rows f out ty by tu cu top_y bottom_y top_u top_v cur_u cur_v td bd rows =
+    let w = f.width in
+    let last = (w - 1) / 2 ^ 1 in
+    let turns = last + 1 - 1 in
+    let first = frame_first f out ty by tu cu in
+    let first' = first_step top_y bottom_y top_u top_v cur_u cur_v td bd out in
+    let step = frame_out f ty by tu cu in
+    let step' = pair_step top_y bottom_y top_u top_v cur_u cur_v td bd in
+    let index : 1 + turns - 1 ≡ last = omega in
+    let loop : for_count turns 1 first step ≡ for_count turns 1 first' step' =
+        for_count_ext turns 1 first step step' (λ j low high t.
+            step_link f ty by tu cu top_y bottom_y top_u top_v cur_u cur_v td bd j t rows low omega)
+        ∙ ap (λ s. for_count turns 1 s step')
+            (first_link f out ty by tu cu top_y bottom_y top_u top_v cur_u cur_v td bd rows) in
+    let all = for_count turns 1 first step in
+    let all' = for_count turns 1 first' step' in
+    line_pair_parts f out ty by tu cu
+    ∙ ap (frame_last f ty by) (frame_loop f ty by tu cu turns 1 first)
+    ∙ ap (λ j. frame_last f ty by (state f tu cu all j)) index
+    ∙ ap (λ l. if eqb (w % 2) 0 then l else all)
+        (end_link f all ty by tu cu top_y bottom_y top_u top_v cur_u cur_v td bd rows)
+    ∙ ap (λ l. if eqb (w % 2) 0 then last_step top_y bottom_y top_u top_v cur_u cur_v td bd w l else l) loop
+    ∙ unfold upsample_rows in refl
+
+-- What `upsample_rgba_line_pair` claims against the specification: wherever its arguments are
+-- the rows of a frame, the buffer that it leaves is the specification's.
+abbrev pub UpsamplesFrame : (top_y : List ℕ) (bottom_y : Option (List ℕ)) (top_u top_v cur_u cur_v : List ℕ)
+    (old : List ℕ) (td bd len : ℕ) (new : List ℕ) → Type 0
+UpsamplesFrame top_y bottom_y top_u top_v cur_u cur_v old td bd len new =
+    (f : Frame) (ty : ℕ) (by : Option ℕ) (tu cu : ℕ) → len ≡ f.width
+    → RowsOf f ty by tu cu top_y bottom_y top_u top_v cur_u cur_v td bd
+    → new ≡ upsample_line_pair f old ty by tu cu

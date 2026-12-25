@@ -1,0 +1,357 @@
+-- `ParseSegmentHeader` against the specification's `decode_segmentation_header`
+-- (spec_vp8/specs/Header.antt).
+
+from Rattle.webp_spec_vp8.specs.Basics use bool_to_nat, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.BoolDecoder use
+    BoolDecoder, BoolM, bool_get, for_count_m, get_bit, get_uint, maybe_get_int, pure, spec_prims, ◌>>=◌
+from Rattle.webp_spec_vp8.specs.Header use SegmentHdr, decode_segmentation_header
+from Rattle.utils_vp8.specs use GetsOne, GetsSignedValue, GetsValue, Rel
+from Rattle.dec_vp8.specs.TokenLaws use bool_cases
+from Rattle.dec_vp8.specs.Quant use Reads, SameSegQ, goes_of
+from Rattle.dec_vp8.specs.Reading use
+    flag_off, flag_on, get_prob, reads_bind, reads_bit, reads_map, reads_maybe_i8, reads_none, reads_prob, reads_pure, reads_turn, stays_prob
+from Rattle.dec_vp8.specs.Dry use Dry, Goes, Stays, stays_bind, stays_bit, stays_for, stays_if, stays_maybe, stays_pure
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, written_next
+from native.List use take_of_length-le
+from RattleIntegers.Integer use neg_ℤ, negsuc
+from RattleIntegers.Proofs.Integer use integers
+from Rattle.utils_vp8.types use bit_reader_utils-VP8BitReader as VP8BitReader
+from Rattle.dec_vp8.types use vp8i_dec-VP8SegmentHeader as VP8SegmentHeader
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- The loops of the specification
+
+-- One turn of `for _ in [0:4] do x ← maybe_get_int n; xs := xs.push x`.
+abbrev pub int_body : (n : ℕ) → ℕ → List ℤ → BoolM (List ℤ)
+int_body n _ acc = maybe_get_int spec_prims n >>= λ x. pure (acc ++ [ x ])
+
+-- One turn of the loop over the segment tree probabilities.
+abbrev pub tree_body : ℕ → List ℕ → BoolM (List ℕ)
+tree_body _ acc = get_prob >>= λ x. pure (acc ++ [ x ])
+
+pub stays_int_body : (n i : ℕ) (l : List ℤ) → Stays (int_body n i l)
+stays_int_body n i l d q = stays_maybe n d q
+
+stays_tree_body : (i : ℕ) (l : List ℕ) → Stays (tree_body i l)
+stays_tree_body i l d q = stays_prob d q
+
+-- The invariants of the three loops: `s` turns of the specification's loop read, from the
+-- reader `start` at the loop's entry, give the first `s` entries of the array.
+abbrev pub IntLoop : (n : ℕ) (start cur : VP8BitReader) (arr : List ℤ) (s lim : ℕ) → Type 0
+IntLoop n start cur arr s lim = (s ≤ lim) × Reads (for_count_m s 0 [] (int_body n)) start cur (take s arr)
+
+abbrev pub TreeLoop : (start cur : VP8BitReader) (arr : List ℕ) (s : ℕ) → Type 0
+TreeLoop start cur arr s = (s ≤ 3) × Reads (for_count_m s 0 [] tree_body) start cur (take s arr)
+
+pub int_start : (n : ℕ) (a : VP8BitReader) (arr : List ℤ) → IntLoop n a a arr 0 4
+int_start n a arr =
+    (omega, subst (λ l. Reads (for_count_m 0 0 [] (int_body n)) a a l) (sym (take_zero arr)) (reads_none [] (int_body n) a))
+  where
+    take_zero : (l : List ℤ) → take 0 l ≡ []
+    take_zero l = grind (elements)
+
+pub tree_start : (a : VP8BitReader) (arr : List ℕ) → TreeLoop a a arr 0
+tree_start a arr =
+    (omega, subst (λ l. Reads (for_count_m 0 0 [] tree_body) a a l) (sym (take_zero arr)) (reads_none [] tree_body a))
+  where
+    take_zero : (l : List ℕ) → take 0 l ≡ []
+    take_zero l = grind (elements)
+
+pub int_next : (n : ℕ) (a b0 b1 b2 : VP8BitReader) (arr : List ℤ) (s s' flag : ℕ) (v w : ℤ) → n ≤ 8 → 2 ^ n ≤ 128
+    → IntLoop n a b0 arr s 4 → s < 4 → s < length arr → GetsOne b0 b1 flag
+    → ((flag ≢ 0) × GetsSignedValue b1 n b2 v) ⊎ ((flag ≡ 0) × (b2 ≡ b1) × (v ≡ pos 0))
+    → (negsuc 127 ≤ℤ v → v ≤ℤ pos 127 → w ≡ v) → s' ≡ s + 1
+    → IntLoop n a b2 (set arr s w) s' 4
+int_next n a b0 b1 b2 arr s s' flag v w small fits inv lt inside one ways cast next =
+    let read : Reads (maybe_get_int spec_prims n) b0 b2 w = reads_maybe_i8 b0 b1 b2 flag n v w small fits one ways cast in
+    let turn : Reads (for_count_m (suc s) 0 [] (int_body n)) a b2 (take s arr ++ [ w ]) =
+        reads_turn s [] (int_body n) a b0 b2 (take s arr) (take s arr ++ [ w ]) (stays_int_body n s) inv.1
+          (reads_map (maybe_get_int spec_prims n) (λ x. take s arr ++ [ x ]) b0 b2 w read) in
+    let stored : take (s + 1) (set arr s w) ≡ take s arr ++ [ w ] = written_next arr s w inside in
+    let sucs : suc s ≡ s + 1 = omega in
+    let there : Reads (for_count_m (s + 1) 0 [] (int_body n)) a b2 (take (s + 1) (set arr s w)) =
+        subst (λ l. Reads (for_count_m (s + 1) 0 [] (int_body n)) a b2 l) (sym stored)
+          (subst (λ k. Reads (for_count_m k 0 [] (int_body n)) a b2 (take s arr ++ [ w ])) sucs turn) in
+    (omega (lt, next), subst (λ k. Reads (for_count_m k 0 [] (int_body n)) a b2 (take k (set arr s w))) (sym next) there)
+
+pub tree_next : (a b0 b1 b2 : VP8BitReader) (arr : List ℕ) (s s' flag w : ℕ)
+    → TreeLoop a b0 arr s → s < 3 → s < length arr → GetsOne b0 b1 flag
+    → ((v : ℕ) × (flag ≢ 0) × GetsValue b1 8 b2 v × (w ≡ v % 2 ^ 8)) ⊎ ((flag ≡ 0) × (b2 ≡ b1) × (w ≡ 255))
+    → s' ≡ s + 1 → TreeLoop a b2 (set arr s w) s'
+tree_next a b0 b1 b2 arr s s' flag w inv lt inside one ways next =
+    let turn : Reads (for_count_m (suc s) 0 [] tree_body) a b2 (take s arr ++ [ w ]) =
+        reads_turn s [] tree_body a b0 b2 (take s arr) (take s arr ++ [ w ]) (stays_tree_body s) inv.1
+          (reads_map get_prob (λ x. take s arr ++ [ x ]) b0 b2 w (reads_prob b0 b1 b2 flag w one ways)) in
+    let stored : take (s + 1) (set arr s w) ≡ take s arr ++ [ w ] = written_next arr s w inside in
+    let sucs : suc s ≡ s + 1 = omega in
+    let there : Reads (for_count_m (s + 1) 0 [] tree_body) a b2 (take (s + 1) (set arr s w)) =
+        subst (λ l. Reads (for_count_m (s + 1) 0 [] tree_body) a b2 l) (sym stored)
+          (subst (λ k. Reads (for_count_m k 0 [] tree_body) a b2 (take s arr ++ [ w ])) sucs turn) in
+    (omega (lt, next), subst (λ k. Reads (for_count_m k 0 [] tree_body) a b2 (take k (set arr s w))) (sym next) there)
+
+-- The loops at their ends.
+pub int_end : (n : ℕ) (a b : VP8BitReader) (arr : List ℤ) (s : ℕ) → IntLoop n a b arr s 4 → 4 ≤ s → length arr ≡ 4
+    → Reads (for_count_m 4 0 [] (int_body n)) a b arr
+int_end n a b arr s inv done len =
+    let at_end : s ≡ 4 = omega (inv.0, done) in
+    let whole : take 4 arr ≡ arr = take_of_length-le arr {i = 4} (omega (len)) in
+    subst (λ l. Reads (for_count_m 4 0 [] (int_body n)) a b l) whole
+      (subst (λ k. Reads (for_count_m k 0 [] (int_body n)) a b (take k arr)) at_end inv.1)
+
+pub tree_end : (a b : VP8BitReader) (arr : List ℕ) (s : ℕ) → TreeLoop a b arr s → 3 ≤ s → length arr ≡ 3
+    → Reads (for_count_m 3 0 [] tree_body) a b arr
+tree_end a b arr s inv done len =
+    let at_end : s ≡ 3 = omega (inv.0, done) in
+    let whole : take 3 arr ≡ arr = take_of_length-le arr {i = 3} (omega (len)) in
+    subst (λ l. Reads (for_count_m 3 0 [] tree_body) a b l) whole
+      (subst (λ k. Reads (for_count_m k 0 [] tree_body) a b (take k arr)) at_end inv.1)
+
+-- ---- The header, in parts
+
+abbrev seg_hdr : (en um ud ab : Bool) (t : List ℕ) (f q : List ℤ) → SegmentHdr
+seg_hdr en um ud ab t f q =
+    record { enabled = en; update_data = ud; update_map = um; abs = ab; tree_probs = t; lf_level = f; quant_idx = q }
+
+abbrev zeros4 : List ℤ
+zeros4 = [ pos 0, pos 0, pos 0, pos 0 ]
+
+-- `if (hdr->update_data)`: the mode and the two arrays.
+abbrev data_part : (en um ud : Bool) → BoolM SegmentHdr
+data_part en um ud =
+    if ud then
+      (get_bit spec_prims >>= λ ab. for_count_m 4 0 [] (int_body 7) >>= λ q. for_count_m 4 0 [] (int_body 6) >>= λ f.
+        pure (seg_hdr en um ud ab [ 0, 0, 0 ] f q))
+    else pure (seg_hdr en um ud false [ 0, 0, 0 ] zeros4 zeros4)
+
+-- `if (hdr->update_map)`: the probabilities.
+abbrev map_part : (um : Bool) (h : SegmentHdr) → BoolM SegmentHdr
+map_part um h =
+    if um then (for_count_m 3 0 [] tree_body >>= λ t. pure (record h { tree_probs = t })) else pure h
+
+abbrev after_enabled : (en : Bool) → BoolM SegmentHdr
+after_enabled en =
+    if en then (get_bit spec_prims >>= λ um. get_bit spec_prims >>= λ ud. data_part en um ud >>= λ h. map_part um h)
+    else pure (seg_hdr en false false false [ 0, 0, 0 ] zeros4 zeros4)
+
+stays_data : (en um ud : Bool) → Stays (data_part en um ud)
+stays_data en um ud =
+    stays_if ud _ _
+      (λ d q. stays_for (int_body 6) (stays_int_body 6) 4 0 [] _ (stays_for (int_body 7) (stays_int_body 7) 4 0 [] _ (stays_bit d q)))
+      (λ d q. q)
+
+stays_map_part : (um : Bool) (h : SegmentHdr) → Stays (map_part um h)
+stays_map_part um h = stays_if um _ _ (λ d q. stays_for tree_body stays_tree_body 3 0 [] d q) (λ d q. q)
+
+stays_data_map : (en um ud : Bool) → Stays (data_part en um ud >>= λ h. map_part um h)
+stays_data_map en um ud = stays_bind (data_part en um ud) (λ h. map_part um h) (stays_data en um ud) (stays_map_part um)
+
+stays_flags : (en um : Bool) → Stays (get_bit spec_prims >>= λ ud. data_part en um ud >>= λ h. map_part um h)
+stays_flags en um = stays_bind (get_bit spec_prims) (λ ud. data_part en um ud >>= λ h. map_part um h) stays_bit (stays_data_map en um)
+
+stays_after : (en : Bool) → Stays (after_enabled en)
+stays_after en =
+    stays_if en _ _
+      (stays_bind (get_bit spec_prims) (λ um. get_bit spec_prims >>= λ ud. data_part en um ud >>= λ h. map_part um h) stays_bit (stays_flags en))
+      (λ d q. q)
+
+header_is : (d : BoolDecoder)
+    → decode_segmentation_header spec_prims d ≡ (get_bit spec_prims >>= after_enabled) d
+unfolding decode_segmentation_header
+header_is d = refl
+
+-- What `ParseSegmentHeader` leaves in `hdr` (`hdr0` at entry) and `proba->segments` (`segs0` at
+-- entry), for the specification's header `seg`. An array that the header does not update keeps
+-- its value in libwebp and is zero in the specification.
+abbrev pub SegVals : (seg : SegmentHdr) (hdr0 : VP8SegmentHeader) (segs0 : List ℕ) (hdr : VP8SegmentHeader)
+    (segs : List ℕ) → Type 0
+SegVals seg hdr0 segs0 hdr segs =
+    (hdr.use_segment ≡ seg.enabled) × (hdr.update_map ≡ seg.update_map)
+    × (seg.update_data ≡ true
+        → (hdr.absolute_delta ≡ seg.abs) × (hdr.quantizer ≡ seg.quant_idx) × (hdr.filter_strength ≡ seg.lf_level))
+    × (seg.update_data ≡ false
+        → (hdr.absolute_delta ≡ hdr0.absolute_delta) × (hdr.quantizer ≡ hdr0.quantizer)
+          × (hdr.filter_strength ≡ hdr0.filter_strength)
+          × (seg.abs ≡ false) × (seg.quant_idx ≡ [ pos 0, pos 0, pos 0, pos 0 ])
+          × (seg.lf_level ≡ [ pos 0, pos 0, pos 0, pos 0 ]))
+    × (seg.update_map ≡ true → segs ≡ seg.tree_probs)
+    × (seg.update_map ≡ false → segs ≡ segs0)
+    × (seg.enabled ≡ false → (seg.update_data ≡ false) × (seg.update_map ≡ false))
+
+-- `ParseSegmentHeader`: its result says whether the reader is at `eof`; where it is not, it has
+-- read the specification's `decode_segmentation_header`.
+abbrev pub ParsesSegment : (br0 : VP8BitReader) (hdr0 : VP8SegmentHeader) (segs0 : List ℕ) (br' : VP8BitReader)
+    (hdr' : VP8SegmentHeader) (segs' : List ℕ) (result : Bool) → Type 0
+ParsesSegment br0 hdr0 segs0 br' hdr' segs' result =
+    (br'.buf.now ≡ br0.buf.now) × (br0.eof ≡ true → br'.eof ≡ true) × (result ≡ not br'.eof)
+    × ((d : BoolDecoder) → Rel br0 d → br'.eof ≡ false
+        → Rel br' (decode_segmentation_header spec_prims d).1
+          × SegVals (decode_segmentation_header spec_prims d).0 hdr0 segs0 hdr' segs')
+    × ((d : BoolDecoder) → Goes br0 br' d (decode_segmentation_header spec_prims d).1)
+
+-- The two optional parts, as the port leaves them.
+abbrev pub DataPart : (ud : Bool) (b b' : VP8BitReader) (hdr0 : VP8SegmentHeader) (ab : Bool) (q f : List ℤ) → Type 0
+DataPart ud b b' hdr0 ab q f =
+    ((ud ≡ true) × ((en um : Bool) → Reads (data_part en um true) b b' (seg_hdr en um true ab [ 0, 0, 0 ] f q)))
+    ⊎ ((ud ≡ false) × (b' ≡ b) × (ab ≡ hdr0.absolute_delta) × (q ≡ hdr0.quantizer) × (f ≡ hdr0.filter_strength))
+
+abbrev pub MapPart : (um : Bool) (b b' : VP8BitReader) (segs0 segs : List ℕ) → Type 0
+MapPart um b b' segs0 segs =
+    ((um ≡ true) × Reads (for_count_m 3 0 [] tree_body) b b' segs) ⊎ ((um ≡ false) × (b' ≡ b) × (segs ≡ segs0))
+
+pub data_on : (b b1 b2 b3 : VP8BitReader) (hdr0 : VP8SegmentHeader) (flag fa : ℕ) (q f : List ℤ) → flag ≢ 0
+    → GetsOne b b1 fa → Reads (for_count_m 4 0 [] (int_body 7)) b1 b2 q
+    → Reads (for_count_m 4 0 [] (int_body 6)) b2 b3 f
+    → DataPart (not (eqb flag 0)) b b3 hdr0 (not (eqb fa 0)) q f
+data_on b b1 b2 b3 hdr0 flag fa q f ne one rq rf =
+    inl ( flag_on flag ne
+        , (λ en um.
+            reads_bind (get_bit spec_prims)
+              (λ ab. for_count_m 4 0 [] (int_body 7) >>= λ q. for_count_m 4 0 [] (int_body 6) >>= λ f.
+                pure (seg_hdr en um true ab [ 0, 0, 0 ] f q))
+              b b1 b3 (not (eqb fa 0)) (seg_hdr en um true (not (eqb fa 0)) [ 0, 0, 0 ] f q)
+              (λ ab d x. stays_for (int_body 6) (stays_int_body 6) 4 0 [] _ (stays_for (int_body 7) (stays_int_body 7) 4 0 [] d x))
+              (reads_bit b b1 fa one)
+              (reads_bind (for_count_m 4 0 [] (int_body 7))
+                (λ q. for_count_m 4 0 [] (int_body 6) >>= λ f.
+                  pure (seg_hdr en um true (not (eqb fa 0)) [ 0, 0, 0 ] f q))
+                b1 b2 b3 q (seg_hdr en um true (not (eqb fa 0)) [ 0, 0, 0 ] f q)
+                (λ q d x. stays_for (int_body 6) (stays_int_body 6) 4 0 [] d x) rq
+                (reads_map (for_count_m 4 0 [] (int_body 6))
+                  (λ f. seg_hdr en um true (not (eqb fa 0)) [ 0, 0, 0 ] f q) b2 b3 f rf))) )
+
+-- The end, from a read of the whole header that gives `seg`.
+seg_post : (a z : VP8BitReader) (seg : SegmentHdr) (hdr0 hdr : VP8SegmentHeader) (segs0 segs : List ℕ)
+    → Reads (get_bit spec_prims >>= after_enabled) a z seg → SegVals seg hdr0 segs0 hdr segs
+    → ParsesSegment a hdr0 segs0 z hdr segs (not z.eof)
+seg_post a z seg hdr0 hdr segs0 segs r vals =
+    ( r.0, r.1, refl
+    , (λ d rel open_.
+        let h = r.2 d rel open_ in
+        subst (λ x. Rel z x.1 × SegVals x.0 hdr0 segs0 hdr segs) (sym (header_is d))
+          (h.1, subst (λ s. SegVals s hdr0 segs0 hdr segs) h.0 vals))
+    , (λ d. subst (λ x. Goes a z d x.1) (sym (header_is d)) (goes_of (get_bit spec_prims >>= after_enabled) a z seg r d)) )
+
+pub seg_off : (a z : VP8BitReader) (flag : ℕ) (hdr0 hdr : VP8SegmentHeader) (segs0 segs : List ℕ) → flag ≡ 0
+    → GetsOne a z flag → hdr.use_segment ≡ not (eqb flag 0) → hdr.update_map ≡ false
+    → hdr.absolute_delta ≡ hdr0.absolute_delta → hdr.quantizer ≡ hdr0.quantizer
+    → hdr.filter_strength ≡ hdr0.filter_strength → segs ≡ segs0
+    → ParsesSegment a hdr0 segs0 z hdr segs (not z.eof)
+seg_off a z flag hdr0 hdr segs0 segs is one us um ab q f s =
+    let off = flag_off flag is in
+    let S : SegmentHdr = seg_hdr false false false false [ 0, 0, 0 ] zeros4 zeros4 in
+    let r : Reads (get_bit spec_prims >>= after_enabled) a z S =
+        reads_bind (get_bit spec_prims) after_enabled a z z (not (eqb flag 0)) S stays_after (reads_bit a z flag one)
+          (subst (λ b. Reads (after_enabled b) z z S) (sym off) (reads_pure S z)) in
+    seg_post a z S hdr0 hdr segs0 segs r
+      ( us ∙ off, um, (λ bad. absurd (grind only (bad))), (λ _. (ab, q, f, refl, refl, refl))
+      , (λ bad. absurd (grind only (bad))), (λ _. s), (λ _. (refl, refl)) )
+
+whole : (a b1 b2 b3 b4 z : VP8BitReader) (f0 : ℕ) (um ud : Bool) (H S : SegmentHdr) → f0 ≢ 0 → GetsOne a b1 f0
+    → Reads (get_bit spec_prims) b1 b2 um → Reads (get_bit spec_prims) b2 b3 ud
+    → Reads (data_part true um ud) b3 b4 H → Reads (map_part um H) b4 z S
+    → Reads (get_bit spec_prims >>= after_enabled) a z S
+whole a b1 b2 b3 b4 z f0 um ud H S ne g0 r1 r2 rd rm =
+    reads_bind (get_bit spec_prims) after_enabled a b1 z (not (eqb f0 0)) S stays_after (reads_bit a b1 f0 g0)
+      (subst (λ b. Reads (after_enabled b) b1 z S) (sym (flag_on f0 ne))
+        (reads_bind (get_bit spec_prims)
+          (λ um. get_bit spec_prims >>= λ ud. data_part true um ud >>= λ h. map_part um h) b1 b2 z um S (stays_flags true) r1
+          (reads_bind (get_bit spec_prims) (λ ud. data_part true um ud >>= λ h. map_part um h) b2 b3 z ud S (stays_data_map true um) r2
+            (reads_bind (data_part true um ud) (λ h. map_part um h) b3 b4 z H S (stays_map_part um) rd rm))))
+
+pub seg_on : (a b1 b2 b3 b4 z : VP8BitReader) (f0 f1 f2 : ℕ) (hdr0 hdr : VP8SegmentHeader) (segs0 segs : List ℕ)
+    → f0 ≢ 0 → GetsOne a b1 f0 → GetsOne b1 b2 f1 → GetsOne b2 b3 f2
+    → hdr.use_segment ≡ not (eqb f0 0) → hdr.update_map ≡ not (eqb f1 0)
+    → DataPart (not (eqb f2 0)) b3 b4 hdr0 hdr.absolute_delta hdr.quantizer hdr.filter_strength
+    → MapPart (not (eqb f1 0)) b4 z segs0 segs
+    → ParsesSegment a hdr0 segs0 z hdr segs (not z.eof)
+seg_on a b1 b2 b3 b4 z f0 f1 f2 hdr0 hdr segs0 segs ne g0 g1 g2 us ums dat map_ =
+    let on = us ∙ flag_on f0 ne in
+    let r1 = reads_bit b1 b2 f1 g1 in
+    let r2 = reads_bit b2 b3 f2 g2 in
+    let abh = hdr.absolute_delta in
+    let q = hdr.quantizer in
+    let f = hdr.filter_strength in
+    let t0 : List ℕ = [ 0, 0, 0 ] in
+    let B : Bool → VP8BitReader → VP8BitReader → Type 0 = λ b x y. Reads (get_bit spec_prims) x y b in
+    elim dat [
+      inl w ↦
+        (elim map_ [
+          inl m ↦
+            seg_post a z (seg_hdr true true true abh segs f q) hdr0 hdr segs0 segs
+              (whole a b1 b2 b3 b4 z f0 true true (seg_hdr true true true abh t0 f q)
+                (seg_hdr true true true abh segs f q) ne g0
+                (subst (λ b. B b b1 b2) m.0 r1) (subst (λ b. B b b2 b3) w.0 r2) (w.1 true true)
+                (reads_map (for_count_m 3 0 [] tree_body) (λ t. seg_hdr true true true abh t f q) b4 z segs m.1))
+              ( on, ums ∙ m.0, (λ _. (refl, refl, refl)), (λ bad. absurd (grind only (bad)))
+              , (λ _. refl), (λ bad. absurd (grind only (bad))), (λ bad. absurd (grind only (bad))) )
+        | inr m ↦
+            seg_post a z (seg_hdr true false true abh t0 f q) hdr0 hdr segs0 segs
+              (whole a b1 b2 b3 b4 z f0 false true (seg_hdr true false true abh t0 f q)
+                (seg_hdr true false true abh t0 f q) ne g0
+                (subst (λ b. B b b1 b2) m.0 r1) (subst (λ b. B b b2 b3) w.0 r2) (w.1 true false)
+                (subst (λ r. Reads (pure (seg_hdr true false true abh t0 f q)) b4 r (seg_hdr true false true abh t0 f q))
+                  (sym m.1) (reads_pure (seg_hdr true false true abh t0 f q) b4)))
+              ( on, ums ∙ m.0, (λ _. (refl, refl, refl)), (λ bad. absurd (grind only (bad)))
+              , (λ bad. absurd (grind only (bad))), (λ _. m.2), (λ bad. absurd (grind only (bad))) )
+        ])
+    | inr w ↦
+        (elim map_ [
+          inl m ↦
+            seg_post a z (seg_hdr true true false false segs zeros4 zeros4) hdr0 hdr segs0 segs
+              (whole a b1 b2 b3 b4 z f0 true false (seg_hdr true true false false t0 zeros4 zeros4)
+                (seg_hdr true true false false segs zeros4 zeros4) ne g0
+                (subst (λ b. B b b1 b2) m.0 r1) (subst (λ b. B b b2 b3) w.0 r2)
+                (subst (λ r. Reads (pure (seg_hdr true true false false t0 zeros4 zeros4)) b3 r
+                              (seg_hdr true true false false t0 zeros4 zeros4))
+                  (sym w.1) (reads_pure (seg_hdr true true false false t0 zeros4 zeros4) b3))
+                (reads_map (for_count_m 3 0 [] tree_body) (λ t. seg_hdr true true false false t zeros4 zeros4) b4 z segs m.1))
+              ( on, ums ∙ m.0, (λ bad. absurd (grind only (bad))), (λ _. (w.2, w.3, w.4, refl, refl, refl))
+              , (λ _. refl), (λ bad. absurd (grind only (bad))), (λ bad. absurd (grind only (bad))) )
+        | inr m ↦
+            seg_post a z (seg_hdr true false false false t0 zeros4 zeros4) hdr0 hdr segs0 segs
+              (whole a b1 b2 b3 b4 z f0 false false (seg_hdr true false false false t0 zeros4 zeros4)
+                (seg_hdr true false false false t0 zeros4 zeros4) ne g0
+                (subst (λ b. B b b1 b2) m.0 r1) (subst (λ b. B b b2 b3) w.0 r2)
+                (subst (λ r. Reads (pure (seg_hdr true false false false t0 zeros4 zeros4)) b3 r
+                              (seg_hdr true false false false t0 zeros4 zeros4))
+                  (sym w.1) (reads_pure (seg_hdr true false false false t0 zeros4 zeros4) b3))
+                (subst (λ r. Reads (pure (seg_hdr true false false false t0 zeros4 zeros4)) b4 r
+                              (seg_hdr true false false false t0 zeros4 zeros4))
+                  (sym m.1) (reads_pure (seg_hdr true false false false t0 zeros4 zeros4) b4)))
+              ( on, ums ∙ m.0, (λ bad. absurd (grind only (bad))), (λ _. (w.2, w.3, w.4, refl, refl, refl))
+              , (λ bad. absurd (grind only (bad))), (λ _. m.2), (λ bad. absurd (grind only (bad))) )
+        ])
+    ]
+
+-- ---- What the next function (`VP8ParseQuant`) needs
+
+-- HYPOTHESIS (the entry state in `VP8GetHeaders`): `ResetSegmentHeader` ran just before.
+abbrev pub FreshSegment : (hdr0 : VP8SegmentHeader) → Type 0
+FreshSegment hdr0 =
+    (hdr0.absolute_delta ≡ true) × (hdr0.quantizer ≡ [ pos 0, pos 0, pos 0, pos 0 ])
+    × (hdr0.filter_strength ≡ [ pos 0, pos 0, pos 0, pos 0 ])
+
+-- HYPOTHESIS (FINDINGS.md, libwebp vs RFC 6386, 6): a header that enables segmentation brings
+-- the segments' data. Where it does not, libwebp is in absolute mode with zeros (index 0 in every
+-- segment), the specification in delta mode with zeros (the frame's index).
+abbrev pub HasData : (seg : SegmentHdr) → Type 0
+HasData seg = seg.enabled ≡ true → seg.update_data ≡ true
+
+pub same_seg_q : (seg : SegmentHdr) (hdr0 hdr : VP8SegmentHeader) (segs0 segs : List ℕ)
+    → SegVals seg hdr0 segs0 hdr segs → FreshSegment hdr0 → HasData seg → SameSegQ seg hdr
+same_seg_q seg hdr0 hdr segs0 segs v fresh has =
+    ( sym v.0
+    , (λ on. sym (v.2 (has on)).0)
+    , (λ i lt.
+        ap (λ l. get_or l i (pos 0))
+          (elim (bool_cases seg.update_data) [
+            inl on ↦ sym (v.2 on).1
+          | inr off ↦ (v.3 off).4 ∙ sym ((v.3 off).1 ∙ fresh.1)
+          ])) )

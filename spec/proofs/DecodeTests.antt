@@ -1,0 +1,268 @@
+-- Tests of specs/Decode.antt: each value is what the Lean definition computes.
+-- Written by runs_tmp/S1/gen_container.py, which runs the Lean (`lake env lean --run`) and prints
+-- its values here. The files and their layouts are those of ContainerTests. `Decodes` takes the
+-- decoder of 'VP8 ' payloads as a parameter; here it is `fake_vp8`, on both sides.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], eqb, false, length, refl, true, ℕ, ◌*◌, ◌+◌, ◌≡◌, ◌∷◌
+from Rattle.webp_spec.crate.proofs.ContainerTests use
+    demux_f_anim, demux_f_canvas_mismatch, demux_f_frame_mismatch, demux_f_lossless, demux_f_lossless_opaque, demux_f_lossy, demux_f_still_alpha, demux_f_still_lossless, f_anim, f_bad_magic, f_canvas_mismatch, f_frame_mismatch,
+    f_lossless,
+    f_lossless_opaque, f_lossy, f_still_alpha, f_still_lossless, f_two_bitstreams, layout_f_anim, layout_f_canvas_mismatch, layout_f_frame_mismatch,
+    layout_f_lossless,
+    layout_f_lossless_opaque, layout_f_lossy, layout_f_still_alpha, layout_f_still_lossless, mk_chunk, mk_frame, mk_vp8x
+from Rattle.webp_spec.specs.Alpha use alpha_defs
+from Rattle.webp_spec.specs.Anim use anim_defs
+from Rattle.webp_spec.specs.Basic use RGBAImage
+from Rattle.webp_spec.specs.Bits use byte
+from Rattle.webp_spec.specs.Container use FrameInfo, Layout
+from Rattle.webp_spec.specs.Core use extract, if◌then◌else◌
+from Rattle.webp_spec.specs.Decode use
+    Components, Decodes, Output, argb_to_rgba, decode_defs, decode_frames, decode_image,
+    decode_layout, is_lossy_frame, payload, set_alpha, spec_components
+from Rattle.webp_spec.specs.Lossless use lossless_defs
+from std.List use map
+
+-- A stand-in for the decoder of 'VP8 ' payloads: the bytes `w h` and then `4 * w * h` bytes of
+-- RGBA. (The Lean script has the same function.)
+abbrev fake_vp8 : List ℕ → Option RGBAImage
+fake_vp8 d =
+    if eqb (length d) (2 + 4 * (byte d 0 * byte d 1)) then
+      Some (record { width = byte d 0; height = byte d 1; rgba = extract d 2 (length d) })
+    else None
+
+-- the reference components over it
+abbrev SC : Components
+SC = spec_components fake_vp8
+
+abbrev rgba_fields : Option RGBAImage → Option (ℕ × ℕ × List ℕ)
+rgba_fields None = None
+rgba_fields (Some i) = Some (i.width, i.height, i.rgba)
+
+abbrev frames_of : Layout → List FrameInfo
+frames_of (Layout.still vp8x alph bits) = []
+frames_of (Layout.animated x bg loops frames) = frames
+
+-- the duration of each frame and its bytes
+abbrev frame_fields : FrameInfo × List ℕ → ℕ × List ℕ
+frame_fields r = (r.0.duration, r.1)
+
+abbrev frames_fields : Option (List (FrameInfo × List ℕ)) → Option (List (ℕ × List ℕ))
+frames_fields None = None
+frames_fields (Some l) = Some (map frame_fields l)
+
+-- `width height animated has_alpha lossy loop_count background frames`
+abbrev mk_output : ℕ → ℕ → Bool → Bool → Bool → ℕ → ℕ → List (ℕ × List ℕ) → Output
+mk_output w h animated has_alpha lossy loops bg frames =
+    record {
+      width = w; height = h; animated = animated; has_alpha = has_alpha; lossy = lossy;
+      loop_count = loops; background = bg; frames = frames }
+
+-- A R G B in a word becomes the bytes R G B A
+pub argb_to_rgba_values :
+    [ argb_to_rgba [ 0x80112233, 0xff000000, 0x01020304 ], argb_to_rgba [] ] ≡
+      [ [ 17, 34, 51, 128, 0, 0, 0, 255, 2, 3, 4, 1 ], [] ]
+unfolding decode_defs alpha_defs anim_defs lossless_defs
+argb_to_rgba_values = refl
+
+-- a plane that is too short gives 0
+pub set_alpha_values :
+    [ set_alpha [ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 ] [ 100, 200, 250 ], set_alpha [ 1, 2, 3, 4, 5, 6, 7, 8 ] [ 100 ], set_alpha [] [ 1 ] ] ≡
+      [ [ 1, 2, 3, 100, 5, 6, 7, 200, 9, 10, 11, 250 ], [ 1, 2, 3, 100, 5, 6, 7, 0 ], [] ]
+unfolding decode_defs alpha_defs anim_defs lossless_defs
+set_alpha_values = refl
+
+-- a chunk that runs past the end of the file is cut there
+pub payload_values :
+    [ payload f_lossy (mk_chunk 0 20 10), payload f_lossy (mk_chunk 0 26 100), payload f_lossy (mk_chunk 0 100 4), payload f_lossy (mk_chunk 0 3 0) ] ≡
+      [ [ 2, 1, 1, 2, 3, 255, 4, 5, 6, 255 ], [ 4, 5, 6, 255 ], [], [] ]
+unfolding decode_defs alpha_defs anim_defs lossless_defs
+payload_values = refl
+
+-- 'VP8L': the ARGB pixels as RGBA bytes
+pub decode_image_vp8l :
+    rgba_fields (decode_image SC f_lossless None (mk_chunk 1278758998 20 18)) ≡
+      Some (2, 2, [ 48, 32, 80, 255, 16, 144, 48, 127, 16, 144, 48, 127, 48, 32, 80, 255 ])
+unfolding decode_defs alpha_defs anim_defs lossless_defs
+decode_image_vp8l = refl
+
+-- an 'ALPH' chunk beside 'VP8L' is not read
+pub decode_image_vp8l_alph :
+    rgba_fields (decode_image SC f_lossless (Some (mk_chunk 1684234849 46 3)) (mk_chunk 1278758998 20 18)) ≡
+      Some (2, 2, [ 48, 32, 80, 255, 16, 144, 48, 127, 16, 144, 48, 127, 48, 32, 80, 255 ])
+unfolding decode_defs alpha_defs anim_defs lossless_defs
+decode_image_vp8l_alph = refl
+
+-- 'VP8 ' alone: what the given function `vp8` returns
+pub decode_image_vp8 :
+    rgba_fields (decode_image SC f_still_alpha None (mk_chunk 540561494 92 38)) ≡
+      Some (3, 3, [ 7, 36, 65, 94, 123, 152, 181, 210, 239, 12, 41, 70, 99, 128, 157, 186, 215, 244,
+      17, 46, 75, 104, 133, 162, 191, 220, 249, 22, 51, 80, 109, 138, 167, 196, 225, 254 ])
+unfolding decode_defs alpha_defs anim_defs lossless_defs
+decode_image_vp8 = refl
+
+-- 'VP8 ' with 'ALPH': the alpha plane replaces the alpha bytes
+pub decode_image_vp8_alph :
+    rgba_fields (decode_image SC f_still_alpha (Some (mk_chunk 1213221953 74 10)) (mk_chunk 540561494 92 38)) ≡
+      Some (3, 3, [ 7, 36, 65, 250, 123, 152, 181, 4, 239, 12, 41, 7, 99, 128, 157, 249, 215, 244,
+      17, 121, 75, 104, 133, 128, 191, 220, 249, 93, 51, 80, 109, 37, 167, 196, 225, 127 ])
+unfolding decode_defs alpha_defs anim_defs lossless_defs
+decode_image_vp8_alph = refl
+
+-- the 'ALPH' payload is refused (here the 'VP8X' payload: no compression, but not 9 bytes)
+pub decode_image_vp8_bad_alph :
+    rgba_fields (decode_image SC f_still_alpha (Some (mk_chunk 1480085590 20 10)) (mk_chunk 540561494 92 38)) ≡
+      Some (3, 3, [ 7, 36, 65, 0, 123, 152, 181, 0, 239, 12, 41, 0, 99, 128, 157, 2, 215, 244, 17, 0,
+      75, 104, 133, 0, 191, 220, 249, 2, 51, 80, 109, 0, 167, 196, 225, 0 ])
+unfolding decode_defs alpha_defs anim_defs lossless_defs
+decode_image_vp8_bad_alph = refl
+
+-- any tag but VP8L goes to `vp8`, which refuses these bytes
+pub decode_image_bad_vp8 :
+    rgba_fields (decode_image SC f_still_alpha None (mk_chunk 1480085590 20 10)) ≡
+      None
+unfolding decode_defs alpha_defs anim_defs lossless_defs
+decode_image_bad_vp8 = refl
+
+-- not a lossless bitstream
+pub decode_image_bad_vp8l :
+    rgba_fields (decode_image SC f_still_alpha None (mk_chunk 1278758998 20 10)) ≡
+      None
+unfolding decode_defs alpha_defs anim_defs lossless_defs
+decode_image_bad_vp8l = refl
+
+pub is_lossy_frame_values : map is_lossy_frame (frames_of layout_f_anim) ≡ [ false, true, false ]
+unfolding decode_defs alpha_defs anim_defs lossless_defs
+is_lossy_frame_values = refl
+
+-- the three frames of f_anim, each with its duration here
+pub decode_frames_f_anim :
+    frames_fields (decode_frames SC f_anim (frames_of layout_f_anim)) ≡
+      Some [ (100, [ 200, 100, 50, 128, 255, 255, 255, 255, 0, 0, 0, 0, 200, 100, 50, 128 ]), (50,
+      [ 200, 100, 50, 128, 10, 20, 30, 255 ]), (70000, [ 17, 34, 51, 64, 68, 85, 102, 192 ]) ]
+unfolding decode_defs alpha_defs anim_defs lossless_defs
+decode_frames_f_anim = refl
+
+pub decode_frames_none : frames_fields (decode_frames SC f_anim []) ≡ Some []
+unfolding decode_defs alpha_defs anim_defs lossless_defs
+decode_frames_none = refl
+
+-- the bitstream is 1 x 2 in a frame of 2 x 2
+pub decode_frames_mismatch :
+    frames_fields (decode_frames SC f_frame_mismatch (frames_of layout_f_frame_mismatch)) ≡
+      None
+unfolding decode_defs alpha_defs anim_defs lossless_defs
+decode_frames_mismatch = refl
+
+-- a simple lossless file: 'VP8L', an unknown chunk of odd size with its padding, and two bytes after the end
+pub decode_layout_f_lossless :
+    decode_layout SC f_lossless layout_f_lossless ≡
+      Some (mk_output 2 2 false true false 0 0 [ (0, [ 48, 32, 80, 255, 16, 144, 48, 127, 16, 144,
+      48, 127, 48, 32, 80, 255 ]) ])
+unfolding decode_defs alpha_defs anim_defs lossless_defs
+decode_layout_f_lossless = refl
+
+-- a simple lossy file: one 'VP8 ' chunk
+pub decode_layout_f_lossy :
+    decode_layout SC f_lossy layout_f_lossy ≡
+      Some (mk_output 2 1 false false true 0 0 [ (0, [ 1, 2, 3, 255, 4, 5, 6, 255 ]) ])
+unfolding decode_defs alpha_defs anim_defs lossless_defs
+decode_layout_f_lossy = refl
+
+-- an extended still image: 'VP8X', 'ICCP', an 'ANIM' chunk (ignored: the animation flag is clear), 'EXIF', 'ALPH', 'VP8 ', 'XMP '
+pub decode_layout_f_still_alpha :
+    decode_layout SC f_still_alpha layout_f_still_alpha ≡
+      Some (mk_output 3 3 false true true 0 0 [ (0, [ 7, 36, 65, 250, 123, 152, 181, 4, 239, 12, 41,
+      7, 99, 128, 157, 249, 215, 244, 17, 121, 75, 104, 133, 128, 191, 220, 249, 93, 51, 80, 109, 37,
+      167, 196, 225, 127 ]) ])
+unfolding decode_defs alpha_defs anim_defs lossless_defs
+decode_layout_f_still_alpha = refl
+
+-- an extended still image with 'VP8L'; the 'ALPH' chunk beside it is part of the layout
+pub decode_layout_f_still_lossless :
+    decode_layout SC f_still_lossless layout_f_still_lossless ≡
+      Some (mk_output 2 2 false false false 0 0 [ (0, [ 48, 32, 80, 255, 16, 144, 48, 127, 16, 144,
+      48, 127, 48, 32, 80, 255 ]) ])
+unfolding decode_defs alpha_defs anim_defs lossless_defs
+decode_layout_f_still_lossless = refl
+
+-- an animation: 'VP8X', two 'ICCP', 'ANIM', three 'ANMF' with an unknown chunk between them; the second frame has an unknown subchunk, 'ALPH' and 'VP8 '
+pub decode_layout_f_anim :
+    decode_layout SC f_anim layout_f_anim ≡
+      Some (mk_output 2 2 true true true 3 287454020 [ (100, [ 200, 100, 50, 128, 255, 255, 255, 255,
+      0, 0, 0, 0, 200, 100, 50, 128 ]), (50, [ 200, 100, 50, 128, 0, 0, 0, 0, 10, 20, 30, 255, 0, 0,
+      0, 0 ]), (70000, [ 17, 34, 51, 64, 68, 85, 102, 192, 10, 20, 30, 255, 0, 0, 0, 0 ]) ])
+unfolding decode_defs alpha_defs anim_defs lossless_defs
+decode_layout_f_anim = refl
+
+-- a well-formed file whose bitstream is 2 x 2 on a canvas of 4 x 4
+pub decode_layout_f_canvas_mismatch :
+    decode_layout SC f_canvas_mismatch layout_f_canvas_mismatch ≡
+      None
+unfolding decode_defs alpha_defs anim_defs lossless_defs
+decode_layout_f_canvas_mismatch = refl
+
+-- a well-formed animation whose frame of 2 x 2 holds a bitstream of 1 x 2
+pub decode_layout_f_frame_mismatch :
+    decode_layout SC f_frame_mismatch layout_f_frame_mismatch ≡
+      None
+unfolding decode_defs alpha_defs anim_defs lossless_defs
+decode_layout_f_frame_mismatch = refl
+
+-- a simple lossless file whose header says that alpha is not used
+pub decode_layout_f_lossless_opaque :
+    decode_layout SC f_lossless_opaque layout_f_lossless_opaque ≡
+      Some (mk_output 2 1 false false false 0 0 [ (0, [ 17, 34, 51, 64, 68, 85, 102, 192 ]) ])
+unfolding decode_defs alpha_defs anim_defs lossless_defs
+decode_layout_f_lossless_opaque = refl
+
+-- a layout of another file: the bytes at the chunk's place are no bitstream
+pub decode_layout_other_file : decode_layout SC f_lossy layout_f_lossless ≡ None
+unfolding decode_defs alpha_defs anim_defs lossless_defs
+decode_layout_other_file = refl
+
+-- ---- The semantics, end to end: the file is well formed, and its frames are these.
+
+pub decodes_f_lossless :
+    Decodes fake_vp8 f_lossless
+      (mk_output 2 2 false true false 0 0 [ (0, [ 48, 32, 80, 255, 16, 144, 48, 127, 16, 144, 48,
+      127, 48, 32, 80, 255 ]) ])
+unfolding decode_defs alpha_defs anim_defs lossless_defs
+decodes_f_lossless = (layout_f_lossless, demux_f_lossless, refl)
+
+pub decodes_f_lossy :
+    Decodes fake_vp8 f_lossy
+      (mk_output 2 1 false false true 0 0 [ (0, [ 1, 2, 3, 255, 4, 5, 6, 255 ]) ])
+unfolding decode_defs alpha_defs anim_defs lossless_defs
+decodes_f_lossy = (layout_f_lossy, demux_f_lossy, refl)
+
+pub decodes_f_still_alpha :
+    Decodes fake_vp8 f_still_alpha
+      (mk_output 3 3 false true true 0 0 [ (0, [ 7, 36, 65, 250, 123, 152, 181, 4, 239, 12, 41, 7,
+      99, 128, 157, 249, 215, 244, 17, 121, 75, 104, 133, 128, 191, 220, 249, 93, 51, 80, 109, 37,
+      167, 196, 225, 127 ]) ])
+unfolding decode_defs alpha_defs anim_defs lossless_defs
+decodes_f_still_alpha = (layout_f_still_alpha, demux_f_still_alpha, refl)
+
+pub decodes_f_still_lossless :
+    Decodes fake_vp8 f_still_lossless
+      (mk_output 2 2 false false false 0 0 [ (0, [ 48, 32, 80, 255, 16, 144, 48, 127, 16, 144, 48,
+      127, 48, 32, 80, 255 ]) ])
+unfolding decode_defs alpha_defs anim_defs lossless_defs
+decodes_f_still_lossless = (layout_f_still_lossless, demux_f_still_lossless, refl)
+
+pub decodes_f_anim :
+    Decodes fake_vp8 f_anim
+      (mk_output 2 2 true true true 3 287454020 [ (100, [ 200, 100, 50, 128, 255, 255, 255, 255, 0,
+      0, 0, 0, 200, 100, 50, 128 ]), (50, [ 200, 100, 50, 128, 0, 0, 0, 0, 10, 20, 30, 255, 0, 0, 0,
+      0 ]), (70000, [ 17, 34, 51, 64, 68, 85, 102, 192, 10, 20, 30, 255, 0, 0, 0, 0 ]) ])
+unfolding decode_defs alpha_defs anim_defs lossless_defs
+decodes_f_anim = (layout_f_anim, demux_f_anim, refl)
+
+pub decodes_f_lossless_opaque :
+    Decodes fake_vp8 f_lossless_opaque
+      (mk_output 2 1 false false false 0 0 [ (0, [ 17, 34, 51, 64, 68, 85, 102, 192 ]) ])
+unfolding decode_defs alpha_defs anim_defs lossless_defs
+decodes_f_lossless_opaque = (layout_f_lossless_opaque, demux_f_lossless_opaque, refl)
+

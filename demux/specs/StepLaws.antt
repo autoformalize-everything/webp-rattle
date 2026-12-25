@@ -1,0 +1,996 @@
+-- Laws of `Step.antt`: the blending loops of `WebPAnimDecoderGetNext` row by row, and one call
+-- of the function as one step of the specification's composition in libwebp-quirks mode
+-- (`spec/specs/AnimQuirks.antt`).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.demux.specs.Canvas use BlendRange, RangeMeans
+from Rattle.demux.specs.CanvasLaws use InRows, OutRows, range_of_row, row_of_range
+from Rattle.demux.specs.Quirks use RowQuirks
+from Rattle.demux.specs.Step use BlendedTo, Placed, inside, nowhere, passed, store
+from Rattle.demux.specs.CanvasLaws use in_rect_false, in_rect_true
+from Rattle.webp_spec.specs.Anim use in_rect
+from Rattle.webp_spec.specs.Bits use byte
+from Rattle.webp_spec.specs.Container use FrameInfo
+from native.List use
+    get_or-append, get_or-append_right, get_or-drop, get_or-replicate, get_or-take, length-append, length-drop,
+    length-replicate, length-take_of_le
+from native.Nat use div-add-mod, div-eq_of_lt-le, mul_assoc, mul_comm
+from Rattle.webp_spec.specs.AnimQuirks use
+    disposed_canvas, lib_blend_byte, lib_cleared, lib_key_frame, lib_render_frame, libwebp_quirks, step_with
+from Rattle.demux.specs.Canvas use copied, full, zero_rect, zeroed
+from Rattle.demux.specs.CanvasLaws use
+    copied_all, dispose_length, of_fn_at, of_fn_length, rect_disposes, zeroed_all
+from Rattle.demux.specs.Frames use blend_of, dispose_of
+from Rattle.demux.specs.KeyFrame use lib_key
+from Rattle.demux.specs.Quirks use
+    PrevShows, Shows, is_background, is_blend, is_no_blend, is_none, key_is_spec, key_of
+from Rattle.demux.specs.Rows use cond_all, cond_map
+from Rattle.demux.specs.Step use
+    BlendInv, CanvasBody, CanvasStep, blends, blends_false, blends_true, disposal, start_canvas
+from Rattle.demux.types use demux-WebPIterator as Iter
+from Rattle.webp_spec.specs.Anim use dispose_frame
+from native.List use ext_get_or
+from native.Bool use leb-eq-false_iff, leb-eq-true_iff, ltb-eq-false_iff, ltb-eq-true_iff
+from native.Nat use add-mul, mul-le-mul_right
+from std.Bool use false≢true
+
+-- ---- Small facts
+
+and_true : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+and_true true b e = (refl, e)
+and_true false b e = absurd (false≢true e)
+
+and_false : (a b : Bool) → (a && b) ≡ false → (a ≡ false) ⊎ (b ≡ false)
+and_false true b e = inr e
+and_false false b e = inl refl
+
+-- The test `inside`, as inequalities.
+pub inside_true : (x y w h cx cy : ℕ) → inside x y w h cx cy ≡ true
+    → (x ≤ cx) × (cx < x + w) × (y ≤ cy) × (cy < y + h)
+inside_true x y w h cx cy e =
+    let a3 = and_true (leb x cx && ltb cx (x + w) && leb y cy) (ltb cy (y + h)) e in
+    let a2 = and_true (leb x cx && ltb cx (x + w)) (leb y cy) a3.0 in
+    let a1 = and_true (leb x cx) (ltb cx (x + w)) a2.0 in
+    ( (leb-eq-true_iff x cx).0 a1.0, (ltb-eq-true_iff cx (x + w)).0 a1.1
+    , (leb-eq-true_iff y cy).0 a2.1, (ltb-eq-true_iff cy (y + h)).0 a3.1 )
+
+pub inside_false : (x y w h cx cy : ℕ) → inside x y w h cx cy ≡ false
+    → (cx < x) ⊎ ((x + w ≤ cx) ⊎ ((cy < y) ⊎ (y + h ≤ cy)))
+inside_false x y w h cx cy e =
+    elim (and_false (leb x cx && ltb cx (x + w) && leb y cy) (ltb cy (y + h)) e) [
+      inl e3 ↦
+        elim (and_false (leb x cx && ltb cx (x + w)) (leb y cy) e3) [
+          inl e2 ↦
+            elim (and_false (leb x cx) (ltb cx (x + w)) e2) [
+              inl e1 ↦ inl ((leb-eq-false_iff x cx).0 e1)
+            | inr e1 ↦ inr (inl ((ltb-eq-false_iff cx (x + w)).0 e1))
+            ]
+        | inr e2 ↦ inr (inr (inl ((leb-eq-false_iff y cy).0 e2)))
+        ]
+    | inr e3 ↦ inr (inr (inr ((ltb-eq-false_iff cy (y + h)).0 e3)))
+    ]
+
+-- Row `y` of a placed frame lies in the canvas.
+pub row_fits : (W fx fy fw fh len y : ℕ) → Placed W fx fy fw fh len → y < fh
+    → ((fy + y) * W + fx + fw) * 4 ≤ len
+row_fits W fx fy fw fh len y pl lt =
+    let m : (fy + y + 1) * W ≤ (fy + fh) * W = mul-le-mul_right W (omega (lt)) in
+    let e : (fy + y + 1) * W ≡ (fy + y) * W + 1 * W = add-mul (fy + y) 1 W in
+    omega (m, e, pl.1, pl.2)
+
+-- ---- One call of `BlendPixelRowNonPremult` on a part of a row
+
+-- `RowQuirks` for the pixels of the columns `[l, l + n)` of row `r`, with every byte named by
+-- its row `k / 4 / W` and column `k / 4 % W`.
+abbrev pub RowAt : (W : ℕ) (old dst : List ℕ) (r l n : ℕ) (new : List ℕ) → Type 0
+RowAt W old dst r l n new =
+    (length new ≡ length old)
+    × ((k : ℕ) → (k / 4 / W ≢ r) ⊎ ((k / 4 % W < l) ⊎ (l + n ≤ k / 4 % W)) → get_or new k 0 ≡ get_or old k 0)
+    × ((k : ℕ) → k / 4 / W ≡ r → l ≤ k / 4 % W → k / 4 % W < l + n
+        → get_or new k 0
+          ≡ lib_blend_byte (k % 4) (get_or old k 0) (get_or old (k / 4 * 4 + 3) 0) (get_or dst k 0)
+              (get_or dst (k / 4 * 4 + 3) 0))
+
+pub quirks_row : (W : ℕ) (old dst new : List ℕ) (r l n : ℕ) → 1 ≤ W → l + n ≤ W
+    → (r * W + l + n) * 4 ≤ length old → RowQuirks old dst (r * W + l) n new → RowAt W old dst r l n new
+quirks_row W old dst new r l n hW hx fits rq =
+    ( rq.0
+    , (λ k out.
+        let c1 : (k / 4 < r * W + l) ⊎ (r * W + l ≤ k / 4) = omega in
+        let c2 : (r * W + l + n ≤ k / 4) ⊎ (k / 4 < r * W + l + n) = omega in
+        elim c1 [
+          inl before ↦ rq.1 k (inl (omega (before)))
+        | inr lo ↦
+            elim c2 [
+              inl after ↦ rq.1 k (inr (omega (after)))
+            | inr hi ↦
+                let rc = row_of_range W l n r (k / 4) hW hx lo hi in
+                elim out [
+                  inl other ↦ absurd (other rc.0)
+                | inr cols ↦
+                    elim cols [ inl left ↦ absurd (omega (left, rc.1)) | inr right ↦ absurd (omega (right, rc.2)) ]
+                ]
+            ]
+        ])
+    , (λ k row lo hi.
+        let rc = range_of_row W l n r (k / 4) row lo hi in
+        let off = r * W + l in
+        let i = k / 4 - off in
+        let e1 : (off + i) * 4 + k % 4 ≡ k = omega (rc.0) in
+        let e2 : (off + i) * 4 + 3 ≡ k / 4 * 4 + 3 = omega (rc.0) in
+        let small : k % 4 < 4 = omega in
+        let fact = rq.2 fits i (k % 4) (omega (rc.0, rc.1)) small in
+        subst
+          (λ a.
+            get_or new a 0
+            ≡ lib_blend_byte (k % 4) (get_or old a 0) (get_or old (k / 4 * 4 + 3) 0) (get_or dst a 0)
+                (get_or dst (k / 4 * 4 + 3) 0))
+          e1
+          (subst
+            (λ b.
+              get_or new ((off + i) * 4 + k % 4) 0
+              ≡ lib_blend_byte (k % 4) (get_or old ((off + i) * 4 + k % 4) 0) (get_or old b 0)
+                  (get_or dst ((off + i) * 4 + k % 4) 0) (get_or dst b 0))
+            e2 fact)) )
+
+-- No call (`if (width1 > 0)`), as a call for no pixel.
+pub row_none : (old dst : List ℕ) (off : ℕ) → RowQuirks old dst off 0 old
+row_none old dst off = (refl, (λ k h. refl), (λ fits i c hi hc. absurd (omega (hi))))
+
+-- ---- One turn of a blending loop
+
+-- What one turn does to row `r` of the canvas: the pixels of the columns `[fx, fx + fw)` that
+-- `cl` does not leave out are blended, every other byte of the canvas is as before.
+abbrev pub RowDone : (W : ℕ) (old dst : List ℕ) (fx fw r : ℕ) (cl : ℕ → ℕ → Bool) (new : List ℕ) → Type 0
+RowDone W old dst fx fw r cl new =
+    (length new ≡ length old)
+    × ((k : ℕ)
+        → (k / 4 / W ≢ r) ⊎ ((k / 4 % W < fx) ⊎ ((fx + fw ≤ k / 4 % W) ⊎ (cl (k / 4 % W) r ≡ true)))
+        → get_or new k 0 ≡ get_or old k 0)
+    × ((k : ℕ) → k / 4 / W ≡ r → fx ≤ k / 4 % W → k / 4 % W < fx + fw → cl (k / 4 % W) r ≡ false
+        → get_or new k 0
+          ≡ lib_blend_byte (k % 4) (get_or old k 0) (get_or old (k / 4 * 4 + 3) 0) (get_or dst k 0)
+              (get_or dst (k / 4 * 4 + 3) 0))
+
+-- The turn of the loop for `WEBP_MUX_DISPOSE_NONE`: one call for the whole row of the frame.
+pub rows_row : (W : ℕ) (old dst new : List ℕ) (fx fw r : ℕ) → 1 ≤ W → fx + fw ≤ W
+    → (r * W + fx + fw) * 4 ≤ length old → RowQuirks old dst (r * W + fx) fw new
+    → RowDone W old dst fx fw r nowhere new
+rows_row W old dst new fx fw r hW hx fits rq =
+    let a = quirks_row W old dst new r fx fw hW hx fits rq in
+    ( a.0
+    , (λ k out.
+        a.1 k
+          (elim out [
+            inl other ↦ inl other
+          | inr o1 ↦
+              elim o1 [
+                inl left ↦ inr (inl left)
+              | inr o2 ↦ elim o2 [ inl right ↦ inr (inr right) | inr never ↦ absurd (false≢true never) ]
+              ]
+          ]))
+    , (λ k row lo hi _. a.2 k row lo hi) )
+
+apart_or_meet : (sx sw dx dy dw dh y : ℕ)
+    → ((y < dy) ⊎ ((dy + dh ≤ y) ⊎ ((dx + dw ≤ sx) ⊎ (sx + sw ≤ dx))))
+      ⊎ ((dy ≤ y) × (y < dy + dh) × (sx < dx + dw) × (dx < sx + sw))
+apart_or_meet sx sw dx dy dw dh y =
+    let c1 : (y < dy) ⊎ (dy ≤ y) = omega in
+    let c2 : (dy + dh ≤ y) ⊎ (y < dy + dh) = omega in
+    let c3 : (dx + dw ≤ sx) ⊎ (sx < dx + dw) = omega in
+    let c4 : (sx + sw ≤ dx) ⊎ (dx < sx + sw) = omega in
+    elim c1 [
+      inl a ↦ inl (inl a)
+    | inr na ↦
+        elim c2 [
+          inl b ↦ inl (inr (inl b))
+        | inr nb ↦
+            elim c3 [
+              inl c ↦ inl (inr (inr (inl c)))
+            | inr nc ↦ elim c4 [ inl d ↦ inl (inr (inr (inr d))) | inr nd ↦ inr (na, nb, nc, nd) ]
+            ]
+        ]
+    ]
+
+-- The two ranges of `FindBlendRangeAtRow` lie in the columns of `src` and do not meet: the
+-- second starts where the first ends or later, unless one of them is empty.
+pub range_facts : (sx sw dx dy dw dh y l1 w1 l2 w2 : ℕ) → BlendRange sx sw dx dy dw dh y l1 w1 l2 w2
+    → (l1 + w1 ≤ sx + sw) × (l2 + w2 ≤ sx + sw) × ((w1 ≡ 0) ⊎ ((w2 ≡ 0) ⊎ (l1 + w1 ≤ l2)))
+range_facts sx sw dx dy dw dh y l1 w1 l2 w2 br =
+    elim (apart_or_meet sx sw dx dy dw dh y) [
+      inl apart ↦
+        let e = br.0 apart in
+        (omega (e.0, e.1), omega (e.2, e.3), inr (inl e.3))
+    | inr meet ↦
+        let m = br.1 meet in
+        let s1 : (sx < dx) ⊎ (dx ≤ sx) = omega in
+        let s2 : (dx + dw < sx + sw) ⊎ (sx + sw ≤ dx + dw) = omega in
+        elim s1 [
+          inl a ↦
+            let e1 = m.0 a in
+            elim s2 [
+              inl b ↦
+                let e2 = m.2 b in
+                ( omega (e1.0, e1.1, meet.3, a), omega (e2.0, e2.1, b)
+                , inr (inr (omega (e1.0, e1.1, e2.0, a))) )
+            | inr b ↦
+                let e2 = m.3 b in
+                (omega (e1.0, e1.1, meet.3, a), omega (e2.0, e2.1), inr (inl e2.1))
+            ]
+        | inr a ↦
+            let e1 = m.1 a in
+            elim s2 [
+              inl b ↦ let e2 = m.2 b in (omega (e1.0, e1.1), omega (e2.0, e2.1, b), inl e1.1)
+            | inr b ↦ let e2 = m.3 b in (omega (e1.0, e1.1), omega (e2.0, e2.1), inl e1.1)
+            ]
+        ]
+    ]
+
+-- A column that is outside the columns of `src`, or in the rectangle of `dst`, is in neither
+-- range.
+shut : (A : Type 0) (sx sw dx dy dw dh r l1 w1 l2 w2 c : ℕ) → RangeMeans sx sw dx dy dw dh r l1 w1 l2 w2
+    → (c < sx) ⊎ ((sx + sw ≤ c) ⊎ (inside dx dy dw dh c r ≡ true))
+    → ((l1 ≤ c) × (c < l1 + w1)) ⊎ ((l2 ≤ c) × (c < l2 + w2)) → A
+shut A sx sw dx dy dw dh r l1 w1 l2 w2 c means out which =
+    let m = (means c).0 which in
+    elim out [
+      inl a ↦ absurd (omega (a, m.0))
+    | inr o1 ↦
+        elim o1 [
+          inl b ↦ absurd (omega (b, m.1))
+        | inr ins ↦
+            let t = inside_true dx dy dw dh c r ins in
+            elim m.2 [
+              inl u ↦ absurd (omega (u, t.0))
+            | inr u1 ↦
+                elim u1 [
+                  inl v ↦ absurd (omega (v, t.1))
+                | inr u2 ↦ elim u2 [ inl w ↦ absurd (omega (w, t.2)) | inr z ↦ absurd (omega (z, t.3)) ]
+                ]
+            ]
+        ]
+    ]
+
+-- The turn of the other loop: `FindBlendRangeAtRow`, then a call for each of the two ranges.
+-- (`mid` is the canvas between the calls; a range of width 0 gets no call: `row_none`.)
+pub ranges_row : (W : ℕ) (old mid new dst : List ℕ) (r sx sw dx dy dw dh l1 w1 l2 w2 : ℕ)
+    → 1 ≤ W → sx + sw ≤ W → (r * W + sx + sw) * 4 ≤ length old
+    → BlendRange sx sw dx dy dw dh r l1 w1 l2 w2 → RangeMeans sx sw dx dy dw dh r l1 w1 l2 w2
+    → RowQuirks old dst (r * W + l1) w1 mid → RowQuirks mid dst (r * W + l2) w2 new
+    → RowDone W old dst sx sw r (inside dx dy dw dh) new
+ranges_row W old mid new dst r sx sw dx dy dw dh l1 w1 l2 w2 hW hx fits br means rq1 rq2 =
+    let rf = range_facts sx sw dx dy dw dh r l1 w1 l2 w2 br in
+    let a1 = quirks_row W old dst mid r l1 w1 hW (omega (rf.0, hx)) (omega (rf.0, fits)) rq1 in
+    let a2 = quirks_row W mid dst new r l2 w2 hW (omega (rf.1, hx)) (omega (rf.1, fits, a1.0)) rq2 in
+    ( a2.0 ∙ a1.0
+    , (λ k out.
+        let c = k / 4 % W in
+        let c1 : (c < l1) ⊎ (l1 ≤ c) = omega in
+        let c2 : (l1 + w1 ≤ c) ⊎ (c < l1 + w1) = omega in
+        let d1 : (c < l2) ⊎ (l2 ≤ c) = omega in
+        let d2 : (l2 + w2 ≤ c) ⊎ (c < l2 + w2) = omega in
+        let x1 : (k / 4 / W ≢ r) ⊎ ((c < l1) ⊎ (l1 + w1 ≤ c)) =
+            elim c1 [
+              inl lt ↦ inr (inl lt)
+            | inr lo ↦
+                elim c2 [
+                  inl ge ↦ inr (inr ge)
+                | inr hi ↦
+                    elim out [
+                      inl other ↦ inl other
+                    | inr cc ↦ shut _ sx sw dx dy dw dh r l1 w1 l2 w2 c means cc (inl (lo, hi))
+                    ]
+                ]
+            ] in
+        let x2 : (k / 4 / W ≢ r) ⊎ ((c < l2) ⊎ (l2 + w2 ≤ c)) =
+            elim d1 [
+              inl lt ↦ inr (inl lt)
+            | inr lo ↦
+                elim d2 [
+                  inl ge ↦ inr (inr ge)
+                | inr hi ↦
+                    elim out [
+                      inl other ↦ inl other
+                    | inr cc ↦ shut _ sx sw dx dy dw dh r l1 w1 l2 w2 c means cc (inr (lo, hi))
+                    ]
+                ]
+            ] in
+        a2.1 k x2 ∙ a1.1 k x1)
+    , (λ k row lo hi clear.
+        let c = k / 4 % W in
+        let t = inside_false dx dy dw dh c r clear in
+        let free : (c < dx) ⊎ ((dx + dw ≤ c) ⊎ ((r < dy) ⊎ (dy + dh ≤ r))) = t in
+        elim ((means c).1 lo hi free) [
+          inl first ↦
+            let x2 : (c < l2) ⊎ (l2 + w2 ≤ c) =
+                elim rf.2 [
+                  inl z ↦ absurd (omega (z, first.0, first.1))
+                | inr o ↦ elim o [ inl z2 ↦ omega (z2) | inr apart ↦ inl (omega (apart, first.1)) ]
+                ] in
+            a2.1 k (inr x2) ∙ a1.2 k row first.0 first.1
+        | inr second ↦
+            let x1 : (c < l1) ⊎ (l1 + w1 ≤ c) =
+                elim rf.2 [
+                  inl z ↦ omega (z)
+                | inr o ↦
+                    elim o [ inl z2 ↦ absurd (omega (z2, second.0, second.1)) | inr apart ↦ inr (omega (apart, second.0)) ]
+                ] in
+            let q : (k / 4 * 4 + 3) / 4 ≡ k / 4 = omega in
+            let x1' : ((k / 4 * 4 + 3) / 4 % W < l1) ⊎ (l1 + w1 ≤ (k / 4 * 4 + 3) / 4 % W) =
+                subst (λ p. (p % W < l1) ⊎ (l1 + w1 ≤ p % W)) (sym q) x1 in
+            let same : get_or mid k 0 ≡ get_or old k 0 = a1.1 k (inr x1) in
+            let same3 : get_or mid (k / 4 * 4 + 3) 0 ≡ get_or old (k / 4 * 4 + 3) 0 =
+                a1.1 (k / 4 * 4 + 3) (inr x1') in
+            a2.2 k row second.0 second.1
+            ∙ (λ j.
+                lib_blend_byte (k % 4) (same j) (same3 j) (get_or dst k 0) (get_or dst (k / 4 * 4 + 3) 0))
+        ]) )
+
+-- One turn, from the invariant after `y` rows to the invariant after `y + 1`.
+pub row_step : (W : ℕ) (stored dst : List ℕ) (fx fy fw y : ℕ) (cl : ℕ → ℕ → Bool) (old new : List ℕ)
+    → BlendedTo W stored dst fx fy fw y cl old → RowDone W old dst fx fw (fy + y) cl new
+    → BlendedTo W stored dst fx fy fw (suc y) cl new
+row_step W stored dst fx fy fw y cl old new inv done =
+    ( done.0 ∙ inv.0
+    , (λ k out.
+        let row = k / 4 / W in
+        let tri : (row < fy + y) ⊎ ((row ≡ fy + y) ⊎ (fy + y < row)) = omega in
+        elim out [
+          inl o ↦
+            elim o [
+              inl above ↦
+                done.1 k (inl (λ e. absurd (omega (e, above)))) ∙ inv.1 k (inl (inl above))
+            | inr o1 ↦
+                elim o1 [
+                  inl below ↦
+                    done.1 k (inl (λ e. absurd (omega (e, below)))) ∙ inv.1 k (inl (inr (inl (omega (below)))))
+                | inr o2 ↦
+                    elim o2 [
+                      inl left ↦ done.1 k (inr (inl left)) ∙ inv.1 k (inl (inr (inr (inl left))))
+                    | inr right ↦ done.1 k (inr (inr (inl right))) ∙ inv.1 k (inl (inr (inr (inr right))))
+                    ]
+                ]
+            ]
+        | inr left_out ↦
+            elim tri [
+              inl lt ↦ done.1 k (inl (λ e. absurd (omega (e, lt)))) ∙ inv.1 k (inr left_out)
+            | inr t1 ↦
+                elim t1 [
+                  inl here ↦
+                    done.1 k (inr (inr (inr (subst (λ t. cl (k / 4 % W) t ≡ true) here left_out))))
+                    ∙ inv.1 k (inr left_out)
+                | inr gt ↦ done.1 k (inl (λ e. absurd (omega (e, gt)))) ∙ inv.1 k (inr left_out)
+                ]
+            ]
+        ])
+    , (λ k i clear.
+        let row = k / 4 / W in
+        let tri : (row < fy + y) ⊎ ((row ≡ fy + y) ⊎ (fy + y < row)) = omega in
+        elim tri [
+          inl lt ↦ done.1 k (inl (λ e. absurd (omega (e, lt)))) ∙ inv.2 k (i.0, lt, i.2, i.3) clear
+        | inr t1 ↦
+            elim t1 [
+              inl here ↦
+                let q : (k / 4 * 4 + 3) / 4 ≡ k / 4 = omega in
+                let row3 : fy + y ≤ (k / 4 * 4 + 3) / 4 / W =
+                    subst (λ p. fy + y ≤ p / W) (sym q) (omega (here)) in
+                let same : get_or old k 0 ≡ get_or stored k 0 = inv.1 k (inl (inr (inl (omega (here))))) in
+                let same3 : get_or old (k / 4 * 4 + 3) 0 ≡ get_or stored (k / 4 * 4 + 3) 0 =
+                    inv.1 (k / 4 * 4 + 3) (inl (inr (inl row3))) in
+                done.2 k here i.2 i.3 (subst (λ t. cl (k / 4 % W) t ≡ false) here clear)
+                ∙ (λ j.
+                    lib_blend_byte (k % 4) (same j) (same3 j) (get_or dst k 0) (get_or dst (k / 4 * 4 + 3) 0))
+            | inr gt ↦ absurd (omega (i.1, gt))
+            ]
+        ]) )
+
+-- ---- The frame's pixels in the canvas
+
+-- The decoder's buffer copied into the canvas, byte by byte.
+pub store_at : (init out : List ℕ) (off n : ℕ) → off + n ≤ length init → n ≤ length out
+    → (length (store init off n out) ≡ length init)
+      × ((k : ℕ) → (k < off) ⊎ (off + n ≤ k) → get_or (store init off n out) k 0 ≡ get_or init k 0)
+      × ((k : ℕ) → off ≤ k → k < off + n → get_or (store init off n out) k 0 ≡ get_or out (k - off) 0)
+store_at init out off n fits room =
+    let front = take off (take (off + n) init) in
+    let mid = take n out in
+    let back = drop (off + n) init in
+    let l1 : length (take (off + n) init) ≡ off + n = length-take_of_le (off + n) init fits in
+    let lf : length front ≡ off = length-take_of_le off (take (off + n) init) (omega (l1)) in
+    let lm : length mid ≡ n = length-take_of_le n out room in
+    let lb : length back ≡ length init - (off + n) = length-drop (off + n) init in
+    let a1 : length (front ++ mid) ≡ length front + length mid = length-append front mid in
+    let a2 : length ((front ++ mid) ++ back) ≡ length (front ++ mid) + length back =
+        length-append (front ++ mid) back in
+    ( omega (lf, lm, lb, a1, a2, fits)
+    , (λ k which.
+        elim which [
+          inl before ↦
+            get_or-append (front ++ mid) back 0 k (omega (a1, lf, lm, before))
+            ∙ get_or-append front mid 0 k (omega (lf, before))
+            ∙ get_or-take off (take (off + n) init) k 0 before
+            ∙ get_or-take (off + n) init k 0 (omega (before))
+        | inr after ↦
+            let index : (off + n) + (k - length (front ++ mid)) ≡ k = omega (a1, lf, lm, after) in
+            get_or-append_right (front ++ mid) back 0 k (omega (a1, lf, lm, after))
+            ∙ get_or-drop (off + n) init (k - length (front ++ mid)) 0
+            ∙ ap (λ j. get_or init j 0) index
+        ])
+    , (λ k lo hi.
+        let index : k - length front ≡ k - off = omega (lf) in
+        get_or-append (front ++ mid) back 0 k (omega (a1, lf, lm, hi))
+        ∙ get_or-append_right front mid 0 k (omega (lf, lo))
+        ∙ ap (λ j. get_or mid j 0) index
+        ∙ get_or-take n out (k - off) 0 (omega (lo, hi))) )
+
+-- The buffer handed to the decoder: `size` bytes, the first `n` from the canvas.
+pub passed_at : (init : List ℕ) (off n size : ℕ) → off + n ≤ length init → n ≤ size
+    → (length (passed init off n size) ≡ size)
+      × ((k : ℕ) → k < n → get_or (passed init off n size) k 0 ≡ get_or init (off + k) 0)
+passed_at init off n size fits le =
+    let head = drop off (take (off + n) init) in
+    let rest = drop n (replicate size 0) in
+    let l1 : length (take (off + n) init) ≡ off + n = length-take_of_le (off + n) init fits in
+    let lh : length head ≡ length (take (off + n) init) - off = length-drop off (take (off + n) init) in
+    let lr : length rest ≡ length (replicate size 0) - n = length-drop n (replicate size 0) in
+    let lz : length (replicate size 0) ≡ size = length-replicate {A = ℕ} size 0 in
+    let a : length (head ++ rest) ≡ length head + length rest = length-append head rest in
+    ( omega (l1, lh, lr, lz, a, le)
+    , (λ k lt.
+        get_or-append head rest 0 k (omega (l1, lh, lt))
+        ∙ get_or-drop off (take (off + n) init) k 0
+        ∙ get_or-take (off + n) init (off + k) 0 (omega (lt))) )
+
+divmod_at : (S r m k : ℕ) → m < S → k ≡ r * S + m → (k / S ≡ r) × (k % S ≡ m)
+divmod_at S r m k lt e =
+    let next : (r + 1) * S ≡ r * S + 1 * S = add-mul r 1 S in
+    let d : k / S ≡ r = div-eq_of_lt-le {k = r} S {m = k} (omega (e)) (omega (e, lt, next)) in
+    let dm : S * (k / S) + k % S ≡ k = div-add-mod k S in
+    let dm' : r * S + k % S ≡ k = ap (λ t. t + k % S) (mul_comm r S ∙ ap (λ t. S * t) (sym d)) ∙ dm in
+    (d, omega (dm', e))
+
+divmod_back : (S k : ℕ) → k ≡ k / S * S + k % S
+divmod_back S k = sym (ap (λ t. t + k % S) (mul_comm (k / S) S) ∙ div-add-mod k S)
+
+-- Byte `K` of a canvas `W` pixels wide, in a column of the frame and not above it: where it is
+-- in the decoder's buffer, which starts at the frame's first pixel and has the canvas's stride.
+pub in_frame : (W fx fy fw K : ℕ) → 1 ≤ W → fx + fw ≤ W → fy ≤ K / 4 / W → fx ≤ K / 4 % W
+    → K / 4 % W < fx + fw
+    → (fy * (W * 4) + fx * 4 ≤ K)
+      × ((K - (fy * (W * 4) + fx * 4)) / (W * 4) ≡ K / 4 / W - fy)
+      × ((K - (fy * (W * 4) + fx * 4)) % (W * 4) ≡ (K / 4 % W - fx) * 4 + K % 4)
+in_frame W fx fy fw K hW hx lo cl ch =
+    let row = K / 4 / W in
+    let col = K / 4 % W in
+    let d = row - fy in
+    let pix : K / 4 ≡ row * W + col = divmod_back W (K / 4) in
+    let rd : row ≡ fy + d = omega (lo) in
+    let e_row : row * W ≡ fy * W + d * W = ap (λ t. t * W) rd ∙ add-mul fy d W in
+    let a1 : fy * (W * 4) ≡ fy * W * 4 = sym (mul_assoc fy W 4) in
+    let a2 : d * (W * 4) ≡ d * W * 4 = sym (mul_assoc d W 4) in
+    let m = (col - fx) * 4 + K % 4 in
+    let k = K - (fy * (W * 4) + fx * 4) in
+    let ek : k ≡ d * (W * 4) + m = omega (pix, e_row, a1, a2, cl) in
+    let small : m < W * 4 = omega (ch, hx, cl) in
+    let dm = divmod_at (W * 4) d m k small ek in
+    (omega (pix, e_row, a1, cl), dm.0, dm.1)
+
+-- And back: a byte of the buffer in one of the `fh` rows of `fw * 4` bytes is a byte of the
+-- frame's rectangle.
+pub frame_in : (W fx fy fw fh K : ℕ) → 1 ≤ W → fx + fw ≤ W → fy * (W * 4) + fx * 4 ≤ K
+    → (K - (fy * (W * 4) + fx * 4)) / (W * 4) < fh → (K - (fy * (W * 4) + fx * 4)) % (W * 4) < fw * 4
+    → (fy ≤ K / 4 / W) × (K / 4 / W < fy + fh) × (fx ≤ K / 4 % W) × (K / 4 % W < fx + fw)
+frame_in W fx fy fw fh K hW hx lo rh mh =
+    let k = K - (fy * (W * 4) + fx * 4) in
+    let r = k / (W * 4) in
+    let m = k % (W * 4) in
+    let back : k ≡ r * (W * 4) + m = divmod_back (W * 4) k in
+    let a1 : fy * (W * 4) ≡ fy * W * 4 = sym (mul_assoc fy W 4) in
+    let a2 : r * (W * 4) ≡ r * W * 4 = sym (mul_assoc r W 4) in
+    let e : (fy + r) * W ≡ fy * W + r * W = add-mul fy r W in
+    let rc =
+        row_of_range W fx fw (fy + r) (K / 4) hW hx (omega (back, a1, a2, e, lo))
+          (omega (back, a1, a2, e, lo, mh)) in
+    (omega (rc.0), omega (rc.0, rh), rc.1, rc.2)
+
+-- THE HYPOTHESIS ON THE FRAME'S DECODER. `webp_decode` has no contract yet; this is what the
+-- call in `webp_anim_decoder_get_next` is taken to do when it succeeds, for a frame of `w` x `h`
+-- pixels whose decoded RGBA pixels are `img` (4 bytes a pixel, row by row): of the buffer
+-- `given` that it was handed (`config.output.rgba`, with `config.output.stride = stride`) it
+-- returns `out`, in which row `r < h` of the image stands in the `w * 4` bytes from
+-- `r * stride` on, and every other byte is as given. (libwebp: `WebPDecode` into an external
+-- `MODE_RGBA` buffer writes `width * 4` bytes in each of `height` rows, `stride` apart.)
+abbrev pub FrameDecoded : (given out : List ℕ) (stride w h : ℕ) (img : List ℕ) → Type 0
+FrameDecoded given out stride w h img =
+    (length out ≡ length given)
+    × ((k : ℕ) → k / stride < h → k % stride < w * 4
+        → get_or out k 0 ≡ byte img (k / stride * (w * 4) + k % stride) % 256)
+    × ((k : ℕ) → (h ≤ k / stride) ⊎ (w * 4 ≤ k % stride) → get_or out k 0 ≡ get_or given k 0)
+
+-- Where the frame's first pixel is in the canvas: `out_offset` of `WebPAnimDecoderGetNext`.
+abbrev pub frame_off : (W : ℕ) (f : FrameInfo) → ℕ
+frame_off W f = f.y * (W * 4) + f.x * 4
+
+-- The canvas with the frame stored: the frame's pixels in its rectangle, `init` elsewhere.
+abbrev pub StoredIs : (W H : ℕ) (init : List ℕ) (f : FrameInfo) (img stored : List ℕ) → Type 0
+StoredIs W H init f img stored =
+    (length stored ≡ W * H * 4)
+    × ((K : ℕ) → K < W * H * 4 → in_rect f (K / 4 % W) (K / 4 / W) ≡ true
+        → get_or stored K 0
+          ≡ byte img (4 * ((K / 4 / W - f.y) * f.width + (K / 4 % W - f.x)) + K % 4) % 256)
+    × ((K : ℕ) → in_rect f (K / 4 % W) (K / 4 / W) ≡ false → get_or stored K 0 ≡ get_or init K 0)
+
+pub stored_bytes : (W H : ℕ) (init out img : List ℕ) (f : FrameInfo) (n : ℕ)
+    → 1 ≤ W → f.x + f.width ≤ W → f.y + f.height ≤ H → length init ≡ W * H * 4
+    → n ≤ f.height * (W * 4) → frame_off W f + n ≤ W * H * 4
+    → (f.height * (W * 4) ≤ n) ⊎ (W * H * 4 ≤ frame_off W f + n)
+    → FrameDecoded (passed init (frame_off W f) n (f.height * (W * 4))) out (W * 4) f.width f.height img
+    → StoredIs W H init f img (store init (frame_off W f) n out)
+stored_bytes W H init out img f n hW hx hy len nle fits most fd =
+    let off = frame_off W f in
+    let S = W * 4 in
+    let size = f.height * S in
+    let pa = passed_at init off n size (omega (fits, len)) nle in
+    let sa = store_at init out off n (omega (fits, len)) (omega (fd.0, pa.0, nle)) in
+    ( sa.0 ∙ len
+    , (λ K lt ir.
+        let row = K / 4 / W in
+        let col = K / 4 % W in
+        let t = in_rect_true f col row ir in
+        let fr = in_frame W f.x f.y f.width K hW hx t.2 t.0 t.1 in
+        let k = K - off in
+        let d = row - f.y in
+        let back : k ≡ d * S + k % S = divmod_back S k ∙ ap (λ j. j * S + k % S) fr.1 in
+        let rows : (d + 1) * S ≤ f.height * S = mul-le-mul_right S (omega (t.2, t.3)) in
+        let next : (d + 1) * S ≡ d * S + 1 * S = add-mul d 1 S in
+        let hi : K < off + n =
+            elim most [
+              inl whole ↦ omega (whole, back, rows, next, fr.0, fr.2, t.0, t.1, hx)
+            | inr rest ↦ omega (rest, lt)
+            ] in
+        let index : k / S * (f.width * 4) + k % S ≡ 4 * (d * f.width + (col - f.x)) + K % 4 =
+            (λ j. fr.1 j * (f.width * 4) + fr.2 j) ∙ omega (mul_assoc d f.width 4) in
+        sa.2 K fr.0 hi
+        ∙ fd.1 k (omega (fr.1, t.2, t.3)) (omega (fr.2, t.0, t.1))
+        ∙ ap (λ j. byte img j % 256) index)
+    , (λ K ir.
+        let t = in_rect_false f (K / 4 % W) (K / 4 / W) ir in
+        let k = K - off in
+        let c1 : (K < off) ⊎ (off ≤ K) = omega in
+        let c2 : (off + n ≤ K) ⊎ (K < off + n) = omega in
+        elim c1 [
+          inl before ↦ sa.1 K (inl before)
+        | inr lo ↦
+            elim c2 [
+              inl after ↦ sa.1 K (inr after)
+            | inr hi ↦
+                let d1 : (k / S < f.height) ⊎ (f.height ≤ k / S) = omega in
+                let d2 : (k % S < f.width * 4) ⊎ (f.width * 4 ≤ k % S) = omega in
+                let same : off + k ≡ K = omega (lo) in
+                let kept : (f.height ≤ k / S) ⊎ (f.width * 4 ≤ k % S) =
+                    elim d1 [
+                      inl rh ↦
+                        elim d2 [
+                          inl mh ↦
+                            let fi = frame_in W f.x f.y f.width f.height K hW hx lo rh mh in
+                            elim t [
+                              inl a ↦ absurd (omega (a, fi.0))
+                            | inr t1 ↦
+                                elim t1 [
+                                  inl b ↦ absurd (omega (b, fi.1))
+                                | inr t2 ↦
+                                    elim t2 [ inl c ↦ absurd (omega (c, fi.2)) | inr e ↦ absurd (omega (e, fi.3)) ]
+                                ]
+                            ]
+                        | inr wide ↦ inr wide
+                        ]
+                    | inr low ↦ inl low
+                    ] in
+                sa.2 K lo hi ∙ fd.2 k kept ∙ pa.1 k (omega (lo, hi)) ∙ ap (λ j. get_or init j 0) same
+            ]
+        ]) )
+
+min_facts : (a b : ℕ) → (min a b ≤ a) × (min a b ≤ b) × ((a ≤ min a b) ⊎ (b ≤ min a b))
+min_facts a b = (omega, omega, omega)
+
+-- ---- The specification's `lib_render_frame`, byte by byte
+
+-- Byte `k` of `lib_render_frame W disposed prev key f img` (its definition, at one index).
+abbrev pub render_at : (W : ℕ) (disposed : List ℕ) (prev : Option FrameInfo) (key : Bool) (f : FrameInfo)
+    (img : List ℕ) (k : ℕ) → ℕ
+render_at W disposed prev key f img k =
+    cond (in_rect f (k / 4 % W) (k / 4 / W))
+      (cond (not key && f.blend && not (lib_cleared prev (k / 4 % W) (k / 4 / W)))
+        (lib_blend_byte (k % 4)
+          (byte img (4 * ((k / 4 / W - f.y) * f.width + (k / 4 % W - f.x)) + k % 4) % 256)
+          (byte img (4 * ((k / 4 / W - f.y) * f.width + (k / 4 % W - f.x)) + 3) % 256)
+          (byte disposed (4 * (k / 4) + k % 4)) (byte disposed (4 * (k / 4) + 3)))
+        (byte img (4 * ((k / 4 / W - f.y) * f.width + (k / 4 % W - f.x)) + k % 4) % 256))
+      (cond key 0 (byte disposed k))
+
+pub render_length : (W : ℕ) (disposed : List ℕ) (prev : Option FrameInfo) (key : Bool) (f : FrameInfo)
+    (img : List ℕ) → length (lib_render_frame W disposed prev key f img) ≡ length disposed
+unfolding lib_render_frame
+render_length W disposed prev key f img = of_fn_length (render_at W disposed prev key f img) (length disposed) 0
+
+pub render_byte : (W : ℕ) (disposed : List ℕ) (prev : Option FrameInfo) (key : Bool) (f : FrameInfo)
+    (img : List ℕ) (k : ℕ) → k < length disposed
+    → get_or (lib_render_frame W disposed prev key f img) k 0 ≡ render_at W disposed prev key f img k
+unfolding lib_render_frame
+render_byte W disposed prev key f img k lt =
+    let z : 0 + k ≡ k = omega in
+    of_fn_at (render_at W disposed prev key f img) (length disposed) 0 k lt
+    ∙ ap (render_at W disposed prev key f img) z
+
+bool_cases : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+bool_cases true = inl refl
+bool_cases false = inr refl
+
+not_true : (b : Bool) → not b ≡ true → b ≡ false
+not_true true e = absurd (false≢true e)
+not_true false e = refl
+
+and_left : (a b : Bool) → (a && b) ≡ true → a ≡ true
+and_left true b e = refl
+and_left false b e = absurd (false≢true e)
+
+-- The canvas that the port leaves is the specification's `lib_render_frame`: from the frame
+-- stored on the start canvas (`StoredIs`), then left as stored (`B = false`) or blended
+-- (`B = true`), where `B` is the specification's `not key && f.blend` and `cl` its
+-- `lib_cleared prev`.
+render_is : (W H : ℕ) (disposed init stored new img : List ℕ) (prev : Option FrameInfo) (key : Bool)
+    (f : FrameInfo) (B : Bool) (cl : ℕ → ℕ → Bool)
+    → length disposed ≡ W * H * 4 → init ≡ cond key (replicate (W * H * 4) 0) disposed
+    → StoredIs W H init f img stored → (not key && f.blend) ≡ B
+    → ((x y : ℕ) → cl x y ≡ lib_cleared prev x y)
+    → (B ≡ false → new ≡ stored)
+    → (B ≡ true → BlendedTo W stored disposed f.x f.y f.width f.height cl new)
+    → new ≡ lib_render_frame W disposed prev key f img
+render_is W H disposed init stored new img prev key f false cl len e_init st hB hcl as_stored blended =
+    let same : new ≡ stored = as_stored refl in
+    ext_get_or 0 new (lib_render_frame W disposed prev key f img)
+      (ap (λ l. length l) same ∙ st.0 ∙ sym (render_length W disposed prev key f img ∙ len))
+      (λ k lt.
+        let small : k < W * H * 4 = omega (lt, ap (λ l. length l) same ∙ st.0) in
+        let ir = in_rect f (k / 4 % W) (k / 4 / W) in
+        let sc = byte img (4 * ((k / 4 / W - f.y) * f.width + (k / 4 % W - f.x)) + k % 4) % 256 in
+        let init_k : get_or init k 0 ≡ cond key 0 (byte disposed k) =
+            ap (λ l. get_or l k 0) e_init
+            ∙ cond_map key (λ l. get_or l k 0) (replicate (W * H * 4) 0) disposed 0 (get_or disposed k 0)
+                (λ _. get_or-replicate 0 0 {i = k} (W * H * 4) small) (λ _. refl) in
+        let spec : render_at W disposed prev key f img k ≡ cond ir sc (cond key 0 (byte disposed k)) =
+            λ j.
+              cond ir
+                (cond (hB j && not (lib_cleared prev (k / 4 % W) (k / 4 / W)))
+                  (lib_blend_byte (k % 4) sc
+                    (byte img (4 * ((k / 4 / W - f.y) * f.width + (k / 4 % W - f.x)) + 3) % 256)
+                    (byte disposed (4 * (k / 4) + k % 4)) (byte disposed (4 * (k / 4) + 3)))
+                  sc)
+                (cond key 0 (byte disposed k)) in
+        ap (λ l. get_or l k 0) same
+        ∙ sym
+            (cond_all ir (λ v. v) sc (cond key 0 (byte disposed k)) (get_or stored k 0)
+              (λ t. sym (st.1 k small t)) (λ t. sym (st.2 k t ∙ init_k)))
+        ∙ sym spec
+        ∙ sym (render_byte W disposed prev key f img k (omega (small, len))))
+render_is W H disposed init stored new img prev key f true cl len e_init st hB hcl as_stored blended =
+    let bt = blended refl in
+    let kf : key ≡ false = not_true key (and_left (not key) f.blend hB) in
+    ext_get_or 0 new (lib_render_frame W disposed prev key f img)
+      (bt.0 ∙ st.0 ∙ sym (render_length W disposed prev key f img ∙ len))
+      (λ k lt.
+        let small : k < W * H * 4 = omega (lt, bt.0 ∙ st.0) in
+        let x = k / 4 % W in
+        let y = k / 4 / W in
+        let ir = in_rect f x y in
+        let sc = byte img (4 * ((y - f.y) * f.width + (x - f.x)) + k % 4) % 256 in
+        let s3 = byte img (4 * ((y - f.y) * f.width + (x - f.x)) + 3) % 256 in
+        let blend =
+            lib_blend_byte (k % 4) sc s3 (byte disposed (4 * (k / 4) + k % 4)) (byte disposed (4 * (k / 4) + 3)) in
+        let init_k : get_or init k 0 ≡ byte disposed k =
+            ap (λ l. get_or l k 0) (e_init ∙ ap (λ b. cond b (replicate (W * H * 4) 0) disposed) kf) in
+        let spec : render_at W disposed prev key f img k ≡ cond ir (cond (not (cl x y)) blend sc) (byte disposed k) =
+            λ j. cond ir (cond (hB j && not (sym (hcl x y) j)) blend sc) (cond (kf j) 0 (byte disposed k)) in
+        sym
+          (cond_all ir (λ v. v) (cond (not (cl x y)) blend sc) (byte disposed k) (get_or new k 0)
+            (λ t.
+              let i = in_rect_true f x y t in
+              elim (bool_cases (cl x y)) [
+                inl ct ↦ (λ j. cond (not (ct j)) blend sc) ∙ sym (bt.1 k (inr ct) ∙ st.1 k small t)
+              | inr cf ↦
+                  let k3 = k / 4 * 4 + 3 in
+                  let q3 : k3 / 4 ≡ k / 4 = omega in
+                  let m3 : k3 % 4 ≡ 3 = omega in
+                  let t3 : in_rect f (k3 / 4 % W) (k3 / 4 / W) ≡ true =
+                      subst (λ p. in_rect f (p % W) (p / W) ≡ true) (sym q3) t in
+                  let a : get_or stored k 0 ≡ sc = st.1 k small t in
+                  let b : get_or stored k3 0 ≡ s3 =
+                      st.1 k3 (omega (small)) t3
+                      ∙ (λ j. byte img (4 * ((q3 j / W - f.y) * f.width + (q3 j % W - f.x)) + m3 j) % 256) in
+                  let i0 : k ≡ 4 * (k / 4) + k % 4 = omega in
+                  let i3 : k3 ≡ 4 * (k / 4) + 3 = omega in
+                  (λ j. cond (not (cf j)) blend sc)
+                  ∙ sym
+                      (bt.2 k (i.2, i.3, i.0, i.1) cf
+                        ∙ (λ j.
+                            lib_blend_byte (k % 4) (a j) (b j) (get_or disposed (i0 j) 0)
+                              (get_or disposed (i3 j) 0)))
+              ])
+            (λ t. sym (bt.1 k (inl (in_rect_false f x y t)) ∙ st.2 k t ∙ init_k)))
+        ∙ sym spec
+        ∙ sym (render_byte W disposed prev key f img k (omega (small, len))))
+
+-- ---- One call of `WebPAnimDecoderGetNext` is one step of the specification's composition
+
+-- The canvas that the specification renders on is what `dec->prev_frame_disposed` holds; before
+-- the first frame nothing is asked of that buffer (the first frame is a key frame, and
+-- `WebPAnimDecoderReset` does not clear it).
+abbrev pub DisposedIs : (W : ℕ) (canvas : List ℕ) (prev : Option FrameInfo) (old_disposed : List ℕ) → Type 0
+DisposedIs W canvas None old_disposed = ⊤
+DisposedIs W canvas (Some p) old_disposed = old_disposed ≡ disposed_canvas W canvas (Some p)
+
+-- The decoder before a call holds the specification's state before a frame: `canvas` is the
+-- canvas shown before it and `prev` the previous frame (`None` before the first), as in
+-- `AnimQuirks.compose_go_with`. The two buffers have the canvas's size
+-- (`WebPAnimDecoderNewInternal` allocates them so).
+abbrev pub SpecBefore : (W H : ℕ) (old_curr old_disposed canvas : List ℕ) (prev : Option FrameInfo) → Type 0
+SpecBefore W H old_curr old_disposed canvas prev =
+    (length canvas ≡ W * H * 4) × (length old_curr ≡ W * H * 4) × (length old_disposed ≡ W * H * 4)
+    × DisposedIs W canvas prev old_disposed
+
+-- The iterator that `webp_demux_get_frame` gave (that call has no contract here: this is a
+-- hypothesis) is of the specification's frame `f`, with libwebp's `has_alpha` flag `ha`
+-- (`DecodeQuirks.lib_has_alpha`); frame numbers start at 1; and the frame is well formed: it
+-- lies in the canvas and is not empty (the ANMF header stores the height minus one, and the
+-- specification's `decode_frames` checks the rest).
+abbrev pub IterOf : (W H : ℕ) (it : Iter) (f : FrameInfo) (ha : Bool) → Type 0
+IterOf W H it f ha =
+    Shows it f × (it.has_alpha ≡ ha) × (1 ≤ it.frame_num) × (1 ≤ W) × (1 ≤ f.height) × (f.x + f.width ≤ W)
+    × (f.y + f.height ≤ H)
+
+-- The buffer that the frame's decoder is handed in the call for frame `f` (`Step.passed`).
+abbrev pub handed : (W H : ℕ) (key : Bool) (old_curr old_disposed : List ℕ) (f : FrameInfo) → List ℕ
+handed W H key old_curr old_disposed f =
+    passed (start_canvas key old_curr old_disposed W H) (frame_off W f)
+      (min (f.height * (W * 4)) (length (start_canvas key old_curr old_disposed W H) - frame_off W f))
+      (f.height * (W * 4))
+
+disposed_length : (W : ℕ) (canvas : List ℕ) (prev : Option FrameInfo)
+    → length (disposed_canvas W canvas prev) ≡ length canvas
+disposed_length W canvas None = refl
+disposed_length W canvas (Some p) =
+    cond_all p.dispose (λ l. length l) (dispose_frame W canvas p) canvas (length canvas)
+      (λ _. dispose_length W canvas p) (λ _. refl)
+
+bg_case : (b : Bool) (x y : List ℕ) → cond (is_background (dispose_of b)) x y ≡ cond b x y
+bg_case true x y = refl
+bg_case false x y = refl
+
+-- The canvas.
+step_canvas : (W H : ℕ) (oc od new canvas img : List ℕ) (old_prev it : Iter) (key : Bool)
+    (prev : Option FrameInfo) (f : FrameInfo) (ha : Bool)
+    → SpecBefore W H oc od canvas prev → PrevShows it.frame_num old_prev prev → IterOf W H it f ha
+    → (it.frame_num ≡ 1 → key ≡ true)
+    → (out : List ℕ) (cs : CanvasStep W H oc od old_prev it key out new)
+    → FrameDecoded (handed W H key oc od f) out (W * 4) f.width f.height img
+    → new ≡ lib_render_frame W (disposed_canvas W canvas prev) prev key f img
+step_canvas W H oc od new canvas img old_prev it key prev f ha before ps io first out cs fd =
+    let L = W * H * 4 in
+    let sc = io.0 in
+    let hW = io.3 in
+    let hx = io.5 in
+    let hy = io.6 in
+    let init = start_canvas key oc od W H in
+    let disposed = disposed_canvas W canvas prev in
+    let len_d : length disposed ≡ L = disposed_length W canvas prev ∙ before.0 in
+    let init_true : key ≡ true → init ≡ cond key (replicate L 0) disposed =
+        λ kt.
+          ap (λ b. start_canvas b oc od W H) kt ∙ zeroed_all oc L before.1
+          ∙ sym (ap (λ b. cond b (replicate L 0) disposed) kt) in
+    let off = frame_off W f in
+    let n = min (f.height * (W * 4)) (length init - off) in
+    let stored = store init off n out in
+    let rows1 : (f.y + 1) * W ≤ H * W = mul-le-mul_right W (omega (io.4, hy)) in
+    let rows : (f.y + f.height) * W ≤ H * W = mul-le-mul_right W hy in
+    let e1 : (f.y + 1) * W ≡ f.y * W + 1 * W = add-mul f.y 1 W in
+    let a1 : f.y * W * 4 ≡ f.y * (W * 4) = mul_assoc f.y W 4 in
+    let area : W * H ≡ H * W = mul_comm W H in
+    let off_le : off ≤ L = omega (rows1, e1, a1, area, hx) in
+    let from_init : init ≡ cond key (replicate L 0) disposed → StoredIs W H init f img stored =
+        λ e_init.
+          let len_i : length init ≡ L =
+              ap (λ l. length l) e_init
+              ∙ cond_all key (λ l. length l) (replicate L 0) disposed L (λ _. length-replicate {A = ℕ} L 0)
+                  (λ _. len_d) in
+          let mf = min_facts (f.height * (W * 4)) (length init - off) in
+          stored_bytes W H init out img f n hW hx hy len_i mf.0 (omega (mf.1, len_i, off_le))
+            (elim mf.2 [ inl whole ↦ inl whole | inr rest ↦ inr (omega (rest, len_i, off_le)) ])
+            fd in
+    let stored_it =
+        store init (it.y_offset * (W * 4) + it.x_offset * 4)
+          (min (it.height * (W * 4)) (length init - (it.y_offset * (W * 4) + it.x_offset * 4))) out in
+    let e_st : stored_it ≡ stored =
+        λ j.
+          store init (sc.1 j * (W * 4) + sc.0 j * 4)
+            (min (sc.3 j * (W * 4)) (length init - (sc.1 j * (W * 4) + sc.0 j * 4))) out in
+    let cb : CanvasBody W od old_prev it key stored_it new = cs in
+    let not_blended : key ≡ true → new ≡ stored =
+        λ kt. cb.0 (blends_false (ltb 1 it.frame_num) (is_blend it.blend_method) key (inr (inr kt))) ∙ e_st in
+    let by_key : key ≡ true → (cl : ℕ → ℕ → Bool) → ((x y : ℕ) → cl x y ≡ lib_cleared prev x y)
+        → new ≡ lib_render_frame W disposed prev key f img =
+        λ kt cl hcl.
+          render_is W H disposed init stored new img prev key f false cl len_d (init_true kt)
+            (from_init (init_true kt)) (λ j. not (kt j) && f.blend) hcl (λ _. not_blended kt)
+            (λ e. absurd (false≢true e)) in
+    step_rest W H oc od new canvas img old_prev it key prev f before ps io first out cs init_true from_init e_st
+      by_key
+  where
+    step_rest : (W H : ℕ) (oc od new canvas img : List ℕ) (old_prev it : Iter) (key : Bool)
+        (prev : Option FrameInfo) (f : FrameInfo)
+        → SpecBefore W H oc od canvas prev → PrevShows it.frame_num old_prev prev → IterOf W H it f ha
+        → (it.frame_num ≡ 1 → key ≡ true)
+        → (out : List ℕ) (cs : CanvasStep W H oc od old_prev it key out new)
+        → (key ≡ true
+            → start_canvas key oc od W H ≡ cond key (replicate (W * H * 4) 0) (disposed_canvas W canvas prev))
+        → (start_canvas key oc od W H ≡ cond key (replicate (W * H * 4) 0) (disposed_canvas W canvas prev)
+            → StoredIs W H (start_canvas key oc od W H) f img
+                (store (start_canvas key oc od W H) (frame_off W f)
+                  (min (f.height * (W * 4)) (length (start_canvas key oc od W H) - frame_off W f)) out))
+        → store (start_canvas key oc od W H) (it.y_offset * (W * 4) + it.x_offset * 4)
+            (min (it.height * (W * 4))
+              (length (start_canvas key oc od W H) - (it.y_offset * (W * 4) + it.x_offset * 4)))
+            out
+          ≡ store (start_canvas key oc od W H) (frame_off W f)
+              (min (f.height * (W * 4)) (length (start_canvas key oc od W H) - frame_off W f)) out
+        → (key ≡ true → (cl : ℕ → ℕ → Bool) → ((x y : ℕ) → cl x y ≡ lib_cleared prev x y)
+            → new ≡ lib_render_frame W (disposed_canvas W canvas prev) prev key f img)
+        → new ≡ lib_render_frame W (disposed_canvas W canvas prev) prev key f img
+    step_rest W H oc od new canvas img old_prev it key None f before ps io first out cs init_true from_init e_st by_key =
+        by_key (first ps) nowhere (λ x y. refl)
+    step_rest W H oc od new canvas img old_prev it key (Some p) f before ps io first out cs init_true from_init e_st by_key =
+        let L = W * H * 4 in
+        let sc = io.0 in
+        let sp = ps.1 in
+        let init = start_canvas key oc od W H in
+        let disposed = disposed_canvas W canvas (Some p) in
+        let len_d : length disposed ≡ L = disposed_length W canvas (Some p) ∙ before.0 in
+        let stored = store init (frame_off W f) (min (f.height * (W * 4)) (length init - frame_off W f)) out in
+        let stored_it =
+            store init (it.y_offset * (W * 4) + it.x_offset * 4)
+              (min (it.height * (W * 4)) (length init - (it.y_offset * (W * 4) + it.x_offset * 4))) out in
+        let cb : CanvasBody W od old_prev it key stored_it new = cs in
+        elim (bool_cases key) [
+          inl kt ↦ by_key kt (lib_cleared (Some p)) (λ x y. refl)
+        | inr kf ↦
+            let e_init : init ≡ cond key (replicate L 0) disposed =
+                ap (λ b. start_canvas b oc od W H) kf ∙ copied_all od oc L before.2 before.1 ∙ before.3
+                ∙ sym (ap (λ b. cond b (replicate L 0) disposed) kf) in
+            let st = from_init e_init in
+            elim (bool_cases f.blend) [
+              inr bf ↦
+                let off : blends it key ≡ false =
+                    blends_false (ltb 1 it.frame_num) (is_blend it.blend_method) key
+                      (inr (inl (ap is_blend sc.4 ∙ ap (λ b. is_blend (blend_of b)) bf))) in
+                render_is W H disposed init stored new img (Some p) key f false (lib_cleared (Some p)) len_d e_init
+                  st (λ j. not (kf j) && bf j) (λ x y. refl) (λ _. cb.0 off ∙ e_st) (λ e. absurd (false≢true e))
+            | inl bt ↦
+                let c : (it.frame_num ≡ 1) ⊎ (1 < it.frame_num) = omega (io.2) in
+                let later : 1 < it.frame_num = elim c [ inl e ↦ absurd (ps.0 e) | inr g ↦ g ] in
+                let on : blends it key ≡ true =
+                    blends_true (ltb 1 it.frame_num) (is_blend it.blend_method) key
+                      ((ltb-eq-true_iff 1 it.frame_num).1 later)
+                      (ap is_blend sc.4 ∙ ap (λ b. is_blend (blend_of b)) bt) kf in
+                let rows : (it.y_offset + it.height) * W ≤ H * W = mul-le-mul_right W (omega (sc.1, sc.3, io.6)) in
+                let area : W * H ≡ H * W = mul_comm W H in
+                let len_s : length stored_it ≡ L = ap (λ l. length l) e_st ∙ st.0 in
+                let pl : Placed W it.x_offset it.y_offset it.width it.height (length stored_it) =
+                    (io.3, omega (sc.0, sc.2, io.5), omega (rows, area, len_s)) in
+                elim (bool_cases p.dispose) [
+                  inr pd ↦
+                    let none : is_none old_prev.dispose_method ≡ true =
+                        ap is_none sp.5 ∙ ap (λ b. is_none (dispose_of b)) pd in
+                    let bi = cb.1 on none in
+                    render_is W H disposed init stored new img (Some p) key f true nowhere len_d e_init st
+                      (λ j. not (kf j) && bt j) (λ x y. sym (λ j. pd j && in_rect p x y))
+                      (λ e. absurd (false≢true (sym e)))
+                      (λ _.
+                        subst (λ T. T)
+                          (λ j. BlendedTo W (e_st j) (before.3 j) (sc.0 j) (sc.1 j) (sc.2 j) (sc.3 j) nowhere new)
+                          (bi.1 pl))
+                | inl pd ↦
+                    let some : is_none old_prev.dispose_method ≡ false =
+                        ap is_none sp.5 ∙ ap (λ b. is_none (dispose_of b)) pd in
+                    let bi = cb.2 on some in
+                    let cl = inside old_prev.x_offset old_prev.y_offset old_prev.width old_prev.height in
+                    render_is W H disposed init stored new img (Some p) key f true cl len_d e_init st
+                      (λ j. not (kf j) && bt j)
+                      (λ x y.
+                        (λ j. inside (sp.0 j) (sp.1 j) (sp.2 j) (sp.3 j) x y) ∙ sym (λ j. pd j && in_rect p x y))
+                      (λ e. absurd (false≢true (sym e)))
+                      (λ _.
+                        subst (λ T. T)
+                          (λ j. BlendedTo W (e_st j) (before.3 j) (sc.0 j) (sc.1 j) (sc.2 j) (sc.3 j) cl new)
+                          (bi.1 pl))
+                ]
+            ]
+        ]
+
+-- THE THEOREM: one successful call of `webp_anim_decoder_get_next` is one step of
+-- `AnimQuirks.compose_go_with libwebp_quirks`. Given
+-- * `SpecBefore`, `PrevShows`, `old_key ≡ prev_key`: the decoder holds the specification's
+--   state before frame `f` (the canvas after disposal, the previous frame, the key-frame flag);
+-- * `IterOf`: the iterator is of frame `f`;
+-- * the clauses `key`, `canvas`, `disposal` of the function (what the call leaves);
+-- * `FrameDecoded`: the buffer that `webp_decode` returned (`out`) holds the frame's pixels
+--   `img`, the specification's decoding of the frame;
+-- the canvas after the call is `step_with libwebp_quirks ..`, `dec->prev_frame_disposed` is the
+-- specification's canvas after the frame's disposal, and `dec->prev_frame_was_keyframe` is
+-- `lib_key_frame ..`: the specification's state before the next frame.
+pub step_is_spec : (W H : ℕ) (oc od new nd : List ℕ) (old_prev it : Iter) (old_key key : Bool)
+    (canvas : List ℕ) (prev : Option FrameInfo) (prev_key : Bool) (f : FrameInfo) (ha : Bool) (img : List ℕ)
+    → SpecBefore W H oc od canvas prev → PrevShows it.frame_num old_prev prev → old_key ≡ prev_key
+    → IterOf W H it f ha
+    → key ≡ key_of it old_prev old_key W H
+    → (out : List ℕ) (cs : CanvasStep W H oc od old_prev it key out new)
+    → nd ≡ disposal W H it new od
+    → FrameDecoded (handed W H key oc od f) out (W * 4) f.width f.height img
+    → (new ≡ step_with libwebp_quirks W H canvas prev prev_key f ha img)
+      × (nd ≡ disposed_canvas W new (Some f))
+      × (key ≡ lib_key_frame W H prev prev_key f ha)
+       × SpecBefore W H new nd new (Some f)
+step_is_spec W H oc od new nd old_prev it old_key key canvas prev prev_key f ha img before ps ok io hk out cs hd fd =
+    let L = W * H * 4 in
+    let sc = io.0 in
+    let key_spec : key ≡ lib_key_frame W H prev prev_key f ha =
+        hk ∙ key_is_spec it old_prev old_key W H f prev sc ps
+        ∙ (λ j. lib_key_frame W H prev (ok j) f (io.1 j)) in
+    let first : it.frame_num ≡ 1 → key ≡ true =
+        λ e.
+          hk
+          ∙ (λ j.
+              lib_key (eqb (e j) 1) it.has_alpha (is_no_blend it.blend_method) (full it.width it.height W H)
+                (is_background old_prev.dispose_method) (full old_prev.width old_prev.height W H) old_key) in
+    let shown : new ≡ lib_render_frame W (disposed_canvas W canvas prev) prev key f img =
+        step_canvas W H oc od new canvas img old_prev it key prev f ha before ps io first out cs fd in
+    let canvas_spec : new ≡ step_with libwebp_quirks W H canvas prev prev_key f ha img =
+        shown ∙ ap (λ b. lib_render_frame W (disposed_canvas W canvas prev) prev b f img) key_spec in
+    let len_new : length new ≡ L =
+        ap (λ l. length l) shown ∙ render_length W (disposed_canvas W canvas prev) prev key f img
+        ∙ disposed_length W canvas prev ∙ before.0 in
+    let cp : copied new od L ≡ new = copied_all new od L len_new before.2 in
+    let disposed_spec : nd ≡ disposed_canvas W new (Some f) =
+        hd
+        ∙ (λ j.
+            cond (is_background (sc.5 j)) (zero_rect (cp j) (W * 4) (sc.0 j) (sc.1 j) (sc.2 j) (sc.3 j)) (cp j))
+        ∙ bg_case f.dispose (zero_rect new (W * 4) f.x f.y f.width f.height) new
+        ∙ ap (λ z. cond f.dispose z new)
+            (rect_disposes new (zero_rect new (W * 4) f.x f.y f.width f.height) (W * 4) f.x f.y f.width f.height
+              refl W H f io.3 refl len_new refl refl refl refl io.5 io.6) in
+    let len_nd : length nd ≡ L =
+        ap (λ l. length l) disposed_spec ∙ disposed_length W new (Some f) ∙ len_new in
+    (canvas_spec, disposed_spec, key_spec, (len_new, len_new, len_nd, disposed_spec))
+
+-- The clause `quirks` of `webp_anim_decoder_get_next`: `step_is_spec` stated at the function. For EVERY buffer `out`
+-- from which the canvas is made as `CanvasStep` says: whenever the decoder held the specification's state before
+-- frame `f`, the iterator is of `f`, and the buffer holds the frame's pixels (`FrameDecoded`), the call leaves the
+-- specification's next state in libwebp-quirks mode. That there is such a buffer, the one that `webp_decode` left, is
+-- the clause `canvas`; the clause `call` (Run.antt) has both. On its own this clause could hold for want of an `out`.
+abbrev pub StepQuirks : (W H : ℕ) (old_curr old_disposed : List ℕ) (old_prev : Iter) (old_key : Bool)
+    (new_curr new_disposed : List ℕ) (it : Iter) (key : Bool) → Type 0
+StepQuirks W H old_curr old_disposed old_prev old_key new_curr new_disposed it key =
+    (out : List ℕ) (cs : CanvasStep W H old_curr old_disposed old_prev it key out new_curr)
+        (canvas : List ℕ) (prev : Option FrameInfo) (prev_key : Bool) (f : FrameInfo) (ha : Bool) (img : List ℕ)
+        → SpecBefore W H old_curr old_disposed canvas prev → PrevShows it.frame_num old_prev prev
+        → old_key ≡ prev_key → IterOf W H it f ha
+        → FrameDecoded (handed W H key old_curr old_disposed f) out (W * 4) f.width f.height img
+        → (new_curr ≡ step_with libwebp_quirks W H canvas prev prev_key f ha img)
+          × (new_disposed ≡ disposed_canvas W new_curr (Some f))
+          × (key ≡ lib_key_frame W H prev prev_key f ha)
+          × SpecBefore W H new_curr new_disposed new_curr (Some f)

@@ -1,0 +1,945 @@
+//! `src/dec/vp8_dec.c`: main decoding functions for WEBP images.
+
+use crate::common_dec::{
+    B_DC_PRED, MAX_NUM_PARTITIONS, MB_FEATURE_TREE_PROBS, NUM_BANDS, NUM_CTX, NUM_MB_SEGMENTS,
+    NUM_MODE_LF_DELTAS, NUM_PROBAS, NUM_REF_LF_DELTAS, NUM_TYPES, VP8_FRAME_HEADER_SIZE,
+};
+use crate::frame_dec::{vp8_enter_critical, vp8_exit_critical, vp8_init_frame, vp8_process_row};
+use crate::quant_dec::vp8_parse_quant;
+use crate::tables::{K_CAT3, K_CAT4, K_CAT5, K_CAT6, K_ZIGZAG};
+use crate::tree_dec::{vp8_parse_intra_mode_row, vp8_parse_proba, vp8_reset_proba};
+use crate::vp8i_dec::{
+    QuantT, VP8BandProbas, VP8Decoder, VP8FInfo, VP8FilterHeader, VP8FrameHeader, VP8PictureHeader,
+    VP8Proba, VP8ProbaArray, VP8QuantMatrix, VP8SegmentHeader, VP8ThreadContext,
+};
+use crate::AlphaState;
+use dec_common::{VP8Io, VP8IoHooks, VP8StatusCode};
+use dsp_dec::vp8_transform_wht;
+use utils_vp8::{
+    vp8_get, vp8_get_bit, vp8_get_signed, vp8_get_signed_value, vp8_get_value, vp8_init_bit_reader,
+    VP8BitReader,
+};
+
+//------------------------------------------------------------------------------
+// VP8Decoder
+
+/// `SetOk`.
+fn set_ok(dec: &mut VP8Decoder<'_>)
+    ensures { dec.new ≡ record dec.old { status = dec.new.status; error_msg = dec.new.error_msg } }
+{
+    dec.status = VP8StatusCode::Ok;
+    dec.error_msg = "OK";
+}
+
+impl<'a> VP8Decoder<'a> {
+    /// `VP8New`: create a new decoder object. The C clears the object (`WebPSafeCalloc`), so
+    /// every field starts as zero.
+    pub fn new() -> VP8Decoder<'a>
+        ensures { (result.ready ≡ false) × (result.alpha_data ≡ None) × specs.FreshDeltas result.filter_hdr }
+        ensures fresh { specs.AlphaFresh result.alpha }
+    {
+        let finfo = VP8FInfo { f_limit: 0, f_ilevel: 0, f_inner: false, hev_thresh: 0 };
+        let dqm = VP8QuantMatrix { y1_mat: [0; 2], y2_mat: [0; 2], uv_mat: [0; 2], uv_quant: 0, dither: 0 };
+        let mut dec = VP8Decoder {
+            status: VP8StatusCode::Ok,
+            ready: false,
+            error_msg: "OK",
+            br: VP8BitReader::new(),
+            data: &[],
+            frm_hdr: VP8FrameHeader { key_frame: false, profile: 0, show: false, partition_length: 0 },
+            pic_hdr: VP8PictureHeader {
+                width: 0,
+                height: 0,
+                xscale: 0,
+                yscale: 0,
+                colorspace: 0,
+                clamp_type: 0,
+            },
+            filter_hdr: VP8FilterHeader {
+                simple: false,
+                level: 0,
+                sharpness: 0,
+                use_lf_delta: false,
+                ref_lf_delta: [0; NUM_REF_LF_DELTAS],
+                mode_lf_delta: [0; NUM_MODE_LF_DELTAS],
+            },
+            segment_hdr: VP8SegmentHeader {
+                use_segment: false,
+                update_map: false,
+                absolute_delta: false,
+                quantizer: [0; NUM_MB_SEGMENTS],
+                filter_strength: [0; NUM_MB_SEGMENTS],
+            },
+            cache_id: 0,
+            num_caches: 0,
+            thread_ctx: VP8ThreadContext { id: 0, mb_y: 0, filter_row: false },
+            mb_w: 0,
+            mb_h: 0,
+            tl_mb_x: 0,
+            tl_mb_y: 0,
+            br_mb_x: 0,
+            br_mb_y: 0,
+            num_parts_minus_one: 0,
+            parts: [VP8BitReader::new(); MAX_NUM_PARTITIONS],
+            dqm: [dqm; NUM_MB_SEGMENTS],
+            proba: VP8Proba {
+                segments: [0; MB_FEATURE_TREE_PROBS],
+                bands: [[VP8BandProbas { probas: [[0; NUM_PROBAS]; NUM_CTX] }; NUM_BANDS]; NUM_TYPES],
+                bands_ptr: [[0; 16 + 1]; NUM_TYPES],
+            },
+            use_skip_proba: false,
+            skip_p: 0,
+            intra_t: Vec::new(),
+            intra_l: [0; 4],
+            yuv_t: Vec::new(),
+            mb_info: Vec::new(),
+            f_info: Vec::new(),
+            yuv_b: Vec::new(),
+            cache_y: Vec::new(),
+            cache_u: Vec::new(),
+            cache_v: Vec::new(),
+            cache_y_off: 0,
+            cache_u_off: 0,
+            cache_v_off: 0,
+            cache_y_stride: 0,
+            cache_uv_stride: 0,
+            mb_x: 0,
+            mb_y: 0,
+            mb_data: Vec::new(),
+            filter_type: 0,
+            fstrengths: [[finfo; 2]; NUM_MB_SEGMENTS],
+            alpha_data: None,
+            alpha: AlphaState::new(),
+        };
+        set_ok(&mut dec);
+        // WebPGetWorkerInterface()->Init(&dec->worker): threads are not ported.
+        dec.ready = false;
+        dec.num_parts_minus_one = 0;
+        // InitGetCoeffs(): see `get_coeffs`.
+        dec
+    }
+}
+
+/// `VP8Status`: return current status of the decoder.
+pub fn vp8_status(dec: &VP8Decoder<'_>) -> VP8StatusCode {
+    dec.status
+}
+
+/// `VP8StatusMessage`: return readable string corresponding to the last status.
+pub fn vp8_status_message(dec: &VP8Decoder<'_>) -> &'static str {
+    dec.error_msg
+}
+
+/// `VP8SetError`. Returns false, as the C returns 0.
+pub fn vp8_set_error(dec: &mut VP8Decoder<'_>, error: VP8StatusCode, msg: &'static str) -> bool
+    ensures { result ≡ false }
+    ensures failed { error ≢ specs.status_ok → dec.new.status ≢ specs.status_ok }
+    ensures kept {
+        dec.new ≡ record dec.old { status = dec.new.status; error_msg = dec.new.error_msg; ready = dec.new.ready }
+    }
+{
+    // VP8_STATUS_SUSPENDED is only meaningful in incremental decoding.
+    assert!(error != VP8StatusCode::Suspended);
+    // The oldest error reported takes precedence over the new one.
+    if status_is_ok(dec.status) {
+        dec.status = error;
+        dec.error_msg = msg;
+        dec.ready = false;
+    }
+    false
+}
+
+//------------------------------------------------------------------------------
+
+/// `VP8CheckSignature`: returns true if the next 3 bytes in data contain the VP8 signature.
+pub fn vp8_check_signature(data: &[u8]) -> bool
+    ensures { specs.IsSignature data.now result }
+{
+    data.len() >= 3 && data[0] == 0x9d && data[1] == 0x01 && data[2] == 0x2a
+}
+
+/// `VP8GetInfo`: validates the VP8 data-header and retrieves basic header information viz
+/// width and height. Returns None in case of formatting error (the C returns 0). `data` is the
+/// data available so far, and `chunk_size` the total data size expected in the chunk.
+pub fn vp8_get_info(data: &[u8], chunk_size: usize) -> Option<(usize, usize)>
+    ensures exact { specs.GetsInfoExact data.now chunk_size result }
+    ensures spec { specs.GetsInfo data.now chunk_size result }
+{
+    if data.len() < VP8_FRAME_HEADER_SIZE {
+        return None; // not enough data
+    }
+    // check signature
+    if !vp8_check_signature(&data[3..]) {
+        return None; // Wrong signature.
+    } else {
+        let bits: u32 = data[0] as u32 | ((data[1] as u32) << 8) | ((data[2] as u32) << 16);
+        let key_frame = (bits & 1) == 0;
+        let w = ((((data[7] as u32) << 8) | data[6] as u32) & 0x3fff) as usize;
+        let h = ((((data[9] as u32) << 8) | data[8] as u32) & 0x3fff) as usize;
+
+        if !key_frame {
+            // Not a keyframe.
+            return None;
+        }
+
+        if ((bits >> 1) & 7) > 3 {
+            return None; // unknown profile
+        }
+        if ((bits >> 4) & 1) == 0 {
+            return None; // first frame is invisible!
+        }
+        if (bits >> 5) as usize >= chunk_size {
+            // partition_length
+            return None; // inconsistent size information.
+        }
+        if w == 0 || h == 0 {
+            return None; // We don't support a zero width or height.
+        }
+
+        Some((w, h))
+    }
+}
+
+//------------------------------------------------------------------------------
+// Header parsing
+
+/// `ResetSegmentHeader`.
+fn reset_segment_header(hdr: &mut VP8SegmentHeader)
+    ensures { hdr.new ≡ specs.reset_segment }
+{
+    hdr.use_segment = false;
+    hdr.update_map = false;
+    hdr.absolute_delta = true;
+    hdr.quantizer = [0; NUM_MB_SEGMENTS];
+    hdr.filter_strength = [0; NUM_MB_SEGMENTS];
+}
+
+/// `ParseSegmentHeader`: Paragraph 9.3.
+fn parse_segment_header(
+    br: &mut VP8BitReader<'_>,
+    hdr: &mut VP8SegmentHeader,
+    proba: &mut VP8Proba,
+) -> bool
+    ensures { specs.ParsesSegment br.old hdr.old proba.old.segments br.new hdr.new proba.new.segments result }
+{
+    hdr.use_segment = vp8_get(br) != 0;
+    if hdr.use_segment {
+        hdr.update_map = vp8_get(br) != 0;
+        if vp8_get(br) != 0 {
+            // update data
+            hdr.absolute_delta = vp8_get(br) != 0;
+            let mut s = 0;
+            'q: while s < NUM_MB_SEGMENTS {
+                hdr.quantizer[s] = if vp8_get(br) != 0 { vp8_get_signed_value(br, 7) as i8 } else { 0 };
+                s += 1;
+            }
+            s = 0;
+            'f: while s < NUM_MB_SEGMENTS {
+                hdr.filter_strength[s] =
+                    if vp8_get(br) != 0 { vp8_get_signed_value(br, 6) as i8 } else { 0 };
+                s += 1;
+            }
+        }
+        if hdr.update_map {
+            let mut s = 0;
+            'm: while s < MB_FEATURE_TREE_PROBS {
+                proba.segments[s] = if vp8_get(br) != 0 { vp8_get_value(br, 8) as u8 } else { 255 };
+                s += 1;
+            }
+        }
+    } else {
+        hdr.update_map = false;
+    }
+    !br.eof
+}
+
+/// `ParsePartitions`: Paragraph 9.5.
+///
+/// If we don't have all the necessary data in 'buf', this function returns
+/// VP8_STATUS_NOT_ENOUGH_DATA (VP8_STATUS_SUSPENDED in incremental decoding, which is not
+/// ported). Still, no bitreader is ever initialized to make it possible to read unavailable
+/// memory. If we don't even have the partitions' sizes, then VP8_STATUS_NOT_ENOUGH_DATA
+/// is returned, and this is an unrecoverable error.
+/// If the partitions were positioned ok, VP8_STATUS_OK is returned.
+fn parse_partitions<'a>(dec: &mut VP8Decoder<'a>, buf: &'a [u8]) -> VP8StatusCode
+    ensures {
+        specs.ParsesPartitions dec.old.br buf.now dec.new.br dec.new.num_parts_minus_one dec.new.parts result
+    }
+    ensures kept {
+        dec.new ≡ record dec.old {
+          br = dec.new.br; num_parts_minus_one = dec.new.num_parts_minus_one; parts = dec.new.parts
+        }
+    }
+{
+    let size = buf.len();
+    let mut sz = 0; // the C's `sz`, as an index in `buf`
+    let buf_end = size; // the C's `buf_end`, as an index in `buf`
+    let mut size_left = size;
+
+    dec.num_parts_minus_one = (1u32 << vp8_get_value(&mut dec.br, 2)) - 1;
+    let last_part = dec.num_parts_minus_one as usize;
+    if size < 3 * last_part {
+        // we can't even read the sizes with sz[]! That's a failure.
+        return VP8StatusCode::NotEnoughData;
+    }
+    let mut part_start = last_part * 3; // the C's `part_start`, as an index in `buf`
+    size_left -= last_part * 3;
+    let mut p = 0;
+    'part: while p < last_part {
+        let mut psize: usize =
+            buf[sz] as usize | ((buf[sz + 1] as usize) << 8) | ((buf[sz + 2] as usize) << 16);
+        if psize > size_left {
+            psize = size_left;
+        }
+        if !vp8_init_bit_reader(&mut dec.parts[p], &buf[part_start..part_start + psize]) {
+            return VP8StatusCode::BitstreamError;
+        }
+        part_start += psize;
+        size_left -= psize;
+        sz += 3;
+        p += 1;
+    }
+    if !vp8_init_bit_reader(&mut dec.parts[last_part], &buf[part_start..part_start + size_left]) {
+        return VP8StatusCode::BitstreamError;
+    }
+    if part_start < buf_end {
+        return VP8StatusCode::Ok;
+    }
+    // Init is ok, but there's not enough data. (`dec->incremental` is false.)
+    VP8StatusCode::NotEnoughData
+}
+
+/// `ParseFilterHeader`: Paragraph 9.4. The C's `br` is `&dec->br`.
+fn parse_filter_header(dec: &mut VP8Decoder<'_>) -> bool
+    ensures { specs.ParsesFilter dec.old.br dec.old.filter_hdr dec.new.br dec.new.filter_hdr dec.new.filter_type result }
+    ensures kept {
+        dec.new ≡ record dec.old { br = dec.new.br; filter_hdr = dec.new.filter_hdr; filter_type = dec.new.filter_type }
+    }
+{
+    let br = &mut dec.br;
+    let hdr = &mut dec.filter_hdr;
+    hdr.simple = vp8_get(br) != 0;
+    hdr.level = vp8_get_value(br, 6) as i32;
+    hdr.sharpness = vp8_get_value(br, 3) as i32;
+    hdr.use_lf_delta = vp8_get(br) != 0;
+    if hdr.use_lf_delta {
+        if vp8_get(br) != 0 {
+            // update lf-delta?
+            let mut i = 0;
+            'r: while i < NUM_REF_LF_DELTAS {
+                if vp8_get(br) != 0 {
+                    hdr.ref_lf_delta[i] = vp8_get_signed_value(br, 6);
+                }
+                i += 1;
+            }
+            i = 0;
+            'm: while i < NUM_MODE_LF_DELTAS {
+                if vp8_get(br) != 0 {
+                    hdr.mode_lf_delta[i] = vp8_get_signed_value(br, 6);
+                }
+                i += 1;
+            }
+        }
+    }
+    dec.filter_type = if hdr.level == 0 {
+        0
+    } else if hdr.simple {
+        1
+    } else {
+        2
+    };
+    !br.eof
+}
+
+/// Whether `status` is `Ok` (the `!=` of `PartialEq` has no contract).
+fn status_is_ok(status: VP8StatusCode) -> bool
+    ensures yes { result ≡ true → status ≡ specs.status_ok }
+    ensures no { result ≡ false → status ≢ specs.status_ok }
+{
+    match status {
+        VP8StatusCode::Ok => true,
+        _ => false,
+    }
+}
+
+/// `VP8GetHeaders`: decode the VP8 frame header. Returns true if ok. `data` is the C's
+/// `io->data` with `io->data_size`: it must start at the VP8 frame header.
+pub fn vp8_get_headers<'a>(dec: &mut VP8Decoder<'a>, io: &mut VP8Io, data: &'a [u8]) -> bool
+    ensures { specs.GetsHeaders dec.old data.now dec.new result }
+    ensures given { result ≡ true → io.new ≡ specs.headers_io dec.new.pic_hdr.width dec.new.pic_hdr.height io.old }
+    ensures alpha { dec.new.alpha_data ≡ dec.old.alpha_data }
+    ensures state { dec.new.alpha ≡ dec.old.alpha }
+    ensures sizes { result ≡ true → specs.SizesRead data.now dec.new }
+    ensures failed { result ≡ false → dec.new.status ≢ specs.status_ok }
+{
+    set_ok(dec);
+    dec.data = data;
+    let mut buf: &'a [u8] = data; // the C's `buf` and `buf_size`
+    if buf.len() < 4 {
+        return vp8_set_error(dec, VP8StatusCode::NotEnoughData, "Truncated header.");
+    }
+
+    // Paragraph 9.1
+    {
+        let bits: u32 = buf[0] as u32 | ((buf[1] as u32) << 8) | ((buf[2] as u32) << 16);
+        dec.frm_hdr.key_frame = (bits & 1) == 0;
+        dec.frm_hdr.profile = ((bits >> 1) & 7) as u8;
+        dec.frm_hdr.show = ((bits >> 4) & 1) != 0;
+        dec.frm_hdr.partition_length = bits >> 5;
+        if dec.frm_hdr.profile > 3 {
+            return vp8_set_error(dec, VP8StatusCode::BitstreamError, "Incorrect keyframe parameters.");
+        }
+        if !dec.frm_hdr.show {
+            return vp8_set_error(dec, VP8StatusCode::UnsupportedFeature, "Frame not displayable.");
+        }
+        buf = &buf[3..];
+    }
+
+    if dec.frm_hdr.key_frame {
+        // Paragraph 9.2
+        if buf.len() < 7 {
+            return vp8_set_error(dec, VP8StatusCode::NotEnoughData, "cannot parse picture header");
+        }
+        if !vp8_check_signature(buf) {
+            return vp8_set_error(dec, VP8StatusCode::BitstreamError, "Bad code word");
+        }
+        dec.pic_hdr.width = ((((buf[4] as u32) << 8) | buf[3] as u32) & 0x3fff) as u16;
+        dec.pic_hdr.xscale = buf[4] >> 6; // ratio: 1, 5/4 5/3 or 2
+        dec.pic_hdr.height = ((((buf[6] as u32) << 8) | buf[5] as u32) & 0x3fff) as u16;
+        dec.pic_hdr.yscale = buf[6] >> 6;
+        buf = &buf[7..];
+
+        dec.mb_w = (dec.pic_hdr.width as usize + 15) >> 4;
+        dec.mb_h = (dec.pic_hdr.height as usize + 15) >> 4;
+
+        // Setup default output area (can be later modified during io->setup())
+        io.width = dec.pic_hdr.width as usize;
+        io.height = dec.pic_hdr.height as usize;
+        // IMPORTANT! use some sane dimensions in crop* and scaled* fields.
+        // So they can be used interchangeably without always testing for
+        // 'use_cropping'.
+        io.use_cropping = false;
+        io.crop_top = 0;
+        io.crop_left = 0;
+        io.crop_right = io.width;
+        io.crop_bottom = io.height;
+        io.use_scaling = false;
+        io.scaled_width = io.width;
+        io.scaled_height = io.height;
+
+        io.mb_w = io.width; // for soundness
+        io.mb_h = io.height; // ditto
+
+        vp8_reset_proba(&mut dec.proba);
+        reset_segment_header(&mut dec.segment_hdr);
+    }
+
+    // Check if we have all the partition #0 available, and initialize dec->br
+    // to read this partition (and this partition only).
+    let partition_length = dec.frm_hdr.partition_length as usize;
+    if partition_length > buf.len() {
+        return vp8_set_error(dec, VP8StatusCode::NotEnoughData, "bad partition length");
+    }
+
+    if !vp8_init_bit_reader(&mut dec.br, &buf[..partition_length]) {
+        return vp8_set_error(dec, VP8StatusCode::BitstreamError, "cannot initialize bitreader");
+    }
+    buf = &buf[partition_length..];
+
+    if dec.frm_hdr.key_frame {
+        dec.pic_hdr.colorspace = vp8_get(&mut dec.br) as u8;
+        dec.pic_hdr.clamp_type = vp8_get(&mut dec.br) as u8;
+    }
+    if !parse_segment_header(&mut dec.br, &mut dec.segment_hdr, &mut dec.proba) {
+        return vp8_set_error(dec, VP8StatusCode::BitstreamError, "cannot parse segment header");
+    }
+    // Filter specs
+    if !parse_filter_header(dec) {
+        return vp8_set_error(dec, VP8StatusCode::BitstreamError, "cannot parse filter header");
+    }
+    let status = parse_partitions(dec, buf);
+    if !status_is_ok(status) {
+        return vp8_set_error(dec, status, "cannot parse partitions");
+    }
+
+    // quantizer change
+    vp8_parse_quant(dec);
+
+    // Frame buffer marking
+    if !dec.frm_hdr.key_frame {
+        return vp8_set_error(dec, VP8StatusCode::UnsupportedFeature, "Not a key frame.");
+    }
+
+    vp8_get(&mut dec.br); // ignore the value of 'update_proba'
+
+    vp8_parse_proba(dec);
+
+    // sanitized state
+    dec.ready = true;
+    true
+}
+
+//------------------------------------------------------------------------------
+// Residual decoding (Paragraph 13.2 / 13.3)
+
+/// The C's `kCat3456[cat]`: `{kCat3, kCat4, kCat5, kCat6}`, each ending with a 0.
+fn k_cat3456(cat: u32) -> &'static [u8]
+    ensures { result.now ≡ specs.cat_tab cat }
+{
+    match cat {
+        0 => &K_CAT3,
+        1 => &K_CAT4,
+        2 => &K_CAT5,
+        _ => &K_CAT6,
+    }
+}
+
+/// `GetLargeValue`. See section 13-2: https://datatracker.ietf.org/doc/html/rfc6386#section-13.2
+fn get_large_value(br: &mut VP8BitReader<'_>, p: &VP8ProbaArray) -> i32
+    ensures { specs.GetsLarge br.old p.now br.new result }
+{
+    let mut v: i32;
+    if vp8_get_bit(br, p[3] as u32) == 0 {
+        if vp8_get_bit(br, p[4] as u32) == 0 {
+            v = 2;
+        } else {
+            v = 3 + vp8_get_bit(br, p[5] as u32) as i32;
+        }
+    } else {
+        if vp8_get_bit(br, p[6] as u32) == 0 {
+            if vp8_get_bit(br, p[7] as u32) == 0 {
+                v = 5 + vp8_get_bit(br, 159) as i32;
+            } else {
+                v = 7 + 2 * vp8_get_bit(br, 165) as i32;
+                v += vp8_get_bit(br, 145) as i32;
+            }
+        } else {
+            let bit1 = vp8_get_bit(br, p[8] as u32);
+            let bit0 = vp8_get_bit(br, p[9 + bit1 as usize] as u32);
+            let cat = 2 * bit1 + bit0;
+            v = 0;
+            let tab = k_cat3456(cat);
+            let mut i = 0; // the C's `tab`, as an index
+            'extra: while tab[i] != 0 {
+                v += v + vp8_get_bit(br, tab[i] as u32) as i32;
+                i += 1;
+            }
+            v += 3 + (8 << cat);
+        }
+    }
+    v
+}
+
+/// `GetCoeffsFast`: returns the position of the last non-zero coeff plus one.
+///
+/// The C's `prob` is an array of 16 + 1 pointers to `VP8BandProbas`, a row of
+/// `dec->proba.bands_ptr`. Here it is `bands`, the bands of that type (a row of
+/// `dec.proba.bands`), with `bands_ptr`, the index in it for each of the 16 + 1 positions. `out`
+/// is the C's `out`: 16 coefficients.
+///
+/// The C stores `VP8GetSigned(..) * dq[..]`, an `int`, in an `int16_t`, which keeps the low 16
+/// bits; that is the `as i16` here.
+fn get_coeffs_fast(
+    br: &mut VP8BitReader<'_>,
+    bands: &[VP8BandProbas; NUM_BANDS],
+    bands_ptr: &[u8; 16 + 1],
+    ctx: usize,
+    dq: &QuantT,
+    n: usize,
+    out: &mut [i16],
+) -> usize
+    ensures { specs.GetsCoeffs br.old bands.now bands_ptr.now ctx dq.now n out.old br.new out.new result }
+{
+    let mut n = n;
+    let mut p: &VP8ProbaArray = &bands[bands_ptr[n] as usize].probas[ctx];
+    'tokens: while n < 16 {
+        if vp8_get_bit(br, p[0] as u32) == 0 {
+            return n; // previous coeff was last non-zero coeff
+        }
+        'zeros: while vp8_get_bit(br, p[1] as u32) == 0 {
+            // sequence of zero coeffs
+            n += 1;
+            p = &bands[bands_ptr[n] as usize].probas[0];
+            if n == 16 {
+                return 16;
+            }
+        }
+        {
+            // non zero coeff
+            let p_ctx: &[VP8ProbaArray; NUM_CTX] = &bands[bands_ptr[n + 1] as usize].probas;
+            let v: i32;
+            if vp8_get_bit(br, p[2] as u32) == 0 {
+                v = 1;
+                p = &p_ctx[1];
+            } else {
+                v = get_large_value(br, p);
+                p = &p_ctx[2];
+            }
+            out[K_ZIGZAG[n] as usize] = (vp8_get_signed(br, v) * dq[(n > 0) as usize]) as i16;
+        }
+        n += 1;
+    }
+    16
+}
+
+/// The C's function pointer `GetCoeffs`, which `InitGetCoeffs` sets to `GetCoeffsFast` unless
+/// the CPU has a slow SSSE3 (then `GetCoeffsAlt`, which is the same but for `VP8GetBitAlt`). The
+/// plain C path (`VP8GetCPUInfo == NULL`) takes `GetCoeffsFast`.
+fn get_coeffs(
+    br: &mut VP8BitReader<'_>,
+    bands: &[VP8BandProbas; NUM_BANDS],
+    bands_ptr: &[u8; 16 + 1],
+    ctx: usize,
+    dq: &QuantT,
+    n: usize,
+    out: &mut [i16],
+) -> usize
+    ensures { specs.GetsCoeffs br.old bands.now bands_ptr.now ctx dq.now n out.old br.new out.new result }
+{
+    get_coeffs_fast(br, bands, bands_ptr, ctx, dq, n, out)
+}
+
+/// `NzCodeBits`.
+fn nz_code_bits(nz_coeffs: u32, nz: usize, dc_nz: bool) -> u32
+    ensures { result ≡ specs.code_bits nz_coeffs nz dc_nz }
+{
+    let mut nz_coeffs = nz_coeffs;
+    nz_coeffs <<= 2;
+    nz_coeffs |= if nz > 3 {
+        3
+    } else if nz > 1 {
+        2
+    } else {
+        dc_nz as u32
+    };
+    nz_coeffs
+}
+
+/// `ParseResiduals`. The C's `mb` is `dec->mb_info + dec->mb_x` and its `token_br` is one of
+/// `dec->parts`: here they are `mb`, an index in `dec.mb_info` (so `dec.mb_x + 1`), and
+/// `token_br`, an index in `dec.parts`.
+fn parse_residuals(dec: &mut VP8Decoder<'_>, mb: usize, token_br: usize) -> bool
+    ensures {
+        specs.ParsesResiduals dec.old.parts dec.old.proba.bands dec.old.proba.bands_ptr dec.old.mb_data
+            dec.old.mb_x dec.old.dqm dec.old.mb_info mb token_br dec.new.parts dec.new.mb_data dec.new.mb_info
+            result
+    }
+    ensures quiet { specs.SaysQuiet dec.new.mb_data dec.old.mb_x result }
+    ensures kept {
+        specs.ParsesKeep dec.old.mb_data dec.old.mb_x dec.new.mb_data
+        × (dec.new ≡ record dec.old { parts = dec.new.parts; mb_data = dec.new.mb_data; mb_info = dec.new.mb_info })
+    }
+    ensures others { specs.MbOthers dec.old.parts dec.old.mb_info mb token_br dec.new.parts dec.new.mb_info }
+    ensures found { specs.MbFound dec.old.parts dec.old.mb_data dec.old.mb_x dec.old.mb_info mb token_br }
+    ensures matrix { specs.FindsMatrix dec.old.mb_data dec.old.mb_x dec.old.dqm }
+{
+    let bands = &dec.proba.bands;
+    let bands_ptr = &dec.proba.bands_ptr;
+    let ac_proba: usize; // the C's `ac_proba`, as the type of band: bands[ac_proba]
+    let block = &mut dec.mb_data[dec.mb_x];
+    let q = &dec.dqm[block.segment as usize];
+    let mut dst = 0; // the C's `dst`, as an index in `block.coeffs`
+    let left_mb = 0; // the C's `left_mb = dec->mb_info - 1`, as an index in `dec.mb_info`
+    let token_br = &mut dec.parts[token_br];
+    let mut tnz: u8;
+    let mut lnz: u8;
+    let mut non_zero_y: u32 = 0;
+    let mut non_zero_uv: u32 = 0;
+    let mut out_t_nz: u32;
+    let mut out_l_nz: u32;
+    let first: usize;
+
+    block.coeffs = [0; 384];
+    if !block.is_i4x4 {
+        // parse DC
+        let mut dc = [0i16; 16];
+        let ctx = (dec.mb_info[mb].nz_dc + dec.mb_info[left_mb].nz_dc) as usize;
+        let nz = get_coeffs(token_br, &bands[1], &bands_ptr[1], ctx, &q.y2_mat, 0, &mut dc);
+        dec.mb_info[left_mb].nz_dc = (nz > 0) as u8;
+        dec.mb_info[mb].nz_dc = (nz > 0) as u8;
+        if nz > 1 {
+            // more than just the DC -> perform the full transform
+            vp8_transform_wht(&dc, &mut block.coeffs);
+        } else {
+            // only DC is non-zero -> inlined simplified transform
+            let dc0 = (dc[0] as i32 + 3) >> 3;
+            let mut i = 0;
+            'fill: while i < 16 * 16 {
+                block.coeffs[dst + i] = dc0 as i16;
+                i += 16;
+            }
+        }
+        first = 1;
+        ac_proba = 0;
+    } else {
+        first = 0;
+        ac_proba = 3;
+    }
+
+    tnz = dec.mb_info[mb].nz & 0x0f;
+    lnz = dec.mb_info[left_mb].nz & 0x0f;
+    let mut y = 0;
+    'ly: while y < 4 {
+        let mut l: u8 = lnz & 1;
+        let mut nz_coeffs: u32 = 0;
+        let mut x = 0;
+        'lx: while x < 4 {
+            let ctx = (l + (tnz & 1)) as usize;
+            let nz = get_coeffs(
+                token_br,
+                &bands[ac_proba],
+                &bands_ptr[ac_proba],
+                ctx,
+                &q.y1_mat,
+                first,
+                &mut block.coeffs[dst..],
+            );
+            l = (nz > first) as u8;
+            tnz = (tnz >> 1) | (l << 7);
+            nz_coeffs = nz_code_bits(nz_coeffs, nz, block.coeffs[dst] != 0);
+            dst += 16;
+            x += 1;
+        }
+        tnz >>= 4;
+        lnz = (lnz >> 1) | (l << 7);
+        non_zero_y = (non_zero_y << 8) | nz_coeffs;
+        y += 1;
+    }
+    out_t_nz = tnz as u32;
+    out_l_nz = (lnz >> 4) as u32;
+
+    let mut ch = 0;
+    'ch: while ch < 4 {
+        let mut nz_coeffs: u32 = 0;
+        tnz = dec.mb_info[mb].nz >> (4 + ch);
+        lnz = dec.mb_info[left_mb].nz >> (4 + ch);
+        y = 0;
+        'cy: while y < 2 {
+            let mut l: u8 = lnz & 1;
+            let mut x = 0;
+            'cx: while x < 2 {
+                let ctx = (l + (tnz & 1)) as usize;
+                let nz = get_coeffs(
+                    token_br,
+                    &bands[2],
+                    &bands_ptr[2],
+                    ctx,
+                    &q.uv_mat,
+                    0,
+                    &mut block.coeffs[dst..],
+                );
+                l = (nz > 0) as u8;
+                tnz = (tnz >> 1) | (l << 3);
+                nz_coeffs = nz_code_bits(nz_coeffs, nz, block.coeffs[dst] != 0);
+                dst += 16;
+                x += 1;
+            }
+            tnz >>= 2;
+            lnz = (lnz >> 1) | (l << 5);
+            y += 1;
+        }
+        // Note: we don't really need the per-4x4 details for U/V blocks.
+        non_zero_uv |= nz_coeffs << (4 * ch);
+        out_t_nz |= ((tnz as u32) << 4) << ch;
+        out_l_nz |= ((lnz & 0xf0) as u32) << ch;
+        ch += 2;
+    }
+    dec.mb_info[mb].nz = out_t_nz as u8;
+    dec.mb_info[left_mb].nz = out_l_nz as u8;
+
+    block.non_zero_y = non_zero_y;
+    block.non_zero_uv = non_zero_uv;
+
+    // We look at the mode-code of each block and check if some blocks have less
+    // than three non-zero coeffs (code < 2). This is to avoid dithering flat and
+    // empty blocks.
+    block.dither = if (non_zero_uv & 0xaaaa) != 0 { 0 } else { q.dither as u8 };
+
+    (non_zero_y | non_zero_uv) == 0 // will be used for further optimization
+}
+
+//------------------------------------------------------------------------------
+// Main loop
+
+/// `VP8DecodeMB`: decode one macroblock. Returns false if there is not enough data. The C's
+/// `token_br` points to one of `dec->parts`; here it is the index of that partition.
+pub fn vp8_decode_mb(dec: &mut VP8Decoder<'_>, token_br: usize) -> bool
+    ensures filter {
+        specs.StoresFilter dec.old.filter_type dec.old.fstrengths dec.old.f_info dec.old.mb_x dec.new.mb_data
+            dec.new.f_info
+    }
+    ensures residuals {
+        specs.DecodesMb dec.old.use_skip_proba dec.old.parts dec.old.proba.bands dec.old.proba.bands_ptr
+            dec.old.mb_data dec.old.mb_x dec.old.dqm dec.old.mb_info token_br dec.new.parts dec.new.mb_data
+            dec.new.mb_info
+    }
+    ensures kept {
+        specs.ParsesKeep dec.old.mb_data dec.old.mb_x dec.new.mb_data
+        × (dec.new ≡ record dec.old {
+            parts = dec.new.parts; mb_data = dec.new.mb_data; mb_info = dec.new.mb_info; f_info = dec.new.f_info;
+          })
+    }
+    ensures others { specs.MbOthers dec.old.parts dec.old.mb_info (dec.old.mb_x + 1) token_br dec.new.parts dec.new.mb_info }
+    ensures found { specs.MbFound dec.old.parts dec.old.mb_data dec.old.mb_x dec.old.mb_info (dec.old.mb_x + 1) token_br }
+    ensures matrix { specs.MatrixUnlessSkip dec.old.use_skip_proba dec.old.mb_data dec.old.mb_x dec.old.dqm }
+    ensures strength {
+        dec.old.filter_type ≢ 0
+        → specs.FindsStrength dec.old.mb_data dec.old.mb_x dec.old.fstrengths × (dec.old.mb_x < length dec.old.f_info)
+    }
+    ensures sized { specs.SizedCoeffs dec.new.mb_data dec.old.mb_x }
+    ensures open { specs.StillOpen dec.new.parts token_br result }
+{
+    let left = 0; // the C's `left = dec->mb_info - 1`, as an index in `dec.mb_info`
+    let mb = dec.mb_x + 1; // the C's `mb = dec->mb_info + dec->mb_x`, as an index
+    let mut skip = if dec.use_skip_proba { dec.mb_data[dec.mb_x].skip } else { false };
+
+    if !skip {
+        skip = parse_residuals(dec, mb, token_br);
+    } else {
+        let block = &mut dec.mb_data[dec.mb_x];
+        dec.mb_info[mb].nz = 0;
+        dec.mb_info[left].nz = 0;
+        if !block.is_i4x4 {
+            dec.mb_info[mb].nz_dc = 0;
+            dec.mb_info[left].nz_dc = 0;
+        }
+        block.non_zero_y = 0;
+        block.non_zero_uv = 0;
+        block.dither = 0;
+    }
+
+    if dec.filter_type > 0 {
+        // store filter info
+        let block = &dec.mb_data[dec.mb_x];
+        let finfo = &mut dec.f_info[dec.mb_x];
+        *finfo = dec.fstrengths[block.segment as usize][block.is_i4x4 as usize];
+        finfo.f_inner |= !skip;
+    }
+
+    !dec.parts[token_br].eof
+}
+
+/// `VP8InitScanline`: to be called at the start of a new scanline, to initialize predictors.
+pub fn vp8_init_scanline(dec: &mut VP8Decoder<'_>)
+    ensures kept {
+        dec.new ≡ record dec.old { mb_info = dec.new.mb_info; intra_l = dec.new.intra_l; mb_x = dec.new.mb_x }
+    }
+    ensures begun { dec.new ≡ specs.scanline_begun dec.old }
+{
+    let left = 0; // the C's `left = dec->mb_info - 1`, as an index in `dec.mb_info`
+    dec.mb_info[left].nz = 0;
+    dec.mb_info[left].nz_dc = 0;
+    dec.intra_l = [B_DC_PRED; 4];
+    dec.mb_x = 0;
+}
+
+/// `ParseFrame`.
+fn parse_frame<H: VP8IoHooks>(dec: &mut VP8Decoder<'_>, io: &mut VP8Io, hooks: &mut H) -> bool
+    ensures { specs.ParsesFrame H-VP8IoHooks.Puts dec.old dec.new io.old io.new hooks.old hooks.new result }
+    ensures stops { result ≡ false → specs.FrameStops H-VP8IoHooks.Puts dec.old io.old hooks.old hooks.new }
+    ensures failed { result ≡ false → dec.new.status ≢ specs.status_ok }
+{
+    dec.mb_y = 0;
+    'row: while dec.mb_y < dec.br_mb_y {
+        // Parse bitstream for this row.
+        // The C's `token_br = &dec->parts[..]`, as an index in `dec.parts`.
+        let token_br = dec.mb_y & dec.num_parts_minus_one as usize;
+        if !vp8_parse_intra_mode_row(dec) {
+            return vp8_set_error(
+                dec,
+                VP8StatusCode::NotEnoughData,
+                "Premature end-of-partition0 encountered.",
+            );
+        }
+        'mb: while dec.mb_x < dec.mb_w {
+            if !vp8_decode_mb(dec, token_br) {
+                return vp8_set_error(
+                    dec,
+                    VP8StatusCode::NotEnoughData,
+                    "Premature end-of-file encountered.",
+                );
+            }
+            dec.mb_x += 1;
+        }
+        vp8_init_scanline(dec); // Prepare for next scanline
+
+        // Reconstruct, filter and emit the row.
+        if !vp8_process_row(dec, io, hooks) {
+            return vp8_set_error(dec, VP8StatusCode::UserAbort, "Output aborted.");
+        }
+        dec.mb_y += 1;
+    }
+    // (dec->mt_method > 0: collecting the worker's last row is not ported.)
+
+    true
+}
+
+/// `VP8Decode`: decode a picture. Will call VP8GetHeaders() if it wasn't done already.
+/// Returns false in case of error.
+///
+/// `hooks` stands for the C's `io->setup`, `io->put` and `io->teardown` (see `VP8IoHooks`).
+pub fn vp8_decode<'a, H: VP8IoHooks>(dec: &mut VP8Decoder<'a>, io: &mut VP8Io, hooks: &mut H) -> bool
+    ensures runs {
+        specs.DecodeRuns H-VP8IoHooks.Sets H-VP8IoHooks.Puts H-VP8IoHooks.Tears dec.old io.old hooks.old hooks.new result
+    }
+    ensures failed { result ≡ false → dec.new.status ≢ specs.status_ok }
+{
+    let mut ok: bool;
+
+    if !dec.ready {
+        // The C reads `io->data` here; it is the input of the last call of VP8GetHeaders, or
+        // nothing if there was none.
+        let data = dec.data;
+        if !vp8_get_headers(dec, io, data) {
+            return false;
+        }
+    }
+    assert!(dec.ready);
+
+    // Finish setting up the decoding parameter. Will call io->setup().
+    ok = status_is_ok(vp8_enter_critical(dec, io, hooks));
+    if ok {
+        // good to go.
+        // Will allocate memory and prepare everything.
+        ok = vp8_init_frame(dec, io);
+
+        // Main decoding loop
+        if ok {
+            ok = parse_frame(dec, io, hooks);
+        }
+
+        // Exit.
+        let exit_ok = vp8_exit_critical(dec, io, hooks);
+        ok = ok && exit_ok;
+    }
+
+    if !ok {
+        vp8_clear(dec);
+        return false;
+    }
+
+    dec.ready = false;
+    ok
+}
+
+/// `VP8Clear`: resets the decoder in its initial state, reclaiming memory.
+pub fn vp8_clear(dec: &mut VP8Decoder<'_>)
+    ensures status { dec.new.status ≡ dec.old.status }
+{
+    // WebPGetWorkerInterface()->End(&dec->worker): threads are not ported.
+    // WebPDeallocateAlphaMemory(dec):
+    dec.alpha = AlphaState::new();
+    // WebPSafeFree(dec->mem); dec->mem = NULL; dec->mem_size = 0: the buffers that the C
+    // carves out of `mem`.
+    dec.intra_t = Vec::new();
+    dec.yuv_t = Vec::new();
+    dec.mb_info = Vec::new();
+    dec.f_info = Vec::new();
+    dec.yuv_b = Vec::new();
+    dec.mb_data = Vec::new();
+    dec.cache_y = Vec::new();
+    dec.cache_u = Vec::new();
+    dec.cache_v = Vec::new();
+    dec.br = VP8BitReader::new();
+    dec.ready = false;
+}

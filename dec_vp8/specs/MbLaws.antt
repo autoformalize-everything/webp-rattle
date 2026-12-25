@@ -1,0 +1,443 @@
+-- Laws of the specification's per-macroblock token loop (`decode_mb_tokens`) alone: no code here.
+-- `block_tokens` on two token arrays at once (`bt_rel`), the loop one block at a time (`run`).
+
+from Rattle.webp_spec_vp8.specs.Basics use bool_to_nat, for_count, for_range, range_from, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.BoolDecoder use
+    BoolDecoder, BoolM, bool_get, for_each_m, get, get_bit, pure, spec_prims, ◌>>=◌
+from Rattle.webp_spec_vp8.specs.ModeMV use B_PRED
+from Rattle.webp_spec_vp8.specs.Tables use above_context_index, bands_x, left_context_index, zigzag
+from Rattle.webp_spec_vp8.specs.Tokens use
+    ENTROPY_NODES, TokenCtx, block_tokens, blocks_no_y2, blocks_with_y2, decode_mb_tokens, token_value
+from Rattle.dec_vp8.specs.TokenLaws use
+    bt_after, bt_after_last, bt_after_more, bt_sign, bt_sign_is, bt_top, bt_value, bt_value_is, bt_zero, coeff,
+    row, zero_last, zero_more
+from Rattle.dsp_dec.specs.Wht use put_dcs
+from RattleIntegers.Integer use neg_ℤ
+from native.Bool use eq_of_all_below
+from native.List use
+    drop-set_of_lt, get_or-append_right, length-set, set_comm, take-set
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use map
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Lists
+
+-- A write after a prefix is a write in the rest.
+pub set_shift : {A : Type 0} (P S : List A) (z : ℕ) (v : A) → set (P ++ S) (length P + z) v ≡ P ++ set S z v
+set_shift [] S z v =
+    let ix : 0 + z ≡ z = omega in
+    ap (λ k. set S k v) ix
+set_shift (x ∷ P) S z v =
+    let ix : length (x ∷ P) + z ≡ suc (length P + z) = omega in
+    ap (λ k. set (x ∷ (P ++ S)) k v) ix ∙ ap (λ l. x ∷ l) (set_shift P S z v)
+
+-- A write inside the first part.
+pub set_left : {A : Type 0} (S Q : List A) (z : ℕ) (v : A) → z < length S → set (S ++ Q) z v ≡ set S z v ++ Q
+set_left [] Q z v h = absurd (omega (h))
+set_left (x ∷ S) Q zero v h = refl
+set_left (x ∷ S) Q (suc z) v h = ap (λ l. x ∷ l) (set_left S Q z v (omega (h)))
+
+-- A read after a prefix is a read in the rest.
+pub get_shift : {A : Type 0} (P S : List A) (z : ℕ) (d : A) → get_or (P ++ S) (length P + z) d ≡ get_or S z d
+get_shift P S z d =
+    let ix : length P + z - length P ≡ z = omega in
+    get_or-append_right P S d (length P + z) omega ∙ ap (λ k. get_or S k d) ix
+
+pub zigzag_lt : (k : ℕ) → k < 16 → get_or zigzag k 0 < 16
+unfolding zigzag
+zigzag_lt k h =
+    omega (eq_of_all_below 16 (λ i. min (get_or zigzag i 0) 15) (λ i. get_or zigzag i 0) refl k h)
+
+pub zigzag_pos : (k : ℕ) → 1 ≤ k → k < 16 → 1 ≤ get_or zigzag k 0
+unfolding zigzag
+zigzag_pos k lo h =
+    omega (eq_of_all_below 16 (λ i. max (get_or zigzag i 0) (min i 1)) (λ i. get_or zigzag i 0) refl k h, lo)
+
+-- ---- `block_tokens` on two token arrays (and two bases) at once
+
+abbrev pub Res : Type 0
+Res = (ℕ × List ℤ) × BoolDecoder
+
+cond_both : (P : Res → Res → Type 0) (t : Bool) (X Y X' Y' : BoolM (ℕ × List ℤ)) (d : BoolDecoder)
+    → P (X d) (X' d) → P (Y d) (Y' d) → P (cond t X Y d) (cond t X' Y' d)
+cond_both P true X Y X' Y' d px py = px
+cond_both P false X Y X' Y' d px py = py
+
+-- `K` relates the two arrays and is kept by the same write at the same place of the block, for the
+-- positions from `cmin` on. Then the two runs read the same bools, stop at the same position, and
+-- leave arrays that `K` relates. The position never decreases.
+mod _ (probs : List ℕ) (tp : ℕ) (dqf : ℤ × ℤ) (base base' cmin : ℕ) (K : List ℤ → List ℤ → Type 0)
+      (closed : (T T' : List ℤ) (k : ℕ) (v : ℤ) → cmin ≤ k → k < 16 → K T T'
+          → K (set T (base + get_or zigzag k 0) v) (set T' (base' + get_or zigzag k 0) v)) where
+
+  abbrev pub Rel2 : (c : ℕ) (r r' : Res) → Type 0
+  Rel2 c r r' = (r.0.0 ≡ r'.0.0) × (r.1 ≡ r'.1) × K r.0.1 r'.0.1 × (c ≤ r.0.0)
+
+  abbrev pub Stm : (f : ℕ) (chk : Bool) → Type 0
+  Stm f chk = (c at : ℕ) (T T' : List ℤ) (d : BoolDecoder) → cmin ≤ c → c < 16 → K T T'
+      → Rel2 c (block_tokens spec_prims probs tp dqf base f c at chk T d)
+               (block_tokens spec_prims probs tp dqf base' f c at chk T' d)
+
+  weaken : (c c' : ℕ) (r r' : Res) → c ≤ c' → Rel2 c' r r' → Rel2 c r r'
+  weaken c c' r r' le h = (h.0, h.1, h.2, omega (le, h.3))
+
+  moved : (c : ℕ) (r r' s s' : Res) → r ≡ s → r' ≡ s' → Rel2 c s s' → Rel2 c r r'
+  moved c r r' s s' e e' h = subst (λ x. Rel2 c x r') (sym e) (subst (λ x. Rel2 c s x) (sym e') h)
+
+  after : (f : ℕ) → Stm f false → (c : ℕ) (T T' : List ℤ) (sv : ℤ) (is_one : Bool) (d : BoolDecoder)
+      → cmin ≤ c → c < 16 → K T T'
+      → Rel2 c (bt_after probs tp dqf base f c T sv is_one d) (bt_after probs tp dqf base' f c T' sv is_one d)
+  after f ih c T T' sv is_one d lo hi k =
+      let k2 = closed T T' c (coeff dqf c sv) lo hi k in
+      let cases : (c < 15) ⊎ (c ≡ 15) = omega (hi) in
+      elim cases [
+        inl few ↦
+          moved c (bt_after probs tp dqf base f c T sv is_one d) (bt_after probs tp dqf base' f c T' sv is_one d)
+            (block_tokens spec_prims probs tp dqf base f (c + 1)
+              (tp + ENTROPY_NODES * (if is_one then 1 else 2) + get_or bands_x (c + 1) 0) false
+              (set T (base + get_or zigzag c 0) (coeff dqf c sv)) d)
+            (block_tokens spec_prims probs tp dqf base' f (c + 1)
+              (tp + ENTROPY_NODES * (if is_one then 1 else 2) + get_or bands_x (c + 1) 0) false
+              (set T' (base' + get_or zigzag c 0) (coeff dqf c sv)) d)
+            (ap (λ g. g d) (bt_after_more probs tp dqf base f c T sv is_one few))
+            (ap (λ g. g d) (bt_after_more probs tp dqf base' f c T' sv is_one few))
+            (weaken c (c + 1)
+              (block_tokens spec_prims probs tp dqf base f (c + 1)
+                (tp + ENTROPY_NODES * (if is_one then 1 else 2) + get_or bands_x (c + 1) 0) false
+                (set T (base + get_or zigzag c 0) (coeff dqf c sv)) d)
+              (block_tokens spec_prims probs tp dqf base' f (c + 1)
+                (tp + ENTROPY_NODES * (if is_one then 1 else 2) + get_or bands_x (c + 1) 0) false
+                (set T' (base' + get_or zigzag c 0) (coeff dqf c sv)) d)
+              omega
+              (ih (c + 1) (tp + ENTROPY_NODES * (if is_one then 1 else 2) + get_or bands_x (c + 1) 0)
+                (set T (base + get_or zigzag c 0) (coeff dqf c sv))
+                (set T' (base' + get_or zigzag c 0) (coeff dqf c sv)) d (omega (lo)) (omega (few)) k2))
+      | inr last ↦
+          moved c (bt_after probs tp dqf base f c T sv is_one d) (bt_after probs tp dqf base' f c T' sv is_one d)
+            ((15, set T (base + get_or zigzag c 0) (coeff dqf c sv)), d)
+            ((15, set T' (base' + get_or zigzag c 0) (coeff dqf c sv)), d)
+            (ap (λ g. g d) (bt_after_last probs tp dqf base f c T sv is_one last))
+            (ap (λ g. g d) (bt_after_last probs tp dqf base' f c T' sv is_one last))
+            (refl, refl, k2, omega (last))
+      ]
+
+  value : (f : ℕ) → Stm f false → (c at : ℕ) (T T' : List ℤ) (d : BoolDecoder)
+      → cmin ≤ c → c < 16 → K T T'
+      → Rel2 c (bt_value probs tp dqf base f c at T d) (bt_value probs tp dqf base' f c at T' d)
+  value f ih c at T T' d lo hi k =
+      let tv = token_value spec_prims (row probs at) 0 d in
+      let sv : ℤ = cond (bool_get tv.1 128).0 (neg_ℤ tv.0.0) tv.0.0 in
+      moved c (bt_value probs tp dqf base f c at T d) (bt_value probs tp dqf base' f c at T' d)
+        (bt_after probs tp dqf base f c T sv tv.0.1 (bool_get tv.1 128).1)
+        (bt_after probs tp dqf base' f c T' sv tv.0.1 (bool_get tv.1 128).1)
+        (bt_value_is probs tp dqf base f c at T d ∙ bt_sign_is probs tp dqf base f c T tv.0.0 tv.0.1 tv.1)
+        (bt_value_is probs tp dqf base' f c at T' d ∙ bt_sign_is probs tp dqf base' f c T' tv.0.0 tv.0.1 tv.1)
+        (after f ih c T T' sv tv.0.1 (bool_get tv.1 128).1 lo hi k)
+
+  zero_case : (f : ℕ) → Stm f true → (c : ℕ) (T T' : List ℤ) (d : BoolDecoder)
+      → cmin ≤ c → c < 16 → K T T'
+      → Rel2 c
+          ((if ltb c 15 then
+              block_tokens spec_prims probs tp dqf base f (c + 1) (tp + get_or bands_x (c + 1) 0) true T
+              else pure (c, T)) d)
+          ((if ltb c 15 then
+              block_tokens spec_prims probs tp dqf base' f (c + 1) (tp + get_or bands_x (c + 1) 0) true T'
+              else pure (c, T')) d)
+  zero_case f ih c T T' d lo hi k =
+      let cases : (c < 15) ⊎ (c ≡ 15) = omega (hi) in
+      elim cases [
+        inl few ↦
+          moved c
+            ((if ltb c 15 then
+                block_tokens spec_prims probs tp dqf base f (c + 1) (tp + get_or bands_x (c + 1) 0) true T
+                else pure (c, T)) d)
+            ((if ltb c 15 then
+                block_tokens spec_prims probs tp dqf base' f (c + 1) (tp + get_or bands_x (c + 1) 0) true T'
+                else pure (c, T')) d)
+            (block_tokens spec_prims probs tp dqf base f (c + 1) (tp + get_or bands_x (c + 1) 0) true T d)
+            (block_tokens spec_prims probs tp dqf base' f (c + 1) (tp + get_or bands_x (c + 1) 0) true T' d)
+            (ap (λ g. g d) (zero_more probs tp dqf base f c T few))
+            (ap (λ g. g d) (zero_more probs tp dqf base' f c T' few))
+            (weaken c (c + 1)
+              (block_tokens spec_prims probs tp dqf base f (c + 1) (tp + get_or bands_x (c + 1) 0) true T d)
+              (block_tokens spec_prims probs tp dqf base' f (c + 1) (tp + get_or bands_x (c + 1) 0) true T' d)
+              omega
+              (ih (c + 1) (tp + get_or bands_x (c + 1) 0) T T' d (omega (lo)) (omega (few)) k))
+      | inr last ↦
+          moved c
+            ((if ltb c 15 then
+                block_tokens spec_prims probs tp dqf base f (c + 1) (tp + get_or bands_x (c + 1) 0) true T
+                else pure (c, T)) d)
+            ((if ltb c 15 then
+                block_tokens spec_prims probs tp dqf base' f (c + 1) (tp + get_or bands_x (c + 1) 0) true T'
+                else pure (c, T')) d)
+            ((15, T), d)
+            ((15, T'), d)
+            (ap (λ g. g d) (zero_last probs tp dqf base f c T last))
+            (ap (λ g. g d) (zero_last probs tp dqf base' f c T' last))
+            (refl, refl, k, omega (last))
+      ]
+
+  step_true : (f : ℕ) → Stm f true → Stm f false → Stm (suc f) true
+  step_true f iht ihf c at T T' d lo hi k =
+      let b = bool_get d (get_or probs (at + 1) 0) in
+      moved c
+        (block_tokens spec_prims probs tp dqf base (suc f) c at true T d)
+        (block_tokens spec_prims probs tp dqf base' (suc f) c at true T' d)
+        (cond (eqb (bool_to_nat b.0) 0)
+          (if ltb c 15 then
+            block_tokens spec_prims probs tp dqf base f (c + 1) (tp + get_or bands_x (c + 1) 0) true T
+            else pure (c, T))
+          (bt_value probs tp dqf base f c at T) b.1)
+        (cond (eqb (bool_to_nat b.0) 0)
+          (if ltb c 15 then
+            block_tokens spec_prims probs tp dqf base' f (c + 1) (tp + get_or bands_x (c + 1) 0) true T'
+            else pure (c, T'))
+          (bt_value probs tp dqf base' f c at T') b.1)
+        (bt_zero probs tp dqf base f c at T d)
+        (bt_zero probs tp dqf base' f c at T' d)
+        (cond_both (Rel2 c) (eqb (bool_to_nat b.0) 0)
+          (if ltb c 15 then
+            block_tokens spec_prims probs tp dqf base f (c + 1) (tp + get_or bands_x (c + 1) 0) true T
+            else pure (c, T))
+          (bt_value probs tp dqf base f c at T)
+          (if ltb c 15 then
+            block_tokens spec_prims probs tp dqf base' f (c + 1) (tp + get_or bands_x (c + 1) 0) true T'
+            else pure (c, T'))
+          (bt_value probs tp dqf base' f c at T')
+          b.1
+          (zero_case f iht c T T' b.1 lo hi k)
+          (value f ihf c at T T' b.1 lo hi k))
+
+  step_false : (f : ℕ) → Stm (suc f) true → Stm (suc f) false
+  step_false f st c at T T' d lo hi k =
+      let b = bool_get d (get_or probs (at + 0) 0) in
+      moved c
+        (block_tokens spec_prims probs tp dqf base (suc f) c at false T d)
+        (block_tokens spec_prims probs tp dqf base' (suc f) c at false T' d)
+        (cond (eqb (bool_to_nat b.0) 0) (pure (c, T))
+          (block_tokens spec_prims probs tp dqf base (suc f) c at true T) b.1)
+        (cond (eqb (bool_to_nat b.0) 0) (pure (c, T'))
+          (block_tokens spec_prims probs tp dqf base' (suc f) c at true T') b.1)
+        (bt_top probs tp dqf base f c at T d)
+        (bt_top probs tp dqf base' f c at T' d)
+        (cond_both (Rel2 c) (eqb (bool_to_nat b.0) 0)
+          (pure (c, T)) (block_tokens spec_prims probs tp dqf base (suc f) c at true T)
+          (pure (c, T')) (block_tokens spec_prims probs tp dqf base' (suc f) c at true T')
+          b.1
+          (refl, refl, k, omega)
+          (st c at T T' b.1 lo hi k))
+
+  zero_fuel : (chk : Bool) → Stm zero chk
+  unfolding block_tokens
+  zero_fuel chk c at T T' d lo hi k = (refl, refl, k, omega)
+
+  both : (f : ℕ) → Stm f true × Stm f false
+  both zero = (zero_fuel true, zero_fuel false)
+  both (suc f) =
+      let ih = both f in
+      let t = step_true f ih.0 ih.1 in
+      (t, step_false f t)
+
+  pub bt_rel : (f : ℕ) (chk : Bool) → Stm f chk
+  bt_rel f true = (both f).0
+  bt_rel f false = (both f).1
+
+-- ---- What `bt_rel` gives
+
+-- Whatever the arrays and the bases, the two runs read the same bools and stop at the same
+-- position, which is not before the first.
+pub bt_same : (probs : List ℕ) (tp : ℕ) (dqf : ℤ × ℤ) (base base' f c at : ℕ) (chk : Bool) (T T' : List ℤ)
+    (d : BoolDecoder) → c < 16
+    → ((block_tokens spec_prims probs tp dqf base f c at chk T d).0.0
+        ≡ (block_tokens spec_prims probs tp dqf base' f c at chk T' d).0.0)
+      × ((block_tokens spec_prims probs tp dqf base f c at chk T d).1
+        ≡ (block_tokens spec_prims probs tp dqf base' f c at chk T' d).1)
+      × (c ≤ (block_tokens spec_prims probs tp dqf base f c at chk T d).0.0)
+bt_same probs tp dqf base base' f c at chk T T' d hi =
+    let h = bt_rel probs tp dqf base base' 0 (λ a b. base ≡ base) (λ a b k v lo hi2 kk. refl) f chk c at T T' d
+              omega hi refl in
+    (h.0, h.1, h.3)
+
+-- A block of an array is the whole array of a run at base 0: `T` is `P ++ S`, the block starts `S`.
+embed_closed : (P : List ℤ) (base : ℕ) → length P ≡ base → (T S : List ℤ) (k : ℕ) (v : ℤ) → k < 16
+    → (T ≡ P ++ S) × (16 ≤ length S)
+    → (set T (base + get_or zigzag k 0) v ≡ P ++ set S (0 + get_or zigzag k 0) v)
+      × (16 ≤ length (set S (0 + get_or zigzag k 0) v))
+embed_closed P base len T S k v hi h =
+    let z = get_or zigzag k 0 in
+    let zero_ : z ≡ 0 + z = omega in
+    ( ap (λ t. set t (base + z) v) h.0
+      ∙ ap (λ b. set (P ++ S) (b + z) v) (sym len)
+      ∙ set_shift P S z v
+      ∙ ap (λ j. P ++ set S j v) zero_
+    , omega (h.1, length-set S (0 + z) v) )
+
+pub bt_embed : (probs : List ℕ) (tp : ℕ) (dqf : ℤ × ℤ) (P : List ℤ) (base f c at : ℕ) (chk : Bool)
+    (S : List ℤ) (d : BoolDecoder) → length P ≡ base → 16 ≤ length S → c < 16
+    → (block_tokens spec_prims probs tp dqf base f c at chk (P ++ S) d).0.1
+      ≡ P ++ (block_tokens spec_prims probs tp dqf 0 f c at chk S d).0.1
+bt_embed probs tp dqf P base f c at chk S d len long hi =
+    (bt_rel probs tp dqf base 0 0 (λ T S'. (T ≡ P ++ S') × (16 ≤ length S'))
+      (λ T S' k v lo hi2 kk. embed_closed P base len T S' k v hi2 kk)
+      f chk c at (P ++ S) S d omega hi (refl, long)).2.0
+
+-- The port's array is `take 384 (g T)` of the specification's `T`, and the block is its rest `S`
+-- after `P`; `g` commutes with the writes of the block.
+abbrev pub Under : (g : List ℤ → List ℤ) (P : List ℤ) → List ℤ → List ℤ → Type 0
+Under g P T S = (P ++ S ≡ take 384 (g T)) × (16 ≤ length S)
+
+abbrev pub Comm : (g : List ℤ → List ℤ) (base cmin : ℕ) → Type 0
+Comm g base cmin = (T : List ℤ) (k : ℕ) (v : ℤ) → cmin ≤ k → k < 16
+    → g (set T (base + get_or zigzag k 0) v) ≡ set (g T) (base + get_or zigzag k 0) v
+
+under_closed : (g : List ℤ → List ℤ) (P : List ℤ) (base cmin : ℕ) → length P ≡ base → Comm g base cmin
+    → (T S : List ℤ) (k : ℕ) (v : ℤ) → cmin ≤ k → k < 16 → Under g P T S
+    → Under g P (set T (base + get_or zigzag k 0) v) (set S (0 + get_or zigzag k 0) v)
+under_closed g P base cmin len comm T S k v lo hi h =
+    let z = get_or zigzag k 0 in
+    let zero_ : 0 + z ≡ z = omega in
+    ( ap (λ j. P ++ set S j v) zero_
+      ∙ sym (set_shift P S z v)
+      ∙ ap (λ b. set (P ++ S) (b + z) v) len
+      ∙ ap (λ t. set t (base + z) v) h.0
+      ∙ sym (take-set 384 (g T) (base + z) v)
+      ∙ ap (λ t. take 384 t) (sym (comm T k v lo hi))
+    , omega (h.1, length-set S (0 + z) v) )
+
+pub bt_under : (probs : List ℕ) (tp : ℕ) (dqf : ℤ × ℤ) (g : List ℤ → List ℤ) (P : List ℤ)
+    (base cmin f c at : ℕ) (chk : Bool) (T S : List ℤ) (d : BoolDecoder)
+    → length P ≡ base → Comm g base cmin → cmin ≤ c → c < 16 → Under g P T S
+    → Under g P (block_tokens spec_prims probs tp dqf base f c at chk T d).0.1
+        (block_tokens spec_prims probs tp dqf 0 f c at chk S d).0.1
+bt_under probs tp dqf g P base cmin f c at chk T S d len comm lo hi h =
+    (bt_rel probs tp dqf base 0 cmin (Under g P)
+      (λ A B k v lo2 hi2 kk. under_closed g P base cmin len comm A B k v lo2 hi2 kk)
+      f chk c at T S d lo hi h).2
+
+-- A block before 384 leaves the array from 384 on (the Y2 block) as it was.
+pub bt_tail : (probs : List ℕ) (tp : ℕ) (dqf : ℤ × ℤ) (base f c at : ℕ) (chk : Bool) (T : List ℤ)
+    (d : BoolDecoder) → base + 16 ≤ 384 → c < 16
+    → drop 384 (block_tokens spec_prims probs tp dqf base f c at chk T d).0.1 ≡ drop 384 T
+bt_tail probs tp dqf base f c at chk T d room hi =
+    (bt_rel probs tp dqf base base 0 (λ A B. drop 384 A ≡ drop 384 T)
+      (λ A B k v lo hi2 kk.
+        drop-set_of_lt 384 A (base + get_or zigzag k 0) v (omega (zigzag_lt k hi2, room)) ∙ kk)
+      f chk c at T T d omega hi refl).2
+
+-- ---- `fixup_dc_coeffs` and a write that is not a DC
+
+count_set : (n i : ℕ) (f : ℕ → List ℤ → List ℤ) (p : ℕ) (v : ℤ) (s : List ℤ)
+    → ((j : ℕ) (t : List ℤ) → i ≤ j → j < i + n → f j (set t p v) ≡ set (f j t) p v)
+    → for_count n i (set s p v) f ≡ set (for_count n i s f) p v
+unfolding for_count
+count_set zero i f p v s h = refl
+count_set (suc n) i f p v s h =
+    ap (λ t. for_count n (suc i) t f) (h i s omega omega)
+    ∙ count_set n (suc i) f p v (f i s) (λ j t lo hi. h j t (omega (lo)) (omega (hi)))
+
+pub put_dcs_set : (T Y : List ℤ) (p : ℕ) (v : ℤ) → (p % 16 ≢ 0) ⊎ (256 ≤ p)
+    → put_dcs (set T p v) Y ≡ set (put_dcs T Y) p v
+put_dcs_set T Y p v ok =
+    count_set 16 0 (λ i c. set c (i * 16) (get_or Y i (pos 0))) p v T
+      (λ j t lo hi.
+        let ne : p ≢ j * 16 = elim ok [ inl odd ↦ omega (odd) | inr big ↦ omega (big, hi) ] in
+        set_comm t p (j * 16) v (get_or Y j (pos 0)) ne)
+
+-- ---- The loop over the blocks of a macroblock, one block at a time
+
+-- The state of the loop: the coefficients, `eob_mask`, the left and the above contexts.
+abbrev pub St : Type 0
+St = List ℤ × ℕ × TokenCtx × TokenCtx
+
+abbrev pub blk_dqf : (factor : List ℤ) (type : ℕ) → ℤ × ℤ
+blk_dqf factor type =
+    ( get_or factor (2 * (if eqb type 1 then 2 else if eqb type 2 then 1 else 0)) (pos 0)
+    , get_or factor (2 * (if eqb type 1 then 2 else if eqb type 2 then 1 else 0) + 1) (pos 0) )
+
+abbrev pub blk_c0 : (type : ℕ) → ℕ
+blk_c0 type = if eqb type 0 then 1 else 0
+
+abbrev pub blk_li : (i : ℕ) → ℕ
+blk_li i = get_or left_context_index i 0
+
+abbrev pub blk_ai : (a_off i : ℕ) → ℕ
+blk_ai a_off i = a_off + get_or above_context_index i 0
+
+-- The tokens of block `i`.
+abbrev pub mb_block : (a_off : ℕ) (probs : List ℕ) (factor : List ℤ) (i type : ℕ) (st : St)
+    → BoolM (ℕ × List ℤ)
+mb_block a_off probs factor i type st =
+    block_tokens spec_prims probs (type * (8 * 3 * ENTROPY_NODES)) (blk_dqf factor type) (16 * i) 17
+      (blk_c0 type)
+      (type * (8 * 3 * ENTROPY_NODES)
+        + (get_or st.2 (blk_li i) 0 + get_or st.3 (blk_ai a_off i) 0) * ENTROPY_NODES
+        + get_or bands_x (blk_c0 type) 0)
+      false st.0
+
+-- `BLOCK_FINISHED`: the flag of the block for the contexts.
+abbrev pub blk_nz : (type c : ℕ) → ℕ
+blk_nz type c = if not (eqb c (blk_c0 type)) then 1 else 0
+
+abbrev pub blk_eob : (i type c eob_mask : ℕ) → ℕ
+blk_eob i type c eob_mask =
+    if eqb (blk_nz type c) 1 then
+      bit_or (if ltb 1 c then bit_or eob_mask (1 * 2 ^ i) else eob_mask) (1 * 2 ^ 31)
+      else (if ltb 1 c then bit_or eob_mask (1 * 2 ^ i) else eob_mask)
+
+abbrev pub mb_next : (a_off i type : ℕ) (st : St) (r : ℕ × List ℤ) → St
+mb_next a_off i type st r =
+    ( r.1
+    , blk_eob i type r.0 st.1
+    , set st.2 (blk_li i) (blk_nz type r.0)
+    , set st.3 (blk_ai a_off i) (blk_nz type r.0) )
+
+abbrev pub mb_step : (a_off : ℕ) (probs : List ℕ) (factor : List ℤ) (i type : ℕ) (st : St) → BoolM St
+mb_step a_off probs factor i type st =
+    mb_block a_off probs factor i type st >>= λ r. pure (mb_next a_off i type st r)
+
+-- `n` blocks of `type` from block `i` on, then `k`.
+unfoldable pub run : (a_off : ℕ) (probs : List ℕ) (factor : List ℤ) (type n i : ℕ) (k : St → BoolM St)
+    → St → BoolM St
+run a_off probs factor type zero i k st = k st
+run a_off probs factor type (suc n) i k st =
+    mb_step a_off probs factor i type st >>= λ t. run a_off probs factor type n (suc i) k t
+
+abbrev pub mb_start : (left above : TokenCtx) → St
+mb_start left above = (replicate (25 * 16) (pos 0), 0, left, above)
+
+mb_of : (b_pred : Bool) (left above : TokenCtx) (a_off : ℕ) (probs : List ℕ) (factor : List ℤ) → BoolM St
+mb_of b_pred left above a_off probs factor =
+    for_each_m {S = St} (if not b_pred then blocks_with_y2 else blocks_no_y2) (mb_start left above)
+      (λ blk st. mb_step a_off probs factor blk.0 blk.1 st)
+
+mb_is : (left above : TokenCtx) (a_off mode : ℕ) (probs : List ℕ) (factor : List ℤ)
+    → decode_mb_tokens spec_prims left above a_off mode probs factor
+      ≡ mb_of (eqb mode B_PRED) left above a_off probs factor
+unfolding decode_mb_tokens mb_of for_each_m
+mb_is left above a_off mode probs factor = refl
+
+-- A `B_PRED` macroblock: the 16 luma blocks (type 3), the 8 chroma blocks (type 2).
+pub mb_i4 : (left above : TokenCtx) (a_off mode : ℕ) (probs : List ℕ) (factor : List ℤ)
+    → eqb mode B_PRED ≡ true
+    → decode_mb_tokens spec_prims left above a_off mode probs factor
+      ≡ run a_off probs factor 3 16 0 (run a_off probs factor 2 8 16 pure) (mb_start left above)
+unfolding mb_of for_each_m blocks_no_y2 range_from run
+mb_i4 left above a_off mode probs factor is_b =
+    mb_is left above a_off mode probs factor ∙ ap (λ t. mb_of t left above a_off probs factor) is_b
+
+-- Any other: the Y2 block (24, type 1), the 16 luma blocks (type 0), the 8 chroma blocks.
+pub mb_i16 : (left above : TokenCtx) (a_off mode : ℕ) (probs : List ℕ) (factor : List ℤ)
+    → eqb mode B_PRED ≡ false
+    → decode_mb_tokens spec_prims left above a_off mode probs factor
+      ≡ run a_off probs factor 1 1 24
+          (run a_off probs factor 0 16 0 (run a_off probs factor 2 8 16 pure)) (mb_start left above)
+unfolding mb_of for_each_m blocks_with_y2 range_from run
+mb_i16 left above a_off mode probs factor not_b =
+    mb_is left above a_off mode probs factor ∙ ap (λ t. mb_of t left above a_off probs factor) not_b

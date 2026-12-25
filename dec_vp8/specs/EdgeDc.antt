@@ -1,0 +1,231 @@
+-- DC prediction on the frame's top or left edge. libwebp takes the mean of the one border that is in
+-- the frame. The specification first copies that border over the other one in the frame buffer
+-- (`fixup_left`, `fixup_above`) and then takes the mean of both. The values are equal; the buffers
+-- differ in the border that was copied, which no later macroblock reads.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, transport, ◌∙◌
+from native.List use length-set
+from Rattle.dec_vp8.specs.Corner use set_in, set_out
+from Rattle.dec_vp8.specs.LoopRow use for_last
+from Rattle.dec_vp8.specs.Macroblock use big_small, pred_n_spec, sim_spec_pred, spec_pred
+from Rattle.dec_vp8.specs.Modes use big_mode
+from Rattle.dec_vp8.specs.Recon use Inside, sim_block
+from Rattle.dec_vp8.specs.Window use Room, Sim, Two, sim_start, sim_weaken
+from Rattle.dec_vp8.specs.WorkBuffer use edge_dc, half_dc, pred_at, pred_at_left, pred_at_plain, pred_at_top, pred_n
+from Rattle.dsp_dec.specs.Filter use for_range_turns
+from Rattle.dsp_dec.specs.Predict use half_16, half_8, left_sum, left_sum_is, put_block, put_is, top_sum, top_sum_is
+from Rattle.dsp_dec.specs.Wht use turns
+from Rattle.webp_spec_vp8.specs.Basics use asr, for_count, for_range, if◌then◌else◌
+from Rattle.webp_spec_vp8.specs.IdctAdd use px, set_px
+from Rattle.webp_spec_vp8.specs.Predict use predict_dc_nxn
+
+-- ---- A loop that copies `n` bytes, from `S i` to `D i`
+
+pub record Copied (n : ℕ) (b b' : List ℕ) (D S : ℕ → ℕ) : Type 0 where
+  pub len : length b' ≡ length b
+  pub at_ : (j : ℕ) → j < n → get_or b' (D j) 0 ≡ get_or b (S j) 0 % 256
+  pub out : (k : ℕ) → ((j : ℕ) → j < n → k ≢ D j) → get_or b' k 0 ≡ get_or b k 0
+
+pub copied : (n : ℕ) (b : List ℕ) (D S : ℕ → ℕ)
+    → ((i j : ℕ) → i < n → j < n → D i ≡ D j → i ≡ j) → ((i j : ℕ) → i < n → j < n → S i ≢ D j)
+    → ((i : ℕ) → i < n → D i < length b)
+    → Copied n b (for_count n 0 b (λ i b. set b (D i) (get_or b (S i) 0 % 256))) D S
+unfolding for_count
+copied zero b D S apart read room =
+    record { len = refl; at_ = λ j lt. absurd (omega only lt); out = λ k away. refl }
+copied (suc n) b D S apart read room =
+    let f : ℕ → List ℕ → List ℕ = λ i b. set b (D i) (get_or b (S i) 0 % 256) in
+    let c : List ℕ = for_count n 0 b f in
+    let r : Copied n b c D S =
+        copied n b D S (λ i j li lj. apart i j (omega (li)) (omega (lj))) (λ i j li lj. read i j (omega (li)) (omega (lj)))
+          (λ i li. room i (omega (li))) in
+    let v : ℕ = get_or b (S n) 0 % 256 in
+    let v_is : get_or c (S n) 0 % 256 ≡ v = ap (λ z. z % 256) (r.out (S n) (λ j lj. read n j omega (omega (lj)))) in
+    let last : set c (D n) v ≡ for_count (suc n) 0 b f = ap (set c (D n)) (sym v_is) ∙ (let e : n ≡ 0 + n = omega in ap (λ k. f k c) e) ∙ sym (for_last n 0 b f) in
+    subst (λ z. Copied (suc n) b z D S) last (record {
+      len = length-set c (D n) v ∙ r.len;
+      at_ = λ j lt.
+        let ways : (j < n) ⊎ (j ≡ n) = omega (lt) in
+        elim ways [
+          inl lo ↦ set_out c (D n) (D j) v (λ e. omega (lo, apart n j omega lt e)) ∙ r.at_ j lo
+        | inr e ↦
+            ap (λ j. get_or (set c (D n) v) (D j) 0) e
+            ∙ set_in c (D n) (D n) v refl (omega (r.len, room n omega)) ∙ ap (λ j. get_or b (S j) 0 % 256) (sym e)
+        ];
+      out = λ k away.
+        set_out c (D n) k v (λ e. away n omega (sym e)) ∙ r.out k (λ j lj. away j (omega (lj)));
+    })
+
+-- ---- The value
+
+-- The specification's.
+abbrev pub dc_of : (b : List ℕ) (p s n : ℕ) → ℤ
+dc_of b p s n =
+    let sum : ℤ = for_range 0 n (pos 0) (λ i sum. sum +ℤ px b (p - 1 + i * s) +ℤ px b (p - s + i)) in
+    if eqb n 16 then asr (sum +ℤ pos 16) 5
+    else if eqb n 8 then asr (sum +ℤ pos 8) 4
+    else if eqb n 4 then asr (sum +ℤ pos 4) 3
+    else sum
+
+dc_block : (b : List ℕ) (p s n : ℕ)
+    → predict_dc_nxn b p s n ≡ (for_range 0 n b λ i x. for_range 0 n x λ j y. set_px y (p + i * s + j) (dc_of b p s n))
+unfolding predict_dc_nxn
+dc_block b p s n = refl
+
+two_sums : (n : ℕ) (u v f : ℕ → ℕ) → ((i : ℕ) → i < n → u i ≡ f i) → ((i : ℕ) → i < n → v i ≡ f i)
+    → turns n (pos 0) (λ i sum. sum +ℤ pos (u i) +ℤ pos (v i)) ≡ pos (2 * turns n 0 (λ i sum. sum + f i))
+two_sums zero u v f us vs = refl
+two_sums (suc n) u v f us vs =
+    let S : ℕ = turns n 0 (λ i sum. sum + f i) in
+    let more : 2 * S + u n + v n ≡ 2 * (S + f n) = omega (us n omega, vs n omega) in
+    ap (λ z. z +ℤ pos (u n) +ℤ pos (v n)) (two_sums n u v f (λ i lt. us i (omega (lt))) (λ i lt. vs i (omega (lt)))) ∙ ap pos more
+
+dc_value : (n : ℕ) (b : List ℕ) (p s : ℕ) (f : ℕ → ℕ) (sum : ℤ) → (n ≡ 16) ⊎ (n ≡ 8)
+    → ((i : ℕ) → i < n → get_or b (p - 1 + i * s) 0 ≡ f i) → ((i : ℕ) → i < n → get_or b (p - s + i) 0 ≡ f i)
+    → sum ≡ pos (turns n 0 (λ i sum. sum + f i)) → half_dc n sum ≡ dc_of b p s n
+dc_value n b p s f sum size ls us sum_is =
+    let two : (for_range 0 n (pos 0) (λ i sum. sum +ℤ px b (p - 1 + i * s) +ℤ px b (p - s + i)))
+              ≡ pos (2 * turns n 0 (λ i sum. sum + f i)) =
+        for_range_turns n (pos 0) _ ∙ two_sums n (λ i. get_or b (p - 1 + i * s) 0) (λ i. get_or b (p - s + i) 0) f ls us in
+    elim size [ inl e ↦ go16 n e sum _ _ sum_is two | inr e ↦ go8 n e sum _ _ sum_is two ]
+  where
+    go16 : (n : ℕ) → n ≡ 16 → (sum all : ℤ) (S : ℕ) → sum ≡ pos S → all ≡ pos (2 * S)
+         → half_dc n sum ≡ (if eqb n 16 then asr (all +ℤ pos 16) 5 else if eqb n 8 then asr (all +ℤ pos 8) 4 else if eqb n 4 then asr (all +ℤ pos 4) 3 else all)
+    go16 n e sum all S a b =
+        (λ i. half_dc (e i) (a i)) ∙ sym (half_16 S)
+        ∙ (λ i. if eqb (sym e i) 16 then asr (sym b i +ℤ pos 16) 5 else if eqb (sym e i) 8 then asr (sym b i +ℤ pos 8) 4 else if eqb (sym e i) 4 then asr (sym b i +ℤ pos 4) 3 else sym b i)
+    go8 : (n : ℕ) → n ≡ 8 → (sum all : ℤ) (S : ℕ) → sum ≡ pos S → all ≡ pos (2 * S)
+        → half_dc n sum ≡ (if eqb n 16 then asr (all +ℤ pos 16) 5 else if eqb n 8 then asr (all +ℤ pos 8) 4 else if eqb n 4 then asr (all +ℤ pos 4) 3 else all)
+    go8 n e sum all S a b =
+        (λ i. half_dc (e i) (a i)) ∙ sym (half_8 S)
+        ∙ (λ i. if eqb (sym e i) 16 then asr (sym b i +ℤ pos 16) 5 else if eqb (sym e i) 8 then asr (sym b i +ℤ pos 8) 4 else if eqb (sym e i) 4 then asr (sym b i +ℤ pos 4) 3 else sym b i)
+
+-- ---- A block predicted in the work buffer and in the specification's plane
+
+-- The window of a block of `z` x `z` pixels with its borders, `w` columns wide: at `o` in the work
+-- buffer, and around the pixel `p` of a plane of stride `s`.
+abbrev pub two_at : (o z w s p : ℕ) → w ≤ 32 → w ≤ s → Two
+two_at o z w s p w1 w2 = record { o1 = o; s1 = 32; o2 = p - s - 1; s2 = s; H = suc z; W = w; wide1 = w1; wide2 = w2 }
+
+-- What the borders are before: equal, or, for a DC prediction on an edge, equal where they are in
+-- the frame, the plane's other border being a copy.
+abbrev pub EdgeSame : (x y mode z s o p : ℕ) (C G : List ℕ) → Type 0
+EdgeSame x y mode z s o p C G =
+    ((edge_dc x y mode ≡ false)
+     × ((r c : ℕ) → r ≤ z → c ≤ z → (r ≡ 0) ⊎ (c ≡ 0) → get_or C (o + r * 32 + c) 0 ≡ get_or G (p - s - 1 + r * s + c) 0))
+    ⊎ ((x ≡ 0) × (y ≢ 0) × (mode ≡ 0)
+       × ((j : ℕ) → j < z → get_or C (o + 1 + j) 0 ≡ get_or G (p - s + j) 0)
+       × ((j : ℕ) → j < z → get_or G (p - 1 + j * s) 0 ≡ get_or G (p - s + j) 0))
+    ⊎ ((x ≢ 0) × (y ≡ 0) × (mode ≡ 0)
+       × ((j : ℕ) → j < z → get_or C (o + 32 + j * 32) 0 ≡ get_or G (p - 1 + j * s) 0)
+       × ((j : ℕ) → j < z → get_or G (p - s + j) 0 ≡ get_or G (p - 1 + j * s) 0))
+
+-- It depends on the work buffer's borders only.
+pub edge_moved : (x y mode z s o p : ℕ) (C C' G : List ℕ)
+    → ((r c : ℕ) → r ≤ z → c ≤ z → (r ≡ 0) ⊎ (c ≡ 0) → get_or C' (o + r * 32 + c) 0 ≡ get_or C (o + r * 32 + c) 0)
+    → EdgeSame x y mode z s o p C G → EdgeSame x y mode z s o p C' G
+edge_moved x y mode z s o p C C' G same e =
+    elim e [
+      inl a ↦ inl (a.0, (λ r c lr lc w. same r c lr lc w ∙ a.1 r c lr lc w))
+    | inr w ↦ elim w [
+        inl a ↦
+          inr (inl (a.0, a.1, a.2
+                   , (λ j lj. (let i : o + 1 + j ≡ o + 0 * 32 + (1 + j) = omega in
+                               ap (λ k. get_or C' k 0) i ∙ same 0 (1 + j) omega (omega (lj)) (inl refl) ∙ ap (λ k. get_or C k 0) (sym i)) ∙ a.3 j lj)
+                   , a.4))
+      | inr a ↦
+          inr (inr (a.0, a.1, a.2
+                   , (λ j lj. (let i : o + 32 + j * 32 ≡ o + (1 + j) * 32 + 0 = omega in
+                               ap (λ k. get_or C' k 0) i ∙ same (1 + j) 0 (omega (lj)) omega (inr refl) ∙ ap (λ k. get_or C k 0) (sym i)) ∙ a.3 j lj)
+                   , a.4))
+      ]
+    ]
+
+-- The cells that are the same afterwards: the block, and in a row below the first one the row of
+-- pixels above it.
+abbrev pub Kept : (y z r c : ℕ) → Type 0
+Kept y z r c = (r ≤ z) × (1 ≤ c) × (c ≤ z) × ((y ≢ 0) ⊎ (1 ≤ r))
+
+mod _ (o z w s p : ℕ) (w1 : w ≤ 32) (w2 : w ≤ s) (C G : List ℕ) (room : Room (two_at o z w s p w1 w2) C G)
+      (far : s + 1 ≤ p) (wide : suc z ≤ w) (size : (z ≡ 16) ⊎ (z ≡ 8)) where
+
+  abbrev g : Two
+  g = two_at o z w s p w1 w2
+
+  -- The row above the block, in a row of macroblocks below the first one.
+  Up : (y r c : ℕ) → Type 0
+  Up y r c = (r ≡ 0) × (1 ≤ c) × (c ≤ z) × (y ≢ 0)
+
+  block_put : (y p1 : ℕ) (v v' : ℤ) → p1 ≡ o + 33 → v ≡ v' → Sim g Inside (Up y) C G C G
+      → Sim g Inside (Kept y z) C G (put_block C p1 z v)
+          (for_range 0 z G λ i b. for_range 0 z b λ j b. set_px b (p + i * s + j) v')
+  unfolding Up
+  block_put y p1 v v' at1 vs start =
+      subst (λ l. Sim g Inside (Kept y z) C G l (for_range 0 z G λ i b. for_range 0 z b λ j b. set_px b (p + i * s + j) v'))
+        (sym (put_is C p1 z v))
+        (sim_block g Inside (Up y) (Kept y z) C G C G p1 p 0 0 z room omega (omega (wide)) (omega (at1)) (omega (far))
+          (λ i j li lj. (omega, omega))
+          (λ r c lr lc k.
+            let ways : (r ≡ 0) ⊎ (1 ≤ r) = omega in
+            elim ways [
+              inl e ↦ inl (e, k.1, k.2, elim k.3 [ inl low ↦ low | inr lo ↦ absurd (omega (e, lo)) ])
+            | inr lo ↦ inr (lo, omega (k.0), k.1, omega (k.2))
+            ])
+          (λ i j a b. v) (λ i j a b. v') (λ i j x1 x2 y1 y2 li lj sx sy. vs) start)
+
+  pub sim_pred_at : (x y m M p1 : ℕ) → m ≤ 3 → big_mode m ≡ M → p1 ≡ o + 33 → EdgeSame x y m z s o p C G
+      → Sim g Inside (Kept y z) C G (pred_at x y m C p1 z) (spec_pred M G p s z)
+  unfolding Up
+  sim_pred_at x y m M p1 small mode at1 edge =
+      let dc : m ≡ 0 → spec_pred M G p s z ≡ (for_range 0 z G λ i b. for_range 0 z b λ j b. set_px b (p + i * s + j) (dc_of G p s z)) =
+          λ m0. ap (λ k. spec_pred k G p s z) (sym mode ∙ ap big_mode m0) ∙ dc_block G p s z in
+      elim edge [
+        inl a ↦
+          (let K : ℕ → ℕ → Type 0 = λ r c. (r ≤ z) × (c ≤ z) × ((r ≡ 0) ⊎ (c ≡ 0)) in
+           let K' : ℕ → ℕ → Type 0 = λ r c. (r ≤ z) × (c ≤ z) in
+           let start : Sim g Inside K C G C G = sim_start g Inside K C G (λ r c lr lc k. a.1 r c k.0 k.1 k.2) in
+           let full : Sim g Inside K' C G (spec_pred M C p1 32 z) (spec_pred M G p s z) =
+               sim_spec_pred g K K' C G p1 p z room omega wide (omega (at1)) (omega (far))
+                 (λ r c lr lc e. (lr, lc, e))
+                 (λ r c lr lc k.
+                   let ways : (r ≡ 0) ⊎ (c ≡ 0) ⊎ ((1 ≤ r) × (1 ≤ c)) = omega in
+                   elim ways [
+                     inl q ↦ inl (k.0, k.1, inl q)
+                   | inr w ↦ elim w [ inl q ↦ inl (k.0, k.1, inr q) | inr b ↦ inr (b.0, omega (k.0), b.1, omega (k.1)) ]
+                   ])
+                 (λ r c _ lr _ lc. (lr, lc)) M C G (subst (λ k. k ≤ 3) mode (big_small m small)) start in
+           subst (λ l. Sim g Inside (Kept y z) C G l (spec_pred M G p s z))
+             (sym (pred_at_plain x y m C p1 z a.0 ∙ pred_n_spec m C p1 z small ∙ ap (λ k. spec_pred k C p1 32 z) mode))
+             (sim_weaken g Inside K' (Kept y z) C G _ _ (λ r c lr lc k. (k.0, k.2)) full))
+      | inr w ↦ elim w [
+          inl a ↦
+            (let f : ℕ → ℕ = λ i. get_or C (p1 - 32 + i) 0 in
+             let top : (i : ℕ) → i < z → get_or G (p - s + i) 0 ≡ f i =
+                 λ i li. sym (a.3 i li) ∙ (let e : o + 1 + i ≡ p1 - 32 + i = omega (at1) in ap (λ k. get_or C k 0) e) in
+             let v_is = dc_value z G p s f (top_sum C p1 z) size (λ i li. a.4 i li ∙ top i li) top (top_sum_is C p1 z) in
+             let start : Sim g Inside (Up y) C G C G =
+                 sim_start g Inside (Up y) C G (λ r c lr lc k.
+                   let j : ℕ = c - 1 in
+                   let e1 : o + r * 32 + c ≡ o + 1 + j = omega (k.0, k.1) in
+                   let z0 : r * s ≡ 0 = ap (λ r. r * s) k.0 ∙ omega in
+                   let e2 : p - s - 1 + r * s + c ≡ p - s + j = omega (z0, k.1, far) in
+                   ap (λ k. get_or C k 0) e1 ∙ a.3 j (omega (k.1, k.2)) ∙ ap (λ k. get_or G k 0) (sym e2)) in
+             transport (λ i. Sim g Inside (Kept y z) C G (sym (pred_at_top x y m C p1 z a.0 a.1 a.2) i) (sym (dc a.2) i))
+               (block_put y p1 _ _ at1 v_is start))
+        | inr a ↦
+            (let f : ℕ → ℕ = λ i. get_or C (p1 - 1 + i * 32) 0 in
+             let left : (i : ℕ) → i < z → get_or G (p - 1 + i * s) 0 ≡ f i =
+                 λ i li. sym (a.3 i li) ∙ (let e : o + 32 + i * 32 ≡ p1 - 1 + i * 32 = omega (at1) in ap (λ k. get_or C k 0) e) in
+             let v_is = dc_value z G p s f (left_sum C p1 z) size left (λ i li. a.4 i li ∙ left i li) (left_sum_is C p1 z) in
+             let start : Sim g Inside (Up y) C G C G = sim_start g Inside (Up y) C G (λ r c lr lc k. absurd (k.3 a.1)) in
+             transport (λ i. Sim g Inside (Kept y z) C G (sym (pred_at_left x y m C p1 z a.0 a.1 a.2) i) (sym (dc a.2) i))
+               (block_put y p1 _ _ at1 v_is start))
+        ]
+      ]

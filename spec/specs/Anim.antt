@@ -1,0 +1,93 @@
+-- Canvas assembly from frames.
+-- Translated from webp-lean/WebP/Spec/Anim.lean (RFC 9649 §2.7.1.1, §2.7.2).
+--
+-- Canvases are RGBA byte lists (4 bytes per pixel, row-major). Every operation is defined
+-- pointwise over the canvas, mirroring the RFC's description.
+--
+-- Choices left to the application by the RFC:
+-- * the background color ("ANIM.background_color or application-defined color"): transparent
+--   black `(0,0,0,0)` is used for the initial canvas and for disposal, as libwebp's
+--   `WebPAnimDecoder` does; the ANIM value is reported but not used;
+-- * blending is done in the stored (sRGB) space, not in linear space (the RFC's SHOULD is not
+--   followed by any known implementation);
+-- * the result of the blending formula is rounded to the nearest integer (halves up).
+--
+-- `Array.ofFn (n := n) f` is `of_fn n f`, `x.toUInt8` is `x % 256`, and `canvas[k]` is
+-- `byte canvas k`, since `k` is below the canvas's length there.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], eqb, leb, length, ltb, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌∷◌
+from Rattle.webp_spec.specs.Bits use byte
+from Rattle.webp_spec.specs.Container use FrameInfo
+from Rattle.webp_spec.specs.Core use of_fn, if◌then◌else◌
+from native.List use replicate
+
+-- Lean `Anim.roundDiv`: `round(n / d)`, halves rounded up.
+abbrev pub round_div : ℕ → ℕ → ℕ
+round_div n d = (2 * n + d) / (2 * d)
+
+-- Lean `Anim.blendAlpha`: §2.7.1.1, `blend.A = src.A + dst.A * (1 - src.A / 255)`.
+unfoldable pub blend_alpha : ℕ → ℕ → ℕ
+blend_alpha s_a d_a = round_div (255 * s_a + d_a * (255 - s_a)) 255
+
+-- Lean `Anim.blendColor`: §2.7.1.1,
+-- `blend.RGB = (src.RGB * src.A + dst.RGB * dst.A * (1 - src.A / 255)) / blend.A`, and `0` if
+-- `blend.A = 0`. Multiplying numerator and denominator by 255 makes both integers.
+unfoldable pub blend_color : ℕ → ℕ → ℕ → ℕ → ℕ
+blend_color s_c s_a d_c d_a =
+    let den = 255 * s_a + d_a * (255 - s_a) in
+    if eqb den 0 then 0 else round_div (255 * s_c * s_a + d_c * d_a * (255 - s_a)) den
+
+-- Lean `Anim.inRect`: whether canvas pixel `(x, y)` lies in the frame rectangle.
+abbrev pub in_rect : FrameInfo → ℕ → ℕ → Bool
+in_rect f x y = leb f.x x && ltb x (f.x + f.width) && leb f.y y && ltb y (f.y + f.height)
+
+-- Lean `Anim.renderFrame`: render frame `f` with decoded RGBA pixels `img` onto `canvas` (width
+-- `W`) using its blending method (§2.7.1.1 "Blending method").
+unfoldable pub render_frame : (W : ℕ) (canvas : List ℕ) (f : FrameInfo) (img : List ℕ) → List ℕ
+render_frame W canvas f img =
+    of_fn (length canvas)
+      (λ k.
+        let p = k / 4 in
+        let c = k % 4 in
+        let x = p % W in
+        let y = p / W in
+        if in_rect f x y then
+          (let q = (y - f.y) * f.width + (x - f.x) in
+           let s : ℕ → ℕ = λ ch. byte img (4 * q + ch) in
+           let t : ℕ → ℕ = λ ch. byte canvas (4 * p + ch) in
+           if f.blend then
+             (if eqb c 3 then blend_alpha (s 3) (t 3) else blend_color (s c) (s 3) (t c) (t 3)) % 256
+           else s c % 256)
+        else byte canvas k)
+
+-- Lean `Anim.disposeFrame`: §2.7.1.1 "Dispose to the background color": fill the frame rectangle
+-- with the background color (transparent black, see above).
+unfoldable pub dispose_frame : (W : ℕ) (canvas : List ℕ) (f : FrameInfo) → List ℕ
+dispose_frame W canvas f =
+    of_fn (length canvas)
+      (λ k.
+        let p = k / 4 in
+        if in_rect f (p % W) (p / W) then 0 else byte canvas k)
+
+-- Lean `Anim.compose.go`, the `where go` of `compose`; it stands first here, since a name is
+-- seen only below its declaration.
+unfoldable pub compose_go :
+    (W : ℕ) (canvas : List ℕ) (prev : Option FrameInfo) → List (FrameInfo × List ℕ) → List (List ℕ)
+compose_go W canvas prev [] = []
+compose_go W canvas prev (frame ∷ rest) =
+    let disposed : List ℕ =
+      elim prev [
+        Some p ↦ if p.dispose then dispose_frame W canvas p else canvas
+      | None ↦ canvas
+      ] in
+    let shown = render_frame W disposed frame.0 frame.1 in
+    shown ∷ compose_go W shown (Some frame.0) rest
+
+-- Lean `Anim.compose`: §2.7.2, the canvas shown after each frame, for one loop iteration. "Before
+-- rendering each frame, the previous frame's Disposal method is applied."
+unfoldable pub compose : (W H : ℕ) → List (FrameInfo × List ℕ) → List (List ℕ)
+compose W H frames = compose_go W (replicate (W * H * 4) 0) None frames
+
+pub unfolding anim_defs = (blend_alpha, blend_color, render_frame, dispose_frame, compose_go, compose, replicate)
