@@ -3,7 +3,8 @@
 -- (`GroupsHeld` of Tables.antt says which codes they are, where the specification reads the
 -- stream; here nothing is asked of the stream.)
 
-from Rattle.dec_vp8l.specs.NoPanic use Holds, HoldsAt, Upto
+from Rattle.dec_vp8l.specs.NoPanic use Holds, HoldsAt, HoldsFewAt, Inside, Upto
+from Rattle.dec_vp8l.specs.SafeSymbols use held_rooted
 from Rattle.utils_vp8l.types use bit_reader_utils-VP8LBitReader as BitReader
 from Rattle.dec_vp8l.specs.Entropy use GroupsOf, Numbered, group_of, used_some
 from Rattle.dec_vp8l.specs.Meta use MetaIndex
@@ -38,16 +39,22 @@ from std.Path use ap, subst, sym, ◌∙◌
 abbrev pub Tree : HuffmanTables → HTreeRef → ℕ → Type 0
 Tree t ref b =
     (lens : List ℕ) × (part : List HuffmanCode) × HeldAt t ref lens part × Accepts lens
-    × ((s : ℕ) → get_or lens s 0 ≤ b)
+    × (length part + 256 ≤ 2 ^ 32) × ((s : ℕ) → get_or lens s 0 ≤ b)
+
+-- The code of the distances has 40 symbols.
+abbrev pub Few : HuffmanTables → HTreeRef → Type 0
+Few t ref = (lens : List ℕ) × (part : List HuffmanCode) × HeldAt t ref lens part × Accepts lens × (length lens ≤ 40)
 
 -- The first `n` trees of a group, whose lengths are at most `b`.
 abbrev pub TreesTo : HuffmanTables → List HTreeRef → ℕ → ℕ → Type 0
-TreesTo t htrees n b = (k : ℕ) → k < n → (ref : HTreeRef) × (get_elem? htrees k ≡ Some ref) × Tree t ref b
+TreesTo t htrees n b =
+    (k : ℕ) → k < n → (ref : HTreeRef) × (get_elem? htrees k ≡ Some ref) × Tree t ref b × (4 ≤ k → Few t ref)
 
--- A packed entry takes at most 32 bits (or 15, with the marker).
+-- The packed table has its 64 entries, if any, and one takes at most 32 bits (or 15, with the marker).
 abbrev pub NarrowTable : List HuffmanCode32 → Type 0
 NarrowTable packed =
-    (c : ℕ) (e : HuffmanCode32) → get_elem? packed c ≡ Some e → (e.bits ≤ 32) ⊎ ((256 ≤ e.bits) × (e.bits ≤ 271))
+    ((length packed ≡ 0) ⊎ (64 ≤ length packed))
+    × ((c : ℕ) (e : HuffmanCode32) → get_elem? packed c ≡ Some e → (e.bits ≤ 32) ⊎ ((256 ≤ e.bits) × (e.bits ≤ 271)))
 
 abbrev pub SafeGroup : HuffmanTables → HTreeGroup → Type 0
 SafeGroup t hg = TreesTo t hg.htrees 5 15 × NarrowTable hg.packed_table
@@ -69,16 +76,21 @@ Growing t groups gi j maxb =
 pub tree_holds : (t : HuffmanTables) (ref : HTreeRef) (b : ℕ) → Tree t ref b → HoldsAt t ref
 tree_holds t ref b tree =
     let held = tree.2 in
-    (held.0, held.1, (tree.0, tree.3, held_decodes 8 tree.0 tree.1 held.0.start ref.offset held.2))
+    ( held.0, held.1
+    , ( tree.0, tree.3, held_decodes 8 tree.0 tree.1 held.0.start ref.offset held.2
+      , held_rooted tree.0 tree.1 held.0.start ref.offset held.2 tree.3 tree.4 ) )
 
 pub tree_kept : (t0 t1 : HuffmanTables) (ref : HTreeRef) (b : ℕ) → Keeps t0 t1 → Tree t0 ref b → Tree t1 ref b
-tree_kept t0 t1 ref b keeps tree = (tree.0, tree.1, keeps ref tree.0 tree.1 tree.2, tree.3, tree.4)
+tree_kept t0 t1 ref b keeps tree = (tree.0, tree.1, keeps ref tree.0 tree.1 tree.2, tree.3, tree.4, tree.5)
+
+pub few_kept : (t0 t1 : HuffmanTables) (ref : HTreeRef) → Keeps t0 t1 → Few t0 ref → Few t1 ref
+few_kept t0 t1 ref keeps few = (few.0, few.1, keeps ref few.0 few.1 few.2, few.3, few.4)
 
 pub trees_to_kept : (t0 t1 : HuffmanTables) (htrees : List HTreeRef) (n b : ℕ) → Keeps t0 t1 → TreesTo t0 htrees n b
     → TreesTo t1 htrees n b
 trees_to_kept t0 t1 htrees n b keeps trees k lt =
     let h = trees k lt in
-    (h.0, h.1, tree_kept t0 t1 h.0 b keeps h.2)
+    (h.0, h.1, tree_kept t0 t1 h.0 b keeps h.2, λ at. few_kept t0 t1 h.0 keeps (h.3 at))
 
 pub safe_kept : (t0 t1 : HuffmanTables) (groups : List HTreeGroup) (mapping : Option (List ℤ)) (n : ℕ)
     → Keeps t0 t1 → SafeTo t0 groups mapping n → SafeTo t1 groups mapping n
@@ -109,26 +121,35 @@ safe_updated t groups groups' mapping n gi e v upd step safe i g lt maps =
 pub tree_new : (n b : ℕ) (mid new : HuffmanTables) (ref : HTreeRef) (lens : List ℕ) → HeldNow 8 lens n mid
     → Accepts lens → ((s : ℕ) → get_or lens s 0 ≤ b) → Bumped n mid new → ref.segment ≡ mid.curr_segment
     → (sm : HuffmanTablesSegment) → get_elem? mid.segments mid.curr_segment ≡ Some sm → ref.offset ≡ sm.curr_table
-    → Tree new ref b
-tree_new n b mid new ref lens now ok small bumped seg_is sm at_sm off_is =
+    → n + 256 ≤ 2 ^ 32 → Tree new ref b
+tree_new n b mid new ref lens now ok small bumped seg_is sm at_sm off_is short =
+    let h = held_new n mid new ref lens now bumped seg_is sm at_sm off_is in
+    (lens, h.0, h.1, ok, omega (h.2, short), small)
+
+pub few_new : (n : ℕ) (mid new : HuffmanTables) (ref : HTreeRef) (lens : List ℕ) → HeldNow 8 lens n mid
+    → Accepts lens → length lens ≤ 40 → Bumped n mid new → ref.segment ≡ mid.curr_segment
+    → (sm : HuffmanTablesSegment) → get_elem? mid.segments mid.curr_segment ≡ Some sm → ref.offset ≡ sm.curr_table
+    → Few new ref
+few_new n mid new ref lens now ok small bumped seg_is sm at_sm off_is =
     let h = held_new n mid new ref lens now bumped seg_is sm at_sm off_is in
     (lens, h.0, h.1, ok, small)
 
 -- A tree put at `j`: in a group that has all of them, and in one that has the first `j`.
 pub trees_put : (t : HuffmanTables) (htrees : List HTreeRef) (n b j : ℕ) (ref : HTreeRef) → j < length htrees
-    → Tree t ref b → ((k : ℕ) → k < n → k ≢ j → (r : HTreeRef) × (get_elem? htrees k ≡ Some r) × Tree t r b)
+    → Tree t ref b → (4 ≤ j → Few t ref)
+    → ((k : ℕ) → k < n → k ≢ j → (r : HTreeRef) × (get_elem? htrees k ≡ Some r) × Tree t r b × (4 ≤ k → Few t r))
     → TreesTo t (set htrees j ref) n b
-trees_put t htrees n b j ref inside tree others k lt =
+trees_put t htrees n b j ref inside tree few others k lt =
     elim (cases k) [
-      inl here ↦ (ref, ap (get_elem? (set htrees j ref)) here ∙ at_set_same htrees j ref inside, tree)
-    | inr ne ↦ let h = others k lt ne in (h.0, at_set_other htrees j k ref ne ∙ h.1, h.2)
+      inl here ↦ (ref, ap (get_elem? (set htrees j ref)) here ∙ at_set_same htrees j ref inside, tree, λ at. few (omega (at, here)))
+    | inr ne ↦ let h = others k lt ne in (h.0, at_set_other htrees j k ref ne ∙ h.1, h.2, h.3)
     ]
   where
     cases : (k : ℕ) → (k ≡ j) ⊎ (k ≢ j)
     cases k = omega
 
 pub tree_weak : (t : HuffmanTables) (ref : HTreeRef) (b b' : ℕ) → b ≤ b' → Tree t ref b → Tree t ref b'
-tree_weak t ref b b' le tree = (tree.0, tree.1, tree.2, tree.3, λ s. omega (tree.4 s, le))
+tree_weak t ref b b' le tree = (tree.0, tree.1, tree.2, tree.3, tree.4, λ s. omega (tree.5 s, le))
 
 -- One turn of the loop over the five codes.
 pub grow_step : (t0 t2 mid : HuffmanTables) (groups groups' : List HTreeGroup) (gi j j' n maxb maxb' : ℕ)
@@ -137,17 +158,18 @@ pub grow_step : (t0 t2 mid : HuffmanTables) (groups groups' : List HTreeGroup) (
     → ref.segment ≡ mid.curr_segment → get_elem? mid.segments mid.curr_segment ≡ Some sm → ref.offset ≡ sm.curr_table
     → Updated gi groups groups' e v → v.htrees ≡ set e.htrees j ref → j < length e.htrees → j' ≡ j + 1
     → (((j ≤ 3) × (maxb' ≡ maxb + top_len lens)) ⊎ ((4 ≤ j) × (maxb' ≡ maxb)))
-    → Growing t2 groups' gi j' maxb'
+    → n + 256 ≤ 2 ^ 32 → (4 ≤ j → length lens ≤ 40) → Growing t2 groups' gi j' maxb'
 grow_step t0 t2 mid groups groups' gi j j' n maxb maxb' e v ref lens sm grown keeps now ok bumped seg_is at_sm off_is
-        upd hv inside j_is mx hg at =
+        upd hv inside j_is mx short few hg at =
     let v_is : v ≡ hg =
         cc (sym (at_set_same groups gi v (at_bound groups gi upd.0)) ∙ ap (λ l. get_elem? l gi) (sym upd.1) ∙ at) in
     let old = grown e upd.0 in
     let up : maxb ≤ maxb' = elim mx [ inl a ↦ omega (a.1) | inr a ↦ omega (a.1) ] in
     let all : TreesTo t2 (set e.htrees j ref) j' 15 =
         trees_put t2 e.htrees j' 15 j ref inside
-          (tree_new n 15 mid t2 ref lens now ok ok.0 bumped seg_is sm at_sm off_is)
-          (λ k lt ne. let h = old.0 k (omega (lt, ne, j_is)) in (h.0, h.1, tree_kept t0 t2 h.0 15 keeps h.2)) in
+          (tree_new n 15 mid t2 ref lens now ok ok.0 bumped seg_is sm at_sm off_is short)
+          (λ last. few_new n mid t2 ref lens now ok (few last) bumped seg_is sm at_sm off_is)
+          (λ k lt ne. let h = old.0 k (omega (lt, ne, j_is)) in (h.0, h.1, tree_kept t0 t2 h.0 15 keeps h.2, λ at. few_kept t0 t2 h.0 keeps (h.3 at))) in
     let htrees_is : hg.htrees ≡ set e.htrees j ref = ap (λ x. x.htrees) (sym v_is) ∙ hv in
     ( subst (λ l. TreesTo t2 l j' 15) (sym htrees_is) all
     , λ k lt low.
@@ -158,7 +180,7 @@ grow_step t0 t2 mid groups groups' gi j j' n maxb maxb' e v ref lens sm grown ke
             ( ref
             , ap (λ l. get_elem? l k) htrees_is ∙ ap (get_elem? (set e.htrees j ref)) here
               ∙ at_set_same e.htrees j ref inside
-            , tree_new n maxb' mid t2 ref lens now ok (λ s. omega (top_ge lens s, top)) bumped seg_is sm at_sm off_is )
+            , tree_new n maxb' mid t2 ref lens now ok (λ s. omega (top_ge lens s, top)) bumped seg_is sm at_sm off_is short )
         | inr ne ↦
             let h = old.1 k (omega (lt, ne, j_is)) low in
             ( h.0, ap (λ l. get_elem? l k) htrees_is ∙ at_set_other e.htrees j k ref ne ∙ h.1
@@ -170,14 +192,14 @@ grow_step t0 t2 mid groups groups' gi j j' n maxb maxb' e v ref lens sm grown ke
 
 -- The same turn for the groups that were read before: the tree at `j` may be one of theirs.
 pub safe_step : (t0 t2 : HuffmanTables) (groups groups' : List HTreeGroup) (mapping : Option (List ℤ)) (i gi j : ℕ)
-    (e v : HTreeGroup) (ref : HTreeRef) → SafeTo t0 groups mapping i → Keeps t0 t2 → Tree t2 ref 15
+    (e v : HTreeGroup) (ref : HTreeRef) → SafeTo t0 groups mapping i → Keeps t0 t2 → Tree t2 ref 15 → (4 ≤ j → Few t2 ref)
     → Updated gi groups groups' e v → v.htrees ≡ set e.htrees j ref → v.packed_table ≡ e.packed_table
     → j < length e.htrees → SafeTo t2 groups' mapping i
-safe_step t0 t2 groups groups' mapping i gi j e v ref safe keeps tree upd hv pv inside =
+safe_step t0 t2 groups groups' mapping i gi j e v ref safe keeps tree few upd hv pv inside =
     safe_updated t2 groups groups' mapping i gi e v upd
       (λ s.
         ( subst (λ l. TreesTo t2 l 5 15) (sym hv)
-            (trees_put t2 e.htrees 5 15 j ref inside tree (λ k lt ne. s.0 k lt))
+            (trees_put t2 e.htrees 5 15 j ref inside tree few (λ k lt ne. s.0 k lt))
         , subst (λ p. NarrowTable p) (sym pv) s.1 ))
       (safe_kept t0 t2 groups mapping i keeps safe)
 
@@ -201,7 +223,7 @@ abbrev pub Direct : HuffmanTables → List HTreeRef → Type 0
 Direct t htrees = TreesTo t htrees 4 8
 
 -- An entry below 256 of the table of a code with no length above 8.
-direct_cost : (t : HuffmanTables) (htrees : List HTreeRef) → Direct t htrees → (k : ℕ) → k < 4 → (r : HTreeRef)
+pub direct_cost : (t : HuffmanTables) (htrees : List HTreeRef) → Direct t htrees → (k : ℕ) → k < 4 → (r : HTreeRef)
     → get_elem? htrees k ≡ Some r → (i : ℕ) → i < 64 → (h : HuffmanCode) → CodeAt t r i h → h.bits ≤ 8
 direct_cost t htrees trees k lt r at i small h code =
     let tr = trees k lt in
@@ -210,12 +232,21 @@ direct_cost t htrees trees k lt r at i small h code =
     let held = tree.2 in
     let e = code_held t r i h tree.0 tree.1 code held (omega (held.2.0, small)) in
     let low : i % 2 ^ 8 ≡ i = mod-eq_of_lt (omega (small)) in
-    let cost = lookup_direct (bits_at tree.1) (value_at tree.1) 8 tree.0 tree.3 held.2.1 tree.4 i in
+    let cost = lookup_direct (bits_at tree.1) (value_at tree.1) 8 tree.0 tree.3 held.2.1 tree.5 i in
     omega (e.0, cost, ap (bits_at tree.1) low)
+
+pub direct_inside : (t : HuffmanTables) (htrees : List HTreeRef) → Direct t htrees → (k : ℕ) → k < 4 → (r : HTreeRef)
+    → get_elem? htrees k ≡ Some r → (i : ℕ) → i < 64 → Inside t r i
+direct_inside t htrees trees k lt r at i small =
+    let tr = trees k lt in
+    let same : tr.0 ≡ r = cc (sym tr.1 ∙ at) in
+    let holds = tree_holds t r 8 (subst (λ x. Tree t x 8) same tr.2) in
+    (holds.0, holds.1, omega (holds.2.3.0, small))
 
 pub fill_narrow : (t : HuffmanTables) (htrees : List HTreeRef) (packed : List HuffmanCode32) → Direct t htrees
     → Fill t htrees packed 64 → NarrowTable packed
-fill_narrow t htrees packed trees fill c e at =
+fill_narrow t htrees packed trees fill =
+  (inr (omega (fill.0)), λ c e at.
     let small : c < 64 = omega (at_bound packed c at, fill.0) in
     let f = fill.1 c small in
     let same : f.0 ≡ e = cc (sym f.1 ∙ at) in
@@ -235,14 +266,14 @@ fill_narrow t htrees packed trees fill c e at =
         let b2 = direct_cost t htrees trees 2 omega r.1 r.4 i2 l2 r.7 r.10 in
         let b3 = direct_cost t htrees trees 3 omega r.2 r.5 i3 l3 r.8 r.11 in
         inl (omega (r.12, b0, b1, b2, b3))
-    ]
+    ])
 
 -- The group is complete, with no packed table or with a narrow one.
 pub grown_direct : (t : HuffmanTables) (groups : List HTreeGroup) (gi j maxb : ℕ) (hg : HTreeGroup)
     → Growing t groups gi j maxb → 5 ≤ j → maxb < 6 → get_elem? groups gi ≡ Some hg → Direct t hg.htrees
 grown_direct t groups gi j maxb hg grown over small at k lt =
     let h = (grown hg at).1 k (omega (lt, over)) (omega (lt)) in
-    (h.0, h.1, tree_weak t h.0 maxb 8 (omega (small)) h.2)
+    (h.0, h.1, tree_weak t h.0 maxb 8 (omega (small)) h.2, λ last. absurd (omega (last, lt)))
 
 pub group_done : (t t' : HuffmanTables) (groups groups' : List HTreeGroup) (mapping : Option (List ℤ))
     (i i' gi j maxb : ℕ) (e v : HTreeGroup) → SafeTo t groups mapping i → Growing t groups gi j maxb → 5 ≤ j
@@ -251,7 +282,7 @@ pub group_done : (t t' : HuffmanTables) (groups groups' : List HTreeGroup) (mapp
 group_done t t' groups groups' mapping i i' gi j maxb e v safe grown over keeps upd hv narrow i_is only =
     let trees : TreesTo t' v.htrees 5 15 =
         subst (λ l. TreesTo t' l 5 15) (sym hv)
-          (λ k lt. let h = (grown e upd.0).0 k (omega (lt, over)) in (h.0, h.1, tree_kept t t' h.0 15 keeps h.2)) in
+          (λ k lt. let h = (grown e upd.0).0 k (omega (lt, over)) in (h.0, h.1, tree_kept t t' h.0 15 keeps h.2, λ at. few_kept t t' h.0 keeps (h.3 at))) in
     let made : SafeAt t' groups' gi =
         ( v, ap (λ l. get_elem? l gi) upd.1 ∙ at_set_same groups gi v (at_bound groups gi upd.0), (trees, narrow) ) in
     safe_next t' groups' mapping i i' gi
@@ -264,7 +295,7 @@ safe_unused t groups mapping i i' safe i_is unused =
     safe_next t groups mapping i i' 0 safe i_is (λ g maps. absurd (unused_none mapping i g unused maps))
 
 pub narrow_none : (packed : List HuffmanCode32) → packed ≡ [] → NarrowTable packed
-narrow_none packed none c e at = absurd (cc (ap (λ l. get_elem? l c) (sym none) ∙ at))
+narrow_none packed none = (inl (ap length none), λ c e at. absurd (cc (ap (λ l. get_elem? l c) (sym none) ∙ at)))
 
 pub allocated_current : (n : ℕ) (t : HuffmanTables) (ok : _) → Allocated n t ok → Current t
 allocated_current n t ok alloc =
@@ -334,12 +365,29 @@ pub group_holds : (t : HuffmanTables) (groups : List HTreeGroup) (gi k : ℕ) (h
     → SafeAt t groups gi → get_elem? groups gi ≡ Some hg → k < 5 → get_elem? hg.htrees k ≡ Some r → HoldsAt t r
 group_holds t groups gi k hg r safe at lt at_k = trees_hold t hg.htrees 15 k r (group_trees t groups gi hg safe at).0 lt at_k
 
+-- The code of the distances, and an entry of a table's first level.
+pub trees_few : (t : HuffmanTables) (htrees : List HTreeRef) (b : ℕ) (r : HTreeRef) → TreesTo t htrees 5 b
+    → get_elem? htrees 4 ≡ Some r → HoldsFewAt t r 40
+trees_few t htrees b r trees at =
+    let h = trees 4 omega in
+    let same : h.0 ≡ r = cc (sym h.1 ∙ at) in
+    let few = h.3 omega in
+    subst (λ x. HoldsFewAt t x 40) same
+      (few.2.0, few.2.1, (few.0, few.3, held_decodes 8 few.0 few.1 few.2.0.start h.0.offset few.2.2, few.4))
+
+pub group_few : (t : HuffmanTables) (groups : List HTreeGroup) (gi : ℕ) (hg : HTreeGroup) (r : HTreeRef)
+    → SafeAt t groups gi → get_elem? groups gi ≡ Some hg → get_elem? hg.htrees 4 ≡ Some r → HoldsFewAt t r 40
+group_few t groups gi hg r safe at at_k = trees_few t hg.htrees 15 r (group_trees t groups gi hg safe at).0 at_k
+
+pub holds_inside : (t : HuffmanTables) (r : HTreeRef) (i : ℕ) → HoldsAt t r → i < 256 → Inside t r i
+holds_inside t r i holds small = (holds.0, holds.1, omega (holds.2.3.0, small))
+
 pub packed_cost : (packed : List HuffmanCode32) (old new : BitReader) (d0 d1 : List ℕ) (dst result : ℕ)
     → NarrowTable packed → PackedRead packed old new d0 d1 dst result
     → (new.bit_pos ≤ old.bit_pos + 32) × (result ≢ 0 → new.bit_pos ≤ old.bit_pos + 15) × (new.pos ≡ old.pos)
       × (new.buf.now ≡ old.buf.now) × (length d1 ≡ length d0)
 packed_cost packed old new d0 d1 dst result narrow read =
-    let small = narrow _ read.0 read.1 in
+    let small = narrow.1 _ read.0 read.1 in
     elim read.2 [
       inl a ↦
         let m = a.1 in
@@ -406,13 +454,6 @@ named_image ent gs img mapping mx num bits p image groups numbered some kept =
         ( (λ z. absurd (some (sym more.2 ∙ z)))
         , λ k v at. whole k v (ap (λ l. get_elem? l k) (sym more.1) ∙ at) )
     ]
-
--- The alpha plane's decoder, between two calls, and what the lossy decoder keeps of it.
-abbrev pub AlphSafe : Alph → Type 0
-AlphSafe A = (dec : Decoder) → A.vp8l_dec ≡ Some dec → SafeDec 96 dec
-
-unfoldable pub StateSafe : AlphaState → Type 0
-StateSafe st = ((A : Alph) → st.alph_dec ≡ Some A → AlphSafe A) × (st.status ≢ VP8StatusCode.Suspended)
 
 pub bits_same : (old new : Decoder) → OnlyRead old new → new.hdr.huffman_subsample_bits ≡ old.hdr.huffman_subsample_bits
 bits_same old new only = grind (only)

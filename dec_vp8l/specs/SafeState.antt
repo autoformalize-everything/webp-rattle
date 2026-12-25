@@ -1,0 +1,161 @@
+-- What holds of the decoder on any data between its functions: the image of the group indices covers the picture, the
+-- transforms have their slots, and the data is not so long that its bits can't be counted.
+
+from Rattle.dec_vp8l.types use vp8l_dec-VP8LDecoder as Decoder
+from Rattle.dec_vp8l.types use vp8l_dec-VP8LMetadata as Metadata
+from Rattle.dec_vp8l.specs.HeldEntropy use block_lt
+from Rattle.dec_vp8l.specs.ReadTransforms use SeenAs, count_of, mask_of, seen_next_kind, seen_start
+from Rattle.dec_vp8l.specs.SafeTables use SafeAt, SafeDec
+from Rattle.dec_common.types use VP8StatusCode
+from Rattle.dec_vp8l.types use alpha_dec-ALPHDecoder as Alph
+from Rattle.dec_vp8l.types use alpha_dec-AlphaState as AlphaState
+from Rattle.webp_spec.specs.Lossless use sub_sample_size
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    [], List, Some, bit_and, bit_or, cond, false, inl, inr, length, refl, true, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌, ◌∷◌, Bool
+from Rattle.webp_spec.specs.Core use elem
+from native.Nat use mul-le-mul_left
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- With more than one group, the image has an index for each block of a picture of `w * h` pixels.
+abbrev pub Imaged : Metadata → (w h : ℕ) → Type 0
+Imaged hdr w h =
+    hdr.huffman_subsample_bits ≢ 0
+    → length hdr.huffman_image ≡ sub_sample_size w hdr.huffman_subsample_bits * sub_sample_size h hdr.huffman_subsample_bits
+
+abbrev pub Covers : Metadata → (w h : ℕ) → Type 0
+Covers hdr w h =
+    (hdr.huffman_subsample_bits ≤ 9)
+    × (hdr.huffman_subsample_bits ≢ 0
+       → (hdr.huffman_xsize ≡ sub_sample_size w hdr.huffman_subsample_bits)
+         × (length hdr.huffman_image ≡ sub_sample_size w hdr.huffman_subsample_bits * sub_sample_size h hdr.huffman_subsample_bits))
+
+pub covers_at : (hdr : Metadata) (w h x y : ℕ) → Covers hdr w h → x < w → y < h → hdr.huffman_subsample_bits ≢ 0
+    → hdr.huffman_xsize * (y / 2 ^ hdr.huffman_subsample_bits) + x / 2 ^ hdr.huffman_subsample_bits < length hdr.huffman_image
+covers_at hdr w h x y C in_w in_h some =
+    let b = hdr.huffman_subsample_bits in
+    let W = sub_sample_size w b in
+    let H = sub_sample_size h b in
+    let row = y / 2 ^ b in
+    let c = C.1 some in
+    let step : W * (row + 1) ≤ W * H = mul-le-mul_left W (let t : row + 1 ≤ H = omega (block_lt h b y in_h) in t) in
+    let more : W * (row + 1) ≡ W * row + W = grind in
+    omega (step, more, ap (λ z. z * row) c.0, c.1, block_lt w b x in_w)
+
+-- Each type of transform is read once, so that there are never more than four.
+abbrev pub Slotted : Decoder → Type 0
+Slotted dec = (seen : List ℕ) × SeenAs dec.transforms_seen seen dec.next_transform
+
+one_le : (b : Bool) → cond b 1 0 ≤ 1
+one_le true = omega
+one_le false = omega
+
+pub slots_four : (dec : Decoder) → Slotted dec → dec.next_transform ≤ 4
+slots_four dec s =
+    let t = s.1 in
+    omega (t.5, one_le t.0, one_le t.1, one_le t.2, one_le t.3)
+
+abbrev pub Seated : Decoder → Type 0
+Seated dec = (dec.next_transform ≤ 4) × (length dec.br.buf.now < 2 ^ 60) × Slotted dec
+
+pub seated_is : (a b : Decoder) → b ≡ a → Seated a → Seated b
+seated_is a b same S = subst (λ d. Seated d) (sym same) S
+
+-- What decoding pixels leaves as it is.
+abbrev pub Carried : Decoder → Decoder → Type 0
+Carried old new =
+    (new.hdr.huffman_image ≡ old.hdr.huffman_image) × (new.hdr.huffman_xsize ≡ old.hdr.huffman_xsize)
+    × (new.hdr.huffman_subsample_bits ≡ old.hdr.huffman_subsample_bits)
+    × (new.width ≡ old.width) × (new.height ≡ old.height)
+    × (new.next_transform ≡ old.next_transform) × (new.transforms_seen ≡ old.transforms_seen)
+    × (new.br.buf.now ≡ old.br.buf.now)
+
+pub covers_carried : (old new : Decoder) (w h : ℕ) → Carried old new → Covers old.hdr w h → Covers new.hdr w h
+covers_carried old new w h K C =
+    ( omega (K.2, C.0)
+    , λ some.
+        let c = C.1 (λ z. some (K.2 ∙ z)) in
+        ( K.1 ∙ c.0 ∙ ap (λ b. sub_sample_size w b) (sym K.2)
+        , ap length K.0 ∙ c.1 ∙ ap (λ b. sub_sample_size w b * sub_sample_size h b) (sym K.2) ) )
+
+pub seated_carried : (old new : Decoder) → Carried old new → Seated old → Seated new
+seated_carried old new K S =
+    ( omega (K.5, S.0), omega (ap length K.7, S.1)
+    , ( S.2.0, subst (λ m. SeenAs m S.2.0 new.next_transform) (sym K.6)
+          (subst (λ n. SeenAs old.transforms_seen S.2.0 n) (sym K.5) S.2.1) ) )
+
+-- A decoder between calls.
+abbrev pub Steadfast : Decoder → Type 0
+Steadfast dec = Covers dec.hdr dec.width dec.height × Seated dec
+
+-- Every group that was made is one that can be read.
+abbrev pub AllSafe : Metadata → Type 0
+AllSafe hdr = (g : ℕ) → g < hdr.num_htree_groups → SafeAt hdr.huffman_tables hdr.htree_groups g
+
+off_0 : (b0 b1 b2 b3 : Bool) → bit_and (mask_of b0 b1 b2 b3) 1 ≡ 0 → b0 ≡ false
+off_0 false b1 b2 b3 z = refl
+off_0 true false false false z = absurd (omega (z))
+off_0 true false false true z = absurd (omega (z))
+off_0 true false true false z = absurd (omega (z))
+off_0 true false true true z = absurd (omega (z))
+off_0 true true false false z = absurd (omega (z))
+off_0 true true false true z = absurd (omega (z))
+off_0 true true true false z = absurd (omega (z))
+off_0 true true true true z = absurd (omega (z))
+
+off_1 : (b0 b1 b2 b3 : Bool) → bit_and (mask_of b0 b1 b2 b3) 2 ≡ 0 → b1 ≡ false
+off_1 b0 false b2 b3 z = refl
+off_1 false true false false z = absurd (omega (z))
+off_1 false true false true z = absurd (omega (z))
+off_1 false true true false z = absurd (omega (z))
+off_1 false true true true z = absurd (omega (z))
+off_1 true true false false z = absurd (omega (z))
+off_1 true true false true z = absurd (omega (z))
+off_1 true true true false z = absurd (omega (z))
+off_1 true true true true z = absurd (omega (z))
+
+off_2 : (b0 b1 b2 b3 : Bool) → bit_and (mask_of b0 b1 b2 b3) 4 ≡ 0 → b2 ≡ false
+off_2 b0 b1 false b3 z = refl
+off_2 false false true false z = absurd (omega (z))
+off_2 false false true true z = absurd (omega (z))
+off_2 false true true false z = absurd (omega (z))
+off_2 false true true true z = absurd (omega (z))
+off_2 true false true false z = absurd (omega (z))
+off_2 true false true true z = absurd (omega (z))
+off_2 true true true false z = absurd (omega (z))
+off_2 true true true true z = absurd (omega (z))
+
+off_3 : (b0 b1 b2 b3 : Bool) → bit_and (mask_of b0 b1 b2 b3) 8 ≡ 0 → b3 ≡ false
+off_3 b0 b1 b2 false z = refl
+off_3 false false false true z = absurd (omega (z))
+off_3 false false true true z = absurd (omega (z))
+off_3 false true false true z = absurd (omega (z))
+off_3 false true true true z = absurd (omega (z))
+off_3 true false false true z = absurd (omega (z))
+off_3 true false true true z = absurd (omega (z))
+off_3 true true false true z = absurd (omega (z))
+off_3 true true true true z = absurd (omega (z))
+
+-- A type that the mask doesn't have: there is a slot for it.
+pub slot_step : (dec : Decoder) (ty mask : ℕ) → Slotted dec → ty < 4 → mask ≡ 2 ^ ty → bit_and dec.transforms_seen mask ≡ 0
+    → (dec.next_transform < 4) × (seen : List ℕ) × SeenAs (bit_or dec.transforms_seen mask) seen (dec.next_transform + 1)
+slot_step dec ty mask s lt mask_is off =
+    let t = s.1 in
+    let off' : bit_and dec.transforms_seen (2 ^ ty) ≡ 0 = subst (λ m. bit_and dec.transforms_seen m ≡ 0) mask_is off in
+    let next = seen_next_kind dec.transforms_seen s.0 dec.next_transform ty t lt (unseen dec.transforms_seen s.0 dec.next_transform ty t lt off') in
+    ( next.2, ty ∷ s.0
+    , subst (λ m. SeenAs (bit_or dec.transforms_seen m) (ty ∷ s.0) (dec.next_transform + 1)) (sym mask_is) next.1 )
+  where
+    unseen : (mask : ℕ) (seen : List ℕ) (n ty : ℕ) → SeenAs mask seen n → ty < 4 → bit_and mask (2 ^ ty) ≡ 0 → elem ty seen ≡ false
+    unseen mask seen n zero s lt z = s.6 ∙ off_0 s.0 s.1 s.2 s.3 (ap (λ m. bit_and m 1) (sym s.4) ∙ z)
+    unseen mask seen n (suc zero) s lt z = s.7 ∙ off_1 s.0 s.1 s.2 s.3 (ap (λ m. bit_and m 2) (sym s.4) ∙ z)
+    unseen mask seen n (suc (suc zero)) s lt z = s.8 ∙ off_2 s.0 s.1 s.2 s.3 (ap (λ m. bit_and m 4) (sym s.4) ∙ z)
+    unseen mask seen n (suc (suc (suc zero))) s lt z = s.9 ∙ off_3 s.0 s.1 s.2 s.3 (ap (λ m. bit_and m 8) (sym s.4) ∙ z)
+    unseen mask seen n (suc (suc (suc (suc k)))) s lt z = absurd (omega (lt))
+
+-- The alpha plane's decoder, between two calls, and what the lossy decoder keeps of it.
+abbrev pub AlphSafe : Alph → Type 0
+AlphSafe A = (dec : Decoder) → A.vp8l_dec ≡ Some dec → SafeDec 96 dec × Steadfast dec
+
+unfoldable pub StateSafe : AlphaState → Type 0
+StateSafe st = ((A : Alph) → st.alph_dec ≡ Some A → AlphSafe A) × (st.status ≢ VP8StatusCode.Suspended)

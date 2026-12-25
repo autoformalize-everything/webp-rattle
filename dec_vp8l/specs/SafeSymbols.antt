@@ -1,0 +1,223 @@
+-- What `ReadSymbol` finds in the table of an accepted code, on any data: an entry of the table, and
+-- a symbol of the code. So a distance is below 40, and `GetCopyDistance` shifts by at most 18.
+
+from Rattle.dec_vp8l.specs.Symbol use TableAt, looked_up
+from Rattle.utils_vp8l.specs.Huffman use Held, bits_at, bits_inside, entry_of, held_decodes, value_at
+from Rattle.utils_vp8l.types use huffman_utils-HuffmanCode as HuffmanCode
+from Rattle.webp_lemmas.specs.HuffmanCover use covered, lookup_cost
+from Rattle.webp_lemmas.specs.HuffmanSort use Accepts
+from Rattle.webp_lemmas.specs.HuffmanTable use Decodes, lookup, lookup_long, lookup_short, lookup_single, second
+from Rattle.webp_lemmas.specs.PrefixBuild use coded_lt
+from Rattle.webp_lemmas.specs.PrefixKeys use rev_bits
+from Rattle.webp_lemmas.specs.PrefixKraft use kraft_complete
+from Rattle.webp_lemmas.specs.PrefixLaws use codeword_eq, fr_rank_of_get_elem
+from Rattle.webp_spec.specs.Core use filter, range
+from Rattle.webp_spec.specs.Prefix use codeword, coded
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some
+from RattleGenerated.Prelude use
+    Bool, List, Some, [], bit_and, eqb, inl, inr, length, not, refl, take, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌,
+    ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Bits use bit_and-two-pow-sub-one, two-pow-le-two-pow, two-pow-lt-two-pow, two-pow-pos
+from native.List use get_elem?, get_or
+from native.Nat use add-mul-mod_self_left, mod-eq_of_lt, pow-add
+from std.Path use ap, subst, sym, ◌∙◌
+
+one_lt : (lens : List ℕ) (s : ℕ) → coded lens ≡ [ s ] → s < length lens
+unfolding coded
+one_lt lens s one =
+    let p : ℕ → Bool = λ t. not (eqb (get_or lens t 0) 0) in
+    (fr_rank_of_get_elem p (length lens) 0 s (ap (λ l. get_elem? l 0) one)).1
+
+-- Every window looks up a symbol of the code.
+pub lookup_symbol : (B V : ℕ → ℕ) (root : ℕ) (lens : List ℕ) → Accepts lens → Decodes B V root lens → (w : ℕ)
+    → (s : ℕ) × (l : ℕ) × (s < length lens) × (lookup B V root w ≡ (s, l))
+lookup_symbol B V root lens ok table w =
+    elim ok.1 [
+      inl one ↦ (one.0, 0, one_lt lens one.0 one.1, lookup_single B V root one.0 w (table.0 one.0 one.1))
+    | inr many ↦
+        let full = kraft_complete lens ok.0 many.1 in
+        let at = covered lens full.0 w in
+        let s = at.0 in
+        let l = get_or lens s 0 in
+        let key = rev_bits l (codeword lens s) in
+        let entries = table.1 many.0 s at.1 in
+        let depth : (l ≤ root) ⊎ (root < l) = omega in
+        elim depth [
+          inl short ↦ (s, l, coded_lt lens s at.1, lookup_short B V root l key s w short (entries.0 short) at.2)
+        | inr long ↦ (s, l, coded_lt lens s at.1, lookup_long B V root l key s w long (entries.1 long) at.2)
+        ]
+    ]
+
+-- A number below 2^32 that ends in `h`, and near the top.
+top_index : (m h : ℕ) → m ≤ 7 → h < 2 ^ m
+    → (j : ℕ) × (j < 2 ^ 32) × (j % 2 ^ m ≡ h) × (2 ^ 32 ≤ j + 128)
+top_index m h small low =
+    let e : m + (32 - m) ≡ 32 = omega (small) in
+    let split : 2 ^ m * 2 ^ (32 - m) ≡ 2 ^ 32 = sym (pow-add 2 m (32 - m)) ∙ ap (λ x. 2 ^ x) e in
+    let some = two-pow-pos (32 - m) in
+    let q = 2 ^ (32 - m) - 1 in
+    let q_is : 2 ^ (32 - m) ≡ q + 1 = omega (some) in
+    let whole : 2 ^ m * q + 2 ^ m ≡ 2 ^ 32 = up (2 ^ m) q ∙ ap (λ x. 2 ^ m * x) (sym q_is) ∙ split in
+    ( h + 2 ^ m * q
+    , omega (whole, low)
+    , ends h (2 ^ m) q low
+    , omega (whole, two-pow-le-two-pow m 7 small) )
+  where
+    up : (a b : ℕ) → a * b + a ≡ a * (b + 1)
+    up a b = grind
+    ends : (h a q : ℕ) → h < a → (h + a * q) % a ≡ h
+    ends h a q low = add-mul-mod_self_left h a q ∙ mod-eq_of_lt low
+
+-- A root entry links to a table of less than 2^32 entries: more would not be in the store.
+pub link_small : (lens : List ℕ) (part : List HuffmanCode) → Accepts lens → Decodes (bits_at part) (value_at part) 8 lens
+    → length part + 256 ≤ 2 ^ 32 → (i : ℕ) → i < 256 → bits_at part i ≤ 39
+link_small lens part ok table few i small =
+    let B = bits_at part in
+    let V = value_at part in
+    let i_is : i % 2 ^ 8 ≡ i = mod-eq_of_lt small in
+    elim ok.1 [
+      inl one ↦ omega ((table.0 one.0 one.1 i small).0)
+    | inr many ↦
+        let full = kraft_complete lens ok.0 many.1 in
+        let at = covered lens full.0 i in
+        let s = at.0 in
+        let l = get_or lens s 0 in
+        let key = rev_bits l (codeword lens s) in
+        let entries = table.1 many.0 s at.1 in
+        let depth : (l ≤ 8) ⊎ (8 < l) = omega in
+        elim depth [
+          inl short ↦ omega ((entries.0 short i small at.2).0, short)
+        | inr long ↦
+            let link = entries.1 long in
+            let m = l - 8 in
+            let key_is : key ≡ i =
+                sym at.2 ∙ mod-eq_of_lt (omega (small, two-pow-le-two-pow 8 l (omega (long)))) in
+            let low : key % 2 ^ 8 ≡ i = ap (λ x. x % 2 ^ 8) key_is ∙ i_is in
+            let high : key / 2 ^ 8 ≡ 0 = omega (key_is, small) in
+            let cases : (B i ≤ 39) ⊎ (40 ≤ B i) = omega in
+            elim cases [
+              inl fine ↦ fine
+            | inr big ↦
+                let top = top_index m 0 (omega (ok.0 s)) (two-pow-pos m) in
+                let tb = B (key % 2 ^ 8) - 8 in
+                let wide : 2 ^ 32 ≤ 2 ^ tb = two-pow-le-two-pow 32 tb (omega (big, ap B low)) in
+                let e = link.3 top.0 (omega (top.1, wide)) (top.2 ∙ sym high) in
+                let inside = bits_inside part (key % 2 ^ 8 + V (key % 2 ^ 8) + top.0) (λ none. absurd (omega (none, e.0, long))) in
+                absurd (omega (inside, top.3, few))
+            ]
+        ]
+    ]
+
+-- ---- The table in its store
+
+-- The 256 root entries are there, and what they link to is small.
+abbrev pub Rooted : List HuffmanCode → ℕ → Type 0
+Rooted table at = (at + 256 ≤ length table) × ((i : ℕ) → i < 256 → bits_at table (at + i) ≤ 39)
+
+pub held_rooted : (lens : List ℕ) (part store : List HuffmanCode) (at : ℕ) → Held 8 lens part store at → Accepts lens
+    → length part + 256 ≤ 2 ^ 32 → Rooted store at
+held_rooted lens part store at held ok few =
+    let last = held.2 255 (omega (held.0)) in
+    let has = some_at part 255 (omega (held.0)) in
+    ( omega (at_bound store (at + 255) (last ∙ has.1))
+    , λ i small.
+        let p = some_at part i (omega (held.0, small)) in
+        let here = entry_of part i p.0 p.1 in
+        let there = entry_of store (at + i) p.0 (held.2 i (omega (held.0, small)) ∙ p.1) in
+        omega (here.0, there.0, link_small lens part ok held.1 few i small) )
+  where
+    some_at : (l : List HuffmanCode) (i : ℕ) → i < length l → (h : HuffmanCode) × (get_elem? l i ≡ Some h)
+    some_at l i lt = has_some l i lt
+
+-- The entry that the code reads second is the lookup's.
+pub second_at : (table : List HuffmanCode) (at w : ℕ) (e0 : HuffmanCode) → get_elem? table (at + bit_and w 255) ≡ Some e0
+    → (m : ℕ) → e0.bits - 8 < 32 → m ≡ 1 * 2 ^ (e0.bits - 8) % 2 ^ 32 - 1
+    → at + second (λ i. bits_at table (at + i)) (λ i. value_at table (at + i)) 8 w
+      ≡ at + bit_and w 255 + (e0.value + bit_and (w / 2 ^ 8) m)
+second_at table at w e0 at0 m small m_is =
+    let B : ℕ → ℕ = λ i. bits_at table (at + i) in
+    let V : ℕ → ℕ = λ i. value_at table (at + i) in
+    let i = w % 2 ^ 8 in
+    let idx : bit_and w 255 ≡ i = bit_and-two-pow-sub-one 8 w in
+    let entry0 = entry_of table (at + bit_and w 255) e0 at0 in
+    let b0 : B i ≡ e0.bits = ap (λ j. bits_at table (at + j)) (sym idx) ∙ entry0.0 in
+    let v0 : V i ≡ e0.value = ap (λ j. value_at table (at + j)) (sym idx) ∙ entry0.1 in
+    let plain : 1 * 2 ^ (e0.bits - 8) ≡ 2 ^ (e0.bits - 8) = omega in
+    let one : 1 * 2 ^ (e0.bits - 8) % 2 ^ 32 ≡ 2 ^ (e0.bits - 8) =
+        ap (λ x. x % 2 ^ 32) plain ∙ mod-eq_of_lt (two-pow-lt-two-pow (e0.bits - 8) 32 small) in
+    let mask : bit_and (w / 2 ^ 8) m ≡ w / 2 ^ 8 % 2 ^ (e0.bits - 8) =
+        ap (λ x. bit_and (w / 2 ^ 8) x) (m_is ∙ ap (λ x. x - 1) one)
+        ∙ bit_and-two-pow-sub-one (e0.bits - 8) (w / 2 ^ 8) in
+    let sec : second B V 8 w ≡ bit_and w 255 + (e0.value + bit_and (w / 2 ^ 8) m) =
+        ap (λ b. i + V i + w / 2 ^ 8 % 2 ^ (b - 8)) b0
+        ∙ ap (λ v. i + v + w / 2 ^ 8 % 2 ^ (e0.bits - 8)) v0
+        ∙ ap (λ x. i + e0.value + x) (sym mask)
+        ∙ ap (λ j. j + e0.value + bit_and (w / 2 ^ 8) m) (sym idx)
+        ∙ omega in
+    ap (λ x. at + x) sec ∙ omega
+
+-- The mask of a second lookup, and that its entry is in the store.
+pub second_inside : (table : List HuffmanCode) (at w : ℕ) (lens : List ℕ) → Accepts lens → TableAt table at 8 lens
+    → (e0 : HuffmanCode) → get_elem? table (at + bit_and w 255) ≡ Some e0 → 8 < e0.bits
+    → (m : ℕ) → e0.bits - 8 < 32 → m ≡ 1 * 2 ^ (e0.bits - 8) % 2 ^ 32 - 1
+    → at + bit_and w 255 + (e0.value + bit_and (w / 2 ^ 8) m) < length table
+second_inside table at w lens ok held e0 at0 linked m small m_is =
+    let B : ℕ → ℕ = λ i. bits_at table (at + i) in
+    let V : ℕ → ℕ = λ i. value_at table (at + i) in
+    let idx : bit_and w 255 ≡ w % 2 ^ 8 = bit_and-two-pow-sub-one 8 w in
+    let b0 : B (w % 2 ^ 8) ≡ e0.bits =
+        ap (λ j. bits_at table (at + j)) (sym idx) ∙ (entry_of table (at + bit_and w 255) e0 at0).0 in
+    let here = second_at table at w e0 at0 m small m_is in
+    elim (lookup_cost B V 8 lens ok held w) [
+      inl direct ↦ absurd (omega (direct.0, b0, linked))
+    | inr deep ↦
+        omega (here, bits_inside table (at + second B V 8 w) (λ none. absurd (omega (none, deep.1))))
+    ]
+
+-- What `ReadSymbol` returns is below the number of symbols.
+pub symbol_small : (table : List HuffmanCode) (at w : ℕ) (lens : List ℕ) → Accepts lens → TableAt table at 8 lens
+    → (e0 : HuffmanCode) → get_elem? table (at + bit_and w 255) ≡ Some e0
+    → (e0.bits ≤ 8 → e0.value < length lens)
+      × (8 < e0.bits → (e1 : HuffmanCode) (m : ℕ) → e0.bits - 8 < 32 → m ≡ 1 * 2 ^ (e0.bits - 8) % 2 ^ 32 - 1
+          → get_elem? table (at + bit_and w 255 + (e0.value + bit_and (w / 2 ^ 8) m)) ≡ Some e1
+          → e1.value < length lens)
+symbol_small table at w lens ok held e0 at0 =
+    let B : ℕ → ℕ = λ i. bits_at table (at + i) in
+    let V : ℕ → ℕ = λ i. value_at table (at + i) in
+    let idx : bit_and w 255 ≡ w % 2 ^ 8 = bit_and-two-pow-sub-one 8 w in
+    let entry0 = entry_of table (at + bit_and w 255) e0 at0 in
+    let b0 : B (w % 2 ^ 8) ≡ e0.bits = ap (λ j. bits_at table (at + j)) (sym idx) ∙ entry0.0 in
+    let v0 : V (w % 2 ^ 8) ≡ e0.value = ap (λ j. value_at table (at + j)) (sym idx) ∙ entry0.1 in
+    let found = lookup_symbol B V 8 lens ok held w in
+    let which = looked_up B V 8 w found.0 found.1 found.3 in
+    ( (λ short.
+        elim which [
+          inl a ↦ omega (a.1, v0, found.2)
+        | inr b ↦ absurd (omega (b.0, b0, short))
+        ])
+    , λ linked e1 m small m_is at1.
+        let here = second_at table at w e0 at0 m small m_is in
+        let v1 : V (second B V 8 w) ≡ e1.value =
+            ap (λ j. value_at table j) here
+            ∙ (entry_of table (at + bit_and w 255 + (e0.value + bit_and (w / 2 ^ 8) m)) e1 at1).1 in
+        elim which [
+          inl a ↦ absurd (omega (a.0, b0, linked))
+        | inr b ↦ omega (b.1, v1, found.2)
+        ] )
+
+-- A direct table: the entry is a symbol of the code (the code lengths' own code, 7 bits).
+pub direct_small : (table : List HuffmanCode) (at w : ℕ) (lens : List ℕ) → Accepts lens → TableAt table at 7 lens
+    → ((s : ℕ) → get_or lens s 0 ≤ 7) → (p : HuffmanCode) → get_elem? table (at + bit_and w 127) ≡ Some p
+    → p.bits ≤ 7 → p.value < length lens
+direct_small table at w lens ok held short p is few =
+    let B : ℕ → ℕ = λ i. bits_at table (at + i) in
+    let V : ℕ → ℕ = λ i. value_at table (at + i) in
+    let idx : bit_and w 127 ≡ w % 2 ^ 7 = bit_and-two-pow-sub-one 7 w in
+    let entry = entry_of table (at + bit_and w 127) p is in
+    let b0 : B (w % 2 ^ 7) ≡ p.bits = ap (λ j. bits_at table (at + j)) (sym idx) ∙ entry.0 in
+    let v0 : V (w % 2 ^ 7) ≡ p.value = ap (λ j. value_at table (at + j)) (sym idx) ∙ entry.1 in
+    let found = lookup_symbol B V 7 lens ok held w in
+    elim (looked_up B V 7 w found.0 found.1 found.3) [
+      inl a ↦ omega (a.1, v0, found.2)
+    | inr b ↦ absurd (omega (b.0, b0, few))
+    ]

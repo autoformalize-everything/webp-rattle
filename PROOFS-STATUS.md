@@ -40,9 +40,8 @@ and one whose lossy frame has alpha. libwebp, the Lean decoder and the port show
 **Not proved:**
 
 - **that the calls do not panic.** Every function is proved free of undefined behaviour and proved to end, but it may end with
-  a panic (an index out of range, an overflow, no memory). None of the tests had one. `utils_vp8`, `utils_vp8l`, `dsp_lossless`,
-  `dsp_yuv`, `dsp_dec` and `dec_common` are done, `dec_vp8` but for the alpha rows it gets from `dec_vp8l`, `dec_vp8l` in part, the rest
-  is open: see "Panics" below;
+  a panic (an index out of range, an overflow, no memory). None of the tests had one. Both decoders, `dec_vp8` and `dec_vp8l`, and
+  everything below them never panic; `dec_webp` and `demux` are open: see "Panics" below;
 - files of 2 GiB and more: `webp_decode_rgba`, and `get_next` for its decoder's input, require less (see "Panics");
 - anything about files that the specification refuses, or that the conditions leave out;
 - a still image given to the animation decoder;
@@ -84,7 +83,7 @@ conditions stood in `panics_only_if` clauses, which no caller had to meet.) They
   (`lemmas/specs/HuffmanCover.antt`). `SafeDec` (`dec_vp8l/specs/SafeTables.antt`) says it of all tables of a decoder, and that each
   pixel's code group exists; `vp8l_decode_header` gives it and `vp8l_decode_image` requires it. For the alpha plane it goes
   through `dec_vp8` as `StateSafe`. In the pixel loops the position is at most 96 at the head and 64 after a fill. The
-  functions' own indexing and arithmetic: see the last points.
+  functions' own indexing and arithmetic: see below.
 - `VP8InitBitReader` asserts that its input is shorter than 2^31 bytes. That is a `requires` of `decode_into`, `webp_decode`,
   `webp_decode_rgba` and `webp_anim_decoder_get_next`, for lossless files too, where libwebp has no such limit. `cli/src/main.rs`
   is plain Rust, where no `requires` is checked, so it tests the size itself.
@@ -101,25 +100,29 @@ conditions stood in `panics_only_if` clauses, which no caller had to meet.) They
 - `vp8l_decode_image` requires room for the picture in the output buffer, where the last row can be shorter than the stride, as in
   libwebp's `CheckDecBuffer`. `decode_into` proves it, for the caller's memory too.
 - `dec_common`: every function is `#[total]`.
-- `dec_vp8l`, own indexing and arithmetic: 53 of its 84 functions are `#[total]`: the window's offsets and shifts, the copies of both
-  pixel loops, the colour map, the buffers, the row functions and the alpha window. The sizes and positions they need are in
-  `dec_vp8l/specs/SafeRoom.antt` and `SafeCopies.antt`, the proofs in `dec_vp8l/proofs/NoPanicArith.antt` and `NoPanicLoops.antt`.
-  The other 31 still have `total_if`: reading symbols and building tables from the stream, the lookup of a pixel's code group,
-  the pixel loops themselves, the transform and header readers, freeing a decoder, and the entry points. They meet the
-  preconditions of what they call; their own indexing and arithmetic are open.
+- `dec_vp8l`: all 84 functions are `#[total]`, on any data. Besides the above it rests on:
+  - sizes and positions of the windows, copies and rows (`dec_vp8l/specs/SafeRoom.antt`, `SafeCopies.antt`, `SafeIndex.antt`);
+  - each table holds only symbols of its own alphabet, so that the shifts and table lookups that follow a symbol are in range
+    (`SafeSymbols.antt`);
+  - every group that is made has a name in the stream, so all groups have safe tables, not only those that a pixel uses
+    (`Onto` in `Entropy.antt`, `AllNamed` in `SafeGroups.antt`);
+  - the image of the group indices covers the picture (`Covers`), and there are at most four transforms, because each kind sets
+    its own bit of `transforms_seen` (`Seated`, both in `SafeState.antt`). `vp8l_decode_header` gives both, as `Steadfast`, and
+    `vp8l_decode_image` requires it.
+
+  The proofs are in `dec_vp8l/proofs/NoPanic*.antt`. The header readers and the alpha entry points require data shorter than 2^60
+  bytes; `decode_into` proves it from its own limit of 2^31.
 - `dsp_yuv` and `dsp_dec`: every function is `#[total]`. They need rows, blocks and edges inside their buffers, a known prediction
   mode, and filter limits below 2^30. The inverse transforms cannot overflow on any 16-bit coefficients.
-- `dec_vp8`: 47 of its 51 functions are `#[total]`, on any data. Between macroblocks the decoder is `Tidy`
+- `dec_vp8`: all 51 functions are `#[total]`, on any data. Between macroblocks the decoder is `Tidy`
   (`dec_vp8/specs/SafeDecoder.antt`): its buffers cover the picture, and its tables hold small numbers. A header gives `HeaderSmall`
   (at most 1024 macroblocks each way, at most 8 partitions, bounded filter levels and quantizers), which `vp8_decode` requires.
   `Laid` and `ModesKnown` (`SafeFrame.antt`) say where the caches lie and that the modes are known ones.
-  The other 4 are `finish_row`, `vp8_process_row`, `parse_frame` and `vp8_decode`. They keep `total_if` for one reason: `finish_row`
-  calls `vp8_decompress_alpha_rows`, one of the 31 open functions of `dec_vp8l`. Marked `#[total]`, that call is their only open goal.
 - The output hooks (`VP8IoHooks` in `dec_common`) say what `put` needs (`Able`, `RowsGiven`, `AlphaRoom`) and `setup` (`Fits`).
   `dec_vp8` proves it for each row that it hands on, and `dec_webp` so meets the preconditions of `dsp_yuv`.
 - `vp8_decode` requires that the header was read, that `setup` leaves the picture whole, and that the picture is at most
   `16 * mb_w` wide. `decode_into` proves these. `decode_into` and `webp_decode` require a stride below 2^62.
-- Open: those 31 and, through them, the 4 of `dec_vp8`; and the own indexing and arithmetic of `dec_webp` and `demux`.
+- Open: the own indexing and arithmetic of `dec_webp` (43 functions) and `demux` (75).
 
 ## Proved
 

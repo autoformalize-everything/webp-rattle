@@ -1,0 +1,164 @@
+-- The pixel loops' indices, on any data: every pixel they write or read is in the buffer.
+
+from Rattle.dec_vp8l.types use vp8l_dec-ProcessRowsFunc as RowsFunc
+from Rattle.dec_vp8l.types use vp8l_dec-VP8LDecoder as Decoder
+from Rattle.dec_vp8l.types use alpha_dec-ALPHDecoder as Alph
+from Rattle.dec_vp8l.specs.SafePixels use Ample, Blocked, Rolling, Slide, Turning, limit_room, working_len
+from Rattle.dec_vp8l.specs.SafeRoom use Compact, area_small, last_in, row_in
+from Rattle.dec_vp8l.specs.SafeTables use SafeAt
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.utils_vp8l.types use huffman_utils-HTreeGroup as HTreeGroup
+from Rattle.utils_vp8l.types use huffman_utils-HuffmanTables as HuffmanTables
+from RattleGenerated.Prelude use List, inl, inr, length, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Nat use mul-le-mul_right, mul_comm
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The buffer holds the window, or the whole image where there is no row function.
+abbrev pub Holds : (k w h rows len : ℕ) → Type 0
+Holds k w h rows len = (k ≢ 0 → w * rows ≤ len) × (k ≡ 0 → w * h ≤ len)
+
+-- Everything up to `src` is in the buffer: `src` is before the end of the image, and the window has room for it.
+pub slide_in : (k w h rows limit last start lr src row col e l len : ℕ) → Slide k w h rows limit last start lr src row col e l
+    → Holds k w h rows len → src ≤ e → src ≤ len
+slide_in k w h rows limit last start lr src row col e l len S H le =
+    elim S.6 [
+      inl fit ↦
+        let all : e ≤ w * h = omega (S.3) in
+        elim fit.2 [
+          inl none ↦ omega (all, le, H.1 none)
+        | inr low ↦
+            let cases : (k ≡ 0) ⊎ (k ≢ 0) = omega in
+            elim cases [
+              inl none ↦ omega (all, le, H.1 none)
+            | inr some ↦
+                let m : h * w ≤ rows * w = mul-le-mul_right w low in
+                omega (all, le, H.0 some, m, mul_comm w h, mul_comm w rows)
+            ]
+        ]
+    | inr t ↦ omega (t.4, H.0 t.0, mul_comm w rows)
+    ]
+
+-- A pixel of the row that `src` is in.
+pub slide_on : (k w h rows limit last start lr src row col e l len s : ℕ) → Slide k w h rows limit last start lr src row col e l
+    → Holds k w h rows len → Ample limit src col → col < w → src ≤ s → s < l → s + col < src + w → s < len
+slide_on k w h rows limit last start lr src row col e l len s S H room lt from more on =
+    elim S.6 [
+      inl fit ↦
+        let ends = last_in k w h rows limit last start lr src row col e l S in
+        let all : e ≤ w * h = omega (S.3) in
+        elim fit.2 [
+          inl none ↦ omega (all, ends, more, H.1 none)
+        | inr low ↦
+            let cases : (k ≡ 0) ⊎ (k ≢ 0) = omega in
+            elim cases [
+              inl none ↦ omega (all, ends, more, H.1 none)
+            | inr some ↦
+                let m : h * w ≤ rows * w = mul-le-mul_right w low in
+                omega (all, ends, more, H.0 some, m, mul_comm w h, mul_comm w rows)
+            ]
+        ]
+    | inr t ↦
+        let L = limit_room w h rows limit S.0 t.1 t.2 in
+        elim room [
+          inl z ↦ absurd (omega (z, L.1))
+        | inr r ↦ omega (r, on, L.0, H.0 t.0, mul_comm w rows)
+        ]
+    ]
+
+pub compact_len : (k w h a b : ℕ) → Compact k w h a → b ≡ a → Compact k w h b
+compact_len k w h a b C same = (C.0, C.1, λ none. omega (C.2 none, same))
+
+pub rolling_holds : (k : ℕ) (pf : RowsFunc) (dec : Decoder) (w h last len limit src row col e l : ℕ)
+    → Rolling k pf dec w h last len limit src row col e l → Compact k w h len → Holds k w h dec.num_window_rows len
+rolling_holds k pf dec w h last len limit src row col e l R C =
+    ( (λ some. subst (λ x. x * dec.num_window_rows ≤ len) R.1 (working_len pf dec len last R.3 (λ z. some (sym R.0 ∙ z))))
+    , C.2 )
+
+pub rolling_in : (k : ℕ) (pf : RowsFunc) (dec : Decoder) (w h last len limit src row col e l : ℕ)
+    → Rolling k pf dec w h last len limit src row col e l → Compact k w h len → src ≤ e → src ≤ len
+rolling_in k pf dec w h last len limit src row col e l R C le =
+    slide_in k w h dec.num_window_rows limit last dec.window_start_row dec.last_row src row col e l len R.4
+      (rolling_holds k pf dec w h last len limit src row col e l R C) le
+
+pub rolling_on : (k : ℕ) (pf : RowsFunc) (dec : Decoder) (w h last len limit src row col e l s : ℕ)
+    → Rolling k pf dec w h last len limit src row col e l → Compact k w h len → Ample limit src col → col < w
+    → src ≤ s → s < l → s + col < src + w → s < len
+rolling_on k pf dec w h last len limit src row col e l s R C room lt from more on =
+    slide_on k w h dec.num_window_rows limit last dec.window_start_row dec.last_row src row col e l len s R.4
+      (rolling_holds k pf dec w h last len limit src row col e l R C) room lt from more on
+
+pub rolling_at : (k : ℕ) (pf : RowsFunc) (dec : Decoder) (w h last len limit src row col e l : ℕ)
+    → Rolling k pf dec w h last len limit src row col e l → Compact k w h len → Ample limit src col → col < w
+    → src < l → src < len
+rolling_at k pf dec w h last len limit src row col e l R C room lt more =
+    rolling_on k pf dec w h last len limit src row col e l src R C room lt omega more (omega (lt))
+
+-- What `DecodeLiterals` needs of the sizes.
+abbrev pub Literals : (w src col last len : ℕ) → Type 0
+Literals w src col last len =
+    (col < w) × (src < last) × (w ≤ 2 ^ 14) × (last < 2 ^ 45)
+    × ((s : ℕ) → src ≤ s → s < last → s + col < src + w → s < len)
+
+pub rolling_literals : (k : ℕ) (pf : RowsFunc) (dec : Decoder) (w h last len limit src row col e l : ℕ)
+    → Rolling k pf dec w h last len limit src row col e l → Compact k w h len → Ample limit src col → col < w
+    → src < l → Literals w src col l len
+rolling_literals k pf dec w h last len limit src row col e l R C room lt more =
+    ( lt, more, C.0
+    , omega (last_in k w h dec.num_window_rows limit last dec.window_start_row dec.last_row src row col e l R.4, R.4.3, area_small w h C.0 C.1)
+    , λ s from below on. rolling_on k pf dec w h last len limit src row col e l s R C room lt from below on )
+
+-- A byte of a block: the block is in the row, or it is all that is left of an image that fits.
+pub turning_at : (dec : Decoder) (A : Alph) (w h last len limit src0 row col e l s stop : ℕ)
+    → Turning dec A w h last len limit src0 row col e l → Ample limit src0 col → col < w → src0 < l
+    → src0 ≤ s → s < stop → ((limit ≡ 0) × (stop ≡ l)) ⊎ (stop ≤ src0 + (w - col)) → s < len
+turning_at dec A w h last len limit src0 row col e l s stop T room lt more from below which =
+    let S = T.3 in
+    let H : Holds 2 w h dec.num_window_rows len =
+        ( (λ some. subst (λ x. x * dec.num_window_rows ≤ len) T.0 (omega (T.2.0)))
+        , λ none. absurd (omega (none)) ) in
+    elim which [
+      inl all ↦
+        let ends = last_in 2 w h dec.num_window_rows limit last dec.window_start_row dec.last_row src0 row col e l S in
+        elim S.6 [
+          inl fit ↦
+            slide_whole w h dec.num_window_rows len e l s (omega (S.3)) H (elim fit.2 [ inl z ↦ absurd (omega (z)) | inr low ↦ low ])
+              (omega (ends, all.1, below))
+        | inr t ↦ absurd (omega (all.0, (limit_room w h dec.num_window_rows limit S.0 t.1 t.2).1))
+        ]
+    | inr row_end ↦
+        let r = row_in 2 w h dec.num_window_rows limit last dec.window_start_row dec.last_row src0 row col e l S lt more in
+        slide_on 2 w h dec.num_window_rows limit last dec.window_start_row dec.last_row src0 row col e l len s S H room lt from
+          (omega (r, below, row_end)) (omega (below, row_end, lt))
+    ]
+  where
+    slide_whole : (w h rows len e l s : ℕ) → e ≤ w * h → Holds 2 w h rows len → h ≤ rows → s < e → s < len
+    slide_whole w h rows len e l s all H low more =
+        let m : h * w ≤ rows * w = mul-le-mul_right w low in
+        omega (all, more, H.0 (omega), m, mul_comm w h, mul_comm w rows)
+
+pub group_in : (t : HuffmanTables) (groups found : List HTreeGroup) (gi : ℕ) → SafeAt t groups gi → groups ≡ found
+    → gi < length found
+group_in t groups found gi safe same = omega (at_bound groups gi safe.1, ap length same)
+
+-- The row of a pixel is one of the image.
+pub row_low : (k w h rows limit last start lr src row col e l : ℕ) → Slide k w h rows limit last start lr src row col e l
+    → col < w → src < l → row < h
+row_low k w h rows limit last start lr src row col e l S lt more =
+    let cases : (row < h) ⊎ (h ≤ row) = omega in
+    elim cases [
+      inl low ↦ low
+    | inr past ↦
+        let m : last * w ≤ row * w = mul-le-mul_right w (omega (past, S.1)) in
+        absurd (omega (m, mul_comm last w, S.2, S.4, more))
+    ]
+
+pub row_inside : (k w h rows limit last start lr src row col e l : ℕ) → Slide k w h rows limit last start lr src row col e l
+    → src ≤ e → col ≢ 0 → row < h
+row_inside k w h rows limit last start lr src row col e l S le some =
+    let cases : (row < h) ⊎ (h ≤ row) = omega in
+    elim cases [
+      inl low ↦ low
+    | inr past ↦
+        let m : h * w ≤ row * w = mul-le-mul_right w past in
+        absurd (omega (m, mul_comm h w, S.2, S.3, le, some))
+    ]

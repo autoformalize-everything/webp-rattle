@@ -1,0 +1,102 @@
+-- `ReadHuffmanCodesHelper` on any data: the alphabets fit in the buffer of the code lengths, and a mapped group is one of
+-- the groups that were made.
+
+from Rattle.dec_vp8l.specs.Groups use PortAlphabet
+from Rattle.dec_vp8l.specs.NoPanic use Inside
+from Rattle.dec_vp8l.specs.Entropy use Onto, Renumbered
+from Rattle.dec_vp8l.specs.Tables use Maps
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.utils_vp8l.types use huffman_utils-HTreeGroup as HTreeGroup
+from Rattle.dec_vp8l.specs.SafeTables use SafeAt, SafeTo, Tree, TreesTo, holds_inside, trees_hold
+from Rattle.dec_vp8l.types use vp8l_dec-K_ALPHABET_SIZE as K_ALPHA
+from Rattle.utils_vp8l.types use huffman_utils-HTreeRef as HTreeRef
+from Rattle.utils_vp8l.types use huffman_utils-HuffmanTables as HuffmanTables
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    List, None, Option, Some, inl, inr, length, pos, refl, ℕ, ℤ, ◌%◌, ◌*◌, ◌+◌, ◌+ℤ◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from RattleIntegers.Integer use negsuc
+from native.Bits use two-pow-le-two-pow
+from native.List use get_elem?
+from native.Nat use mod-eq_of_lt
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The alphabet of code `j` has `n` symbols, and the buffer has room for `m`.
+abbrev pub AlphabetFits : (j n m : ℕ) → Type 0
+AlphabetFits j n m = (n ≤ m) × (256 ≤ m) × (m ≤ 2328) × (2 ≤ n) × (4 ≤ j → n ≡ 40)
+
+sizes : (j v : ℕ) → j < 5 → get_elem? K_ALPHA j ≡ Some v → (2 ≤ v) × (v ≤ 280) × (4 ≤ j → v ≡ 40)
+sizes zero v lt at = let e : 280 ≡ v = cc (at) in (omega (e), omega (e), omega)
+sizes (suc zero) v lt at = let e : 256 ≡ v = cc (at) in (omega (e), omega (e), omega)
+sizes (suc (suc zero)) v lt at = let e : 256 ≡ v = cc (at) in (omega (e), omega (e), omega)
+sizes (suc (suc (suc zero))) v lt at = let e : 256 ≡ v = cc (at) in (omega (e), omega (e), omega)
+sizes (suc (suc (suc (suc zero)))) v lt at = let e : 40 ≡ v = cc (at) in (omega (e), omega (e), omega (e))
+sizes (suc (suc (suc (suc (suc j))))) v lt at = absurd omega
+
+-- The size of the buffer: 280, and the keys of the color cache.
+abbrev pub Buffer : (cb sp m : ℕ) → Type 0
+Buffer cb sp m = ((0 < cb) × (m ≡ 280 + (1 * 2 ^ cb) % sp)) ⊎ ((cb ≤ 0) × (m ≡ 280))
+
+pub cache_small : (cb sp : ℕ) → cb ≤ 11 → sp ≡ 2 ^ 64 → (1 * 2 ^ cb) % sp ≤ 2048
+cache_small cb sp small sp_is =
+    let p : 2 ^ cb ≤ 2 ^ 11 = two-pow-le-two-pow cb 11 small in
+    omega (ap (λ k. (1 * 2 ^ cb) % k) sp_is, p, mod-eq_of_lt (let t : 1 * 2 ^ cb < 2 ^ 64 = omega (p) in t))
+
+pub alphabet_fits : (cb j ev x a sp m : ℕ) → j < 5 → cb ≤ 11 → sp ≡ 2 ^ 64 → get_elem? K_ALPHA j ≡ Some ev → x ≡ ev
+    → PortAlphabet cb j sp x a → Buffer cb sp m → AlphabetFits j a m
+alphabet_fits cb j ev x a sp m lt small sp_is at x_is which buf =
+    let e = sizes j ev lt at in
+    let c = cache_small cb sp small sp_is in
+    let room : (280 ≤ m) × (m ≤ 2328) = elim buf [ inl b ↦ (omega (b.1), omega (b.1, c)) | inr b ↦ (omega (b.1), omega (b.1)) ] in
+    elim which [
+      inl w ↦
+        let big : m ≡ 280 + (1 * 2 ^ cb) % sp = elim buf [ inl b ↦ b.1 | inr b ↦ absurd (omega (b.0, w.1)) ] in
+        (omega (w.2, x_is, e.1, big), omega (room.0), room.1, omega (w.2, x_is, e.0), omega (w.0))
+    | inr w ↦
+        (omega (w.1, x_is, e.1, room.0), omega (room.0), room.1, omega (w.1, x_is, e.0), λ last. w.1 ∙ x_is ∙ e.2 last)
+    ]
+
+-- Every group of the stream goes to one of the `num` groups, or is unused.
+unfoldable pub Mapped : Option (List ℤ) → (num mx : ℕ) → Type 0
+Mapped mapping num mx =
+    (m : List ℤ) → mapping ≡ Some m
+    → (length m ≡ mx) × ((i : ℕ) (v : ℤ) → get_elem? m i ≡ Some v → (v +ℤ pos 1 ≡ pos 0) ⊎ ((g : ℕ) × (g < num) × (v ≡ pos g)))
+
+pub mapped_none : (num mx : ℕ) → Mapped None num mx
+unfolding Mapped
+mapped_none num mx m is = absurd (cc is)
+
+-- The first entry of each table of the group.
+pub trees_inside : (t : HuffmanTables) (htrees : List HTreeRef) (j b k : ℕ) (r : HTreeRef) → TreesTo t htrees j b → 5 ≤ j
+    → k < 5 → get_elem? htrees k ≡ Some r → Inside t r 0
+trees_inside t htrees j b k r trees over lt at =
+    holds_inside t r 0 (trees_hold t htrees b k r (λ i small. trees i (omega (small, over))) lt at) omega
+
+-- Every group that is made has a name in the stream.
+abbrev pub AllNamed : Option (List ℤ) → (total num : ℕ) → Type 0
+AllNamed mapping total num = (g : ℕ) → g < num → (a : ℕ) × (a < total) × Maps mapping a g
+
+abbrev pub Numbers : Option (List ℤ) → (num total : ℕ) → Type 0
+Numbers mapping num total = Mapped mapping num total × AllNamed mapping total num
+
+pub numbers_plain : (mapping : Option (List ℤ)) (num total : ℕ) → mapping ≡ None → num ≡ total → Numbers mapping num total
+unfolding Mapped
+numbers_plain mapping num total none same =
+    ( (λ m is. absurd (cc (sym none ∙ is))), λ g lt. (g, omega (lt, same), inl (none, refl)) )
+
+pub numbers_made : (mapping : Option (List ℤ)) (num total i : ℕ) (gs img : List ℕ) (m : List ℤ) → mapping ≡ Some m
+    → Renumbered gs total i img m num → Onto m num → Numbers mapping num total
+unfolding Mapped
+numbers_made mapping num total i gs img m is re onto =
+    ( (λ m' is'.
+        let same : m' ≡ m = cc (sym is' ∙ is) in
+        ( ap length same ∙ re.0
+        , λ k v at. entry v (ap (λ l. get_elem? l k) (sym same) ∙ at) k ))
+    , λ g lt. let h = onto g lt in (h.0, omega (at_bound m h.0 h.1, re.0), inr (m, is, h.1)) )
+  where
+    entry : (v : ℤ) → {k : ℕ} → get_elem? m k ≡ Some v → ℕ → (v +ℤ pos 1 ≡ pos 0) ⊎ ((g : ℕ) × (g < num) × (v ≡ pos g))
+    entry (pos g) {k} at _ = inr (g, re.2 k g at, refl)
+    entry (negsuc c) {k} at _ = inl (ap (λ x. negsuc x +ℤ pos 1) (re.7 k c at))
+
+pub all_safe_of : (t : HuffmanTables) (groups : List HTreeGroup) (mapping : Option (List ℤ)) (total num : ℕ)
+    → SafeTo t groups mapping total → AllNamed mapping total num → (g : ℕ) → g < num → SafeAt t groups g
+all_safe_of t groups mapping total num safe named g lt = let a = named g lt in safe a.0 g a.1 a.2
