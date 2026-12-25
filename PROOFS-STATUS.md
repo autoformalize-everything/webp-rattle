@@ -9,7 +9,7 @@ conditional in the way `PROOFS.md` describes. Exact contracts and lemma statemen
 
 `demux/specs/Port.antt`, for every kind of file: stills and animations, lossless, lossy, and lossy with alpha. If the
 specification decodes a file, in libwebp's mode (the quirks below), and the file meets the conditions in the
-table, then, if the calls return:
+table, then, if the calls do not panic (every call ends: see "Every call ends" below):
 
 - **a still image**: `webp_decode_rgba` gives `Ok` with exactly the specification's size and RGBA bytes;
 - **an animation**: `webp_anim_decoder_new` gives a decoder, and any sequence of calls of `get_next` shows the
@@ -39,8 +39,8 @@ and one whose lossy frame has alpha. libwebp, the Lean decoder and the port show
 
 **Not proved:**
 
-- **that the calls return.** No function is marked `#[never_panics]` or `#[total]`. Every function is proved free of undefined
-  behaviour, but a panic or an endless loop on some file is not excluded. None of the tests had one;
+- **that the calls do not panic.** Every function is proved free of undefined behaviour and proved to end, but it may end with
+  a panic (an index out of range, an overflow, no memory). None of the tests had one;
 - anything about files that the specification refuses, or that the conditions leave out;
 - a still image given to the animation decoder;
 - `has_alpha`, times, loop counts and the background colour are not in this statement (for `has_alpha` and
@@ -51,6 +51,19 @@ and one whose lossy frame has alpha. libwebp, the Lean decoder and the port show
 - that the translated specification says what the RFCs say (it is tested against the Lean original).
 
 A failed lossy decode cannot be reported as Ok (`lossy_ok`, on `decode_into`, `webp_decode` and `webp_decode_rgba`).
+
+## Every call ends
+
+Every function of the port (all crates but `pilot` and the test programs) is marked `total_if { .. }`: on any input, of any
+file, valid or not, a call ends. It may end with a panic; that is the other half, which is open.
+
+- The condition is `⊤` (always) but for `replicate_value`, which needs `1 ≤ step`, and for the functions that are generic over
+  the output hooks (`vp8_decode` and the five below it in `dec_vp8`), which end if the hooks' methods do. The port's own hooks do.
+- Each loop has a measure in `proofs/Invariants.antt`. Those that are not a plain counter: the pixel loops of `dec_vp8l` count
+  `src_last - src`, which the sliding window does not change; the loop over the transforms counts the free slots of the four;
+  the demuxer's chunk loop counts the bytes that are left. `ReadHuffmanCodes`, `ReadTransform` and `DecodeImageStream`, which call
+  one another, have sizes that go down with the level.
+- libwebp's `assert`s that the port keeps are `std::process::abort()`, which counts as a panic.
 
 ## Proved
 
@@ -186,7 +199,7 @@ theorem" for what it leaves open.
 the specification under `Vp8xTen`, without reserved VP8X flag bits and without an unknown chunk
 before a frame's bitstream. This also proves the deliberate deviation for an ALPH chunk before VP8L.
 After the last frame `get_next` gives `None` and changes nothing; an earlier `None` means that
-`webp_decode` refused the frame (`run_ends`), and nothing says yet that it does not. Of
+`webp_decode` refused the frame (`run_ends`), which `mixed_animation` rules out under the conditions of the main theorem. Of
 1,350 animations in the corpus that the specification decodes, the port's demuxer opens 1,319; the
 other 31 have a reserved flag bit or an unknown chunk before the bitstream (17, 18).
 

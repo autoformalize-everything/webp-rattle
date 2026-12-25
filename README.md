@@ -80,8 +80,8 @@ accepts, the port gives what the specification gives. Any further hypothesis is 
 statement.
 
 The main theorem, `port_decodes` in `demux/specs/Port.antt`, goes from the bytes of a file to its pixels, for stills and
-animations, lossless and lossy, with and without alpha. It speaks of calls that return: that the port never
-panics and always ends is not proved. `PROOFS-STATUS.md` has its conditions, what is proved function by
+animations, lossless and lossy, with and without alpha. Every call is proved to end, on
+any input, but the theorem speaks of calls that do not panic: that the port never panics is not proved. `PROOFS-STATUS.md` has its conditions, what is proved function by
 function, and what is open.
 
 ## Building

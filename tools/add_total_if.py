@@ -21,17 +21,19 @@ def mark(path):
             i += 1
             continue
         pad, name = m.groups()
-        j = i
+        j, depth = i, 0
         while True:
             line = lines[j]
-            if line == pad + '{' or (line.endswith(' {') and not re.search(r'(ensures|requires|_if)\b[^{]*\{$', line)):
+            opens = line.count('{') - line.count('}')
+            if depth == 0 and (line == pad + '{' or (line.endswith(' {') and not re.search(r'(ensures|requires|_if)\b[^{]*\{$', line))):
                 break
-            if line.endswith(';'):
+            if depth == 0 and line.endswith(';'):
                 j = -1  # a declaration without a body
                 break
             if line.endswith('}') and j == i:
                 j = -1  # a one-line body
                 break
+            depth += opens
             j += 1
         if j < 0:
             print(f'{path}:{i + 1}: skipped {name}')
