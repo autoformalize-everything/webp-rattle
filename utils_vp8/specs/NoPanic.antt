@@ -1,0 +1,74 @@
+-- The state in which the boolean decoder's functions cannot panic. It holds after
+-- `VP8InitBitReader` on any partition, accepted or not, and every function keeps it: it says
+-- nothing of the data. (`Rel`, of Lib.antt, is about what the reader's bits mean.)
+
+from Rattle.utils_vp8.types use bit_reader_utils-VP8BitReader as VP8BitReader
+from Rattle.webp_lemmas_vp8.specs.IntLaws use mask_ones, mask_zero, or_one, sign_flip, sign_keep
+from RattleIntegers.Integer use floor_div, modulo, neg_ℤ, negsuc
+from RattleLanguage.Operators use bitwise, wrap
+from RattleLanguage.Syntax use i32
+from RattleTyping.Scalars use integers
+from native.Nat use mul-le-mul_left
+from std.Path use ap, subst, sym, ◌∙◌
+from RattleGenerated.Prelude use
+    List, bit_or, bit_xor, inl, inr, length, pos, ℕ, ℤ, ◌%◌, ◌*◌, ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌^◌, ◌≡◌, ◌≤◌, ◌≤ℤ◌, ◌⊎◌
+
+-- The range is normalized (it is stored minus one; `VP8GetSigned` can make 255 of 254), `value` has from 0 to 63 bits, and
+-- `buf_max` is where a read of eight bytes still fits.
+abbrev pub Sound : VP8BitReader → Type 0
+Sound br =
+    (127 ≤ br.range) × (br.range ≤ 255) × (pos 0 ≤ℤ br.bits +ℤ pos 8) × (br.bits ≤ℤ pos 55)
+    × (br.buf_max ≡ length br.buf.now - 7)
+
+-- A function that loads: fewer than 8 bits are there.
+abbrev pub Low : VP8BitReader → Type 0
+Low br = Sound br × (br.bits <ℤ pos 0)
+
+-- ---- `VP8GetBit`: the range after the split, and the shift that normalizes it
+
+-- One side of the split: not empty, and no longer than the range was.
+pub side_of : (range prob split r : ℕ) → range ≤ 255 → 127 ≤ range → prob < 256 → split ≡ range * prob / 2 ^ 8
+    → (r ≡ range - split) ⊎ (r ≡ split + 1) → (1 ≤ r) × (r ≤ 255)
+side_of range prob split r hi lo small split_is way =
+    let most : range * prob ≤ range * 255 = mul-le-mul_left range (omega (small)) in
+    let less : split < range = omega (most, split_is, lo) in
+    elim way [ inl one ↦ (omega (one, less), omega (one, hi)) | inr zero ↦ (omega (zero), omega (zero, less, hi)) ]
+
+-- ---- `VP8GetSigned`: the mask is 0 or -1
+
+pub mask_cases : (ws : ℕ) → ws < 2 ^ 32
+    → (floor_div (wrap i32 (pos ws)) (2 ^ 31) ≡ pos 0) ⊎ (floor_div (wrap i32 (pos ws)) (2 ^ 31) ≡ negsuc 0)
+mask_cases ws small =
+    elim (split_at ws) [ inl lo ↦ inl (mask_zero ws lo) | inr hi ↦ inr (mask_ones ws hi small) ]
+  where
+    split_at : (ws : ℕ) → (ws < 2 ^ 31) ⊎ (2 ^ 31 ≤ ws)
+    split_at ws = omega
+
+-- The new range, from the mask: `(range + mask) | 1`.
+pub range_kept : (range sum : ℕ) (mask : ℤ) → 127 ≤ range → range ≤ 255 → (mask ≡ pos 0) ⊎ (mask ≡ negsuc 0)
+    → sum ≡ (range + modulo mask (2 ^ 32)) % 2 ^ 32 → (127 ≤ bit_or sum 1) × (bit_or sum 1 ≤ 255)
+range_kept range sum mask lo hi way sum_is =
+    let near : (sum ≡ range) ⊎ (sum ≡ range - 1) =
+        elim way [
+          inl z ↦ inl (sum_is ∙ ap (λ m. (range + modulo m (2 ^ 32)) % 2 ^ 32) z ∙ omega (hi))
+        | inr m ↦ inr (sum_is ∙ ap (λ m. (range + modulo m (2 ^ 32)) % 2 ^ 32) m ∙ omega (lo, hi))
+        ] in
+    (omega (or_one sum, near, lo), omega (or_one sum, near, lo, hi))
+
+abbrev pub Fits32 : ℤ → Type 0
+Fits32 v = (negsuc (2 ^ 31 - 1) ≤ℤ v) × (v ≤ℤ pos (2 ^ 31 - 1))
+
+-- `(v ^ mask) - mask` is `v` or `-v`, and both fit, but for the least number.
+pub sign_fits : (v mask : ℤ) → Fits32 v → pos 0 ≤ℤ v +ℤ pos 2147483647
+    → (mask ≡ pos 0) ⊎ (mask ≡ negsuc 0)
+    → Fits32 (bitwise bit_xor i32 v mask -ℤ mask)
+sign_fits v mask r least way =
+    elim way [
+      inl z ↦ subst (λ m. Fits32 (bitwise bit_xor i32 v m -ℤ m)) (sym z)
+                (subst (λ x. Fits32 x) (sym (sign_keep v r.0 r.1)) r)
+    | inr m ↦ subst (λ m. Fits32 (bitwise bit_xor i32 v m -ℤ m)) (sym m)
+                (subst (λ x. Fits32 x) (sym (sign_flip v r.0 r.1)) (negated v r least))
+    ]
+  where
+    negated : (v : ℤ) → Fits32 v → pos 0 ≤ℤ v +ℤ pos 2147483647 → Fits32 (neg_ℤ v)
+    negated v r least = grind integers
