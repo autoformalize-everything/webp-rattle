@@ -1,0 +1,580 @@
+-- Where the pixel loops (`DecodeImageData`, `DecodeAlphaData`) are, on any data: only positions, nothing about pixels.
+-- It gives the rows that the row function needs, and the room in the window for one more symbol.
+
+from Rattle.dec_vp8l.specs.SafeTransforms use Paletted
+from RattleOwnership.References use MutValue
+from Rattle.dec_vp8l.types use alpha_dec-ALPHDecoder as Alph
+from Rattle.dec_common.types use VP8Io, WebPCspMode, WebPDecBuffer
+from Rattle.dec_vp8l.types use vp8l_dec-VP8LMetadata as Metadata
+from Rattle.utils_vp8l.types use bit_reader_utils-VP8LBitReader as BitReader
+from Rattle.dec_vp8l.types use vp8l_dec-ProcessRowsFunc as RowsFunc, vp8l_dec-VP8LDecoder as Decoder
+from Rattle.dec_vp8l.specs.Main use TallWindow, Turned, turned
+from Rattle.dec_vp8l.specs.SafePlane use Callable, LastFits, PlaneAt, RowsIn, Working
+from Rattle.dec_vp8l.specs.Shift use gap, gap_wide, pow_top, room_after
+from Rattle.dec_vp8l.specs.Window use LastRow, WindowLimit, WindowShifted, max_distance_rows
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, false, inl, inr, length, min, refl, true, ℕ, ⊤, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Bits use bit_and-two-pow-sub-one
+from native.Nat use div-mul-le_self, mod-add-div, mod-le, mod-lt, mul-le-mul_right, mul_comm
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Which row function it is: a call keeps this.
+pub kind : RowsFunc → ℕ
+kind RowsFunc.None = 0
+kind (RowsFunc.ProcessRows io out) = 1
+kind (RowsFunc.ExtractAlphaRows A) = 2
+
+-- `dec->last_row` against the row `r`, the last one handed to the row function. `ProcessRows` is never 16 rows behind.
+abbrev pub Ordered : (k w start lr r : ℕ) → Type 0
+Ordered k w start lr r =
+    (start ≤ lr) × (lr ≤ r) × (r / 16 * 16 ≤ lr + gap w) × (k ≡ 1 → r / 16 * 16 ≤ lr)
+
+-- The whole image is in the window, or it slides.
+abbrev pub Slides : (k w h rows limit last start lr src : ℕ) → Type 0
+Slides k w h rows limit last start lr src =
+    ((limit ≡ 0) × (start ≡ 0) × ((k ≡ 0) ⊎ (h ≤ rows)))
+    ⊎ ((k ≢ 0) × TallWindow w h (rows * w) rows × (limit ≡ (rows - 1) * w - 4095)
+       × ((start ≡ 0) ⊎ (start + max_distance_rows w ≤ lr)) × (src ≤ rows * w) × (start * w + src ≤ w * last + 4095))
+
+abbrev pub Slide : (k w h rows limit last start lr src row col src_end src_last : ℕ) → Type 0
+Slide k w h rows limit last start lr src row col src_end src_last =
+    (1 ≤ w) × (last ≤ h) × (start * w + src ≡ row * w + col) × (start * w + src_end ≡ w * h)
+    × (start * w + src_last ≡ w * last) × (k ≢ 0 → Ordered k w start lr (min row last))
+    × Slides k w h rows limit last start lr src
+
+-- There is room for one more symbol and the rest of the row.
+abbrev pub Ample : (limit src col : ℕ) → Type 0
+Ample limit src col = (limit ≡ 0) ⊎ (src < limit + col)
+
+pub limit_room : (w h rows limit : ℕ) → 1 ≤ w → TallWindow w h (rows * w) rows → limit ≡ (rows - 1) * w - 4095
+    → (limit + 4095 + w ≡ rows * w) × (1 ≤ limit)
+limit_room w h rows limit some T limit_is =
+    let split : (rows - 1) * w + w ≡ rows * w =
+        let e : rows ≡ (rows - 1) + 1 = omega (T.1) in
+        sym (ap (λ x. x * w) e ∙ grind) in
+    let big : rows * w ≡ 2 * (gap w * w) + 2 * ((max_distance_rows w + 18) * w) = ap (λ x. x * w) T.1 ∙ grind in
+    let wide = gap_wide w some in
+    (omega (limit_is, split, big, wide), omega (limit_is, split, big, wide, some))
+
+-- One symbol: `n` pixels.
+pub slide_step : (k w h rows limit last start lr src row col e l n : ℕ)
+    → Slide k w h rows limit last start lr src row col e l → Ample limit src col → col < w → src < l → n ≤ 4096
+    → Slide k w h rows limit last start lr (src + n) row (col + n) e l
+slide_step k w h rows limit last start lr src row col e l n S room lt more short =
+    ( S.0, S.1, omega (S.2), S.3, S.4, S.5
+    , elim S.6 [
+        inl fit ↦ inl fit
+      | inr t ↦
+          let R = limit_room w h rows limit S.0 t.1 t.2 in
+          let free : src < limit + col = elim room [ inl z ↦ absurd (omega (z, R.1)) | inr r ↦ r ] in
+          inr (t.0, t.1, t.2, t.3, omega (free, R.0, lt, short), omega (S.4, more, short))
+      ] )
+
+pub ample_on : (limit src col n : ℕ) → Ample limit src col → Ample limit (src + n) (col + n)
+ample_on limit src col n room = elim room [ inl z ↦ inl z | inr r ↦ inr (omega (r)) ]
+
+row_room : (k w h rows limit last start lr src row col e l r : ℕ) → Slide k w h rows limit last start lr src row col e l
+    → k ≢ 0 → r ≤ h → r * w ≤ start * w + src → (r - start) * w ≤ w * rows
+row_room k w h rows limit last start lr src row col e l r S some inside le =
+    elim S.6 [
+      inl fit ↦
+        let up : r ≤ rows = elim fit.2 [ inl z ↦ absurd (some z) | inr f ↦ omega (f, inside) ] in
+        let m : (r - start) * w ≤ rows * w = mul-le-mul_right w (omega (up)) in
+        omega (m, mul_comm rows w)
+    | inr t ↦
+        let cases : (r ≤ start) ⊎ (start < r) = omega in
+        elim cases [
+          inl low ↦ (let z : (r - start) * w ≡ 0 = ap (λ x. x * w) (let t : r - start ≡ 0 = omega (low) in t) ∙ omega in omega (z))
+        | inr up ↦
+            let split : r * w ≡ start * w + (r - start) * w =
+                ap (λ x. x * w) (let t : r ≡ start + (r - start) = omega (up) in t) ∙ grind in
+            omega (split, le, t.4, mul_comm rows w)
+        ]
+    ]
+
+-- The next row, where the row function is called.
+pub slide_called : (k w h rows limit last start lr src row col e l : ℕ)
+    → Slide k w h rows limit last start lr src row col e l → k ≢ 0 → w ≤ col → row + 1 ≤ last
+    → (start ≤ lr) × (lr ≤ row + 1) × (row + 1 ≤ h) × ((row + 1 - start) * w ≤ w * rows) × (k ≡ 1 → row + 1 ≤ lr + 16)
+slide_called k w h rows limit last start lr src row col e l S some wrap low =
+    let O = S.5 some in
+    let next : (row + 1) * w ≡ row * w + w = grind in
+    ( O.0, omega (O.1), omega (low, S.1)
+    , row_room k w h rows limit last start lr src row col e l (row + 1) S some (omega (low, S.1)) (omega (next, S.2, wrap))
+    , (λ one. omega (O.3 one, low)) )
+
+pub slide_row : (k w h rows limit last start lr lr' src row col e l : ℕ)
+    → Slide k w h rows limit last start lr src row col e l → w ≤ col
+    → ((row + 1 ≤ last) × (k ≢ 0 → (lr' ≡ row + 1) ⊎ (((row + 1) % 16 ≢ 0) × (lr' ≡ lr)))) ⊎ ((last < row + 1) × (lr' ≡ lr))
+    → Slide k w h rows limit last start lr' src (row + 1) (col - w) e l
+slide_row k w h rows limit last start lr lr' src row col e l S wrap step =
+    let next : (row + 1) * w ≡ row * w + w = grind in
+    let moved : k ≢ 0 → (lr ≤ lr') × Ordered k w start lr' (min (row + 1) last) = λ some.
+        (let O = S.5 some in
+         elim step [
+           inl call ↦
+             elim (call.1 some) [
+               inl is ↦
+                 (omega (is, O.1), (omega (is, O.0, O.1), omega (is, call.0), omega (is, call.0), (λ one. omega (is, call.0))))
+             | inr part ↦
+                 ( omega (part.1), (omega (part.1, O.0), omega (part.1, O.1, call.0), omega (part.1, O.2, part.0, call.0)
+                 , (λ one. omega (part.1, O.3 one, part.0, call.0))) )
+             ]
+         | inr past ↦
+             let same : min (row + 1) last ≡ min row last = omega (past.0) in
+             ( omega (past.1), (omega (past.1, O.0), omega (past.1, O.1, same), omega (past.1, O.2, same)
+             , (λ one. omega (past.1, O.3 one, same))) )
+         ]) in
+    ( S.0, S.1, omega (S.2, next, wrap), S.3, S.4, (λ some. (moved some).1)
+    , elim S.6 [
+        inl fit ↦ inl fit
+      | inr t ↦
+          inr (t.0, t.1, t.2, elim t.3 [ inl z ↦ inl z | inr f ↦ inr (omega (f, (moved t.0).0)) ], t.4, t.5)
+      ] )
+
+-- The call after the loop, for the rows up to `last`.
+pub slide_last : (k w h rows limit last start lr src row col e l : ℕ)
+    → Slide k w h rows limit last start lr src row col e l → k ≢ 0
+    → (start ≤ lr) × (lr ≤ min row last) × (min row last ≤ h) × ((min row last - start) * w ≤ w * rows)
+      × (k ≡ 1 → min row last ≤ lr + 16)
+slide_last k w h rows limit last start lr src row col e l S some =
+    let O = S.5 some in
+    let m : min row last * w ≤ row * w = mul-le-mul_right w (let t : min row last ≤ row = omega in t) in
+    ( O.0, O.1, omega (S.1)
+    , row_room k w h rows limit last start lr src row col e l (min row last) S some (omega (S.1)) (omega (m, S.2))
+    , (λ one. omega (O.3 one)) )
+
+-- `ShiftWindow`, at a row's end: there is room again.
+pub slide_shift : (k w h rows limit last start start' lr src src' lc lc' row col e e' l l' : ℕ) (buf buf' : List ℕ)
+    → Slide k w h rows limit last start lr src row col e l → (k ≢ 0 → w * rows ≤ length buf)
+    → WindowShifted limit lr w start start' buf buf' src src' lc lc' e e' l l'
+    → Slide k w h rows limit last start' lr src' row col e' l' × Ample limit src' col
+slide_shift k w h rows limit last start start' lr src src' lc lc' row col e e' l l' buf buf' S long W =
+    elim S.6 [
+      inl fit ↦
+        let same = W.0 (inl fit.0) in
+        let st : start' * w ≡ start * w = ap (λ x. x * w) same.0 in
+        ( ( S.0, S.1, omega (S.2, st, same.2), omega (S.3, st, same.4), omega (S.4, st, same.5)
+          , (λ some. let O = S.5 some in (omega (O.0, same.0), O.1, O.2, O.3))
+          , inl (fit.0, same.0 ∙ fit.1, fit.2) )
+        , inl fit.0 )
+    | inr t ↦
+        let R = limit_room w h rows limit S.0 t.1 t.2 in
+        let O = S.5 t.0 in
+        let X = turned w h (rows * w) rows limit lr start start' buf buf' src src' lc lc' e e' l l' row col S.0 t.1 t.2 W
+            (omega (R.1)) t.4 (omega (t.4, long t.0, mul_comm rows w)) (omega (O.1, S.1)) O.0 in
+        let T = X.0 in
+        let place : start' * w + src' ≡ row * w + col = omega (T.1, T.2, T.3, S.2) in
+        let over : start' * w + src' ≤ w * last + 4095 = omega (T.1, T.2, T.3, t.5) in
+        let near_end : row ≤ last + gap w =
+            (let cases : (row ≤ last + gap w) ⊎ (last + gap w < row) = omega in
+             elim cases [
+               inl x ↦ x
+             | inr far ↦
+                 let a : (last + gap w) * w ≤ row * w = mul-le-mul_right w (omega (far)) in
+                 let b : (last + gap w) * w ≡ last * w + gap w * w = grind in
+                 absurd (omega (a, b, gap_wide w S.0, over, place, mul_comm last w, S.0))
+             ]) in
+        let room : src' < limit + col =
+            elim X.1 [
+              inl same ↦ omega (same)
+            | inr close ↦ room_after w rows limit start' lr row col src' S.0 t.1.1 t.2 place (omega (O.2, near_end)) close
+            ] in
+        ( ( S.0, S.1, place, omega (T.1, T.5, S.3), omega (T.1, T.6, S.4)
+          , (λ some. (elim T.10 [ inl same ↦ omega (same, O.0) | inr f ↦ omega (f) ], O.1, O.2, O.3))
+          , inr ( t.0, t.1, t.2, elim T.10 [ inl same ↦ elim t.3 [ inl z ↦ inl (same ∙ z) | inr f ↦ inr (omega (same, f)) ] | inr f ↦ inr f ]
+                , omega (T.3, t.4), over ) )
+        , inr room )
+    ]
+
+-- What the row function asks of its rows.
+pub callable : (pf : RowsFunc) (dec : Decoder) (row : ℕ)
+    → (kind pf ≢ 0 → RowsIn dec row × (kind pf ≡ 1 → row ≤ dec.last_row + 16)) → Callable pf dec row
+unfolding kind
+callable RowsFunc.None dec row given = _
+callable (RowsFunc.ProcessRows io out) dec row given =
+    let G = given (omega) in
+    (G.0.0, omega (G.0.1, G.0.2), G.0.2, G.1 refl, G.0.3, G.0.1)
+callable (RowsFunc.ExtractAlphaRows A) dec row given = (given (omega)).0
+
+-- ---- `DecodeImageData`
+
+pub working_len : (pf : RowsFunc) (dec : Decoder) (len last : ℕ) → Working pf dec len last → kind pf ≢ 0
+    → dec.width * dec.num_window_rows ≤ len
+unfolding kind
+working_len RowsFunc.None dec len last W some = absurd (some refl)
+working_len (RowsFunc.ProcessRows io out) dec len last W some = omega (W.0)
+working_len (RowsFunc.ExtractAlphaRows A) dec len last W some = omega (W.0)
+
+-- The reader, the header and the window's start are nothing to the row function.
+pub working_kept : (pf : RowsFunc) (dec dec' : Decoder) (len last : ℕ)
+    → dec' ≡ record dec { br = dec'.br; hdr = dec'.hdr; window_start_row = dec'.window_start_row }
+    → Working pf dec len last → Working pf dec' len last
+working_kept RowsFunc.None dec dec' len last same W = _
+working_kept (RowsFunc.ProcessRows io out) dec dec' len last same W =
+    subst (λ d. Working (RowsFunc.ProcessRows io out) d len last) (sym same) W
+working_kept (RowsFunc.ExtractAlphaRows A) dec dec' len last same W =
+    subst (λ d. Working (RowsFunc.ExtractAlphaRows A) d len last) (sym same) W
+
+abbrev pub Rolling : (k : ℕ) → RowsFunc → Decoder → (w h last len limit src row col src_end src_last : ℕ) → Type 0
+Rolling k pf dec w h last len limit src row col e l =
+    (kind pf ≡ k) × (dec.width ≡ w) × (k ≢ 0 → dec.height ≡ h) × Working pf dec len last
+    × Slide k w h dec.num_window_rows limit last dec.window_start_row dec.last_row src row col e l
+
+-- Where a call starts: the window is where the call before left it, with room for a symbol. `p` is `dec->last_pixel`.
+abbrev pub Sited : (k w h rows start lr p last : ℕ) → Type 0
+Sited k w h rows start lr p last =
+    (1 ≤ w) × (last ≤ h) × (start * w ≤ p) × (k ≢ 0 → Ordered k w start lr (min (p / w) last))
+    × (((start ≡ 0) × ((k ≡ 0) ⊎ (h ≤ rows)))
+       ⊎ ((k ≢ 0) × TallWindow w h (rows * w) rows × ((start ≡ 0) ⊎ (start + max_distance_rows w ≤ lr))
+          × (p + 4095 + w < start * w + rows * w + p % w) × (p ≤ w * last + 4095)))
+
+pub slide_start : (k w h rows start lr p last width limit off src row col e l : ℕ) (has : Bool)
+    → Sited k w h rows start lr p last → width ≡ w → WindowLimit rows width h has limit
+    → (k ≡ 0 → has ≡ false) → (k ≢ 0 → has ≡ true)
+    → row ≡ p / w → col ≡ p % w → off ≡ start * width → src ≡ p - off
+    → (start ≤ h) × (e ≡ (h - start) * width) → (start ≤ last) × (l ≡ (last - start) * width)
+    → Slide k w h rows limit last start lr src row col e l × (col < w) × Ample limit src col
+slide_start k w h rows start lr p last width limit off src row col e l has R width_is lim none some row_is col_is off_is src_is e_is l_is =
+    let start_is : off ≡ start * w = off_is ∙ ap (λ x. start * x) width_is in
+    let split = mod-add-div p w in
+    let rem = mod-lt p R.0 in
+    let at : row * w ≡ p / w * w = ap (λ x. x * w) row_is in
+    let place : start * w + src ≡ row * w + col =
+        omega (start_is, src_is, R.2, split, at, col_is, mul_comm w (p / w)) in
+    let rows_at : (r : ℕ) → start ≤ r → start * w + (r - start) * width ≡ w * r = λ r le.
+        (ap (λ x. start * w + (r - start) * x) width_is
+         ∙ sym (ap (λ x. x * w) (let t : r ≡ start + (r - start) = omega (le) in t) ∙ grind) ∙ mul_comm r w) in
+    let slides : Slides k w h rows limit last start lr src × Ample limit src col =
+        elim R.4 [
+          inl fit ↦
+            let zero : limit ≡ 0 = lim.0 (elim fit.1 [ inl z ↦ inl (none z) | inr f ↦ inr f ]) in
+            (inl (zero, fit.0, fit.1), inl zero)
+        | inr t ↦
+            let is : limit ≡ (rows - 1) * w - 4095 =
+                lim.1 (some t.0) (omega (t.1.2)) ∙ ap (λ x. (rows - 1) * x - 4095) width_is in
+            let M = limit_room w h rows limit R.0 t.1 is in
+            ( inr (t.0, t.1, is, t.2, omega (t.3, rem, src_is, start_is, R.2), omega (t.4, src_is, start_is, R.2))
+            , inr (omega (t.3, M.0, src_is, start_is, R.2, col_is)) )
+        ] in
+    ( ( R.0, R.1, place, ap (λ x. start * w + x) e_is.1 ∙ rows_at h e_is.0, ap (λ x. start * w + x) l_is.1 ∙ rows_at last l_is.0
+      , (λ s. subst (λ r. Ordered k w start lr (min r last)) (sym row_is) (R.3 s)), slides.0 )
+    , omega (rem, col_is), slides.1 )
+
+-- What a call of `DecodeImageData` needs.
+abbrev pub Resumable : RowsFunc → Decoder → (w h last len : ℕ) → Type 0
+Resumable pf dec w h last len =
+    (dec.width ≡ w) × (kind pf ≢ 0 → dec.height ≡ h) × Working pf dec len last
+    × Sited (kind pf) w h dec.num_window_rows dec.window_start_row dec.last_row dec.last_pixel last
+
+pub rolling_start : (pf : RowsFunc) (dec : Decoder) (w h last len limit off src row col e l : ℕ) (has : Bool)
+    → Resumable pf dec w h last len → WindowLimit dec.num_window_rows dec.width h has limit
+    → (kind pf ≡ 0 → has ≡ false) → (kind pf ≢ 0 → has ≡ true)
+    → row ≡ dec.last_pixel / w → col ≡ dec.last_pixel % w → off ≡ dec.window_start_row * dec.width → src ≡ dec.last_pixel - off
+    → (dec.window_start_row ≤ h) × (e ≡ (h - dec.window_start_row) * dec.width)
+    → (dec.window_start_row ≤ last) × (l ≡ (last - dec.window_start_row) * dec.width)
+    → Rolling (kind pf) pf dec w h last len limit src row col e l × (col < w) × Ample limit src col
+rolling_start pf dec w h last len limit off src row col e l has R lim none some row_is col_is off_is src_is e_is l_is =
+    let X = slide_start (kind pf) w h dec.num_window_rows dec.window_start_row dec.last_row dec.last_pixel last dec.width limit
+        off src row col e l has R.3 R.0 lim none some row_is col_is off_is src_is e_is l_is in
+    ((refl, R.0, R.1, R.2, X.0), X.1, X.2)
+
+pub rolling_kept : (k : ℕ) (pf : RowsFunc) (dec dec' : Decoder) (w h last len limit src row col e l : ℕ)
+    → dec' ≡ record dec { br = dec'.br; hdr = dec'.hdr } → Rolling k pf dec w h last len limit src row col e l
+    → Rolling k pf dec' w h last len limit src row col e l
+rolling_kept k pf dec dec' w h last len limit src row col e l same R =
+    subst (λ d. Rolling k pf d w h last len limit src row col e l) (sym same)
+      (R.0, R.1, R.2, working_kept pf dec (record dec { br = dec'.br; hdr = dec'.hdr }) len last refl R.3, R.4)
+
+pub rolling_step : (k : ℕ) (pf : RowsFunc) (dec : Decoder) (w h last len limit src row col e l n : ℕ)
+    → Rolling k pf dec w h last len limit src row col e l → Ample limit src col → col < w → src < l → n ≤ 4096
+    → Rolling k pf dec w h last len limit (src + n) row (col + n) e l
+rolling_step k pf dec w h last len limit src row col e l n R room lt more short =
+    ( R.0, R.1, R.2, R.3
+    , slide_step k w h dec.num_window_rows limit last dec.window_start_row dec.last_row src row col e l n R.4 room lt more short )
+
+-- The row function's preconditions, for the row that ends at `src`.
+pub rolling_called : (k : ℕ) (pf : RowsFunc) (dec : Decoder) (w h last len limit src row col e l : ℕ)
+    → Rolling k pf dec w h last len limit src row col e l → w ≤ col → row + 1 ≤ last → Callable pf dec (row + 1)
+rolling_called k pf dec w h last len limit src row col e l R wrap low =
+    callable pf dec (row + 1) (λ some.
+      let some' : k ≢ 0 = λ z. some (R.0 ∙ z) in
+      let C = slide_called k w h dec.num_window_rows limit last dec.window_start_row dec.last_row src row col e l R.4 some' wrap low in
+      ( ( C.0, C.1, omega (C.2, R.2 some')
+        , subst (λ x. (row + 1 - dec.window_start_row) * x ≤ x * dec.num_window_rows) (sym R.1) C.3 )
+      , (λ one. C.4 (sym R.0 ∙ one)) ))
+
+pub rolling_end : (k : ℕ) (pf : RowsFunc) (dec : Decoder) (w h last len limit src row col e l r : ℕ)
+    → Rolling k pf dec w h last len limit src row col e l → r ≡ min row last → Callable pf dec r
+rolling_end k pf dec w h last len limit src row col e l r R r_is =
+    subst (λ x. Callable pf dec x) (sym r_is)
+      (callable pf dec (min row last) (λ some.
+        let some' : k ≢ 0 = λ z. some (R.0 ∙ z) in
+        let C = slide_last k w h dec.num_window_rows limit last dec.window_start_row dec.last_row src row col e l R.4 some' in
+        ( ( C.0, C.1, omega (C.2, R.2 some')
+          , subst (λ x. (min row last - dec.window_start_row) * x ≤ x * dec.num_window_rows) (sym R.1) C.3 )
+        , (λ one. C.4 (sym R.0 ∙ one)) )))
+
+-- The next row: after the call, or past the last one.
+pub rolling_row : (k : ℕ) (pf pf' : RowsFunc) (dec dec' : Decoder) (w h last len limit src row col e l : ℕ)
+    → Rolling k pf dec w h last len limit src row col e l → w ≤ col → row + 1 ≤ last
+    → kind pf' ≡ kind pf → (dec'.width ≡ dec.width) × (dec'.height ≡ dec.height)
+      × (dec'.num_window_rows ≡ dec.num_window_rows) × (dec'.window_start_row ≡ dec.window_start_row)
+    → (kind pf ≢ 0 → LastRow true (row + 1) dec.last_row dec'.last_row) → Working pf' dec' len last
+    → Rolling k pf' dec' w h last len limit src (row + 1) (col - w) e l
+rolling_row k pf pf' dec dec' w h last len limit src row col e l R wrap low same fr rows work =
+    let some' : k ≢ 0 → kind pf ≢ 0 = λ s z. s (sym R.0 ∙ z) in
+    let step : k ≢ 0 → (dec'.last_row ≡ row + 1) ⊎ (((row + 1) % 16 ≢ 0) × (dec'.last_row ≡ dec.last_row)) = λ s.
+        (let L = rows (some' s) in
+         let cases : ((row + 1) % 16 ≡ 0) ⊎ ((row + 1) % 16 ≢ 0) = omega in
+         elim cases [ inl full ↦ inl (L.1 (inr full)) | inr part ↦ inr (part, L.0 (refl, part)) ]) in
+    ( same ∙ R.0, fr.0 ∙ R.1, (λ s. fr.1 ∙ R.2 s), work
+    , subst (λ n. Slide k w h n limit last dec'.window_start_row dec'.last_row src (row + 1) (col - w) e l) (sym fr.2)
+        (subst (λ s. Slide k w h dec.num_window_rows limit last s dec'.last_row src (row + 1) (col - w) e l) (sym fr.3)
+          (slide_row k w h dec.num_window_rows limit last dec.window_start_row dec.last_row dec'.last_row src row col e l R.4
+             wrap (inl (low, step)))) )
+
+pub rolling_past : (k : ℕ) (pf : RowsFunc) (dec : Decoder) (w h last len limit src row col e l : ℕ)
+    → Rolling k pf dec w h last len limit src row col e l → w ≤ col → last < row + 1
+    → Rolling k pf dec w h last len limit src (row + 1) (col - w) e l
+rolling_past k pf dec w h last len limit src row col e l R wrap past =
+    ( R.0, R.1, R.2, R.3
+    , slide_row k w h dec.num_window_rows limit last dec.window_start_row dec.last_row dec.last_row src row col e l R.4 wrap
+        (inr (past, refl)) )
+
+pub rolling_shift : (k : ℕ) (pf : RowsFunc) (dec dec' : Decoder) (w h last limit src src' lc lc' row col e e' l l' : ℕ)
+    (buf buf' : List ℕ) → Rolling k pf dec w h last (length buf) limit src row col e l
+    → WindowShifted limit dec.last_row dec.width dec.window_start_row dec'.window_start_row buf buf' src src' lc lc' e e' l l'
+    → dec' ≡ record dec { window_start_row = dec'.window_start_row }
+    → Rolling k pf dec' w h last (length buf) limit src' row col e' l' × Ample limit src' col
+rolling_shift k pf dec dec' w h last limit src src' lc lc' row col e e' l l' buf buf' R W whole =
+    let long : k ≢ 0 → w * dec.num_window_rows ≤ length buf = λ s.
+        (subst (λ x. x * dec.num_window_rows ≤ length buf) R.1
+          (working_len pf dec (length buf) last R.3 (λ z. s (sym R.0 ∙ z)))) in
+    let X = slide_shift k w h dec.num_window_rows limit last dec.window_start_row dec'.window_start_row dec.last_row src src'
+        lc lc' row col e e' l l' buf buf' R.4 long
+        (subst (λ x. WindowShifted limit dec.last_row x dec.window_start_row dec'.window_start_row buf buf' src src' lc lc'
+                       e e' l l') R.1 W) in
+    ( subst (λ d. Rolling k pf d w h last (length buf) limit src' row col e' l') (sym whole)
+        ( R.0, R.1, R.2
+        , working_kept pf dec (record dec { window_start_row = dec'.window_start_row }) (length buf) last refl R.3, X.0 )
+    , X.1 )
+
+-- Inside the loop's body: after the symbol, before `AdvanceByOne`.
+abbrev pub Staged : (k : ℕ) → RowsFunc → Decoder → (w h last : ℕ) → List ℕ → (limit src row col src_end src_last : ℕ) → Bool
+    → Type 0
+Staged k pf dec w h last buf limit src row col e l advance =
+    Rolling k pf dec w h last (length buf) limit src row col e l × (col < w) × Ample limit src col × (advance ≡ true → src < l)
+
+-- A symbol of `n` pixels, with what became of the decoder.
+pub rolling_symbol : (k : ℕ) (pf : RowsFunc) (dec dec' : Decoder) (w h last len len' limit src src' row col col' e l n : ℕ)
+    → Rolling k pf dec w h last len limit src row col e l → Ample limit src col → col < w → src < l → n ≤ 4096
+    → dec' ≡ record dec { br = dec'.br; hdr = dec'.hdr } → len' ≡ len → src' ≡ src + n → col' ≡ col + n
+    → Rolling k pf dec' w h last len' limit src' row col' e l
+rolling_symbol k pf dec dec' w h last len len' limit src src' row col col' e l n R room lt more short same len_is src_is col_is =
+    subst (λ c. Rolling k pf dec' w h last len' limit src' row c e l) (sym col_is)
+      (subst (λ s. Rolling k pf dec' w h last len' limit s row (col + n) e l) (sym src_is)
+        (subst (λ m. Rolling k pf dec' w h last m limit (src + n) row (col + n) e l) (sym len_is)
+          (rolling_kept k pf dec dec' w h last len limit (src + n) row (col + n) e l same
+            (rolling_step k pf dec w h last len limit src row col e l n R room lt more short))))
+
+-- `GetCopyLength`: a copy is at most 4096 pixels.
+pub copy_short : (ps e off rd space : ℕ) → space ≡ 2 ^ 64 → 4 ≤ ps → ps < 24 → e ≡ (ps - 2) / 2 ^ 1
+    → off ≡ (2 + bit_and ps 1) * 2 ^ e % space → (e % 2 ^ 32 ≤ 24 → rd < 2 ^ (e % 2 ^ 32)) → off + rd + 1 ≤ 4096
+copy_short ps e off rd space space_is large small e_is off_is reads =
+    let low : e ≤ 10 = omega (e_is, small) in
+    let cast : e % 2 ^ 32 ≡ e = omega (low) in
+    let bits : rd < 2 ^ e = subst (λ k. rd < 2 ^ k) cast (reads (omega (low))) in
+    let top : 2 ^ e ≤ 2 ^ 10 = pow_top e 10 low in
+    let one : bit_and ps 1 ≡ ps % 2 = bit_and-two-pow-sub-one 1 ps in
+    let wide : (2 + bit_and ps 1) * 2 ^ e ≤ 3 * 2 ^ e =
+        mul-le-mul_right (2 ^ e) (let t : 2 + bit_and ps 1 ≤ 3 = omega (one) in t) in
+    let cut : (2 + bit_and ps 1) * 2 ^ e % space ≤ (2 + bit_and ps 1) * 2 ^ e = mod-le ((2 + bit_and ps 1) * 2 ^ e) space in
+    omega (off_is, cut, wide, top, bits)
+
+pub kind_some : (pf : RowsFunc) → pf ≢ RowsFunc.None → kind pf ≢ 0
+unfolding kind
+kind_some RowsFunc.None some = absurd (some refl)
+kind_some (RowsFunc.ProcessRows io out) some = omega
+kind_some (RowsFunc.ExtractAlphaRows A) some = omega
+
+-- The same under other names, as branches that meet have them.
+pub rolling_is : (k : ℕ) (pf pf' : RowsFunc) (dec dec' : Decoder) (w h last : ℕ) (buf buf' : List ℕ) (limit src row col e l : ℕ)
+    → pf' ≡ pf → dec' ≡ dec → buf' ≡ buf → Rolling k pf dec w h last (length buf) limit src row col e l
+    → Rolling k pf' dec' w h last (length buf') limit src row col e l
+rolling_is k pf pf' dec dec' w h last buf buf' limit src row col e l p d b R =
+    subst (λ x. Rolling k x dec' w h last (length buf') limit src row col e l) (sym p)
+      (subst (λ x. Rolling k pf x w h last (length buf') limit src row col e l) (sym d)
+        (subst (λ x. Rolling k pf dec w h last (length x) limit src row col e l) (sym b) R))
+
+pub callable_kept : (pf : RowsFunc) (dec : Decoder) (h : Metadata) (b : BitReader) (eos : Bool) (row : ℕ) → Callable pf dec row
+    → Callable pf (record dec { hdr = h; br = record b { eos = eos } }) row
+callable_kept RowsFunc.None dec h b eos row C = _
+callable_kept (RowsFunc.ProcessRows io out) dec h b eos row C = C
+callable_kept (RowsFunc.ExtractAlphaRows A) dec h b eos row C = C
+
+pub kind_none : kind RowsFunc.None ≡ 0
+unfolding kind
+kind_none = refl
+
+-- The kind of the function that comes back, by the cases of `call_process_func`.
+pub kind_rows : (io : MutValue VP8Io) (out : MutValue WebPDecBuffer) → kind (RowsFunc.ProcessRows io out) ≡ 1
+unfolding kind
+kind_rows io out = refl
+
+pub kind_alpha : (A : MutValue Alph) → kind (RowsFunc.ExtractAlphaRows A) ≡ 2
+unfolding kind
+kind_alpha A = refl
+
+-- A row's end after a symbol: the call of the row function (or a row past the last one).
+pub rolling_turn : (k : ℕ) (pf pf' : RowsFunc) (dec dec' : Decoder) (w h last : ℕ) (buf buf' : List ℕ) (limit src row row' col e l : ℕ)
+    → Rolling k pf dec w h last (length buf) limit src row col e l → w ≤ col → row' ≡ row + 1 → row' ≤ last
+    → kind pf' ≡ kind pf → (dec'.width ≡ dec.width) × (dec'.height ≡ dec.height)
+      × (dec'.num_window_rows ≡ dec.num_window_rows) × (dec'.window_start_row ≡ dec.window_start_row)
+    → (pf ≢ RowsFunc.None → LastRow true row' dec.last_row dec'.last_row)
+    → ((last : ℕ) → Working pf dec (length buf) last → Working pf' dec' (length buf') last) → length buf' ≡ length buf
+    → Rolling k pf' dec' w h last (length buf') limit src (row + 1) (col - w) e l
+rolling_turn k pf pf' dec dec' w h last buf buf' limit src row row' col e l R wrap row_is low same fr rows work len =
+    subst (λ n. Rolling k pf' dec' w h last n limit src (row + 1) (col - w) e l) (sym len)
+      (rolling_row k pf pf' dec dec' w h last (length buf) limit src row col e l R wrap (omega (low, row_is)) same fr
+         (λ some. subst (λ r. LastRow true r dec.last_row dec'.last_row) row_is (rows (λ nul. some (ap kind nul ∙ kind_none))))
+         (subst (λ n. Working pf' dec' n last) len (work last R.3)))
+
+-- ---- `DecodeAlphaData`
+
+-- What `ExtractPalettedAlphaRows` needs, for rows up to `last`.
+abbrev pub Palettes : Decoder → Alph → (len last : ℕ) → Type 0
+Palettes dec A len last =
+    Paletted dec A.io.width len × PlaneAt A dec.last_row × LastFits A last × (dec.last_out_row ≡ dec.last_row)
+
+abbrev pub Turning : Decoder → Alph → (w h last len limit src row col src_end src_last : ℕ) → Type 0
+Turning dec A w h last len limit src row col e l =
+    (dec.width ≡ w) × (dec.height ≡ h) × Palettes dec A len last
+    × Slide 2 w h dec.num_window_rows limit last dec.window_start_row dec.last_row src row col e l
+
+abbrev pub ResumableBytes : Decoder → Alph → (w h last len : ℕ) → Type 0
+ResumableBytes dec A w h last len =
+    (dec.width ≡ w) × (dec.height ≡ h) × Palettes dec A len last
+    × Sited 2 w h dec.num_window_rows dec.window_start_row dec.last_row dec.last_pixel last
+
+-- The symbols of a block: each starts before the end of the row (or the whole image is in the window).
+abbrev pub Blocked : (limit w src0 col src : ℕ) → Type 0
+Blocked limit w src0 col src = (src0 ≤ src) × ((limit ≡ 0) ⊎ (src ≤ src0 + (w - col) + 4095))
+
+pub slide_block : (k w h rows limit last start lr src src' row col e l : ℕ)
+    → Slide k w h rows limit last start lr src row col e l → Ample limit src col → col < w → src < l
+    → Blocked limit w src col src'
+    → Slide k w h rows limit last start lr src' row (col + (src' - src)) e l
+slide_block k w h rows limit last start lr src src' row col e l S room lt more B =
+    ( S.0, S.1, omega (S.2, B.0), S.3, S.4, S.5
+    , elim S.6 [
+        inl fit ↦ inl fit
+      | inr t ↦
+          let R = limit_room w h rows limit S.0 t.1 t.2 in
+          let free : src < limit + col = elim room [ inl z ↦ absurd (omega (z, R.1)) | inr r ↦ r ] in
+          let short : src' ≤ src + (w - col) + 4095 = elim B.1 [ inl z ↦ absurd (omega (z, R.1)) | inr b ↦ b ] in
+          let inside : (row + 1) * w ≤ w * last =
+              (let cases : (row + 1 ≤ last) ⊎ (last ≤ row) = omega in
+               elim cases [
+                 inl low ↦ omega (mul-le-mul_right w low, mul_comm last w)
+               | inr past ↦ absurd (omega (mul-le-mul_right w past, mul_comm last w, S.2, S.4, more))
+               ]) in
+          let next : (row + 1) * w ≡ row * w + w = grind in
+          inr (t.0, t.1, t.2, t.3, omega (free, R.0, lt, short), omega (S.2, inside, next, short, lt))
+      ] )
+
+pub fits_less : (A : Alph) (last r : ℕ) → r ≤ last → LastFits A last → LastFits A r
+fits_less A last r le F = elim F [ inl a ↦ inl (omega (a, le)) | inr b ↦ inr (omega (b, le)) ]
+
+pub turning_called : (dec : Decoder) (A : Alph) (w h last len limit src row col e l : ℕ)
+    → Turning dec A w h last len limit src row col e l → w ≤ col → row + 1 ≤ last → RowsIn dec (row + 1)
+turning_called dec A w h last len limit src row col e l R wrap low =
+    let C = slide_called 2 w h dec.num_window_rows limit last dec.window_start_row dec.last_row src row col e l R.3 (omega) wrap low in
+    ( C.0, C.1, omega (C.2, R.1)
+    , subst (λ x. (row + 1 - dec.window_start_row) * x ≤ x * dec.num_window_rows) (sym R.0) C.3 )
+
+pub turning_end : (dec : Decoder) (A : Alph) (w h last len limit src row col e l r : ℕ)
+    → Turning dec A w h last len limit src row col e l → r ≡ min row last → RowsIn dec r
+turning_end dec A w h last len limit src row col e l r R r_is =
+    let C = slide_last 2 w h dec.num_window_rows limit last dec.window_start_row dec.last_row src row col e l R.3 (omega) in
+    subst (λ x. RowsIn dec x) (sym r_is)
+      ( C.0, C.1, omega (C.2, R.1)
+      , subst (λ x. (min row last - dec.window_start_row) * x ≤ x * dec.num_window_rows) (sym R.0) C.3 )
+
+pub turning_block : (dec : Decoder) (b : BitReader) (A : Alph) (w h last len len' limit src src' row col col' e l : ℕ)
+    → Turning dec A w h last len limit src row col e l → Ample limit src col → col < w → src < l
+    → Blocked limit w src col src' → len' ≡ len → col' ≡ col + (src' - src)
+    → Turning (record dec { br = b }) A w h last len' limit src' row col' e l × (col' < w → row ≤ last → Ample limit src' col')
+turning_block dec b A w h last len len' limit src src' row col col' e l R room lt more B len_is col_is =
+    ( subst (λ n. Turning (record dec { br = b }) A w h last n limit src' row col' e l) (sym len_is)
+        (subst (λ c. Turning (record dec { br = b }) A w h last len limit src' row c e l) (sym col_is)
+          ( R.0, R.1, R.2
+          , slide_block 2 w h dec.num_window_rows limit last dec.window_start_row dec.last_row src src' row col e l R.3 room lt more B ))
+    , (λ inside low. elim room [ inl z ↦ inl z | inr r ↦ inr (omega (r, B.0, col_is)) ]) )
+
+-- A row's end without a call.
+pub turning_past : (dec : Decoder) (A : Alph) (w h last len limit src row col e l : ℕ)
+    → Turning dec A w h last len limit src row col e l → w ≤ col
+    → (last < row + 1) ⊎ ((row + 1 ≤ last) × ((row + 1) % 16 ≢ 0) × ((limit ≡ 0) ⊎ (src < limit)))
+    → Turning dec A w h last len limit src (row + 1) (col - w) e l
+      × (col - w < w → row + 1 ≤ last → Ample limit src (col - w))
+turning_past dec A w h last len limit src row col e l R wrap why =
+    ( ( R.0, R.1, R.2
+      , slide_row 2 w h dec.num_window_rows limit last dec.window_start_row dec.last_row dec.last_row src row col e l R.3 wrap
+          (elim why [ inl past ↦ inr (past, refl) | inr W ↦ inl (W.0, (λ s. inr (W.1, refl))) ]) )
+    , (λ inside low.
+        elim why [
+          inl past ↦ absurd (omega (past, low))
+        | inr W ↦ elim W.2 [ inl z ↦ inl z | inr b ↦ inr (omega (b)) ]
+        ]) )
+
+-- A row's end with a call, and the window moved.
+pub turning_row : (dec dec1 dec2 : Decoder) (A A1 : Alph) (w h last : ℕ) (buf buf' : List ℕ)
+    (limit src src' lc lc' row row' col e e' l l' : ℕ)
+    → Turning dec A w h last (length buf) limit src row col e l → w ≤ col → row' ≡ row + 1 → row' ≤ last
+    → dec1 ≡ record dec { last_row = row'; last_out_row = dec1.last_out_row }
+    → PlaneAt A1 dec1.last_row → dec1.last_out_row ≡ dec1.last_row
+    → (A1.min_needed_row ≡ A.min_needed_row) × (A1.num_output_rows ≡ A.num_output_rows) × (A1.io ≡ A.io)
+    → WindowShifted limit dec1.last_row dec1.width dec1.window_start_row dec2.window_start_row buf buf' src src' lc lc' e e' l l'
+    → dec2 ≡ record dec1 { window_start_row = dec2.window_start_row } → length buf' ≡ length buf
+    → Turning dec2 A1 w h last (length buf') limit src' (row + 1) (col - w) e' l' × Ample limit src' (col - w)
+turning_row dec dec1 dec2 A A1 w h last buf buf' limit src src' lc lc' row row' col e e' l l' R wrap row_is low d1_is plane even same
+    W d2_is len =
+    let rows1 : dec1.num_window_rows ≡ dec.num_window_rows = ap (λ d. d.num_window_rows) d1_is in
+    let start1 : dec1.window_start_row ≡ dec.window_start_row = ap (λ d. d.window_start_row) d1_is in
+    let last1 : dec1.last_row ≡ row + 1 = ap (λ d. d.last_row) d1_is ∙ row_is in
+    let width1 : dec1.width ≡ w = ap (λ d. d.width) d1_is ∙ R.0 in
+    let height1 : dec1.height ≡ h = ap (λ d. d.height) d1_is ∙ R.1 in
+    let T = R.2 in
+    let pal0 : Paletted dec1 A.io.width (length buf) =
+        subst (λ d. Paletted d A.io.width (length buf)) (sym d1_is) T.0 in
+    let pal1 : Paletted dec1 A1.io.width (length buf) =
+        subst (λ i. Paletted dec1 i.width (length buf)) (sym same.2) pal0 in
+    let fits : LastFits A1 last = elim T.2 [ inl a ↦ inl (omega (a, same)) | inr b ↦ inr (omega (b, same)) ] in
+    let on : Slide 2 w h dec1.num_window_rows limit last dec1.window_start_row dec1.last_row src (row + 1) (col - w) e l =
+        subst (λ n. Slide 2 w h n limit last dec1.window_start_row dec1.last_row src (row + 1) (col - w) e l) (sym rows1)
+          (subst (λ s. Slide 2 w h dec.num_window_rows limit last s dec1.last_row src (row + 1) (col - w) e l) (sym start1)
+            (slide_row 2 w h dec.num_window_rows limit last dec.window_start_row dec.last_row dec1.last_row src row col e l R.3 wrap
+               (inl (omega (low, row_is), (λ s. inl last1))))) in
+    let long : 2 ≢ 0 → w * dec1.num_window_rows ≤ length buf = λ s.
+        (subst (λ x. x * dec1.num_window_rows ≤ length buf) width1 pal1.7) in
+    let X = slide_shift 2 w h dec1.num_window_rows limit last dec1.window_start_row dec2.window_start_row dec1.last_row src src' lc
+        lc' (row + 1) (col - w) e e' l l' buf buf' on long
+        (subst (λ x. WindowShifted limit dec1.last_row x dec1.window_start_row dec2.window_start_row buf buf' src src' lc lc'
+                       e e' l l') width1 W) in
+    ( subst (λ n. Turning dec2 A1 w h last n limit src' (row + 1) (col - w) e' l') (sym len)
+        (subst (λ d. Turning d A1 w h last (length buf) limit src' (row + 1) (col - w) e' l') (sym d2_is)
+          (width1, height1, (pal1, plane, fits, even), X.0))
+    , X.1 )
+
+-- A pixel to decode is in a row before the last one.
+pub below_last : (w h rows limit last start lr src row col e l : ℕ) → Slide 2 w h rows limit last start lr src row col e l
+    → src < l → row ≤ last
+below_last w h rows limit last start lr src row col e l S more =
+    (let cases : (row ≤ last) ⊎ (last < row) = omega in
+     elim cases [
+       inl low ↦ low
+     | inr past ↦
+         let m : last * w ≤ row * w = mul-le-mul_right w (let t : last ≤ row = omega (past) in t) in
+         absurd (omega (m, mul_comm last w, S.2, S.4, more))
+     ])
