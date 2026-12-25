@@ -1,0 +1,149 @@
+-- The size of a picture as a function of its chunk, valid or not. `WebPGetFeatures` gives it, and `WebPDecode` decodes to it:
+-- so the two agree on a frame of an animation, whatever its bytes are.
+
+from Rattle.dec_vp8.specs.Info use height_of, width_of
+from Rattle.dec_vp8l.specs.Size use HasBits, bits_h, bits_w
+from Rattle.dec_common.types use VP8StatusCode, WebPDecBuffer
+from Rattle.dec_webp.specs.Buffer use Usable
+from Rattle.dec_webp.specs.FrameData use frame_slice
+from Rattle.dec_webp.specs.Headers use RawAt, Returned, bool_clash
+from Rattle.dec_webp.specs.Riff use SkipsRiff, SkipsVp8x
+from Rattle.dec_webp.specs.Opening use DescribesFrame
+from Rattle.dec_webp.types use webp_dec-WebPBitstreamFeatures as Features, webp_dec-WebPHeaderStructure as Headers
+from RattleOwnership.References use MutValue
+from Rattle.webp_spec.specs.Container use Chunk, is_bitstream
+from Rattle.dec_webp.specs.Bitstream use front_byte, front_length, same_bits
+from Rattle.webp_spec.specs.Bits use ALPH, RIFF, VP8L, VP8X, byte, u32
+from Rattle.webp_spec_vp8.specs.BoolDecoder use byte_at
+from RattleGenerated.Prelude use Bool, List, inl, inr, ◌≢◌, Option, Some, bit_or, bit_and, cond, drop, eqb, false, length, take, true, refl, ℕ, ◌+◌, ◌-◌, ◌≡◌, ◌≤◌, ◌<◌, ◌*◌, ◌%◌, ◌^◌
+from native.List use drop-drop, elements, lengths
+from std.Path use ap, subst, sym, transport, ◌∙◌
+
+-- `e` starts with the chunk.
+abbrev pub size_w : List ℕ → ℕ
+size_w e = cond (eqb (u32 e 0) VP8L) (bits_w (drop 8 e)) (width_of (byte_at (drop 8 e)))
+
+abbrev pub size_h : List ℕ → ℕ
+size_h e = cond (eqb (u32 e 0) VP8L) (bits_h (drop 8 e)) (height_of (byte_at (drop 8 e)))
+
+abbrev pub SizedAt : List ℕ → (w h : ℕ) → Type 0
+SizedAt e w h = (w ≡ size_w e) × (h ≡ size_h e)
+
+pub u32_drop : (d : List ℕ) (q k : ℕ) → u32 (drop q d) k ≡ u32 d (q + k)
+unfolding Rattle.webp_spec.specs.Bits.le
+u32_drop d q k = grind (elements)
+
+pub u32_start : (d : List ℕ) (q : ℕ) → u32 (drop q d) 0 ≡ u32 d q
+u32_start d q = u32_drop d q 0 ∙ ap (λ n. u32 d n) (let e : q + 0 ≡ q = omega in e)
+
+pub lossy_size : (d e : List ℕ) (q p w h : ℕ) (lossless : Bool) → p ≡ q + 8 → lossless ≡ eqb (u32 d q) VP8L → lossless ≡ false
+    → e ≡ drop p d → w ≡ width_of (byte_at e) → h ≡ height_of (byte_at e) → SizedAt (drop q d) w h
+lossy_size d e q p w h lossless at kind lossy cut ew eh =
+    let k : eqb (u32 (drop q d) 0) VP8L ≡ false = ap (λ x. eqb x VP8L) (u32_start d q) ∙ sym kind ∙ lossy in
+    let l : e ≡ drop 8 (drop q d) = cut ∙ ap (λ n. drop n d) at ∙ sym (drop-drop 8 q d) in
+    ( ew ∙ ap (λ x. width_of (byte_at x)) l ∙ sym (ap (λ b. cond b (bits_w (drop 8 (drop q d))) (width_of (byte_at (drop 8 (drop q d))))) k)
+    , eh ∙ ap (λ x. height_of (byte_at x)) l ∙ sym (ap (λ b. cond b (bits_h (drop 8 (drop q d))) (height_of (byte_at (drop 8 (drop q d))))) k) )
+
+pub lossless_size : (d e : List ℕ) (q p w h : ℕ) (lossless : Bool) → p ≡ q + 8 → lossless ≡ eqb (u32 d q) VP8L → lossless ≡ true
+    → e ≡ drop p d → HasBits e w h → SizedAt (drop q d) w h
+lossless_size d e q p w h lossless at kind same cut has =
+    let k : eqb (u32 (drop q d) 0) VP8L ≡ true = ap (λ x. eqb x VP8L) (u32_start d q) ∙ sym kind ∙ same in
+    let l : e ≡ drop 8 (drop q d) = cut ∙ ap (λ n. drop n d) at ∙ sym (drop-drop 8 q d) in
+    ( has.0 ∙ ap (λ x. bits_w x) l ∙ sym (ap (λ b. cond b (bits_w (drop 8 (drop q d))) (width_of (byte_at (drop 8 (drop q d))))) k)
+    , has.1 ∙ ap (λ x. bits_h x) l ∙ sym (ap (λ b. cond b (bits_h (drop 8 (drop q d))) (height_of (byte_at (drop 8 (drop q d))))) k) )
+
+-- The payload has the bytes that count.
+pub front_width : (n : ℕ) (l : List ℕ) → 10 ≤ n → width_of (byte_at (take n l)) ≡ width_of (byte_at l)
+front_width n l long =
+    let b6 : byte_at (take n l) 6 ≡ byte_at l 6 = front_byte n l 6 (omega (long)) in
+    let b7 : byte_at (take n l) 7 ≡ byte_at l 7 = front_byte n l 7 (omega (long)) in
+    λ j. bit_and (bit_or (b7 j * 2 ^ 8 % 2 ^ 32) (b6 j)) 16383
+
+pub front_height : (n : ℕ) (l : List ℕ) → 10 ≤ n → height_of (byte_at (take n l)) ≡ height_of (byte_at l)
+front_height n l long =
+    let b8 : byte_at (take n l) 8 ≡ byte_at l 8 = front_byte n l 8 (omega (long)) in
+    let b9 : byte_at (take n l) 9 ≡ byte_at l 9 = front_byte n l 9 (omega (long)) in
+    λ j. bit_and (bit_or (b9 j * 2 ^ 8 % 2 ^ 32) (b8 j)) 16383
+
+pub front_bits : (n : ℕ) (l : List ℕ) (w h : ℕ) → 5 ≤ n → HasBits (take n l) w h → HasBits l w h
+front_bits n l w h long has =
+    ( has.0 ∙ ap (λ x. x + 1) (same_bits (take n l) l 8 14 (λ i lt. front_byte n l i (omega (lt, long))))
+    , has.1 ∙ ap (λ x. x + 1) (same_bits (take n l) l 22 14 (λ i lt. front_byte n l i (omega (lt, long)))) )
+
+-- What the header structure, if one is given, says of a frame without a RIFF header, whatever is in it.
+abbrev pub FrameTold : List ℕ → Option (MutValue Headers) → VP8StatusCode → Type 0
+FrameTold d headers r =
+    (q : ℕ) (alph : Option Chunk) (hh : MutValue Headers) → RawAt d q alph → r ≡ VP8StatusCode.Ok → headers ≡ Some hh
+    → DescribesFrame d hh.new q alph
+
+-- ---- The buffer after a call that succeeds
+
+abbrev pub Held : WebPDecBuffer → Type 0
+Held b = (1 ≤ b.height) × Usable b.width b.height b.stride b.rgba
+
+pub held_on : (a b : WebPDecBuffer) → b.width ≡ a.width → b.height ≡ a.height → b.stride ≡ a.stride → length b.rgba ≡ length a.rgba
+    → Held a → Held b
+held_on a b ew eh es el H =
+    transport
+      (λ i. (1 ≤ sym eh i) × ((1 ≤ sym ew i) × ((4 * sym ew i ≤ sym es i) × (sym es i * (sym eh i - 1) + 4 * sym ew i ≤ sym el i)))) H
+
+abbrev pub Sizes : List ℕ → (w h : ℕ) → Type 0
+Sizes d w h = (q : ℕ) (alph : Option Chunk) → RawAt d q alph → SizedAt (drop q d) w h
+
+pub lossy_sizes : (d part : List ℕ) (H : Headers) (w h : ℕ) → H.is_lossless ≡ false
+    → ((q : ℕ) (alph : Option Chunk) → RawAt d q alph → DescribesFrame d H q alph)
+    → part ≡ drop H.offset (take (H.offset + H.compressed_size) d) → 10 ≤ length part
+    → w ≡ width_of (byte_at part) → h ≡ height_of (byte_at part) → Sizes d w h
+lossy_sizes d part H w h kind told cut long ew eh q alph at =
+    let of = told q alph at in
+    let n = u32 d (q + 4) in
+    let l = drop (q + 8) d in
+    let is : part ≡ take n l = frame_slice d part H q alph of cut in
+    let len : length part ≤ n = subst (λ x. length x ≤ n) (sym is) (grind (lengths)) in
+    lossy_size d l q (q + 8) w h H.is_lossless refl of.2 kind refl
+      (ew ∙ ap (λ x. width_of (byte_at x)) is ∙ front_width n l (omega (len, long)))
+      (eh ∙ ap (λ x. height_of (byte_at x)) is ∙ front_height n l (omega (len, long)))
+
+pub lossless_sizes : (d part : List ℕ) (H : Headers) (w h : ℕ) → H.is_lossless ≡ true
+    → ((q : ℕ) (alph : Option Chunk) → RawAt d q alph → DescribesFrame d H q alph)
+    → part ≡ drop H.offset (take (H.offset + H.compressed_size) d)
+    → (5 ≤ length part → HasBits part w h) → Sizes d w h
+lossless_sizes d part H w h kind told cut has q alph at =
+    let of = told q alph at in
+    let n = u32 d (q + 4) in
+    let l = drop (q + 8) d in
+    let is : part ≡ take n l = frame_slice d part H q alph of cut in
+    let len : length part ≡ n = ap length is ∙ front_length n l (let r : length l ≡ length d - (q + 8) = grind (lengths) in omega (r, at.0.0)) in
+    lossless_size d l q (q + 8) w h H.is_lossless refl of.2 kind refl
+      (front_bits n l w h at.2 (subst (λ x. HasBits x w h) is (has (omega (len, at.2)))))
+
+-- ---- Data that starts with a bitstream chunk
+
+abbrev pub Tagged : List ℕ → ℕ → Type 0
+Tagged d p = is_bitstream (u32 d p) ≡ true
+
+abbrev pub Bare : List ℕ → Type 0
+Bare d = Tagged d 0
+
+pub bare_riff : (d : List ℕ) → Bare d → u32 d 0 ≢ RIFF
+bare_riff d b e = absurd (grind (b, e))
+
+pub bare_vp8x : (d : List ℕ) → Bare d → u32 d 0 ≢ VP8X
+bare_vp8x d b e = absurd (grind (b, e))
+
+pub bare_alph : (d : List ℕ) → Bare d → u32 d 0 ≡ ALPH → ⊥
+bare_alph d b e = absurd (grind (b, e))
+
+pub bare_plain : {d : List ℕ} {p1 S p2 cw ch flags : ℕ} {found : Bool} {r1 r2 : VP8StatusCode} → Bare d → 12 ≤ length d
+    → SkipsRiff d 0 p1 S r1 → SkipsVp8x d p1 p2 found 0 0 0 cw ch flags r2 → (p2 ≡ 0) × (S ≡ 0) × (found ≡ false)
+bare_plain {d} {p1} {S} {p2} {cw} {ch} {flags} {found} {r1} {r2} b long sr sx =
+    let a = sr (bare_riff d b) in
+    let sx' : SkipsVp8x d 0 p2 found 0 0 0 cw ch flags r2 = subst (λ q. SkipsVp8x d q p2 found 0 0 0 cw ch flags r2) a.1 sx in
+    let v = sx' (omega (long)) (bare_vp8x d b) in
+    (v.1, a.2, v.2)
+
+-- Without a 'VP8X' chunk, `return_width_height` reports nothing for a bad status.
+pub returned_bad : {st r : VP8StatusCode} {found null al : Bool} {w h : ℕ} {old new : Features} → Returned st found null al w h old new r
+    → found ≡ false → st ≢ VP8StatusCode.Ok → r ≡ VP8StatusCode.Ok → ⊥
+returned_bad {found = found} ret plain bad ok =
+    bad (sym (ret.1 (λ rep. elim rep [ inl a ↦ bad a | inr b ↦ bool_clash found b.1 plain ])).0 ∙ ok)
