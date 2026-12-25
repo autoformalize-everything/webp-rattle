@@ -1,0 +1,224 @@
+-- The size of a frame in the canvas is the one that the header of its image chunk states, for a frame that `StoreFrame` took
+-- whole, whatever the bytes are. `WebPDecode` decodes to that size (dec_webp/specs/Size.antt), so it stays in the canvas.
+
+from Rattle.dec_webp.specs.Chunks use chunk_at, next_at
+from Rattle.dec_webp.specs.Headers use RawAt
+from Rattle.dec_webp.specs.Size use SizedAt, u32_drop, u32_start
+from Rattle.demux.specs.Called use FragmentOf
+from Rattle.demux.specs.Fragment use cut_u32
+from Rattle.demux.specs.Store use parse_ok
+from Rattle.demux.types use
+    demux-ChunkData as ChunkData, demux-Frame as Frame, demux-ParseStatus as ParseStatus, demux-WebPIterator as Iter
+from Rattle.webp_spec.specs.Bits use ALPH, u32
+from Rattle.webp_spec.specs.Container use Chunk, is_bitstream
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, false, inl, inr, length, ltb, refl, take, true, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌,
+    ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use drop-drop, drop-take, get_elem?, length-drop, length-take_of_le, lengths
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- `n` bytes at `p` are a bitstream chunk of a `w` x `h` image.
+abbrev pub ChunkSized : List ℕ → (p n w h : ℕ) → Type 0
+ChunkSized d p n w h = RawAt (take n (drop p d)) 0 None × SizedAt (take n (drop p d)) w h
+
+abbrev pub AlphaAt : List ℕ → ChunkData → Type 0
+AlphaAt d al =
+    (u32 d al.offset ≡ ALPH) × (u32 d (al.offset + 4) ≤ 4294967286)
+    × (al.size ≡ 8 + (u32 d (al.offset + 4) + u32 d (al.offset + 4) % 2))
+
+-- The alpha chunk is right before the image, or after it (`IsValidExtendedFormat` refuses that).
+abbrev pub AlphaOf : List ℕ → ChunkData → ChunkData → Type 0
+AlphaOf d im al = (im.offset < al.offset) ⊎ (AlphaAt d al × (al.offset + al.size ≡ im.offset))
+
+pub record Genuine (d : List ℕ) (f : Frame) : Type 0 where
+  pub of : f.complete ≡ true → (im al : ChunkData) → f.img_components ≡ im ∷ al ∷ []
+      → ChunkSized d im.offset im.size f.width f.height × (1 ≤ al.size → AlphaOf d im al)
+
+-- `StoreFrame` with the cursor at `p`.
+pub record Traced (d : List ℕ) (p image : ℕ) (f : Frame) : Type 0 where
+  pub undone : image ≡ 0 → f.complete ≡ false
+  pub alpha : image ≡ 0 → (im al : ChunkData) → f.img_components ≡ im ∷ al ∷ [] → 1 ≤ al.size
+      → AlphaAt d al × (al.offset + al.size ≡ p)
+  pub whole : Genuine d f
+
+abbrev pub GenuineTurn : List ℕ → (p image : ℕ) → Frame → ParseStatus → Type 0
+GenuineTurn d p image f status = Genuine d f × (status ≡ parse_ok → Traced d p image f)
+
+-- A frame at the left edge needs no more: its rows may take the whole width.
+abbrev pub Shifted : List ℕ → Frame → Type 0
+Shifted d f = f.x_offset ≢ 0 → Genuine d f
+
+abbrev pub FrameSized : List ℕ → Iter → Type 0
+FrameSized d it =
+    (q : ℕ) × (own : Option Chunk) × RawAt (take it.fragment_size (drop it.fragment_offset d)) q own
+    × SizedAt (drop q (take it.fragment_size (drop it.fragment_offset d))) it.width it.height
+
+clash : (b : Bool) → b ≡ true → b ≡ false → ⊥
+clash b s t = absurd (grind (s, t))
+
+pub genuine_open : (d : List ℕ) (f : Frame) → f.complete ≡ false → Genuine d f
+genuine_open d f o = record { of = λ c im al is. absurd (clash f.complete c o) }
+
+pub shifted_edge : (d : List ℕ) (f : Frame) → f.x_offset ≡ 0 → Shifted d f
+shifted_edge d f e n = absurd (n e)
+
+-- ---- Two lists of two
+
+pair_im : (a b c d : ChunkData) → a ∷ b ∷ [] ≡ c ∷ d ∷ [] → a ≡ c
+pair_im a b c d e = some-injective a c (ap (λ l. get_elem? l 0) e)
+
+pair_al : (a b c d : ChunkData) → a ∷ b ∷ [] ≡ c ∷ d ∷ [] → b ≡ d
+pair_al a b c d e = some-injective b d (ap (λ l. get_elem? l 1) e)
+
+-- ---- The turns of `StoreFrame`
+
+pub chunk_sized : (d s : List ℕ) (p n w h : ℕ) → s ≡ take n (drop p d) → is_bitstream (u32 d p) ≡ true
+    → u32 d (p + 4) ≤ 4294967286 → n ≡ 8 + (u32 d (p + 4) + u32 d (p + 4) % 2) → p + n ≤ length d
+    → (is_bitstream (u32 s 0) ≡ true → 13 ≤ length s)
+    → ((q : ℕ) (alph : Option Chunk) → RawAt s q alph → SizedAt (drop q s) w h)
+    → ChunkSized d p n w h
+chunk_sized d s p n w h cut tag small size fits long sized =
+    let z : p + 0 ≡ p = omega in
+    let t0 : u32 s 0 ≡ u32 d p = ap (λ l. u32 l 0) cut ∙ cut_u32 d p n 0 (omega (size)) ∙ ap (u32 d) z in
+    let l0 : u32 s 4 ≡ u32 d (p + 4) = ap (λ l. u32 l 4) cut ∙ cut_u32 d p n 4 (omega (size)) in
+    let len : length s ≡ n = ap (λ l. length l) cut ∙ length-take_of_le n (drop p d) (omega (length-drop p d, fits)) in
+    let bits : is_bitstream (u32 s 0) ≡ true = ap is_bitstream t0 ∙ tag in
+    let raw : RawAt s 0 None =
+        ( (omega (l0, len, size), omega (l0, small), inl (refl, refl)), bits, omega (long bits, len, size, l0) ) in
+    subst (λ l. RawAt l 0 None × SizedAt l w h) cut (raw, sized 0 None raw)
+
+pub turn_image : {d : List ℕ} {p p2 size image2 : ℕ} {f2 : Frame} {al : ChunkData} {status : ParseStatus}
+    → (f2.complete ≡ true → ChunkSized d p size f2.width f2.height)
+    → (1 ≤ al.size → AlphaAt d al × (al.offset + al.size ≡ p))
+    → f2.img_components ≡ record { offset = p; size = size } ∷ al ∷ [] → image2 ≡ 1 → GenuineTurn d p2 image2 f2 status
+turn_image {d} {p} {p2} {size} {image2} {f2} {al} img alpha comps one =
+    let g : Genuine d f2 = record {
+          of = λ c im2 al2 is.
+            let e = sym comps ∙ is in
+            let ei = pair_im (record { offset = p; size = size }) al im2 al2 e in
+            let ea = pair_al (record { offset = p; size = size }) al im2 al2 e in
+            ( subst (λ x. ChunkSized d x.offset x.size f2.width f2.height) ei (img c)
+            , subst (λ x. 1 ≤ x.size → AlphaOf d im2 x) ea
+                (subst (λ y. 1 ≤ al.size → AlphaOf d y al) ei (λ some. inr (alpha some))) ) } in
+    ( g
+    , λ ok. record { undone = λ z. absurd (omega (z, one)); alpha = λ z im2 al2 is some. absurd (omega (z, one)); whole = g } )
+
+pub turn_alpha : {d : List ℕ} {p p2 size image image2 : ℕ} {f f2 : Frame} {im al : ChunkData} {status : ParseStatus}
+    → Traced d p image f → f.img_components ≡ im ∷ al ∷ [] → f2.img_components ≡ im ∷ record { offset = p; size = size } ∷ []
+    → f2.complete ≡ f.complete → f2.width ≡ f.width → f2.height ≡ f.height → image2 ≡ image → (image ≢ 0 → im.offset < p)
+    → (status ≡ parse_ok → AlphaAt d (record { offset = p; size = size }) × (p + size ≡ p2))
+    → GenuineTurn d p2 image2 f2 status
+turn_alpha {d} {p} {p2} {size} {image} {image2} {f} {f2} {im} {al} T c1 c2 ec ew eh ei behind got =
+    let cd : ChunkData = record { offset = p; size = size } in
+    let g : (n : ℕ) → n ≡ image → Genuine d f2 = λ n en.
+        elim (zero_or n) [
+          inl z ↦ genuine_open d f2 (ec ∙ T.undone (sym en ∙ z))
+        | inr nz ↦ record {
+            of = λ c im2 al2 is.
+              let e = sym c2 ∙ is in
+              let e0 = pair_im im cd im2 al2 e in
+              let e1 = pair_al im cd im2 al2 e in
+              let old = (T.whole.of (sym ec ∙ c) im al c1).0 in
+              ( subst (λ x. ChunkSized d x.offset x.size f2.width f2.height) e0
+                  (subst (λ w. ChunkSized d im.offset im.size w f2.height) (sym ew)
+                    (subst (λ h. ChunkSized d im.offset im.size f.width h) (sym eh) old))
+              , λ some. inl
+                  (subst (λ x. im2.offset < x.offset) e1 (subst (λ x. x.offset < p) e0 (behind (λ z. absurd (omega (z, en, nz)))))) ) }
+        ] in
+    let whole = g image refl in
+    ( whole
+    , λ ok. record {
+        undone = λ z. ec ∙ T.undone (sym ei ∙ z);
+        alpha = λ z im2 al2 is some.
+          let e1 = pair_al im cd im2 al2 (sym c2 ∙ is) in
+          subst (λ x. AlphaAt d x × (x.offset + x.size ≡ p2)) e1 (got ok);
+        whole = whole } )
+  where
+    zero_or : (n : ℕ) → (n ≡ 0) ⊎ (1 ≤ n)
+    zero_or zero = inl refl
+    zero_or (suc n) = inr omega
+
+pub turn_same : {d : List ℕ} {p p2 image image2 : ℕ} {f f2 : Frame} {status : ParseStatus} → Traced d p image f → p2 ≡ p
+    → image2 ≡ image → f2 ≡ f → GenuineTurn d p2 image2 f2 status
+turn_same {d} {p} {p2} {image} {image2} {f} {f2} T ep ei ef =
+    let t : Traced d p2 image2 f2 =
+        subst (λ x. Traced d x image2 f2) (sym ep) (subst (λ x. Traced d p x f2) (sym ei) (subst (λ x. Traced d p image x) (sym ef) T)) in
+    (t.whole, λ ok. t)
+
+-- ---- What `WebPDemuxGetFrame` gives
+
+pub genuine_fragment : {d : List ℕ} {f : Frame} {it : Iter}
+    → (im : ChunkData) × (al : ChunkData) × (f.img_components ≡ im ∷ al ∷ [])
+      × (1 ≤ al.size → ((im.offset ≡ 0) × (im.size ≡ 0)) ⊎ (al.offset + al.size ≤ im.offset))
+    → Genuine d f → f.complete ≡ true
+    → FragmentOf f it.fragment_offset it.fragment_size → it.width ≡ f.width → it.height ≡ f.height → FrameSized d it
+genuine_fragment {d} {f} {it} R G done frag ew eh =
+    let p = it.fragment_offset in
+    let n = it.fragment_size in
+    let im = R.0 in
+    let al = R.1 in
+    let g = G.of done im al R.2 in
+    let c = take im.size (drop im.offset d) in
+    let e0 : frag.0 ≡ im = some-injective frag.0 im (sym frag.2 ∙ ap (λ l. get_elem? l 0) R.2) in
+    let e1 : frag.1 ≡ al = some-injective frag.1 al (sym frag.3 ∙ ap (λ l. get_elem? l 1) R.2) in
+    let p_is : p ≡ cond (ltb 0 al.size) al.offset im.offset =
+        frag.4 ∙ (λ j. cond (ltb 0 (e1 j).size) (e1 j).offset (e0 j).offset) in
+    let n_is : n ≡ im.size
+                + cond (ltb 0 al.size) (al.size + cond (ltb 0 im.offset) (im.offset - (al.offset + al.size)) 0) 0 =
+        frag.5
+          ∙ (λ j. (e0 j).size
+                + cond (ltb 0 (e1 j).size)
+                    ((e1 j).size + cond (ltb 0 (e0 j).offset) ((e0 j).offset - ((e1 j).offset + (e1 j).size)) 0) 0) in
+    let s = take n (drop p d) in
+    let sized : (q : ℕ) → c ≡ drop q s → SizedAt (drop q s) it.width it.height = λ q ec.
+        subst (λ l. SizedAt l it.width it.height) ec (ew ∙ g.0.1.0, eh ∙ g.0.1.1) in
+    let clen : length c ≤ im.size = grind (lengths) in
+    elim (size_or al.size) [
+      inl none ↦
+        let off : ltb 0 al.size ≡ false = ap (ltb 0) none in
+        let p0 : p ≡ im.offset = p_is ∙ ap (λ b. cond b al.offset im.offset) off in
+        let n0 : n ≡ im.size =
+            n_is ∙ ap (λ b. im.size + cond b (al.size + cond (ltb 0 im.offset) (im.offset - (al.offset + al.size)) 0) 0) off ∙ omega in
+        let ec : c ≡ s = λ j. take (sym n0 j) (drop (sym p0 j) d) in
+        (0, None, subst (λ l. RawAt l 0 None) ec g.0.0, sized 0 ec)
+    | inr some ↦
+        elim (g.1 some) [
+          inl after ↦
+            absurd
+              (elim (R.3 some) [
+                inl gone ↦ omega (gone.1, clen, g.0.0.0.0)
+              | inr before ↦ omega (before, after)
+              ])
+        | inr A ↦
+            let on : ltb 0 al.size ≡ true = positive al.size some in
+            let on2 : ltb 0 im.offset ≡ true = positive im.offset (omega (some, A.1)) in
+            let p0 : p ≡ al.offset = p_is ∙ ap (λ b. cond b al.offset im.offset) on in
+            let n0 : n ≡ im.size + (al.size + (im.offset - (al.offset + al.size))) =
+                n_is ∙ (λ j. im.size + cond (on j) (al.size + cond (on2 j) (im.offset - (al.offset + al.size)) 0) 0) in
+            let n1 : im.size ≡ n - al.size = omega (n0, A.1) in
+            let at : im.offset ≡ p + al.size = omega (p0, A.1) in
+            let ec : c ≡ drop al.size s =
+                (λ j. take (n1 j) (drop (at j) d)) ∙ ap (λ l. take (n - al.size) l) (sym (drop-drop al.size p d))
+                  ∙ sym (drop-take al.size n (drop p d)) in
+            let b0 : u32 c 0 ≡ u32 s al.size = ap (λ l. u32 l 0) ec ∙ u32_start s al.size in
+            let b4 : u32 c 4 ≡ u32 s (al.size + 4) = ap (λ l. u32 l 4) ec ∙ u32_drop s al.size 4 in
+            let len : length c ≡ length s - al.size = ap (λ l. length l) ec ∙ length-drop al.size s in
+            let z0 : p + 0 ≡ al.offset = omega (p0) in
+            let z4 : p + 4 ≡ al.offset + 4 = omega (p0) in
+            let t0 : u32 s 0 ≡ u32 d al.offset = cut_u32 d p n 0 (omega (n0, A.0.2)) ∙ ap (u32 d) z0 in
+            let t4 : u32 s 4 ≡ u32 d (al.offset + 4) = cut_u32 d p n 4 (omega (n0, A.0.2)) ∙ ap (u32 d) z4 in
+            ( al.size, Some (chunk_at s 0)
+            , ( ( omega (g.0.0.0.0, b4, len), omega (g.0.0.0.1, b4)
+                , inr (t0 ∙ A.0.0, omega (t4, A.0.1), omega (A.0.2, t4), refl) )
+              , sym (ap is_bitstream b0) ∙ g.0.0.1, omega (g.0.0.2, b4) )
+            , sized al.size ec )
+        ]
+    ]
+  where
+    positive : (n : ℕ) → 1 ≤ n → ltb 0 n ≡ true
+    positive n h = grind
+    size_or : (n : ℕ) → (n ≡ 0) ⊎ (1 ≤ n)
+    size_or zero = inl refl
+    size_or (suc n) = inr omega
