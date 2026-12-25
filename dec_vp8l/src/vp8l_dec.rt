@@ -316,7 +316,9 @@ pub fn vp8l_check_signature(data: &[u8]) -> bool
 
 /// `ReadImageInfo`
 fn read_image_info(br: &mut VP8LBitReader<'_>, width: &mut usize, height: &mut usize, has_alpha: &mut bool) -> bool
+    requires sound { specs.Sound br.old }
     ensures { specs.InfoRead br.old br.new width.new height.new has_alpha.new result }
+    ensures sound { specs.Upto 96 br.new }
     total_if { ⊤ }
 {
     if vp8l_read_bits(br, 8) != VP8L_MAGIC_BYTE {
@@ -357,9 +359,11 @@ pub fn vp8l_get_info(data: &[u8]) -> Option<(usize, usize, bool)>
 
 /// `GetCopyDistance`
 fn get_copy_distance(distance_symbol: usize, br: &mut VP8LBitReader<'_>) -> usize
+    requires sound { specs.Sound br.old }
     ensures { specs.PrefixRead distance_symbol br.old br.new result }
     ensures some { 1 ≤ result }
     ensures room { specs.PrefixRoom distance_symbol br.old br.new }
+    ensures sound { specs.Settled br.old br.new }
     total_if { ⊤ }
 {
     if distance_symbol < 4 {
@@ -372,9 +376,11 @@ fn get_copy_distance(distance_symbol: usize, br: &mut VP8LBitReader<'_>) -> usiz
 
 /// `GetCopyLength`
 fn get_copy_length(length_symbol: usize, br: &mut VP8LBitReader<'_>) -> usize
+    requires sound { specs.Sound br.old }
     ensures { specs.PrefixRead length_symbol br.old br.new result }
     ensures some { 1 ≤ result }
     ensures room { specs.PrefixRoom length_symbol br.old br.new }
+    ensures sound { specs.Settled br.old br.new }
     total_if { ⊤ }
 {
     // Length and distance prefixes are encoded the same way.
@@ -405,8 +411,10 @@ fn plane_code_to_distance(xsize: usize, plane_code: usize) -> usize
 /// to ReadSymbol, in order to pre-fetch enough bits.
 /// The C's `table` pointer is `table` and `table_pos`.
 fn read_symbol(table: &[HuffmanCode], table_pos: usize, br: &mut VP8LBitReader<'_>) -> usize
+    requires held { specs.Holds table.now table_pos }
     ensures { specs.SymbolRead table.now table_pos br.old br.new result }
     ensures frame { specs.SameWindow br.old br.new }
+    ensures cost { br.new.bit_pos ≤ br.old.bit_pos + 15 }
     total_if { ⊤ }
 {
     let mut pos = table_pos;
@@ -431,8 +439,10 @@ fn read_symbol(table: &[HuffmanCode], table_pos: usize, br: &mut VP8LBitReader<'
 /// `ReadSymbol(htree, br)` for a table of `tables`: `htree` is what the C has as the pointer
 /// `htree_group->htrees[..]`.
 fn read_symbol_at(tables: &HuffmanTables, htree: HTreeRef, br: &mut VP8LBitReader<'_>) -> usize
+    requires held { specs.HoldsAt tables.now htree }
     ensures { specs.SymbolReadAt tables.now htree br.old br.new result }
     ensures frame { specs.SameWindow br.old br.new }
+    ensures cost { br.new.bit_pos ≤ br.old.bit_pos + 15 }
     total_if { ⊤ }
 {
     read_symbol(&tables.segments[htree.segment].start, htree.offset, br)
@@ -454,7 +464,10 @@ const PACKED_NON_LITERAL_CODE: usize = 0;
 
 /// `ReadPackedSymbols`. `dst` is an offset in `data`.
 fn read_packed_symbols(group: &HTreeGroup, br: &mut VP8LBitReader<'_>, data: &mut [u32], dst: usize) -> usize
+    requires narrow { specs.NarrowTable group.now.packed_table }
     ensures { specs.PackedRead group.now.packed_table br.old br.new data.old data.new dst result }
+    ensures cost { (br.new.bit_pos ≤ br.old.bit_pos + 32) × (result ≢ 0 → br.new.bit_pos ≤ br.old.bit_pos + 15) }
+    ensures frame { (br.new.pos ≡ br.old.pos) × (br.new.buf.now ≡ br.old.buf.now) }
     total_if { ⊤ }
 {
     let val = (vp8l_prefetch_bits(br) as usize) & (HUFFMAN_PACKED_TABLE_SIZE - 1);
@@ -528,11 +541,14 @@ fn read_huffman_code_lengths(
     num_symbols: usize,
     code_lengths: &mut [usize],
 ) -> bool
+    requires sound { specs.Upto 96 dec.old.br }
+    requires short { specs.Shallow code_length_code_lengths.now }
     ensures {
         specs.LengthsRead code_length_code_lengths.now num_symbols dec.old.br dec.new.br code_lengths.old
             code_lengths.new result
     }
     ensures only { specs.OnlyRead dec.old dec.new }
+    ensures sound { specs.Upto 96 dec.new.br }
     total_if { ⊤ }
 {
     let mut ok = false;
@@ -624,6 +640,8 @@ fn read_huffman_code(
     code_lengths: &mut [usize],
     table: Option<&mut HuffmanTables>,
 ) -> usize
+    requires sound { specs.Sound dec.old.br }
+    requires few { alphabet_size ≤ 65536 }
     ensures {
         (code : _) (q : _) → specs.CodeAsked alphabet_size dec.old.br code q
         → specs.CodeRead alphabet_size dec.old.br dec.new.br code_lengths.new code q result
@@ -635,6 +653,12 @@ fn read_huffman_code(
         → specs.HeldNow 8 (take alphabet_size code_lengths.new) result t.new
     }
     ensures only { specs.OnlyRead dec.old dec.new }
+    ensures sound { specs.Upto 96 dec.new.br }
+    ensures kept {
+        result ≢ 0 → (t : _) → table ≡ Some t
+        → specs.HeldNow 8 (take alphabet_size code_lengths.new) result t.new
+          × specs.Accepted code_lengths.new alphabet_size
+    }
     total_if { ⊤ }
 {
     let mut ok: bool;
@@ -691,6 +715,8 @@ fn read_huffman_codes(
     color_cache_bits: usize,
     allow_recursion: bool,
 ) -> bool
+    requires sound { specs.Upto 96 dec.old.br }
+    requires cache { color_cache_bits ≤ 11 }
     ensures {
         allow_recursion ≡ false → (r : _) → specs.GroupsGiven color_cache_bits 1 dec.old.br r
         → specs.CodesHeld dec.old dec.new r result
@@ -705,6 +731,8 @@ fn read_huffman_codes(
     }
     ensures counted { result ≡ true → length dec.new.hdr.htree_groups ≡ dec.new.hdr.num_htree_groups }
     ensures slots { dec.new.next_transform ≡ dec.old.next_transform }
+    ensures sound { specs.Upto 96 dec.new.br }
+    ensures trees { result ≡ true → specs.SafeHdr dec.new.hdr }
     total_if { ⊤ }
 {
     let mut huffman_image: Vec<u32> = Vec::new();
@@ -770,6 +798,7 @@ fn read_huffman_codes(
             }
         }
 
+        prove! { specs.Named mapping num_htree_groups_max huffman_image dec.old.hdr.huffman_subsample_bits };
         if dec.br.eos {
             break 'error;
         }
@@ -819,6 +848,8 @@ pub fn read_huffman_codes_helper(
     huffman_tables: &mut HuffmanTables,
     htree_groups: &mut Vec<HTreeGroup>,
 ) -> bool
+    requires sound { specs.Upto 96 dec.old.br }
+    requires cache { color_cache_bits ≤ 11 }
     ensures {
         (mapping ≡ None → num_htree_groups ≡ num_htree_groups_max) → num_htree_groups ≤ num_htree_groups_max
         → specs.GroupsRead color_cache_bits num_htree_groups_max dec.old.br dec.new.br result
@@ -830,6 +861,11 @@ pub fn read_huffman_codes_helper(
     }
     ensures only { specs.OnlyRead dec.old dec.new }
     ensures counted { result ≡ true → length htree_groups.new ≡ num_htree_groups }
+    ensures sound { specs.Upto 96 dec.new.br }
+    ensures safe {
+        result ≡ true
+        → specs.SafeTo huffman_tables.new htree_groups.new (specs.listed (λ m. m.now) mapping) num_htree_groups_max
+    }
     total_if { ⊤ }
 {
     let mut ok = false;
@@ -1722,9 +1758,11 @@ fn decode_alpha_data(
     last_row: usize,
     alph_dec: &mut ALPHDecoder<'_>,
 ) -> bool
+    requires safe { specs.SafeDec 96 dec.old }
     ensures {
         specs.BytesAdvanced dec.old alph_dec.old data.old width height last_row dec.new alph_dec.new data.new result
     }
+    ensures safe { specs.SafeDec 96 dec.new }
     total_if { ⊤ }
 {
     let mut ok = true;
@@ -1742,6 +1780,7 @@ fn decode_alpha_data(
     'end: {
         'blocks: while !dec.br.eos && src < src_last {
             let htree_group = get_htree_group_for_pos(&dec.hdr, col, row);
+            prove! { specs.SafeAt dec.old.hdr.huffman_tables dec.old.hdr.htree_groups htree_group };
             // Beginning of a block or inside a block if we reached it through a
             // backward reference.
             let block_start = src;
@@ -1838,11 +1877,15 @@ fn decode_literals(
     src_ptr: &mut usize,
     col_ptr: &mut usize,
 )
+    requires sound { specs.Upto 79 br.old }
+    requires trees { specs.TreesTo tables.now htree_group.now.htrees 5 15 }
     ensures {
         specs.LiteralsRun tables.now htree_group.now code width mask src_last br.old data.old src_ptr.old col_ptr.old
             br.new data.new src_ptr.new col_ptr.new
     }
     ensures onward { src_ptr.old ≤ src_ptr.new }
+    ensures sound { specs.Upto 96 br.new }
+    ensures long { length data.new ≡ length data.old }
     total_if { ⊤ }
 {
     let mut code = code;
@@ -1898,6 +1941,7 @@ fn decode_image_data(
     last_row: usize,
     process_func: &mut ProcessRowsFunc<'_, '_>,
 ) -> bool
+    requires safe { specs.SafeDec 96 dec.old }
     ensures {
         specs.ImageDecoded dec.old process_func.old data.old width height last_row dec.new data.new result
     }
@@ -1910,6 +1954,8 @@ fn decode_image_data(
           result
     }
     ensures slots { dec.new.next_transform ≡ dec.old.next_transform }
+    ensures safe { specs.SafeDec 96 dec.new }
+    ensures long { length data.new ≡ length data.old }
     total_if { ⊤ }
 {
     let mut row = dec.last_pixel / width;
@@ -1943,6 +1989,7 @@ fn decode_image_data(
             if (col & mask) == 0 {
                 htree_group = get_htree_group_for_pos(&dec.hdr, col, row);
             }
+            prove! { specs.SafeAt dec.old.hdr.huffman_tables dec.old.hdr.htree_groups htree_group };
             if dec.hdr.htree_groups[htree_group].is_trivial_code {
                 data[src] = dec.hdr.htree_groups[htree_group].literal_arb;
                 code = 0;
@@ -1965,6 +2012,7 @@ fn decode_image_data(
                     );
                 }
             }
+            prove! { specs.Upto 96 dec.old.br × (advance_by_one ≡ false → specs.Upto 79 dec.old.br) };
             if advance_by_one {
                 // goto AdvanceByOne
             } else if code < NUM_LITERAL_CODES {
@@ -2028,6 +2076,7 @@ fn decode_image_data(
                 if (col & mask) != 0 {
                     htree_group = get_htree_group_for_pos(&dec.hdr, col, row);
                 }
+                prove! { specs.SafeAt dec.old.hdr.huffman_tables dec.old.hdr.htree_groups htree_group };
                 if has_color_cache {
                     'sync: while last_cached < src {
                         vp8l_color_cache_insert(&mut dec.hdr.color_cache, data[last_cached]);
@@ -2035,6 +2084,10 @@ fn decode_image_data(
                     }
                 }
                 shift_window_32b(dec, data, window_limit, &mut src, &mut last_cached, &mut src_end, &mut src_last);
+                prove! {
+                    specs.SafeDec 96 dec.old × (dec.old.hdr.color_cache_size ≡ args.dec.old.hdr.color_cache_size)
+                    × specs.SafeAt dec.old.hdr.huffman_tables dec.old.hdr.htree_groups htree_group
+                };
             } else if code < color_cache_limit {
                 // Color cache
                 let key = code - len_code_limit;
@@ -2051,6 +2104,10 @@ fn decode_image_data(
                 // Not reached
                 break 'error;
             }
+            prove! {
+                specs.SafeDec 96 dec.old × (dec.old.hdr.color_cache_size ≡ args.dec.old.hdr.color_cache_size)
+                × specs.SafeAt dec.old.hdr.huffman_tables dec.old.hdr.htree_groups htree_group
+            };
             if advance_by_one {
                 // AdvanceByOne:
                 src += 1;
@@ -2156,6 +2213,7 @@ fn expand_color_map(num_colors: usize, transform: &mut VP8LTransform) -> bool
 
 /// `ReadTransform`. Only 'xsize' can be modified (by COLOR_INDEXING_TRANSFORM).
 fn read_transform(xsize: &mut usize, ysize: usize, dec: &mut VP8LDecoder<'_>) -> bool
+    requires sound { specs.Upto 96 dec.old.br }
     ensures {
         (w0 : _) (acc : _) (seen : _) (fuel : _) (F : _) → specs.AfterMore dec.old ysize w0 xsize.old acc seen fuel F
         → specs.TransformRead dec.old ysize w0 acc seen fuel F dec.new xsize.new result
@@ -2163,6 +2221,7 @@ fn read_transform(xsize: &mut usize, ysize: usize, dec: &mut VP8LDecoder<'_>) ->
     ensures slots {
         result ≡ true → (dec.old.next_transform < 4) × (dec.new.next_transform ≡ dec.old.next_transform + 1)
     }
+    ensures sound { specs.Upto 96 dec.new.br }
     total_if { ⊤ }
 {
     let mut ok = true;
@@ -2324,6 +2383,7 @@ fn decode_image_stream(
     dec: &mut VP8LDecoder<'_>,
     decoded_data: Option<&mut Vec<u32>>,
 ) -> bool
+    requires sound { specs.Upto 96 dec.old.br }
     ensures {
         is_level0 ≡ false → (R : _) → specs.SubGiven dec.old xsize ysize R → specs.SubDone dec.old dec.new R result
           × (length R.0 ≡ xsize * ysize) × ((t : _) → decoded_data ≡ Some t → t.new ≡ R.0)
@@ -2334,6 +2394,9 @@ fn decode_image_stream(
     }
     ensures counted { is_level0 ≡ true → result ≡ true → specs.Counted dec.new.hdr }
     ensures slots { is_level0 ≡ false → dec.new.next_transform ≡ dec.old.next_transform }
+    ensures sound { specs.Upto 96 dec.new.br }
+    ensures ready { is_level0 ≡ true → result ≡ true → specs.SafeDec 96 dec.new }
+    ensures long { is_level0 ≡ false → result ≡ true → (t : _) → decoded_data ≡ Some t → length t.new ≡ xsize * ysize }
     total_if { ⊤ }
 {
     let mut ok = true;
@@ -2527,7 +2590,9 @@ fn extract_alpha_rows(
 /// `VP8LDecodeAlphaHeader`: Decodes image header for alpha data stored using lossless
 /// compression. Returns VP8_STATUS_OK on success, the reason for the failure otherwise.
 pub fn vp8l_decode_alpha_header<'a>(alph_dec: &mut ALPHDecoder<'a>, data: &'a [u8]) -> VP8StatusCode
+    requires safe { specs.AlphSafe alph_dec.old }
     ensures { specs.StreamStarted alph_dec.old data.now alph_dec.new result }
+    ensures safe { specs.AlphSafe alph_dec.new }
     total_if { ⊤ }
 {
     let mut ok: bool;
@@ -2589,7 +2654,9 @@ pub fn vp8l_decode_alpha_header<'a>(alph_dec: &mut ALPHDecoder<'a>, data: &'a [u
 /// `alph_dec.vp8l_dec` is moved out of `alph_dec` for the call and back after it, so that the
 /// decoder and the rest of `alph_dec` can be borrowed together.
 pub fn vp8l_decode_alpha_image_stream(alph_dec: &mut ALPHDecoder<'_>, last_row: usize) -> bool
+    requires safe { specs.AlphSafe alph_dec.old }
     ensures { specs.StreamAdvanced alph_dec.old alph_dec.new last_row result }
+    ensures safe { specs.AlphSafe alph_dec.new }
     total_if { ⊤ }
 {
     let mut dec = match alph_dec.vp8l_dec.take() {
@@ -2630,6 +2697,7 @@ pub fn vp8l_decode_alpha_image_stream(alph_dec: &mut ALPHDecoder<'_>, last_row: 
 /// `data` is `io->data` (with `io->data_size`).
 pub fn vp8l_decode_header<'a>(dec: &mut VP8LDecoder<'a>, data: &'a [u8], io: &mut VP8Io) -> bool
     ensures { specs.HeaderDone data.now dec.old dec.new io.new.width io.new.height result }
+    ensures ready { result ≡ true → specs.SafeDec 96 dec.new }
     total_if { ⊤ }
 {
     let mut width: usize = 0;
@@ -2663,6 +2731,7 @@ pub fn vp8l_decode_header<'a>(dec: &mut VP8LDecoder<'a>, data: &'a [u8], io: &mu
 /// `io` is `dec->io`, and `output` is `params->output` of `io->opaque`. What the C stores in
 /// `params->last_y` is `dec.last_out_row`.
 pub fn vp8l_decode_image(dec: &mut VP8LDecoder<'_>, io: &mut VP8Io, output: &mut WebPDecBuffer) -> bool
+    requires ready { specs.SafeDec 96 dec.old }
     ensures { specs.ImageResumed dec.old dec.new io.old.crop_bottom result }
     ensures made { specs.ImageMade dec.old dec.new io.old.width io.old.height result }
     ensures shown { specs.ImageShown dec.old io.old.width io.old.height output.old output.new }

@@ -1,0 +1,141 @@
+-- A lookup in a table that holds a prefix code takes at most 15 bits, whatever the window is.
+-- A complete code covers every window: some codeword starts it. So the entry that a lookup finds
+-- is one that the table's contract speaks of, and it takes the bits of that codeword. Nothing is
+-- asked of the stream.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, leb, length, ltb, refl, true, ℕ, ◌%◌,
+    ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use has_some
+from Rattle.webp_lemmas.specs.BitLaws use mod_mod_two_pow
+from Rattle.webp_lemmas.specs.HuffmanSort use Accepts
+from Rattle.webp_lemmas.specs.HuffmanTable use Decodes, lookup, lookup_long, lookup_short, lookup_single, rev_low, second
+from Rattle.webp_lemmas.specs.PrefixKeys use rev_bits, rev_bits_lt, rev_bits_rev_bits
+from Rattle.webp_lemmas.specs.PrefixKraft use first_code_suc_used, first_code_used, kraft_complete, used, used_zero
+from Rattle.webp_lemmas.specs.PrefixLaws use codeword_eq, count_eq_rank, fr_rank_of_get_elem, rank
+from Rattle.webp_spec.specs.Core use filter, range
+from Rattle.webp_spec.specs.Prefix use codeword, coded, count, first_code
+from native.Bits use two-pow-pos
+from native.List use get_elem?, get_or
+from native.Nat use div-div-eq-div-mul, mod-lt, pow-suc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The symbol of length `l` and rank `j`.
+pub ranked : (lens : List ℕ) (l j : ℕ) → j < count lens l
+    → (s : ℕ) × (get_or lens s 0 ≡ l) × (s < length lens) × (rank lens l s ≡ j)
+unfolding rank
+ranked lens l j small =
+    let p : ℕ → Bool = λ t. eqb (get_or lens t 0) l in
+    let some = has_some (filter p (range (length lens))) j (omega (small, count_eq_rank lens l)) in
+    let found = fr_rank_of_get_elem p (length lens) j some.0 some.1 in
+    (some.0, grind (found.0), found.1, found.2)
+
+-- The length at which the 15 bits `c` leave the code space in use.
+level : (lens : List ℕ) (c l k : ℕ) → l + k ≡ 15 → c / 2 ^ k < used lens l
+    → (l1 : ℕ) × (k1 : ℕ) × (l1 + k1 ≡ 15) × (1 ≤ l1) × (first_code lens l1 ≤ c / 2 ^ k1) × (c / 2 ^ k1 < used lens l1)
+level lens c zero k sum below = absurd (omega (below, used_zero lens))
+level lens c (suc l) k sum below =
+    let x = c / 2 ^ k in
+    let cases : (2 * used lens l ≤ x) ⊎ (x < 2 * used lens l) = omega in
+    elim cases [
+      inl from ↦ (suc l, k, sum, omega, omega (from, first_code_suc_used lens l), below)
+    | inr less ↦
+        let half : c / 2 ^ suc k ≡ x / 2 =
+            ap (λ n. c / n) (pow-suc 2 k) ∙ sym (div-div-eq-div-mul c (2 ^ k) 2) in
+        level lens c l (suc k) (omega (sum)) (omega (half, less))
+    ]
+
+-- Some codeword of a complete code starts the window `w`.
+pub covered : (lens : List ℕ) → used lens 15 ≡ 2 ^ 15 → (w : ℕ)
+    → (s : ℕ) × (1 ≤ get_or lens s 0) × (w % 2 ^ get_or lens s 0 ≡ rev_bits (get_or lens s 0) (codeword lens s))
+covered lens full w =
+    let v = w % 2 ^ 15 in
+    let small : v < 2 ^ 15 = mod-lt w (two-pow-pos 15) in
+    let c = rev_bits 15 v in
+    let whole : c / 2 ^ 0 < used lens 15 = omega (rev_bits_lt 15 v, full) in
+    let at = level lens c 15 0 refl whole in
+    let l = at.0 in
+    let k = at.1 in
+    let x = c / 2 ^ k in
+    let r = ranked lens l (x - first_code lens l) (omega (at.4, at.5, first_code_used lens l at.3)) in
+    let s = r.0 in
+    let code : codeword lens s ≡ x =
+        codeword_eq lens s r.2 ∙ ap (λ n. first_code lens n + rank lens n s) r.1 ∙ omega (r.3, at.4) in
+    let short : l ≤ 15 = omega (at.2) in
+    let ends : w % 2 ^ l ≡ rev_bits l x =
+        sym (mod_mod_two_pow w l 15 short)
+        ∙ ap (λ n. n % 2 ^ l) (sym (rev_bits_rev_bits 15 v small))
+        ∙ ap (λ n. rev_bits n c % 2 ^ l) (sym at.2)
+        ∙ rev_low l k c in
+    ( s
+    , omega (r.1, at.3)
+    , ap (λ n. w % 2 ^ n) r.1 ∙ ends ∙ ap (rev_bits l) (sym code) ∙ ap (λ n. rev_bits n (codeword lens s)) (sym r.1) )
+
+-- What a lookup takes: the bits of the root entry, or those of the root and of the entry it links to.
+abbrev pub Costs : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ → Type 0
+Costs B V root w =
+    ((B (w % 2 ^ root) ≤ root) × (B (w % 2 ^ root) ≤ 15))
+    ⊎ ((root < B (w % 2 ^ root)) × (1 ≤ B (second B V root w)) × (root + B (second B V root w) ≤ 15))
+
+costs_of : (B V : ℕ → ℕ) (root w s l : ℕ) → l ≤ 15 → ((root < B (w % 2 ^ root)) → root < l)
+    → lookup B V root w ≡ (s, l) → Costs B V root w
+costs_of B V root w s l short deep is =
+    let i = w % 2 ^ root in
+    let cases : (B i ≤ root) ⊎ (root < B i) = omega in
+    elim cases [
+      inl le ↦
+        let direct : ltb root (B i) ≡ false = grind (le) in
+        let bits : B i ≡ l =
+            sym (ap (λ t. (cond {A = ℕ × ℕ} t (V (second B V root w), root + B (second B V root w)) (V i, B i)).1) direct)
+            ∙ ap (λ p. p.1) is in
+        inl (le, omega (bits, short))
+    | inr lt ↦
+        let linked : ltb root (B i) ≡ true = grind (lt) in
+        let bits : root + B (second B V root w) ≡ l =
+            sym (ap (λ t. (cond {A = ℕ × ℕ} t (V (second B V root w), root + B (second B V root w)) (V i, B i)).1) linked)
+            ∙ ap (λ p. p.1) is in
+        inr (lt, omega (bits, deep lt), omega (bits, short))
+    ]
+
+-- Every lookup takes at most 15 bits.
+pub lookup_cost : (B V : ℕ → ℕ) (root : ℕ) (lens : List ℕ) → Accepts lens → Decodes B V root lens → (w : ℕ)
+    → Costs B V root w
+lookup_cost B V root lens ok table w =
+    elim ok.1 [
+      inl one ↦
+        let found = table.0 one.0 one.1 (w % 2 ^ root) (mod-lt w (two-pow-pos root)) in
+        inl (omega (found.0), omega (found.0))
+    | inr many ↦
+        let full = kraft_complete lens ok.0 many.1 in
+        let at = covered lens full.0 w in
+        let s = at.0 in
+        let l = get_or lens s 0 in
+        let key = rev_bits l (codeword lens s) in
+        let entries = table.1 many.0 s at.1 in
+        let depth : (l ≤ root) ⊎ (root < l) = omega in
+        elim depth [
+          inl short ↦
+            let entry = entries.0 short (w % 2 ^ root) (mod-lt w (two-pow-pos root))
+                (mod_mod_two_pow w l root short ∙ at.2) in
+            inl (omega (entry.0, short), omega (entry.0, ok.0 s))
+        | inr long ↦
+            costs_of B V root w s l (ok.0 s) (λ linked. long)
+              (lookup_long B V root l key s w long (entries.1 long) at.2)
+        ]
+    ]
+
+-- When no length is above `root`, the root entry is the symbol's.
+pub lookup_direct : (B V : ℕ → ℕ) (root : ℕ) (lens : List ℕ) → Accepts lens → Decodes B V root lens
+    → ((s : ℕ) → get_or lens s 0 ≤ root) → (w : ℕ) → B (w % 2 ^ root) ≤ root
+lookup_direct B V root lens ok table small w =
+    elim ok.1 [
+      inl one ↦ omega ((table.0 one.0 one.1 (w % 2 ^ root) (mod-lt w (two-pow-pos root))).0)
+    | inr many ↦
+        let full = kraft_complete lens ok.0 many.1 in
+        let at = covered lens full.0 w in
+        let s = at.0 in
+        let entry = (table.1 many.0 s at.1).0 (small s) (w % 2 ^ root) (mod-lt w (two-pow-pos root))
+            (mod_mod_two_pow w (get_or lens s 0) root (small s) ∙ at.2) in
+        omega (entry.0, small s)
+    ]

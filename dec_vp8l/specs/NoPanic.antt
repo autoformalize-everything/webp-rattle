@@ -1,0 +1,93 @@
+-- What keeps the lossless decoder's reader sound (`Sound` of utils_vp8l) on any data.
+--
+-- Between two refills the C moves `bit_pos` without a check. A refill leaves at most 64 bits
+-- used, or 32 fewer than before; a symbol takes at most 15 (`lookup_cost`), and a packed entry
+-- at most 32. So at the start of a turn of each loop at most 96 bits are used.
+
+from Rattle.dec_vp8l.specs.Shortcut use get_or_take
+from Rattle.dec_vp8l.specs.Symbol use TableAt
+from Rattle.utils_vp8l.specs.Huffman use bits_at, entry_of, value_at
+from Rattle.utils_vp8l.specs.NoPanic use Refilled, Sound
+from Rattle.utils_vp8l.types use bit_reader_utils-VP8LBitReader as BitReader
+from Rattle.utils_vp8l.types use huffman_utils-HTreeRef as HTreeRef
+from Rattle.utils_vp8l.types use huffman_utils-HuffmanCode as HuffmanCode
+from Rattle.utils_vp8l.types use huffman_utils-HuffmanTables as HuffmanTables
+from Rattle.utils_vp8l.types use huffman_utils-HuffmanTablesSegment as HuffmanTablesSegment
+from Rattle.webp_lemmas.specs.HuffmanCover use Costs, lookup_cost, lookup_direct
+from Rattle.webp_lemmas.specs.HuffmanSort use Accepts
+from Rattle.webp_lemmas.specs.HuffmanTable use second
+from RattleGenerated.Prelude use
+    List, Some, bit_and, inl, inr, length, refl, take, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.Bits use bit_and-two-pow-sub-one, two-pow-lt-two-pow
+from native.List use get_elem?, get_or
+from native.Nat use mod-eq_of_lt
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The next byte is in the buffer or at its end, and at most `n` bits are used.
+abbrev pub Upto : ℕ → BitReader → Type 0
+Upto n br = (br.pos ≤ length br.buf.now) × (br.bit_pos ≤ n)
+
+-- The reader is where it was, or a refill left it with at most 64 bits used.
+abbrev pub Settled : BitReader → BitReader → Type 0
+Settled old new = (new.pos ≤ length new.buf.now) × ((new.bit_pos ≤ 64) ⊎ (new.bit_pos ≤ old.bit_pos))
+
+-- No code length is above 7 (they are read with three bits each).
+abbrev pub Shallow : List ℕ → Type 0
+Shallow cl = (k : ℕ) → get_or cl k 0 ≤ 7
+
+-- The table that starts at `at` holds a code that the specification accepts.
+abbrev pub Holds : List HuffmanCode → ℕ → Type 0
+Holds table at = (lens : List ℕ) × Accepts lens × TableAt table at 8 lens
+
+abbrev pub HoldsAt : HuffmanTables → HTreeRef → Type 0
+HoldsAt tables htree =
+    (seg : HuffmanTablesSegment) × (get_elem? tables.segments htree.segment ≡ Some seg) × Holds seg.start htree.offset
+
+-- What `ReadSymbol` adds to `bit_pos`: the first entry's bits, or 8 and the second entry's.
+pub symbol_cost : (table : List HuffmanCode) (at w : ℕ) → Holds table at
+    → (e0 : HuffmanCode) → get_elem? table (at + bit_and w 255) ≡ Some e0
+    → (8 < e0.bits → (e1 : HuffmanCode) (m : ℕ) → e0.bits - 8 < 32 → m ≡ 1 * 2 ^ (e0.bits - 8) % 2 ^ 32 - 1
+        → get_elem? table (at + bit_and w 255 + (e0.value + bit_and (w / 2 ^ 8) m)) ≡ Some e1
+        → 8 + e1.bits ≤ 15)
+symbol_cost table at w holds e0 at0 linked e1 m small m_is at1 =
+    let B : ℕ → ℕ = λ i. bits_at table (at + i) in
+    let V : ℕ → ℕ = λ i. value_at table (at + i) in
+    let i = w % 2 ^ 8 in
+    let idx : bit_and w 255 ≡ i = bit_and-two-pow-sub-one 8 w in
+    let entry0 = entry_of table (at + bit_and w 255) e0 at0 in
+    let b0 : B i ≡ e0.bits = ap (λ j. bits_at table (at + j)) (sym idx) ∙ entry0.0 in
+    let v0 : V i ≡ e0.value = ap (λ j. value_at table (at + j)) (sym idx) ∙ entry0.1 in
+    let plain : 1 * 2 ^ (e0.bits - 8) ≡ 2 ^ (e0.bits - 8) = omega in
+    let one : 1 * 2 ^ (e0.bits - 8) % 2 ^ 32 ≡ 2 ^ (e0.bits - 8) =
+        ap (λ x. x % 2 ^ 32) plain ∙ mod-eq_of_lt (two-pow-lt-two-pow (e0.bits - 8) 32 small) in
+    let mask : bit_and (w / 2 ^ 8) m ≡ w / 2 ^ 8 % 2 ^ (e0.bits - 8) =
+        ap (λ x. bit_and (w / 2 ^ 8) x) (m_is ∙ ap (λ x. x - 1) one)
+        ∙ bit_and-two-pow-sub-one (e0.bits - 8) (w / 2 ^ 8) in
+    let sec : second B V 8 w ≡ bit_and w 255 + (e0.value + bit_and (w / 2 ^ 8) m) =
+        ap (λ b. i + V i + w / 2 ^ 8 % 2 ^ (b - 8)) b0
+        ∙ ap (λ v. i + v + w / 2 ^ 8 % 2 ^ (e0.bits - 8)) v0
+        ∙ ap (λ x. i + e0.value + x) (sym mask)
+        ∙ ap (λ j. j + e0.value + bit_and (w / 2 ^ 8) m) (sym idx)
+        ∙ omega in
+    let here : at + second B V 8 w ≡ at + bit_and w 255 + (e0.value + bit_and (w / 2 ^ 8) m) =
+        ap (λ x. at + x) sec ∙ omega in
+    let b1 : B (second B V 8 w) ≡ e1.bits =
+        ap (λ j. bits_at table j) here
+        ∙ (entry_of table (at + bit_and w 255 + (e0.value + bit_and (w / 2 ^ 8) m)) e1 at1).0 in
+    elim (lookup_cost B V 8 holds.0 holds.1 holds.2 w) [
+      inl direct ↦ absurd (omega (direct.0, b0, linked))
+    | inr deep ↦ omega (deep.2, b1)
+    ]
+
+-- The entry that the code lengths' reader takes from its table of seven bits.
+pub shallow_cost : (table : List HuffmanCode) (at w : ℕ) (cl : List ℕ) → Shallow cl → Accepts (take 19 cl)
+    → TableAt table at 7 (take 19 cl) → (p : HuffmanCode) → get_elem? table (at + bit_and w 127) ≡ Some p → p.bits ≤ 7
+shallow_cost table at w cl small ok held p is =
+    let B : ℕ → ℕ = λ i. bits_at table (at + i) in
+    let V : ℕ → ℕ = λ i. value_at table (at + i) in
+    let idx : bit_and w 127 ≡ w % 2 ^ 7 = bit_and-two-pow-sub-one 7 w in
+    let bits : B (w % 2 ^ 7) ≡ p.bits =
+        ap (λ j. bits_at table (at + j)) (sym idx) ∙ (entry_of table (at + bit_and w 127) p is).0 in
+    let short : (k : ℕ) → get_or (take 19 cl) k 0 ≤ 7 =
+        λ k. grind (get_or_take cl 19 k, small k) in
+    omega (bits, lookup_direct B V 7 (take 19 cl) ok held short w)
