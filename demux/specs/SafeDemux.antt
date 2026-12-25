@@ -1,0 +1,265 @@
+-- What the demuxer needs so as not to panic, on any data: its cursor stays in the file, and so do the frames and the chunks
+-- that it stores.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, None, Option, Some, [], inl, inr, length, refl, true, ℕ, ℤ, pos, ◌%◌, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌<ℤ◌, ◌⊎◌
+from Rattle.demux.types use
+    anim_decode-WebPAnimDecoder as Decoder, demux-WebPIterator as Iter,
+    demux-Chunk as Chunk, demux-ChunkData as ChunkData, demux-Frame as Frame, demux-MemBuffer as MemBuffer,
+    demux-WebPChunkIterator as ChunkIter, demux-WebPDemuxState as DemuxState, demux-WebPDemuxer as Demuxer
+from native.List use get_elem?, length-append
+from native.Nat use add-mul, div-add-mod, mul-le-mul_right
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub Held : MemBuffer → Type 0
+Held m = (m.start ≤ m.end) × (m.end ≤ m.riff_end) × (m.end ≤ length m.buf.now)
+
+abbrev pub parsing_header : DemuxState
+parsing_header = DemuxState.ParsingHeader
+
+abbrev pub demux_done : DemuxState
+demux_done = DemuxState.Done
+
+-- ---- The two image chunks of a frame, `im` with the bitstream and `al` with the alpha
+
+-- While they are stored: each in the first `n` bytes. The alpha chunk is before the image, or after it, or alone.
+abbrev pub PairIn : (n : ℕ) → ChunkData → ChunkData → Type 0
+PairIn n im al =
+    (im.offset + im.size ≤ n) × (al.offset + al.size ≤ n)
+    × (1 ≤ al.size
+       → ((im.offset ≡ 0) × (im.size ≡ 0)) ⊎ ((1 ≤ im.size) × (al.offset + al.size ≤ im.offset))
+         ⊎ ((1 ≤ im.size) × (im.offset < al.offset)))
+
+abbrev pub Placed : (n : ℕ) → Frame → Type 0
+Placed n f = (im al : ChunkData) × (f.img_components ≡ im ∷ al ∷ []) × PairIn n im al
+
+-- After the test that the alpha is before the image.
+abbrev pub PairReady : (n : ℕ) → ChunkData → ChunkData → Type 0
+PairReady n im al =
+    (im.offset + im.size ≤ n) × (al.offset + al.size ≤ n)
+    × (1 ≤ al.size → ((im.offset ≡ 0) × (im.size ≡ 0)) ⊎ (al.offset + al.size ≤ im.offset))
+
+abbrev pub ReadyFrame : (n : ℕ) → Frame → Type 0
+ReadyFrame n f = (im al : ChunkData) × (f.img_components ≡ im ∷ al ∷ []) × PairReady n im al
+
+-- That test.
+abbrev pub InOrder : Frame → Type 0
+InOrder f = (im al : ChunkData) → f.img_components ≡ im ∷ al ∷ [] → 1 ≤ al.size → 1 ≤ im.size → al.offset ≤ im.offset
+
+abbrev pub Sized : Frame → Type 0
+Sized f = (f.width ≤ 2 ^ 24) × (f.height ≤ 2 ^ 24) × (f.x_offset < 2 ^ 25) × (f.y_offset < 2 ^ 25)
+
+-- A frame that has its place in the canvas already, as `Frame::new` makes it and the 'ANMF' header fills it.
+abbrev pub EmptyFrame : Frame → Type 0
+EmptyFrame f = (im al : ChunkData) × (f.img_components ≡ im ∷ al ∷ []) × (im.offset ≡ 0) × (im.size ≡ 0) × (al.offset ≡ 0) × (al.size ≡ 0)
+
+-- ---- Lists of them
+
+abbrev pub Each : {A : Type 0} → (A → Type 0) → List A → Type 0
+Each {A} P l = (i : ℕ) (x : A) → get_elem? l i ≡ Some x → P x
+
+pub each_nil : {A : Type 0} (P : A → Type 0) (l : List A) → l ≡ [] → Each P l
+each_nil P l is i x at = absurd (grind (is, at))
+
+pub each_push : {A : Type 0} (P : A → Type 0) (l l' : List A) (y : A) → l' ≡ l ++ (y ∷ []) → Each P l → P y → Each P l'
+each_push {A} P l l' y is all one i x at = go l i all (ap (λ z. get_elem? z i) (sym is) ∙ at)
+  where
+    go : (l : List A) (i : ℕ) → Each P l → get_elem? (l ++ (y ∷ [])) i ≡ Some x → P x
+    go [] zero all at = subst (λ z. P z) (grind (at)) one
+    go [] (suc i) all at = absurd (grind (at))
+    go (a ∷ r) zero all at = all zero x at
+    go (a ∷ r) (suc i) all at = go r i (λ j z h. all (suc j) z h) at
+
+abbrev pub ChunkIn : (n : ℕ) → Chunk → Type 0
+ChunkIn n c = (8 ≤ c.data.size) × (c.data.offset + c.data.size ≤ n)
+
+-- While the file is parsed.
+abbrev pub Stocked : Demuxer → Type 0
+Stocked d =
+    Each (λ f. Placed (length d.mem.buf.now) f × Sized f) d.frames × Each (λ c. ChunkIn (length d.mem.buf.now) c) d.chunks
+    × (d.num_frames ≤ length d.frames)
+
+abbrev pub Parsing : Demuxer → Type 0
+Parsing d = Held d.mem × Stocked d
+
+-- A demuxer that was handed out.
+abbrev pub Browsable : Demuxer → Type 0
+Browsable d =
+    Each (λ f. ReadyFrame (length d.mem.buf.now) f × Sized f) d.frames × Each (λ c. ChunkIn (length d.mem.buf.now) c) d.chunks
+
+-- A frame lies in a canvas of `W` x `H` pixels, and it is not empty.
+abbrev pub FrameFits : (W H : ℤ) → Frame → Type 0
+FrameFits W H f =
+    (1 ≤ f.width) × (1 ≤ f.height) × (pos (f.x_offset + f.width) ≤ℤ W) × (pos (f.y_offset + f.height) ≤ℤ H)
+
+abbrev pub AllFit : Demuxer → Type 0
+AllFit d = Each (λ f. FrameFits d.canvas_width d.canvas_height f) d.frames
+
+abbrev pub FitsTo : (W H : ℤ) → List Frame → ℕ → Type 0
+FitsTo W H l n = (k : ℕ) (f : Frame) → k < n → get_elem? l k ≡ Some f → FrameFits W H f
+
+-- The one frame of a still image without a 'VP8X' chunk: the canvas has its size.
+abbrev pub Alone : Demuxer → Type 0
+Alone d =
+    pos 0 <ℤ d.canvas_width
+    → Each (λ f. (f.x_offset ≡ 0) × (f.y_offset ≡ 0) × (d.canvas_width ≡ pos f.width) × (d.canvas_height ≡ pos f.height)) d.frames
+
+abbrev pub CanvasSmall : Demuxer → Type 0
+CanvasSmall d = (d.canvas_width ≤ℤ pos (2 ^ 24)) × (d.canvas_height ≤ℤ pos (2 ^ 24))
+
+abbrev pub CanvasWide : Demuxer → Type 0
+CanvasWide d = (pos 0 <ℤ d.canvas_width) × (pos 0 <ℤ d.canvas_height)
+
+-- An iterator that `set_chunk` filled.
+abbrev pub ChunkIterIn : Demuxer → ChunkIter → Type 0
+ChunkIterIn d it =
+    (8 ≤ it.chunk_offset) × (it.chunk_offset + it.chunk_size ≤ length d.mem.buf.now) × (it.chunk_num ≤ length d.chunks)
+
+pub ready_of : (n : ℕ) (f : Frame) → Placed n f → InOrder f → ReadyFrame n f
+ready_of n f P O =
+    ( P.0, P.1, P.2
+    , ( P.3.0, P.3.1
+      , (λ some.
+        elim (P.3.2 some) [
+          inl none ↦ inl none
+        | inr more ↦ elim more [ inl a ↦ inr a.1 | inr b ↦ absurd (omega (O P.0 P.1 P.2 some b.0, b.1)) ]
+        ]) ) )
+
+-- ---- The loops
+
+-- `StoreFrame` before a turn: no image yet, and the alpha chunk, if any, ends before the cursor. After the image, both do.
+abbrev pub StoredSoFar : List ℕ → (p alpha image : ℕ) → Frame → Type 0
+StoredSoFar d p alpha image f =
+    Placed p f × Sized f
+    × (image ≡ 0 → (im al : ChunkData) → f.img_components ≡ im ∷ al ∷ [] → (im.offset ≡ 0) × (im.size ≡ 0))
+    × (alpha ≡ 0 → (im al : ChunkData) → f.img_components ≡ im ∷ al ∷ [] → (al.offset ≡ 0) × (al.size ≡ 0))
+    × (image ≢ 0 → (im al : ChunkData) → f.img_components ≡ im ∷ al ∷ [] → 1 ≤ im.size)
+
+abbrev pub OrderedTo : List Frame → ℕ → Type 0
+OrderedTo l n = (k : ℕ) (f : Frame) → k < n → get_elem? l k ≡ Some f → InOrder f
+
+-- ---- What a function leaves of a demuxer
+
+pub parsing_as : (d d' : Demuxer) → d' ≡ d → Parsing d → Parsing d'
+parsing_as d d' e P = subst (λ x. Parsing x) (sym e) P
+
+-- The cursor moved, in the same file.
+pub parsing_moved : (d d' : Demuxer) → Held d'.mem → d'.mem.buf ≡ d.mem.buf → d'.frames ≡ d.frames → d'.chunks ≡ d.chunks
+    → d'.num_frames ≡ d.num_frames → Parsing d → Parsing d'
+parsing_moved d d' H eb ef ec en P =
+    let n : length d.mem.buf.now ≡ length d'.mem.buf.now = ap (λ b. length b.now) (sym eb) in
+    ( H
+    , ( subst (λ l. Each (λ f. Placed (length d'.mem.buf.now) f × Sized f) l) (sym ef)
+          (subst (λ k. Each (λ f. Placed k f × Sized f) d.frames) n P.1.0)
+      , subst (λ l. Each (λ c. ChunkIn (length d'.mem.buf.now) c) l) (sym ec)
+          (subst (λ k. Each (λ c. ChunkIn k c) d.chunks) n P.1.1)
+      , subst (λ l. d'.num_frames ≤ length l) (sym ef) (subst (λ k. k ≤ length d.frames) (sym en) P.1.2) ) )
+
+pub parsing_chunk : (d d' : Demuxer) (c : Chunk) → d'.mem ≡ d.mem → d'.frames ≡ d.frames → d'.num_frames ≡ d.num_frames
+    → d'.chunks ≡ d.chunks ++ (c ∷ []) → ChunkIn (length d.mem.buf.now) c → Parsing d → Parsing d'
+parsing_chunk d d' c em ef en ec one P =
+    ( subst (λ m. Held m) (sym em) P.0
+    , ( subst (λ m. Each (λ f. Placed (length m.buf.now) f × Sized f) d'.frames) (sym em)
+          (subst (λ l. Each (λ f. Placed (length d.mem.buf.now) f × Sized f) l) (sym ef) P.1.0)
+      , subst (λ m. Each (λ c. ChunkIn (length m.buf.now) c) d'.chunks) (sym em)
+          (each_push (λ c. ChunkIn (length d.mem.buf.now) c) d.chunks d'.chunks c ec P.1.1 one)
+      , subst (λ l. d'.num_frames ≤ length l) (sym ef) (subst (λ k. k ≤ length d.frames) (sym en) P.1.2) ) )
+
+pub parsing_frame : (d d' : Demuxer) (f : Frame) → Held d'.mem → d'.mem.buf ≡ d.mem.buf → d'.frames ≡ d.frames ++ (f ∷ [])
+    → d'.chunks ≡ d.chunks → d'.num_frames ≤ d.num_frames + 1 → Placed (length d.mem.buf.now) f → Sized f → Parsing d
+    → Parsing d'
+parsing_frame d d' f H eb ef ec en one two P =
+    let n : length d.mem.buf.now ≡ length d'.mem.buf.now = ap (λ b. length b.now) (sym eb) in
+    ( H
+    , ( subst (λ k. Each (λ f. Placed k f × Sized f) d'.frames) n
+          (each_push (λ f. Placed (length d.mem.buf.now) f × Sized f) d.frames d'.frames f ef P.1.0 (one, two))
+      , subst (λ l. Each (λ c. ChunkIn (length d'.mem.buf.now) c) l) (sym ec)
+          (subst (λ k. Each (λ c. ChunkIn k c) d.chunks) n P.1.1)
+      , (let g : length d'.frames ≡ length d.frames + 1 = ap (λ l. length l) ef ∙ length-append d.frames (f ∷ []) in
+         omega (g, en, P.1.2)) ) )
+
+-- ---- The animation decoder
+
+-- The iterator of a frame in the canvas.
+abbrev pub IterFits : (W H : ℕ) → Iter → Type 0
+IterFits W H it = (1 ≤ it.width) × (1 ≤ it.height) × (it.x_offset + it.width ≤ W) × (it.y_offset + it.height ≤ H)
+
+-- What `WebPAnimDecoderNew` gives, and what `WebPAnimDecoderGetNext` needs.
+abbrev pub Playable : Decoder → Type 0
+Playable a =
+    Browsable a.demux × AllFit a.demux
+    × (a.demux.canvas_width ≡ pos a.info.canvas_width) × (a.demux.canvas_height ≡ pos a.info.canvas_height)
+    × (a.info.canvas_width ≤ 2 ^ 24) × (a.info.canvas_height ≤ 2 ^ 24)
+    × (length a.curr_frame ≡ a.info.canvas_width * a.info.canvas_height * 4)
+    × (length a.prev_frame_disposed ≡ a.info.canvas_width * a.info.canvas_height * 4)
+    × (a.prev_iter.x_offset + a.prev_iter.width ≤ 2 ^ 24) × (a.prev_iter.y_offset + a.prev_iter.height ≤ 2 ^ 24)
+
+-- ---- From the loops to the lists
+
+pub in_list : {A : Type 0} (l : List A) (i : ℕ) (x : A) → get_elem? l i ≡ Some x → i < length l
+in_list [] i x at = absurd (grind (at))
+in_list (a ∷ r) zero x at = grind
+in_list (a ∷ r) (suc i) x at = let h : i < length r = in_list r i x (grind (at)) in grind (h)
+
+pub ordered_all : (l : List Frame) (n : ℕ) → length l ≤ n → OrderedTo l n → Each InOrder l
+ordered_all l n all inv k f at = inv k f (let h = in_list l k f at in omega (h, all)) at
+
+pub fits_all : (W H : ℤ) (l : List Frame) (n : ℕ) → length l ≤ n → FitsTo W H l n → Each (λ f. FrameFits W H f) l
+fits_all W H l n all inv k f at = inv k f (let h = in_list l k f at in omega (h, all)) at
+
+pub alone_fits : (d : Demuxer) → pos 0 <ℤ d.canvas_width → pos 0 <ℤ d.canvas_height → Alone d → AllFit d
+alone_fits d w h A i f at =
+    let a = A w i f at in
+    ( grind (a.2, w), grind (a.3, h), grind (a.0, a.2), grind (a.1, a.3) )
+
+-- ---- Arithmetic of the blending and the canvas
+
+pub sum_le : (a b c d : ℕ) → a ≤ c → b ≤ d → a + b ≤ c + d
+sum_le a b c d x y = omega (x, y)
+
+-- `blend_unscaled * scale` fits in 32 bits.
+pub scaled_small : (sc a dc b s u : ℕ) → sc ≤ 255 → dc ≤ 255 → u ≡ sc * a + dc * b → (a + b) * s ≤ 2 ^ 24 → u * s < 2 ^ 32
+scaled_small sc a dc b s u hs hd e h =
+    let p : sc * a ≤ 255 * a = mul-le-mul_right a hs in
+    let q : dc * b ≤ 255 * b = mul-le-mul_right b hd in
+    let r : u ≤ 255 * (a + b) = omega (e, p, q) in
+    let t : u * s ≤ 255 * (a + b) * s = mul-le-mul_right s r in
+    let v : 255 * (a + b) * s ≡ 255 * ((a + b) * s) = grind in
+    omega (t, v, h)
+
+pub alpha_sum : (a b : ℕ) → a ≤ 255 → b ≤ 255 → a + b * (256 - a) / 256 < 256
+alpha_sum a b ha hb =
+    let p : b * (256 - a) ≤ 255 * (256 - a) = mul-le-mul_right (256 - a) hb in
+    omega (p, ha)
+
+pub scale_fits : (m n : ℕ) → m * (n / m) ≤ n
+scale_fits m n = omega (div-add-mod n m)
+
+-- Rows `y` to `y + h` of a canvas of `W` x `H` pixels.
+pub rows_in : (W H y h n : ℕ) → y + h ≤ H → n ≡ W * H * 4 → y * (W * 4) + h * (W * 4) ≤ n
+rows_in W H y h n fits e =
+    let p : (y + h) * (W * 4) ≤ H * (W * 4) = mul-le-mul_right (W * 4) fits in
+    let q : (y + h) * (W * 4) ≡ y * (W * 4) + h * (W * 4) = add-mul y h (W * 4) in
+    let r : H * (W * 4) ≡ W * H * 4 = grind in
+    omega (p, q, r, e)
+
+pub blend_small : (a b f m s : ℕ) → a ≤ 255 → b ≤ 255 → f ≡ b * (256 - a) / 256 % 256 → m ≡ (a + f) % 256
+    → s ≡ 16777216 / m → (a + f) * s ≤ 2 ^ 24
+blend_small a b f m s ha hb ef em es =
+    let g : f ≡ b * (256 - a) / 256 = omega (alpha_sum a b ha hb, ef) in
+    let e : m ≡ a + f = omega (alpha_sum a b ha hb, g, em) in
+    subst (λ t. t * s ≤ 2 ^ 24) e (subst (λ t. m * t ≤ 2 ^ 24) (sym es) (scale_fits m 16777216))
+
+-- ---- The demuxer of a raw image
+
+pub one_frame : (P : Frame → Type 0) (l : List Frame) (f : Frame) → l ≡ [] ++ (f ∷ []) → P f → Each P l
+one_frame P l f e h = each_push P [] l f e (each_nil P [] refl) h
+
+pub raw_ready : (n k : ℕ) (f g : Frame) → EmptyFrame f → k ≤ n
+    → ((im al : ChunkData) → f.img_components ≡ im ∷ al ∷ [] → g.img_components ≡ record { offset = 0; size = k } ∷ al ∷ [])
+    → ReadyFrame n g
+raw_ready n k f g E le set =
+    ( record { offset = 0; size = k }, E.1, set E.0 E.1 E.2, (omega (le), omega (E.5, E.6), (λ some. absurd (omega (some, E.6)))) )
+
+pub raw_fits : (W H : ℤ) (f : Frame) → W ≡ pos f.width → H ≡ pos f.height → f.x_offset ≡ 0 → f.y_offset ≡ 0 → 1 ≤ f.width → 1 ≤ f.height
+    → FrameFits W H f
+raw_fits W H f ew eh ex ey hw hh = (hw, hh, grind (ew, ex), grind (eh, ey))
