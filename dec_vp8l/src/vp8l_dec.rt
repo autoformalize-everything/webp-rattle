@@ -742,6 +742,7 @@ fn read_huffman_codes(
     ensures sound { specs.Upto 96 dec.new.br }
     ensures trees { result ≡ true → specs.SafeHdr dec.new.hdr }
     ensures blocks { dec.new.hdr.huffman_subsample_bits ≤ 9 }
+    ensures kept { dec.new.transforms ≡ dec.old.transforms }
     total_if { ⊤ }
 {
     let mut huffman_image: Vec<u32> = Vec::new();
@@ -1025,6 +1026,8 @@ fn emit_rows(
     out_pos: usize,
     out_stride: usize,
 ) -> usize
+    requires src_room { specs.Strided (length data.now) row_in mb_h in_stride mb_w }
+    requires dst_room { specs.Strided (length out.old) out_pos mb_h out_stride (4 * mb_w) }
     ensures {
         (result ≡ mb_h)
         × (length out.new ≡ length out.old)
@@ -1112,6 +1115,8 @@ fn call_process_func(
     row: usize,
     wait_for_biggest_batch: bool,
 )
+    requires working { (last : _) × (row ≤ last) × specs.Working process_func.old dec.old (length data.old) last }
+    requires rows { specs.Callable process_func.old dec.old row }
     ensures {
         specs.Passed dec.old.transforms dec.old.next_transform dec.old.width dec.old.argb_cache data.old data.new
     }
@@ -1134,6 +1139,7 @@ fn call_process_func(
     ensures alpha {
         specs.CalledAlpha dec.old dec.new row wait_for_biggest_batch data.old data.new process_func.old process_func.new
     }
+    ensures working { (last : _) → specs.Working process_func.old dec.old (length data.old) last → specs.Working process_func.new dec.new (length data.new) last }
     total_if { ⊤ }
 {
     match process_func {
@@ -1149,10 +1155,13 @@ fn call_process_func(
 
 /// `ApplyInverseTransforms`. `rows` is an offset in `data` (the decoder's `pixels`).
 fn apply_inverse_transforms(dec: &VP8LDecoder<'_>, data: &mut [u32], start_row: usize, num_rows: usize, rows: usize)
+    requires piped { (w0 : _) × specs.Piped dec.now w0 (length data.old) }
+    requires rows { (1 ≤ num_rows) × (num_rows ≤ 16) × (start_row + num_rows ≤ dec.now.height) × (rows + num_rows * dec.now.width ≤ length data.old) }
     ensures {
         specs.Inverted dec.now.transforms dec.now.next_transform dec.now.width start_row num_rows rows
           dec.now.argb_cache data.old data.new
     }
+    ensures long { length data.new ≡ length data.old }
     total_if { ⊤ }
 {
     let mut n = dec.next_transform;
@@ -1210,6 +1219,9 @@ fn process_rows(
     row: usize,
     wait_for_biggest_batch: bool,
 )
+    requires piped { specs.Piped dec.old io.old.width (length data.old) }
+    requires batch { specs.Batch dec.old row }
+    requires shown { specs.Shown io.old output.old dec.old.height dec.old.last_row dec.old.last_out_row }
     ensures {
         specs.RowsProcessed dec.old.transforms dec.old.next_transform dec.old.width dec.old.window_start_row
           dec.old.argb_cache dec.old.last_row row wait_for_biggest_batch dec.new.last_row data.old data.new
@@ -1225,6 +1237,8 @@ fn process_rows(
         × (dec.new.argb_cache ≡ dec.old.argb_cache) × (dec.new.next_transform ≡ dec.old.next_transform)
         × (dec.new.transforms ≡ dec.old.transforms) × (dec.new.status ≡ dec.old.status)
     }
+    ensures shown { specs.Shown io.new output.new dec.new.height dec.new.last_row dec.new.last_out_row }
+    ensures long { length data.new ≡ length data.old }
     total_if { ⊤ }
 {
     let rows = get_window_row_offset(dec, dec.last_row);
@@ -1300,6 +1314,9 @@ fn is_8b_optimizable(hdr: &VP8LMetadata) -> bool
 
 /// `AlphaApplyFilter`. `out` is an offset in `alph_dec.output`.
 fn alpha_apply_filter(alph_dec: &mut ALPHDecoder<'_>, first_row: usize, last_row: usize, out: usize, stride: usize)
+    requires wide { 1 ≤ stride }
+    requires room { out + (last_row - first_row) * stride ≤ length alph_dec.old.output }
+    requires above { specs.PrevRoom alph_dec.old.prev_line (length alph_dec.old.output) stride }
     ensures {
         specs.FilterApplied (specs.method alph_dec.old.filter) stride first_row last_row out alph_dec.old.prev_line
           alph_dec.new.prev_line alph_dec.old.output alph_dec.new.output
@@ -1307,6 +1324,9 @@ fn alpha_apply_filter(alph_dec: &mut ALPHDecoder<'_>, first_row: usize, last_row
     ensures frame {
         alph_dec.new ≡ record (alph_dec.old) { output = alph_dec.new.output; prev_line = alph_dec.new.prev_line }
     }
+    ensures long { length alph_dec.new.output ≡ length alph_dec.old.output }
+    ensures above { specs.PrevRoom alph_dec.new.prev_line (length alph_dec.new.output) stride }
+    ensures last { first_row < last_row → ((specs.method alph_dec.old.filter ≡ 0) × (alph_dec.new.prev_line ≡ alph_dec.old.prev_line)) ⊎ ((specs.method alph_dec.old.filter ≢ 0) × (alph_dec.new.prev_line ≡ Some (out + (last_row - 1 - first_row) * stride))) }
     total_if { ⊤ }
 {
     match alph_dec.filter {
@@ -1331,7 +1351,15 @@ fn extract_paletted_alpha_rows(
     alph_dec: &mut ALPHDecoder<'_>,
     last_row: usize,
 )
+    requires paletted { specs.Paletted dec.old alph_dec.old.io.width (length data.now) }
+    requires rows_in { specs.RowsIn dec.old last_row }
+    requires plane { specs.PlaneAt alph_dec.old dec.old.last_row }
+    requires fits { specs.LastFits alph_dec.old last_row }
+    requires even { dec.old.last_out_row ≡ dec.old.last_row }
     ensures { specs.PalettedExtracted dec.old dec.new alph_dec.old alph_dec.new data.now last_row }
+    ensures plane { specs.PlaneAt alph_dec.new dec.new.last_row }
+    ensures even { dec.new.last_out_row ≡ dec.new.last_row }
+    ensures same { (alph_dec.new.min_needed_row ≡ alph_dec.old.min_needed_row) × (alph_dec.new.num_output_rows ≡ alph_dec.old.num_output_rows) × (alph_dec.new.io ≡ alph_dec.old.io) × (alph_dec.new.filter ≡ alph_dec.old.filter) }
     total_if { ⊤ }
 {
     // For horizontal, vertical and gradient filtering, we need to decode the part
@@ -1965,6 +1993,7 @@ fn decode_image_data(
     ensures slots { dec.new.next_transform ≡ dec.old.next_transform }
     ensures safe { specs.SafeDec 96 dec.new }
     ensures long { length data.new ≡ length data.old }
+    ensures kept { dec.new.transforms ≡ dec.old.transforms }
     total_if { ⊤ }
 {
     let mut row = dec.last_pixel / width;
@@ -2197,6 +2226,7 @@ fn set_color_map_byte(map: &mut [u32], i: usize, value: u32)
 /// the total possible bundled values, and not just the num_colors.
 fn expand_color_map(num_colors: usize, transform: &mut VP8LTransform) -> bool
     ensures { specs.MapExpanded num_colors transform.old transform.new result }
+    ensures sized { (length transform.new.«data» ≡ 2 ^ (8 / 2 ^ transform.old.bits)) × (transform.new ≡ record transform.old { «data» = transform.new.«data» }) }
     total_if { ⊤ }
 {
     let mut i: usize;
@@ -2235,6 +2265,7 @@ fn read_transform(xsize: &mut usize, ysize: usize, dec: &mut VP8LDecoder<'_>) ->
     ensures sound { specs.Upto 96 dec.new.br }
     ensures narrower { xsize.new ≤ xsize.old }
     ensures blocks { dec.new.hdr.huffman_subsample_bits ≤ 9 }
+    ensures valid { result ≡ true → 1 ≤ xsize.old → 1 ≤ ysize → (w0 : _) → xsize.old ≤ w0 → specs.Valid dec.old.transforms dec.old.next_transform ysize w0 xsize.old → specs.Valid dec.new.transforms dec.new.next_transform ysize w0 xsize.new × (1 ≤ xsize.new) }
     total_if { ⊤ }
 {
     let mut ok = true;
@@ -2416,6 +2447,8 @@ fn decode_image_stream(
     ensures ready { is_level0 ≡ true → result ≡ true → specs.SafeDec 96 dec.new }
     ensures long { is_level0 ≡ false → result ≡ true → (t : _) → decoded_data ≡ Some t → length t.new ≡ xsize * ysize }
     ensures blocks { dec.new.hdr.huffman_subsample_bits ≤ 9 }
+    ensures kept { is_level0 ≡ false → dec.new.transforms ≡ dec.old.transforms }
+    ensures valid { is_level0 ≡ true → result ≡ true → dec.old.next_transform ≡ 0 → 1 ≤ xsize → 1 ≤ ysize → specs.Valid dec.new.transforms dec.new.next_transform ysize xsize dec.new.width × (1 ≤ dec.new.width) × (dec.new.width ≤ xsize) × (dec.new.height ≡ ysize) }
     total_if { ⊤ }
 {
     let mut ok = true;
@@ -2563,6 +2596,10 @@ fn extract_alpha_rows(
     last_row: usize,
     wait_for_biggest_batch: bool,
 )
+    requires piped { specs.Piped dec.old alph_dec.old.io.width (length data.old) }
+    requires rows_in { specs.RowsIn dec.old last_row }
+    requires plane { specs.PlaneAt alph_dec.old dec.old.last_row }
+    requires fits { specs.LastFits alph_dec.old last_row }
     ensures {
         specs.Passed dec.old.transforms dec.old.next_transform dec.old.width dec.old.argb_cache data.old data.new
     }
@@ -2577,6 +2614,9 @@ fn extract_alpha_rows(
     ensures alpha {
         specs.AlphaExtracted dec.old dec.new alph_dec.old alph_dec.new data.old data.new last_row wait_for_biggest_batch
     }
+    ensures plane { specs.PlaneAt alph_dec.new dec.new.last_row }
+    ensures long { length data.new ≡ length data.old }
+    ensures same { (alph_dec.new.min_needed_row ≡ alph_dec.old.min_needed_row) × (alph_dec.new.num_output_rows ≡ alph_dec.old.num_output_rows) × (alph_dec.new.io ≡ alph_dec.old.io) × (alph_dec.new.filter ≡ alph_dec.old.filter) }
     total_if { ⊤ }
 {
     let mut cur_row = dec.last_row;

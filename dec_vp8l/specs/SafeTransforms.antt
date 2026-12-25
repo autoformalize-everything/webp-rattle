@@ -1,0 +1,156 @@
+-- The transforms that `ReadTransform` stores are valid, on any data: each one's own data covers every row of the
+-- image, and none is wider than the final image. (Which transforms they are is said by ReadTransforms.antt, where the
+-- specification reads the stream; here nothing is asked of the stream.)
+
+from RattleGenerated.Prelude use List, None, Option, Some, inl, inr, length, refl, ℕ, ⊤, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.dsp_lossless.types use lossless-VP8LImageTransformType as Kind
+from Rattle.dsp_lossless.types use lossless-VP8LTransform as PortTransform
+from Rattle.dsp_lossless.specs.Safe use Invertible, Mapped, RowsRoom, Tiled
+from Rattle.dsp_lossless.specs.Transforms use in_width
+from Rattle.webp_spec.specs.Lossless use sub_sample_size
+from Rattle.dec_vp8l.specs.ReadTransforms use Slot
+from Rattle.dec_vp8l.types use vp8l_dec-VP8LDecoder as Decoder
+from Rattle.dec_common.types use VP8Io, WebPCspMode, WebPDecBuffer
+from native.List use get_elem?
+from native.Nat use add-div_right, div-mul-le_self, le-div_iff_mul-le, mul-le-mul_left, mul-le-mul_right
+from Rattle.dsp_lossless.specs.Indexing use packed_le
+from native.Bits use two-pow-pos
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- One transform, for an image of `h` rows whose final width is `w0`.
+abbrev pub Usable : PortTransform → (h w0 : ℕ) → Type 0
+Usable T h w0 = (1 ≤ T.xsize) × (T.xsize ≤ w0) × Invertible T.type_ T.«data» T.bits T.xsize h
+
+-- The first `n` slots; `w` is the width of the pixels that the last of them reads.
+abbrev pub Valid : List PortTransform → (n h w0 w : ℕ) → Type 0
+Valid ts n h w0 w =
+    (k : ℕ) → k < n
+    → (T : PortTransform) × (get_elem? ts k ≡ Some T) × Usable T h w0
+      × (k + 1 ≡ n → in_width T.type_ T.xsize T.bits ≤ w)
+
+pub valid_none : (ts : List PortTransform) (h w0 w : ℕ) → Valid ts 0 h w0 w
+valid_none ts h w0 w k lt = absurd (omega (lt))
+
+-- One more slot is filled.
+pub valid_more : (ts0 ts : List PortTransform) (n h w0 w w' : ℕ) (T : PortTransform) → Valid ts0 n h w0 w
+    → Slot ts0 n ts T → Usable T h w0 → in_width T.type_ T.xsize T.bits ≤ w' → Valid ts (n + 1) h w0 w'
+valid_more ts0 ts n h w0 w w' T valid slot usable narrow k lt =
+    elim (cases k lt) [
+      inl here ↦ (T, ap (get_elem? ts) here ∙ slot.2, usable, λ e. narrow)
+    | inr below ↦
+        let v = valid k below in
+        (v.0, slot.1 k (omega (below)) ∙ v.1, v.2, λ e. absurd (omega (e, below)))
+    ]
+  where
+    cases : (k : ℕ) → k < n + 1 → (k ≡ n) ⊎ (k < n)
+    cases k lt = omega (lt)
+
+-- The sub-image of a predictor or colour transform has one pixel for each tile.
+pub tiled_all : (dat : List ℕ) (bits w h : ℕ) → 1 ≤ h → 1 ≤ bits → bits ≤ 9
+    → length dat ≡ sub_sample_size w bits * sub_sample_size h bits → Tiled dat bits w h
+tiled_all dat bits w h some low high len =
+    let b = two-pow-pos bits in
+    let rows : sub_sample_size h bits ≡ (h - 1) / 2 ^ bits + 1 =
+        ap (λ x. x / 2 ^ bits) (grind (some, b)) ∙ add-div_right (h - 1) b in
+    (low, high, grind (len, rows))
+
+pub packed_some : (w bits : ℕ) → 1 ≤ w → 1 ≤ sub_sample_size w bits
+packed_some w bits some =
+    let b = two-pow-pos bits in
+    let is : sub_sample_size w bits ≡ (w - 1) / 2 ^ bits + 1 =
+        ap (λ x. x / 2 ^ bits) (grind (some, b)) ∙ add-div_right (w - 1) b in
+    omega (is)
+
+-- What the rows' processing needs of a decoder whose `pixels` has `len` elements, for a final width of `w0`: valid
+-- transforms, and, after the window's rows, a row of `w0` pixels and the cache of 16 rows.
+abbrev pub Piped : Decoder → (w0 len : ℕ) → Type 0
+Piped dec w0 len =
+    Valid dec.transforms dec.next_transform dec.height w0 dec.width
+    × (1 ≤ dec.width) × (dec.width ≤ w0) × (w0 < 2 ^ 31) × (dec.height < 2 ^ 31)
+    × (w0 ≤ dec.argb_cache) × (dec.argb_cache + 16 * w0 ≤ len) × (dec.width * dec.num_window_rows + w0 ≤ dec.argb_cache)
+
+tiled_less : (dat : List ℕ) (bits w y h : ℕ) → y ≤ h → Tiled dat bits w h → Tiled dat bits w y
+tiled_less dat bits w y h le fits =
+    let q : (y - 1) / 2 ^ bits ≤ (h - 1) / 2 ^ bits =
+        (le-div_iff_mul-le {x = (y - 1) / 2 ^ bits} {y = h - 1} (two-pow-pos bits)).1 (omega (div-mul-le_self (y - 1) (2 ^ bits), le)) in
+    let q' : (y - 1) / 2 ^ bits + 1 ≤ (h - 1) / 2 ^ bits + 1 = omega (q) in
+    let m = mul-le-mul_right (sub_sample_size w bits) q' in
+    (fits.0, fits.1, omega (m, fits.2))
+
+pub invertible_less : (k : Kind) (dat : List ℕ) (bits w y h : ℕ) → y ≤ h → Invertible k dat bits w h
+    → Invertible k dat bits w y
+invertible_less Kind.PredictorTransform dat bits w y h le fits = tiled_less dat bits w y h le fits
+invertible_less Kind.CrossColorTransform dat bits w y h le fits = tiled_less dat bits w y h le fits
+invertible_less Kind.SubtractGreenTransform dat bits w y h le fits = fits
+invertible_less Kind.ColorIndexingTransform dat bits w y h le fits = fits
+
+-- No kind reads wider rows than it writes.
+pub in_width_le : (k : Kind) (w bits : ℕ) → in_width k w bits ≤ w
+in_width_le Kind.PredictorTransform w bits = omega
+in_width_le Kind.CrossColorTransform w bits = omega
+in_width_le Kind.SubtractGreenTransform w bits = omega
+in_width_le Kind.ColorIndexingTransform w bits = packed_le w bits
+
+pub rows_room : (len p y0 num w w' : ℕ) → p + num * w' ≤ len → w ≤ w' → RowsRoom len p y0 (y0 + num) w
+rows_room len p y0 num w w' room le =
+    let n_is : y0 + num - y0 ≡ num = omega in
+    let m = mul-le-mul_left num le in
+    omega (ap (λ n. n * w) n_is, m, room)
+
+pub cache_room : (num w0 : ℕ) → num ≤ 16 → num * w0 ≤ 16 * w0
+cache_room num w0 le = mul-le-mul_right w0 le
+
+-- `n` rows of `w` elements, `stride` apart, from `p` on.
+abbrev pub Strided : (len p n stride w : ℕ) → Type 0
+Strided len p n stride w = (k : ℕ) → k < n → p + k * stride + w ≤ len
+
+-- The row above, for an unfilter function.
+abbrev pub PrevRoom : Option ℕ → (len w : ℕ) → Type 0
+PrevRoom prev len w = (p : ℕ) → prev ≡ Some p → (p < len) × (p + w ≤ len)
+
+-- The next rows to process, `last_row .. row`: at most 16, all in the image and in the window.
+abbrev pub Batch : Decoder → (row : ℕ) → Type 0
+Batch dec row =
+    (dec.window_start_row ≤ dec.last_row) × (dec.last_row ≤ dec.height) × (row ≤ dec.height) × (row ≤ dec.last_row + 16)
+    × ((row - dec.window_start_row) * dec.width ≤ dec.width * dec.num_window_rows) × (dec.last_row ≤ row)
+
+-- The output has a row for each of the image, and none is cropped; as many are written as were processed.
+abbrev pub Shown : VP8Io → WebPDecBuffer → (h last_row last_out_row : ℕ) → Type 0
+Shown io out h last_row last_out_row =
+    (io.crop_left ≡ 0) × (io.crop_top ≡ 0) × (io.crop_right ≡ io.width) × (io.crop_bottom ≡ h)
+    × (4 * io.width ≤ out.stride) × (h * out.stride ≤ length out.rgba) × (last_out_row ≡ last_row)
+
+-- Rows `y0 .. y0 + num` of `h` rows of `stride`.
+pub strided_in : (len y0 num h stride w : ℕ) → y0 + num ≤ h → h * stride ≤ len → w ≤ stride
+    → Strided len (y0 * stride) num stride w
+strided_in len y0 num h stride w le room narrow k lt =
+    let m : (y0 + k + 1) * stride ≤ h * stride = mul-le-mul_right stride (omega (lt, le)) in
+    grind (m, room, narrow)
+
+pub strided_from : (len p num n stride w : ℕ) → num ≤ n → p + n * stride ≤ len → w ≤ stride → Strided len p num stride w
+strided_from len p num n stride w le room narrow k lt =
+    let m : (k + 1) * stride ≤ n * stride = mul-le-mul_right stride (omega (lt, le)) in
+    grind (m, room, narrow)
+
+-- The same as `Piped` for the bytes of a paletted alpha plane, whose only transform is the palette.
+abbrev pub Paletted : Decoder → (w0 len : ℕ) → Type 0
+Paletted dec w0 len =
+    Valid dec.transforms dec.next_transform dec.height w0 dec.width × (dec.next_transform ≡ 1)
+    × ((T : PortTransform) → get_elem? dec.transforms 0 ≡ Some T → T.type_ ≡ Kind.ColorIndexingTransform)
+    × (1 ≤ dec.width) × (dec.width ≤ w0) × (w0 < 2 ^ 31) × (dec.height < 2 ^ 31) × (dec.width * dec.num_window_rows ≤ len)
+
+-- What the palette's slot holds.
+abbrev pub PaletteSlot : PortTransform → (w0 w : ℕ) → Type 0
+PaletteSlot T w0 w = (1 ≤ T.xsize) × (T.xsize ≤ w0) × Mapped T.«data» T.bits × (sub_sample_size T.xsize T.bits ≤ w)
+
+pub palette_slot : (dec : Decoder) (w0 len : ℕ) (T : PortTransform) → Paletted dec w0 len → get_elem? dec.transforms 0 ≡ Some T
+    → PaletteSlot T w0 dec.width
+palette_slot dec w0 len T given at =
+    let v = given.0 0 (omega (given.1)) in
+    let same : v.0 ≡ T = cc (sym v.1 ∙ at) in
+    let kind = given.2 T at in
+    let u = subst (λ x. Usable x dec.height w0) same v.2 in
+    let narrow : in_width T.type_ T.xsize T.bits ≤ dec.width =
+        subst (λ x. in_width x.type_ x.xsize x.bits ≤ dec.width) same (v.3 (sym given.1)) in
+    ( u.0, u.1, subst (λ k. Invertible k T.«data» T.bits T.xsize dec.height) kind u.2
+    , subst (λ k. in_width k T.xsize T.bits ≤ dec.width) kind narrow )

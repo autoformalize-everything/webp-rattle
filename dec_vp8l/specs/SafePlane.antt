@@ -1,0 +1,159 @@
+-- The alpha plane's sliding window always has room for the rows that are asked for, on any data. The window's own
+-- theorem (`WindowKept`, Plane.antt) speaks of rows that hold `value m w raw`, for any `raw`: with method 0 every buffer
+-- holds such rows, those of the raw data that are the buffer itself (`held_any`).
+
+from Rattle.dec_vp8l.specs.Plane use PrevHeld, RowsHeld, WindowKept
+from Rattle.dec_vp8l.types use alpha_dec-ALPHDecoder as Alph
+from Rattle.dec_vp8l.types use vp8l_dec-VP8LDecoder as Decoder
+from Rattle.dec_vp8l.types use vp8l_dec-ProcessRowsFunc as RowsFunc
+from Rattle.dec_vp8l.specs.SafeTransforms use Batch, Piped, Shown
+from Rattle.dsp_lossless.specs.AlphaLaws use predictor_none, value_is
+from Rattle.dsp_lossless.specs.Unfilter use byte_small, method
+from Rattle.webp_spec.specs.Alpha use value
+from Rattle.webp_spec.specs.Bits use byte
+from RattleGenerated.Prelude use
+    List, None, Option, Some, inl, inr, length, min, refl, true, ℕ, ⊤, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, get_or, get_or-append_right, length-replicate, replicate
+from native.Nat use add-mul, mod-eq_of_lt, mul-le-mul_right
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The window holds rows `s .. n`, has room for `rows` rows of `w` bytes, and keeps those from `need` on.
+abbrev pub Plane : (w s n rows need : ℕ) → List ℕ → Option ℕ → Type 0
+Plane w s n rows need buf prev =
+    (s ≤ need) × (need ≤ n - 1) × (n ≤ s + rows) × (rows * w ≤ length buf) × PrevHeld 0 n s w true prev
+
+-- An alpha decoder that has written `n` rows, none of them cropped. Without a filter there is no `prev_line`.
+abbrev pub PlaneAt : Alph → (n : ℕ) → Type 0
+PlaneAt A n =
+    (1 ≤ A.width) × (A.width < 2 ^ 31) × (A.io.width ≡ A.width) × (A.io.crop_top ≡ 0) × (n < 2 ^ 31)
+    × Plane A.width A.output_start_row n A.num_output_rows A.min_needed_row A.output A.prev_line
+    × (method A.filter ≡ 0 → A.prev_line ≡ None)
+
+-- Rows up to `last` fit, once the window has moved.
+abbrev pub LastFits : Alph → (last : ℕ) → Type 0
+LastFits A last = (last ≤ A.min_needed_row + A.num_output_rows) ⊎ (last ≤ A.num_output_rows)
+
+-- The rows `last_row .. row` are in the image and in the window of pixels.
+abbrev pub RowsIn : Decoder → (row : ℕ) → Type 0
+RowsIn dec row =
+    (dec.window_start_row ≤ dec.last_row) × (dec.last_row ≤ row) × (row ≤ dec.height)
+    × ((row - dec.window_start_row) * dec.width ≤ dec.width * dec.num_window_rows)
+
+pub held_any : (w s n rows need : ℕ) (buf : List ℕ) (prev : Option ℕ)
+    → ((k v : ℕ) → get_elem? buf k ≡ Some v → v < 256) → Plane w s n rows need buf prev
+    → (raw : List ℕ) × RowsHeld 0 w raw s n rows need true buf prev
+held_any w s n rows need buf prev bytes plane =
+    let zs : List ℕ = replicate (s * w) 0 in
+    let raw : List ℕ = zs ++ buf in
+    ( raw
+    , ( plane.0, plane.1, plane.2, plane.3
+      , (λ y x low lt x_lt.
+          let at : y * w + x ≡ s * w + ((y - s) * w + x) =
+              ap (λ r. r * w + x) (let t : y ≡ s + (y - s) = omega (low) in t) ∙ grind in
+          let j = (y - s) * w + x in
+          let len : length zs ≡ s * w = length-replicate (s * w) 0 in
+          let picks : get_or raw (s * w + j) 0 ≡ get_or buf j 0 =
+              get_or-append_right zs buf 0 (s * w + j) (omega (len)) ∙ ap (λ i. get_or buf i 0) (omega (len)) in
+          sym (value_none w raw (y * w + x) (omega (x_lt)) ∙ ap (λ i. get_or raw i 0 % 256) at ∙ ap (λ v. v % 256) picks
+               ∙ mod-eq_of_lt (byte_small buf bytes j)))
+      , plane.4 ) )
+  where
+    value_none : (w : ℕ) (raw : List ℕ) (i : ℕ) → 0 < w → value 0 w raw i ≡ get_or raw i 0 % 256
+    value_none w raw i some =
+        let zero_ : 0 + get_or raw i 0 ≡ get_or raw i 0 = omega in
+        value_is 0 w raw i some ∙ ap (λ p. (p + byte raw i) % 256) (predictor_none w (value 0 w raw) i) ∙ ap (λ v. v % 256) zero_
+
+-- `WebPShiftAlphaWindow` before rows `n .. last`.
+pub plane_shift : (w s s' n rows need last : ℕ) (old new : List ℕ) (prev prev' : Option ℕ)
+    → ((k v : ℕ) → get_elem? old k ≡ Some v → v < 256) → 1 ≤ w → w < 2 ^ 31 → n < 2 ^ 31
+    → WindowKept w need rows n last s s' prev prev' old new → Plane w s n rows need old prev
+    → (last ≤ need + rows) ⊎ (last ≤ rows)
+    → Plane w s' n rows need new prev' × (length new ≡ length old) × (last ≤ s' + rows) × (prev ≡ None → prev' ≡ None)
+plane_shift w s s' n rows need last old new prev prev' bytes some wide few kept plane fits =
+    let H = held_any w s n rows need old prev bytes plane in
+    let K = kept 0 H.0 true some wide few H.1 in
+    let R = K.0 in
+    ((R.0, R.1, R.2, R.3, R.5), K.1, K.2 fits, K.3)
+
+-- Rows `n .. last` are written.
+pub plane_more : (w s n last rows need : ℕ) (old new : List ℕ) (prev prev' : Option ℕ) → Plane w s n rows need old prev
+    → n ≤ last → last ≤ s + rows → length new ≡ length old → ((prev' ≡ None) ⊎ ((1 ≤ last) × (prev' ≡ Some ((last - 1 - s) * w))))
+    → Plane w s last rows need new prev'
+plane_more w s n last rows need old new prev prev' plane up fits len at =
+    ( plane.0, omega (plane.1, up), fits, omega (plane.3, len)
+    , elim at [
+        inl none ↦ subst (λ p. PrevHeld 0 last s w true p) (sym none) (inr (refl, refl))
+      | inr some ↦ subst (λ p. PrevHeld 0 last s w true p) (sym some.1) (some.0, refl)
+      ] )
+
+-- The rows `n .. last` of the window, from the offset of row `n`.
+pub plane_rows : (w s n last rows len : ℕ) → s ≤ n → n ≤ last → last ≤ s + rows → rows * w ≤ len
+    → (n - s) * w + (last - n) * w ≤ len
+plane_rows w s n last rows len low up fits room =
+    let split : (last - s) * w ≡ (n - s) * w + (last - n) * w =
+        ap (λ r. r * w) (let t : last - s ≡ (n - s) + (last - n) = omega (low, up) in t) ∙ add-mul (n - s) (last - n) w in
+    let m : (last - s) * w ≤ rows * w = mul-le-mul_right w (let t : last - s ≤ rows = omega (fits) in t) in
+    omega (split, m, room)
+
+-- The row that ends the plane so far lies inside the window.
+pub plane_prev : (w s n rows need : ℕ) (buf : List ℕ) (prev : Option ℕ) → 1 ≤ w → Plane w s n rows need buf prev
+    → (p : ℕ) → prev ≡ Some p → (p < length buf) × (p + w ≤ length buf)
+plane_prev w s n rows need buf prev some plane p is =
+    let h : PrevHeld 0 n s w true (Some p) = subst (λ q. PrevHeld 0 n s w true q) is plane.4 in
+    let m : (n - 1 - s + 1) * w ≤ rows * w = mul-le-mul_right w (let t : n - 1 - s + 1 ≤ rows = omega (plane, h.0) in t) in
+    let turn : (n - 1 - s + 1) * w ≡ (n - 1 - s) * w + w = grind in
+    let end : p + w ≤ length buf = omega (h.1, m, turn, plane.3) in
+    (omega (end, some), end)
+
+pub plane_moved : (A W : Alph) (n last : ℕ) → ((k v : ℕ) → get_elem? A.output k ≡ Some v → v < 256) → PlaneAt A n
+    → WindowKept A.width A.min_needed_row A.num_output_rows n last A.output_start_row W.output_start_row A.prev_line
+        W.prev_line A.output W.output
+    → W ≡ record A { output = W.output; prev_line = W.prev_line; output_start_row = W.output_start_row } → LastFits A last
+    → PlaneAt W n × (last ≤ W.output_start_row + W.num_output_rows) × (length W.output ≡ length A.output)
+plane_moved A W n last bytes at kept frame fits =
+    let M = plane_shift A.width A.output_start_row W.output_start_row n A.num_output_rows A.min_needed_row last A.output
+        W.output A.prev_line W.prev_line bytes at.0 at.1 at.4 kept at.5 fits in
+    let X : Alph = record A { output = W.output; prev_line = W.prev_line; output_start_row = W.output_start_row } in
+    let there : PlaneAt X n = (at.0, at.1, at.2, at.3, at.4, M.0, λ m. M.3 (at.6 m)) in
+    ( subst (λ x. PlaneAt x n) (sym frame) there
+    , omega (M.2, ap (λ x. x.num_output_rows) frame), M.1 )
+
+pub plane_filled : (W N : Alph) (n last out : ℕ) → PlaneAt W n → n < last → last ≤ W.output_start_row + W.num_output_rows
+    → last < 2 ^ 31 → length N.output ≡ length W.output
+    → N ≡ record W { output = N.output; prev_line = N.prev_line } → out ≡ (n - W.output_start_row) * W.width
+    → (((method W.filter ≡ 0) × (N.prev_line ≡ W.prev_line))
+       ⊎ ((method W.filter ≢ 0) × (N.prev_line ≡ Some (out + (last - 1 - n) * W.width))))
+    → PlaneAt N last
+plane_filled W N n last out at more fits few len frame out_is ends =
+    let s = W.output_start_row in
+    let w = W.width in
+    let P = at.5 in
+    let some : 1 ≤ last = omega (more) in
+    let sum : out + (last - 1 - n) * w ≡ (last - 1 - s) * w =
+        ap (λ o. o + (last - 1 - n) * w) out_is ∙ sym (add-mul (n - s) (last - 1 - n) w)
+        ∙ ap (λ r. r * w) (let t : (n - s) + (last - 1 - n) ≡ last - 1 - s = omega (more, P.0, P.1) in t) in
+    let prev_at : (N.prev_line ≡ None) ⊎ ((1 ≤ last) × (N.prev_line ≡ Some ((last - 1 - s) * w))) =
+        elim ends [
+          inl off ↦ inl (off.1 ∙ at.6 off.0)
+        | inr on ↦ inr (some, on.1 ∙ ap (λ p. Some p) sum)
+        ] in
+    let there : PlaneAt (record W { output = N.output; prev_line = N.prev_line }) last =
+        ( at.0, at.1, at.2, at.3, few
+        , plane_more w s n last W.num_output_rows W.min_needed_row W.output N.output W.prev_line N.prev_line P (omega (more)) fits len prev_at
+        , (λ off. elim ends [ inl e ↦ e.1 ∙ at.6 off | inr e ↦ absurd (e.0 off) ]) ) in
+    subst (λ x. PlaneAt x last) (sym frame) there
+
+-- What the row function that `DecodeImageData` calls needs of the decoder, whose `pixels` has `len` elements, while
+-- the rows up to `last` are decoded.
+abbrev pub Working : RowsFunc → Decoder → (len last : ℕ) → Type 0
+Working RowsFunc.None dec len last = ⊤
+Working (RowsFunc.ProcessRows io out) dec len last =
+    Piped dec io.old.width len × Shown io.old out.old dec.height dec.last_row dec.last_out_row
+Working (RowsFunc.ExtractAlphaRows A) dec len last =
+    Piped dec A.old.io.width len × PlaneAt A.old dec.last_row × LastFits A.old last
+
+-- What it needs of the rows of one call.
+abbrev pub Callable : RowsFunc → Decoder → (row : ℕ) → Type 0
+Callable RowsFunc.None dec row = ⊤
+Callable (RowsFunc.ProcessRows io out) dec row = Batch dec row
+Callable (RowsFunc.ExtractAlphaRows A) dec row = RowsIn dec row
