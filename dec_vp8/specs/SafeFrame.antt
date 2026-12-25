@@ -1,0 +1,169 @@
+-- What the frame functions need so as not to panic, on any data: the work buffer and the row caches are laid out as
+-- `AllocateMemory` leaves them, and the prediction modes are modes that the predictors know.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, Some, false, inl, inr, length, refl, true, ℕ, ◌^◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.dec_vp8.types use vp8i_dec-VP8Decoder as VP8Decoder, vp8i_dec-VP8MBData as VP8MBData
+from Rattle.dec_vp8.specs.LoopRow use extra_rows
+from RattleGenerated.Prelude use [], ◌∷◌
+from Rattle.dec_common.types use VP8Io
+from Rattle.dec_vp8.specs.LoopRow use PutsRel
+from Rattle.dec_vp8.specs.WorkBuffer use ProcessesRow
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, get_or-replicate, length-replicate, replicate, set
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set
+from Rattle.dec_vp8.specs.Setup use Inited
+from Rattle.dec_vp8.specs.Decode use SetsRel
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The row caches: one slot of 16 (8) rows, after the rows that the filter holds back.
+abbrev pub CachesAt : (w ft s us oy ou ov ly lu lv : ℕ) → Type 0
+CachesAt w ft s us oy ou ov ly lu lv =
+    (s ≡ 16 * w) × (us ≡ 8 * w) × (oy ≡ extra_rows ft * s) × (ou ≡ extra_rows ft / 2 * us) × (ov ≡ extra_rows ft / 2 * us)
+    × (ly ≡ oy + 16 * s) × (lu ≡ ou + 8 * us) × (lv ≡ ov + 8 * us)
+
+abbrev pub Laid : VP8Decoder → Type 0
+Laid d =
+    (832 ≤ length d.yuv_b) × (d.thread_ctx.id ≡ 0) × (d.filter_type < 3) × (d.br_mb_x ≤ d.mb_w)
+    × CachesAt d.mb_w d.filter_type d.cache_y_stride d.cache_uv_stride d.cache_y_off d.cache_u_off d.cache_v_off
+        (length d.cache_y) (length d.cache_u) (length d.cache_v)
+
+-- The rows before the slot, for each filter.
+abbrev pub Above : (ft s us oy ou ov : ℕ) → Type 0
+Above ft s us oy ou ov = (ft ≡ 1 → oy ≡ 2 * s) × (ft ≡ 2 → (oy ≡ 8 * s) × (ou ≡ 4 * us) × (ov ≡ 4 * us))
+
+pub above : (d : VP8Decoder) → Laid d → Above d.filter_type d.cache_y_stride d.cache_uv_stride d.cache_y_off d.cache_u_off d.cache_v_off
+above d L =
+    let c = L.4 in
+    ( (λ one. c.2 ∙ ap (λ f. extra_rows f * d.cache_y_stride) one)
+    , (λ two. ( c.2 ∙ ap (λ f. extra_rows f * d.cache_y_stride) two
+              , c.3 ∙ ap (λ f. extra_rows f / 2 * d.cache_uv_stride) two
+              , c.4 ∙ ap (λ f. extra_rows f / 2 * d.cache_uv_stride) two )) )
+
+-- The caches keep their sizes.
+abbrev pub SameSize : (d d' : VP8Decoder) → Type 0
+SameSize d d' =
+    (length d'.cache_y ≡ length d.cache_y) × (length d'.cache_u ≡ length d.cache_u) × (length d'.cache_v ≡ length d.cache_v)
+
+-- `io` shows the picture from its left and its top on, and has the strides of the caches.
+abbrev pub Shown : VP8Decoder → VP8Io → Type 0
+Shown d io =
+    (io.crop_left ≡ 0) × (io.crop_top ≡ 0) × (io.crop_right ≤ d.cache_y_stride) × (io.y_stride ≡ d.cache_y_stride)
+    × (io.uv_stride ≡ d.cache_uv_stride) × (io.crop_right ≤ io.width)
+
+-- `VP8Decode`: the header was read, and `setup` shows the picture whole.
+abbrev pub Opens : {S : Type 0} (Sets : SetsRel S) → VP8Decoder → VP8Io → S → Type 0
+Opens {S} Sets d io h =
+    (d.ready ≡ true) × (io.width ≤ 16 * d.mb_w)
+    × ((io' : VP8Io) (h' : S) → Sets h io true h' io' → (io'.crop_left ≡ 0) × (io'.crop_top ≡ 0) × (io'.crop_right ≡ io.width) × (io'.width ≡ io.width) × (io'.crop_bottom ≤ 2 ^ 20))
+
+-- ---- Modes
+
+-- The modes of a macroblock: of a 4x4 tree each, and the first one of the 16x16 tree if it has one mode only.
+abbrev pub ModesOf : VP8MBData → Type 0
+ModesOf b =
+    ((k v : ℕ) → get_elem? b.imodes k ≡ Some v → v ≤ 9)
+    × (b.is_i4x4 ≡ false → (v : ℕ) → get_elem? b.imodes 0 ≡ Some v → v ≤ 3)
+    × (b.uvmode ≤ 3) × (b.segment ≤ 3)
+
+abbrev pub ModesKnown : List VP8MBData → Type 0
+ModesKnown l = (x : ℕ) (b : VP8MBData) → get_elem? l x ≡ Some b → ModesOf b
+
+-- Modes of the 4x4 tree.
+abbrev pub Nines : List ℕ → Type 0
+Nines l = (k v : ℕ) → get_elem? l k ≡ Some v → v ≤ 9
+
+-- The parser's modes: those above, those to the left, and the macroblocks'.
+abbrev pub Modal : VP8Decoder → Type 0
+Modal d = Nines d.intra_t × Nines d.intra_l × ModesKnown d.mb_data
+
+pub nines_set : (l : List ℕ) (i v : ℕ) → Nines l → v ≤ 9 → Nines (set l i v)
+nines_set l i v all low k u at =
+    elim (at_set l i k v at) [
+      inl here ↦ omega (here.1, low)
+    | inr there ↦ all k u there.1
+    ]
+
+pub modes_set : (l : List VP8MBData) (x : ℕ) (b : VP8MBData) → ModesKnown l → ModesOf b → ModesKnown (set l x b)
+modes_set l x b all this k c at =
+    elim (at_set l x k b at) [
+      inl here ↦ subst (λ z. ModesOf z) (sym here.1) this
+    | inr there ↦ all k c there.1
+    ]
+
+-- Another block with the same modes.
+pub modes_same : (b c : VP8MBData) → c.imodes ≡ b.imodes → c.is_i4x4 ≡ b.is_i4x4 → c.uvmode ≡ b.uvmode → c.segment ≡ b.segment
+    → ModesOf b → ModesOf c
+modes_same b c im i4 uv seg M =
+    ( (λ k v at. M.0 k v (ap (λ l. get_elem? l k) (sym im) ∙ at))
+    , (λ big v at. M.1 (sym i4 ∙ big) v (ap (λ l. get_elem? l 0) (sym im) ∙ at))
+    , omega (uv, M.2), omega (seg, M.3) )
+
+-- `VP8InitScanline`.
+pub nines_zero : Nines [ 0, 0, 0, 0 ]
+nines_zero zero v at = grind (at)
+nines_zero (suc zero) v at = grind (at)
+nines_zero (suc (suc zero)) v at = grind (at)
+nines_zero (suc (suc (suc zero))) v at = grind (at)
+nines_zero (suc (suc (suc (suc k)))) v at = absurd (grind (at))
+
+-- `VP8ProcessRow` gives true: the parser's fields are as they were.
+abbrev pub RowOnly : (a e : VP8Decoder) → Type 0
+RowOnly a e =
+    e ≡ record a {
+      thread_ctx = e.thread_ctx; yuv_b = e.yuv_b; yuv_t = e.yuv_t; cache_y = e.cache_y; cache_u = e.cache_u; cache_v = e.cache_v;
+      alpha = e.alpha;
+    }
+
+pub row_only : {S : Type 0} (Puts : PutsRel S) (a e : VP8Decoder) (io io' : VP8Io) (h h' : S)
+    → ProcessesRow Puts a e io io' h h' true → RowOnly a e
+row_only Puts a e io io' h h' P =
+    let m = P.0 in
+    let last : e ≡ record m { cache_y = e.cache_y; cache_u = e.cache_u; cache_v = e.cache_v; alpha = e.alpha } = P.4 (inr refl) in
+    let ctx = ap (λ d. d.thread_ctx) last ∙ ap (λ d. d.thread_ctx) P.2 in
+    let b = ap (λ d. d.yuv_b) last in
+    let t = ap (λ d. d.yuv_t) last in
+    last ∙ (λ i. record (P.2 i) { cache_y = e.cache_y; cache_u = e.cache_u; cache_v = e.cache_v; alpha = e.alpha })
+    ∙ (λ i. record a {
+        thread_ctx = sym ctx i; yuv_b = sym b i; yuv_t = sym t i; cache_y = e.cache_y; cache_u = e.cache_u; cache_v = e.cache_v;
+        alpha = e.alpha; })
+
+-- `VP8InitFrame` after `VP8EnterCritical`.
+pub laid_first : (d0 d : VP8Decoder) → Inited d0 d → d0.filter_type < 3 → d0.br_mb_x ≤ d0.mb_w → Laid d
+laid_first d0 d I kind column =
+    let ft : d.filter_type ≡ d0.filter_type = ap (λ d. d.filter_type) I.only in
+    let w : d.mb_w ≡ d0.mb_w = ap (λ d. d.mb_w) I.only in
+    let br : d.br_mb_x ≡ d0.br_mb_x = ap (λ d. d.br_mb_x) I.only in
+    ( omega (I.work), I.slot, omega (ft, kind), omega (br, w, column)
+    , ( I.y_stride ∙ ap (λ w. 16 * w) (sym w), I.uv_stride ∙ ap (λ w. 8 * w) (sym w)
+      , I.y_off ∙ ap (λ f. extra_rows f * d.cache_y_stride) (sym ft)
+      , I.u_off ∙ ap (λ f. extra_rows f / 2 * d.cache_uv_stride) (sym ft)
+      , I.v_off ∙ ap (λ f. extra_rows f / 2 * d.cache_uv_stride) (sym ft)
+      , I.y_len, I.u_len, I.v_len ) )
+
+pub modal_first : (d0 d : VP8Decoder) → Inited d0 d → ModesKnown d.mb_data → Modal d
+modal_first d0 d I M =
+    ( (λ k v at.
+        let v_is : v ≡ get_or d.intra_t k 0 = cc (get_elem?-eq-get_or d.intra_t 0 (at_bound d.intra_t k at), at) in
+        omega (v_is, I.modes_top k))
+    , subst (λ l. Nines l) (sym I.modes_left) nines_zero
+    , M )
+
+pub modes_repeat : (n : ℕ) (b : VP8MBData) → ModesOf b → ModesKnown (replicate n b)
+unfolding replicate
+modes_repeat zero b M x c at = absurd (grind (at))
+modes_repeat (suc n) b M zero c at = subst (λ z. ModesOf z) (this b c at) M
+  where
+    this : (b c : VP8MBData) → Some b ≡ Some c → b ≡ c
+    this b c e = grind (e)
+modes_repeat (suc n) b M (suc x) c at = modes_repeat n b M x c at
+
+pub modes_zero : (b : VP8MBData) → b.imodes ≡ replicate 16 0 → b.uvmode ≡ 0 → b.segment ≡ 0 → ModesOf b
+modes_zero b im uv seg =
+    ( (λ k v at. omega (all k v (ap (λ l. get_elem? l k) (sym im) ∙ at)))
+    , (λ big v at. omega (all 0 v (ap (λ l. get_elem? l 0) (sym im) ∙ at)))
+    , omega (uv), omega (seg) )
+  where
+    all : (k v : ℕ) → get_elem? (replicate 16 0) k ≡ Some v → v ≡ 0
+    all k v at =
+        let z : ℕ = 0 in
+        let inside : k < 16 = omega (at_bound (replicate 16 z) k at, length-replicate 16 z) in
+        cc (at, get_elem?-eq-get_or (replicate 16 z) z (at_bound (replicate 16 z) k at), get_or-replicate z z 16 inside)

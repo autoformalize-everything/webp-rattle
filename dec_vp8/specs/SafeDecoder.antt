@@ -1,0 +1,111 @@
+-- The decoder between two macroblocks, on any data: its buffers cover the picture and its tables hold small numbers.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, Some, bit_and, cond, false, true, inl, inr, length, pos, refl, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.dec_vp8.types use vp8i_dec-VP8Decoder as VP8Decoder, vp8i_dec-VP8FInfo as VP8FInfo, vp8i_dec-VP8MB as VP8MB
+from Rattle.dec_vp8.specs.SafeTokens use BandsSmall, DeltasSmall, FilterSmall, MatsSmall
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set
+from Rattle.dec_vp8.specs.Residuals use and1
+from native.List use get_elem?, length-set, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- A context is a flag of the block above plus one of the block to the left.
+abbrev pub Flags : List VP8MB → Type 0
+Flags l = (k : ℕ) (m : VP8MB) → get_elem? l k ≡ Some m → m.nz_dc ≤ 1
+
+pub flags_set : (l : List VP8MB) (i : ℕ) (m : VP8MB) → Flags l → m.nz_dc ≤ 1 → Flags (set l i m)
+flags_set l i m all this k v at =
+    elim (at_set l i k m at) [
+      inl here ↦ subst (λ (z : VP8MB). z.nz_dc ≤ 1) (sym here.1) this
+    | inr there ↦ all k v there.1
+    ]
+
+-- No filtering, or a limit that `DoFilter` accepts.
+abbrev pub LimitOk : VP8FInfo → Type 0
+LimitOk f = (f.f_limit ≡ 0) ⊎ (3 ≤ f.f_limit)
+
+abbrev pub Limits : List VP8FInfo → Type 0
+Limits l = (k : ℕ) (f : VP8FInfo) → get_elem? l k ≡ Some f → LimitOk f
+
+abbrev pub Strengths : List (List VP8FInfo) → Type 0
+Strengths l = (k : ℕ) (row : List VP8FInfo) → get_elem? l k ≡ Some row → Limits row
+
+pub limits_set : (l : List VP8FInfo) (i : ℕ) (f : VP8FInfo) → Limits l → LimitOk f → Limits (set l i f)
+limits_set l i f all this k v at =
+    elim (at_set l i k f at) [
+      inl here ↦ subst (λ (z : VP8FInfo). LimitOk z) (sym here.1) this
+    | inr there ↦ all k v there.1
+    ]
+
+-- The buffers that have one entry for each column.
+abbrev pub Wide : VP8Decoder → Type 0
+Wide d =
+    (d.mb_w < length d.mb_info) × (d.mb_w ≤ length d.yuv_t) × (4 * d.mb_w ≤ length d.intra_t) × (d.mb_w ≤ length d.mb_data)
+    × (d.filter_type ≢ 0 → d.mb_w ≤ length d.f_info)
+    × (d.mb_w ≤ 1024) × (d.mb_h ≤ 1024) × (d.br_mb_y ≤ d.mb_h) × (d.num_parts_minus_one ≤ 7)
+
+abbrev pub Tidy : VP8Decoder → Type 0
+Tidy d =
+    MatsSmall d.dqm × BandsSmall d.proba.bands_ptr × Flags d.mb_info × Strengths d.fstrengths × Limits d.f_info × Wide d
+
+pub and_one : (x : ℕ) → bit_and x 1 ≤ 1
+and_one x = omega (and1 x)
+
+-- `mb_info` after some writes: flags still, and as many of them.
+abbrev pub FlagsLike : (start l : List VP8MB) → Type 0
+FlagsLike start l = Flags l × (length l ≡ length start)
+
+pub flags_put : (start mid new rold rnew : List VP8MB) (k : ℕ) (m : VP8MB) → FlagsLike start mid → rold ≡ mid → rnew ≡ new
+    → rnew ≡ set rold k m → m.nz_dc ≤ 1 → FlagsLike start new
+flags_put start mid new rold rnew k m s before after put small =
+    let is : new ≡ set mid k m = sym after ∙ put ∙ ap (λ l. set l k m) before in
+    ( subst (λ l. Flags l) (sym is) (flags_set mid k m s.0 small)
+    , ap (λ l. length l) is ∙ length-set mid k m ∙ s.1 )
+
+pub flags_at : (start mid rold : List VP8MB) (k : ℕ) (m : VP8MB) → FlagsLike start mid → rold ≡ mid → get_elem? rold k ≡ Some m
+    → m.nz_dc ≤ 1
+flags_at start mid rold k m s before at = s.0 k m (ap (λ l. get_elem? l k) (sym before) ∙ at)
+
+pub bool_small : (b : Bool) → cond b 1 0 ≤ 1
+bool_small true = omega
+bool_small false = omega
+
+pub strength_at : (tab : List (List VP8FInfo)) (s k : ℕ) (row : List VP8FInfo) (f : VP8FInfo) → Strengths tab
+    → get_elem? tab s ≡ Some row → get_elem? row k ≡ Some f → LimitOk f
+strength_at tab s k row f all at_row at = all s row at_row k f at
+
+pub put_length : {A : Type 0} (l new rold rnew : List A) (k : ℕ) (m : A) → rold ≡ l → rnew ≡ new → rnew ≡ set rold k m → length new ≡ length l
+put_length l new rold rnew k m before after put =
+    ap (λ z. length z) (sym after ∙ put) ∙ length-set rold k m ∙ ap (λ z. length z) before
+
+-- ---- After the header
+
+-- What a decoder brings to `VP8GetHeaders`: `VP8New` gives it, and a header leaves it.
+abbrev pub Primed : VP8Decoder → Type 0
+Primed d = DeltasSmall d.filter_hdr × Strengths d.fstrengths
+
+-- What the header gives, on any data.
+abbrev pub HeaderSmall : VP8Decoder → Type 0
+HeaderSmall d =
+    FilterSmall d.filter_hdr × Strengths d.fstrengths × MatsSmall d.dqm × BandsSmall d.proba.bands_ptr
+    × (d.mb_w ≤ 1024) × (d.mb_h ≤ 1024) × (d.filter_type ≤ 2) × (d.num_parts_minus_one ≤ 7)
+
+-- One entry of a segment's two.
+pub strengths_set : (tab : List (List VP8FInfo)) (s k : ℕ) (row : List VP8FInfo) (f : VP8FInfo) → Strengths tab → get_elem? tab s ≡ Some row
+    → LimitOk f → Strengths (set tab s (set row k f))
+strengths_set tab s k row f all at_row ok j row' at =
+    elim (at_set tab s j (set row k f) at) [
+      inl here ↦ subst (λ l. Limits l) (sym here.1) (limits_set row k f (all s row at_row) ok)
+    | inr there ↦ all j row' there.1
+    ]
+
+pub repeat_at : {A : Type 0} (n k : ℕ) (x v : A) → get_elem? (replicate n x) k ≡ Some v → v ≡ x
+unfolding replicate
+repeat_at zero k x v at = absurd (grind (at))
+repeat_at (suc n) zero x v at = grind (at)
+repeat_at (suc n) (suc k) x v at = repeat_at n k x v at
+
+pub limits_none : (n : ℕ) (f : VP8FInfo) → f.f_limit ≡ 0 → Limits (replicate n f)
+limits_none n f none k v at = inl (ap (λ (z : VP8FInfo). z.f_limit) (repeat_at n k f v at) ∙ none)
+
+pub strengths_none : (n m : ℕ) (f : VP8FInfo) → f.f_limit ≡ 0 → Strengths (replicate n (replicate m f))
+strengths_none n m f none k row at = subst (λ l. Limits l) (sym (repeat_at n k (replicate m f) row at)) (limits_none m f none)

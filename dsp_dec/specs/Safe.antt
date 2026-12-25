@@ -1,0 +1,88 @@
+-- What the functions of this crate need so as not to panic: blocks and edges inside the buffer, and small values.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, Some, inl, inr, refl, ℕ, ℤ, pos, ◌≡◌, ◌+ℤ◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌, ◌≤ℤ◌, ◌-ℤ◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set
+from Rattle.dsp_dec.specs.Idct use Bytes
+from Rattle.dsp_dec.specs.Predict use dc_sum, dc_sum_is, dc_total, left_sum, top_sum
+from Rattle.dsp_dec.specs.Wht use turns
+from RattleIntegers.Proofs.Integer use integers
+from Rattle.webp_spec_vp8.specs.IdctAdd use px
+from native.List use get_elem?, get_or, get_elem?-eq-get_or, get_or-replicate, length-replicate, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- `- n ≤ v ≤ n`.
+abbrev pub Within : (n : ℕ) → ℤ → Type 0
+Within n v = (pos 0 -ℤ pos n ≤ℤ v) × (v ≤ℤ pos n)
+
+abbrev pub Between : (low high : ℕ) → ℤ → Type 0
+Between low high v = (pos 0 -ℤ pos low ≤ℤ v) × (v ≤ℤ pos high)
+
+-- A block of `size` rows, 32 apart, at `off`.
+abbrev pub BlockIn : (len off size : ℕ) → Type 0
+BlockIn len off size = off + (size - 1) * 32 + size ≤ len
+
+-- The same, with the row above it and the column before it.
+abbrev pub Framed : (len off size : ℕ) → Type 0
+Framed len off size = (33 ≤ off) × (off + (size - 1) * 32 + size ≤ len)
+
+-- An edge of `size` pixels, `along` apart: `back` pixels before it and `ahead` after it, `across` apart.
+abbrev pub EdgeIn : (len off across along size back ahead : ℕ) → Type 0
+EdgeIn len off across along size back ahead =
+    (back * across ≤ off) × (along < 2 ^ 62) × (1 ≤ size → off + (size - 1) * along + ahead * across < len)
+
+-- ---- The intermediate values of a transform
+
+abbrev pub AllWithin : (n : ℕ) → List ℤ → Type 0
+AllWithin n l = (k : ℕ) (v : ℤ) → get_elem? l k ≡ Some v → Within n v
+
+pub within_zeros : (n m : ℕ) → AllWithin n (replicate m (pos 0))
+within_zeros n m k v at =
+    let inside : k < m = omega (at_bound (replicate m (pos 0)) k at, length-replicate m (pos 0)) in
+    let zero_is : v ≡ pos 0 =
+        cc (at, get_elem?-eq-get_or (replicate m (pos 0)) (pos 0) (at_bound (replicate m (pos 0)) k at), get_or-replicate (pos 0) (pos 0) m inside) in
+    grind (integers, zero_is)
+
+pub within_set : (n : ℕ) (l : List ℤ) (i : ℕ) (x : ℤ) → AllWithin n l → Within n x → AllWithin n (set l i x)
+within_set n l i x all new k v at =
+    elim (at_set l i k x at) [
+      inl here ↦ subst (Within n) (sym here.1) new
+    | inr there ↦ all k v there.1
+    ]
+
+pub within_set4 : (n : ℕ) (l : List ℤ) (i j k m : ℕ) (a b c d : ℤ) → AllWithin n l
+    → Within n a → Within n b → Within n c → Within n d → AllWithin n (set (set (set (set l i a) j b) k c) m d)
+within_set4 n l i j k m a b c d all wa wb wc wd =
+    within_set n _ m d (within_set n _ k c (within_set n _ j b (within_set n l i a all wa) wb) wc) wd
+
+-- ---- The sums of the DC predictors
+
+pub total_small : (b : List ℕ) (p n : ℕ) → Bytes b → dc_total b p n ≤ 510 * n
+total_small b p zero bytes = omega
+total_small b p (suc n) bytes = omega (total_small b p n bytes, bytes (p - 1 + n * 32), bytes (p - 32 + n))
+
+pub dc_small : (b : List ℕ) (p n : ℕ) (start : ℕ) (dc : ℤ) → Bytes b → dc ≡ pos start +ℤ dc_sum b p n
+    → Between 0 (start + 510 * n) dc
+dc_small b p n start dc bytes is =
+    let t = total_small b p n bytes in
+    let at : dc ≡ pos start +ℤ pos (dc_total b p n) = is ∙ ap (λ z. pos start +ℤ z) (dc_sum_is b p n) in
+    subst (Between 0 (start + 510 * n)) (sym at) (grind (integers, t), grind (integers, t))
+
+-- A sum of `n` bytes.
+line_small : (b : List ℕ) (f : ℕ → ℕ) (n : ℕ) → Bytes b
+    → Between 0 (255 * n) (turns n (pos 0) (λ i sum. sum +ℤ px b (f i)))
+line_small b f zero bytes = (grind integers, grind integers)
+line_small b f (suc n) bytes =
+    let r = line_small b f n bytes in
+    let v = bytes (f n) in
+    (grind (integers, r, v), grind (integers, r, v))
+
+sum_small : (n start : ℕ) (sum dc : ℤ) → Between 0 (255 * n) sum → dc ≡ pos start +ℤ sum → Between 0 (start + 255 * n) dc
+sum_small n start sum dc r is =
+    subst (Between 0 (start + 255 * n)) (sym is) (grind (integers, r), grind (integers, r))
+
+pub left_small : (b : List ℕ) (p n start : ℕ) (dc : ℤ) → Bytes b → dc ≡ pos start +ℤ left_sum b p n → Between 0 (start + 255 * n) dc
+left_small b p n start dc bytes is = sum_small n start _ dc (line_small b (λ i. p - 1 + i * 32) n bytes) is
+
+pub top_small : (b : List ℕ) (p n start : ℕ) (dc : ℤ) → Bytes b → dc ≡ pos start +ℤ top_sum b p n → Between 0 (start + 255 * n) dc
+top_small b p n start dc bytes is = sum_small n start _ dc (line_small b (λ i. p - 32 + i) n bytes) is

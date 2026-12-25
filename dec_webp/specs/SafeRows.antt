@@ -1,0 +1,143 @@
+-- What the output stage needs so as not to panic, on any data: a buffer with room for the picture, rows of scratch memory
+-- as wide as the picture, and calls whose rows are there (`RowsGiven`, dec_common/specs/Lib.antt).
+from native.Bits use bit_and-zero, bit_and_step
+from RattleGenerated.Prelude use bit_and, min, Bool, cond, eqb, false, true, not, ◌&&◌, List, None, inl, inr, length, refl, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.dec_common.types use VP8Io, WebPDecBuffer
+from Rattle.dec_common.specs use HalfRoom, RowsGiven, RowsRoom
+from Rattle.dec_webp.types use io_dec-OutputFunc as OutputFunc, webp_dec-WebPDecParams as Params
+from native.Nat use mul-le-mul_right
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub OutRoom : WebPDecBuffer → (w h : ℕ) → Type 0
+OutRoom out w h = RowsRoom (length out.rgba) 0 out.stride (4 * w) h
+
+-- The left-over rows of the fancy upsampler.
+abbrev pub TmpRoom : Params → (w : ℕ) → Type 0
+TmpRoom p w = (w ≤ length p.tmp_y) × ((w + 1) / 2 ≤ length p.tmp_u) × ((w + 1) / 2 ≤ length p.tmp_v)
+
+-- The ghost `Able`: from `setup` on, for a picture of `w` x `h`.
+abbrev pub HookAble : Params → (w h : ℕ) → Type 0
+HookAble p w h =
+    (p.emit ≢ OutputFunc.Null) × OutRoom p.output w h × (p.emit ≡ OutputFunc.EmitFancyRgb → TmpRoom p w) × (w ≤ length p.tmp_a)
+
+abbrev pub FancySized : (p p' : Params) → Type 0
+FancySized p p' =
+    (length p'.output.rgba ≡ length p.output.rgba) × (length p'.tmp_y ≡ length p.tmp_y) × (length p'.tmp_u ≡ length p.tmp_u)
+    × (length p'.tmp_v ≡ length p.tmp_v)
+
+pub low_bit : (n : ℕ) → bit_and n 1 ≡ n % 2
+low_bit n =
+    let s : bit_and n 1 ≡ bit_and (n / 2) 0 * 2 + min (n % 2) 1 = bit_and_step n 1 in
+    omega (s, bit_and-zero (n / 2))
+
+-- ---- Rows
+
+pub row_at : (len o s w h j : ℕ) → RowsRoom len o s w h → j < h → o + j * s + w ≤ len
+row_at len o s w h j R lt =
+    let a : j * s ≤ (h - 1) * s = mul-le-mul_right s (omega (lt)) in
+    omega (a, R.1 (omega (lt)))
+
+pub half_at : (len s w h t : ℕ) → HalfRoom len s w h → 2 * t < h → t * s + (w + 1) / 2 ≤ len
+half_at len s w h t R lt =
+    let a : t * s ≤ (h - 1) / 2 * s = mul-le-mul_right s (omega (lt)) in
+    omega (a, R.1 (omega (lt)))
+
+-- `num` rows of the picture from row `start` on, `k` bytes into each.
+pub rows_out : (len s w wide h start num k : ℕ) → RowsRoom len 0 s (4 * wide) h → w ≤ wide → start + num ≤ h
+    → RowsRoom (len + k) (start * s + k) s (4 * w) num
+rows_out len s w wide h start num k R thin inside =
+    ( R.0
+    , (λ some.
+        let a = row_at len 0 s (4 * wide) h (start + (num - 1)) R (omega (some, inside)) in
+        let b : (start + (num - 1)) * s ≡ start * s + (num - 1) * s = grind in
+        omega (a, b, thin)) )
+
+-- ---- The pairs of rows
+
+-- After `t` pairs of rows of the call.
+abbrev pub FancyAt : VP8Io → (s dst cur_y cur_u cur_v yy : ℕ) → Type 0
+FancyAt io s dst cur_y cur_u cur_v yy =
+    (t : ℕ) × (yy ≡ io.mb_y + 2 * t) × (yy + 1 ≤ io.mb_y + io.mb_h) × (dst ≡ yy * s) × (cur_y ≡ 2 * t * io.y_stride)
+    × (cur_u ≡ t * io.uv_stride) × (cur_v ≡ t * io.uv_stride)
+
+pub at_next : (io : VP8Io) (s dst cy cu cv yy dst' cy' cu' cv' yy' : ℕ) → FancyAt io s dst cy cu cv yy → yy + 2 < io.mb_y + io.mb_h
+    → dst' ≡ dst + 2 * s → cy' ≡ cy + 2 * io.y_stride → cu' ≡ cu + io.uv_stride → cv' ≡ cv + io.uv_stride → yy' ≡ yy + 2
+    → FancyAt io s dst' cy' cu' cv' yy'
+at_next io s dst cy cu cv yy dst' cy' cu' cv' yy' A more d y u v next =
+    let t = A.0 in
+    let a : (yy + 2) * s ≡ yy * s + 2 * s = grind in
+    let b : 2 * (t + 1) * io.y_stride ≡ 2 * t * io.y_stride + 2 * io.y_stride = grind in
+    let c : (t + 1) * io.uv_stride ≡ t * io.uv_stride + io.uv_stride = grind in
+    ( t + 1, omega (next, A.1), omega (next, more), omega (d, A.3, a, ap (λ k. k * s) next), omega (y, A.4, b), omega (u, A.5, c), omega (v, A.6, c) )
+
+-- The first call, for the first row of the picture, or for the left-over row and the first row of this call.
+pub first_room : (io : VP8Io) (y u v : List ℕ) → RowsGiven io y u v None → 1 ≤ io.mb_h
+    → (io.mb_w ≤ length y) × ((io.mb_w + 1) / 2 ≤ length u) × ((io.mb_w + 1) / 2 ≤ length v)
+first_room io y u v G some =
+    ( omega (row_at (length y) 0 io.y_stride io.mb_w io.mb_h 0 G.5 (omega (some)))
+    , omega (half_at (length u) io.uv_stride io.mb_w io.mb_h 0 G.6 (omega (some)))
+    , omega (half_at (length v) io.uv_stride io.mb_w io.mb_h 0 G.7 (omega (some))) )
+
+pub top_out : (io : VP8Io) (out : WebPDecBuffer) (dst : ℕ) → OutRoom out io.crop_right io.crop_bottom → io.mb_w ≤ io.crop_right
+    → io.mb_y + io.mb_h ≤ io.crop_bottom → 1 ≤ io.mb_h → dst ≡ io.mb_y * out.stride
+    → (dst + 4 * io.mb_w ≤ length out.rgba) × (io.mb_y ≢ 0 → dst - out.stride + 4 * io.mb_w ≤ length out.rgba)
+top_out io out dst R thin inside some is =
+    let s = out.stride in
+    let a = row_at (length out.rgba) 0 s (4 * io.crop_right) io.crop_bottom io.mb_y R (omega (inside, some)) in
+    (omega (a, is, thin), (λ on. omega (a, is, thin)))
+
+-- A pair inside the call.
+pub round_room : (io : VP8Io) (y u v : List ℕ) (out : WebPDecBuffer) (dst cy cu cv yy dst' cy' cu' cv' : ℕ) → RowsGiven io y u v None
+    → OutRoom out io.crop_right io.crop_bottom → FancyAt io out.stride dst cy cu cv yy → yy + 2 < io.mb_y + io.mb_h
+    → dst' ≡ dst + 2 * out.stride → cy' ≡ cy + 2 * io.y_stride → cu' ≡ cu + io.uv_stride → cv' ≡ cv + io.uv_stride
+    → ((cy' - io.y_stride + io.mb_w ≤ length y) × (cy' + io.mb_w ≤ length y))
+      × ((cu + (io.mb_w + 1) / 2 ≤ length u) × (cv + (io.mb_w + 1) / 2 ≤ length v) × (cu' + (io.mb_w + 1) / 2 ≤ length u)
+         × (cv' + (io.mb_w + 1) / 2 ≤ length v))
+      × ((dst' - out.stride + 4 * io.mb_w ≤ length out.rgba) × (dst' + 4 * io.mb_w ≤ length out.rgba))
+round_room io y u v out dst cy cu cv yy dst' cy' cu' cv' G R A more d y_is u_is v_is =
+    let N = at_next io out.stride dst cy cu cv yy dst' cy' cu' cv' (yy + 2) A more d y_is u_is v_is refl in
+    let ly = row_at (length y) 0 io.y_stride io.mb_w io.mb_h (2 * N.0) G.5 (omega (N.1, more)) in
+    let o = row_at (length out.rgba) 0 out.stride (4 * io.crop_right) io.crop_bottom (yy + 2) R (omega (more, G.2)) in
+    ( (omega (ly, N.4), omega (ly, N.4))
+    , ( omega (half_at (length u) io.uv_stride io.mb_w io.mb_h A.0 G.6 (omega (A.1, more)), A.5)
+      , omega (half_at (length v) io.uv_stride io.mb_w io.mb_h A.0 G.7 (omega (A.1, more)), A.6)
+      , omega (half_at (length u) io.uv_stride io.mb_w io.mb_h N.0 G.6 (omega (N.1, more)), N.5)
+      , omega (half_at (length v) io.uv_stride io.mb_w io.mb_h N.0 G.7 (omega (N.1, more)), N.6) )
+    , (omega (o, N.3, G.1), omega (o, N.3, G.1)) )
+
+-- The row after the pairs, if the call has an even number of rows.
+pub last_room : (io : VP8Io) (y u v : List ℕ) (out : WebPDecBuffer) (dst cy cu cv yy cy' : ℕ) → RowsGiven io y u v None
+    → OutRoom out io.crop_right io.crop_bottom → FancyAt io out.stride dst cy cu cv yy → io.mb_y + io.mb_h ≤ yy + 2
+    → io.mb_h % 2 ≡ 0 → cy' ≡ cy + io.y_stride
+    → (cy' + io.mb_w ≤ length y) × (cu + (io.mb_w + 1) / 2 ≤ length u) × (cv + (io.mb_w + 1) / 2 ≤ length v)
+      × (dst + out.stride + 4 * io.mb_w ≤ length out.rgba)
+last_room io y u v out dst cy cu cv yy cy' G R A stop even y_is =
+    let t = A.0 in
+    let n : io.mb_h ≡ 2 * t + 2 = omega (stop, even, A.1, A.2) in
+    let a : (2 * t + 1) * io.y_stride ≡ 2 * t * io.y_stride + io.y_stride = grind in
+    let b : (yy + 1) * out.stride ≡ yy * out.stride + out.stride = grind in
+    ( omega (row_at (length y) 0 io.y_stride io.mb_w io.mb_h (2 * t + 1) G.5 (omega (n)), a, y_is, A.4)
+    , omega (half_at (length u) io.uv_stride io.mb_w io.mb_h t G.6 (omega (n)), A.5)
+    , omega (half_at (length v) io.uv_stride io.mb_w io.mb_h t G.7 (omega (n)), A.6)
+    , omega (row_at (length out.rgba) 0 out.stride (4 * io.crop_right) io.crop_bottom (yy + 1) R (omega (n, A.1, G.2)), b, A.3, G.1) )
+
+-- `get_alpha_source_row`: the rows are in the picture, and going back means that the first one is the row before the call's.
+pub source_in : (fancy : Bool) (y n top bottom start num : ℕ) → top ≡ 0 → y + n ≤ bottom → 1 ≤ n
+    → start ≡ cond fancy (y - 1) y
+    → num ≡ cond fancy (cond (eqb (top + y + n) bottom) (bottom - top - (y - 1)) (cond (eqb y 0) (n - 1) n)) n
+    → (start + num ≤ bottom) × (fancy && not (eqb y 0) ≡ true → (start + 1 ≡ y) × (num - 1 ≤ n) × (start + 1 + (num - 1) ≤ bottom))
+      × (fancy && not (eqb y 0) ≡ false → num ≤ n)
+source_in false y n top bottom start num t inside some s_is n_is = (omega (s_is, n_is, inside), (λ e. absurd (grind (e))), (λ e. omega (n_is)))
+source_in true y n top bottom start num t inside some s_is n_is =
+    let ways : ((top + y + n ≡ bottom) × (num ≡ bottom - top - (y - 1))) ⊎ ((y ≡ 0) × (num ≡ n - 1)) ⊎ ((y ≢ 0) × (num ≡ n)) =
+        grind (n_is) in
+    elim ways [
+      inl last ↦
+        ( omega (last, s_is, t), (λ e. let on : 1 ≤ y = grind (e) in (omega (s_is, on), omega (last, t, on), omega (last, s_is, t, on)))
+        , (λ e. let on : y ≡ 0 = grind (e) in omega (last, t, on)) )
+    | inr more ↦
+        (elim more [
+          inl first ↦ (omega (first, s_is, inside), (λ e. absurd (grind (e, first.0))), (λ e. omega (first)))
+        | inr on ↦ (omega (on, s_is, inside), (λ e. (omega (s_is, on), omega (on), omega (on, s_is, inside))), (λ e. omega (on)))
+        ])
+    ]

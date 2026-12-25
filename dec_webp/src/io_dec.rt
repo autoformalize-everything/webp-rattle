@@ -50,6 +50,9 @@ pub enum OutputAlphaFunc {
 /// `EmitSampledRGB`: point-sampling U/V sampler. `WebPSamplers[output->colorspace]` is
 /// `YuvToRgbaRow`.
 pub fn emit_sampled_rgb(io: &VP8Io, p: &mut WebPDecParams, y: &[u8], u: &[u8], v: &[u8]) -> usize
+    requires given { specs.RowsGiven io.now y.now u.now v.now None }
+    requires room { specs.OutRoom p.old.output io.now.crop_right io.now.crop_bottom }
+    requires some { (1 ≤ io.now.mb_w) × (1 ≤ io.now.mb_h) }
     ensures exact {
         (result ≡ io.now.mb_h)
         × (p.new
@@ -59,6 +62,7 @@ pub fn emit_sampled_rgb(io: &VP8Io, p: &mut WebPDecParams, y: &[u8], u: &[u8], v
                     specs.sample_plane y.now io.now.y_stride u.now v.now io.now.uv_stride p.old.output.rgba
                       (io.now.mb_y * p.old.output.stride) p.old.output.stride io.now.mb_w io.now.mb_h } })
     }
+    ensures sized { length p.new.output.rgba ≡ length p.old.output.rgba }
     total_if { ⊤ }
 {
     let stride = p.output.stride;
@@ -76,8 +80,13 @@ pub fn emit_sampled_rgb(io: &VP8Io, p: &mut WebPDecParams, y: &[u8], u: &[u8], v
 /// into the rows, are offsets in `u` and `v` once the loop sets them; `dst` is an offset in the
 /// output.
 pub fn emit_fancy_rgb(io: &VP8Io, p: &mut WebPDecParams, y: &[u8], u: &[u8], v: &[u8]) -> usize
+    requires given { specs.RowsGiven io.now y.now u.now v.now None }
+    requires room { specs.OutRoom p.old.output io.now.crop_right io.now.crop_bottom }
+    requires some { (1 ≤ io.now.mb_w) × (1 ≤ io.now.mb_h) }
+    requires held { specs.TmpRoom p.old io.now.mb_w }
     ensures emitted { specs.FancyEmitted io.now p.old p.new y.now u.now v.now result }
     ensures kept { specs.FancyKept p.old p.new }
+    ensures sized { specs.FancySized p.old p.new }
     total_if { ⊤ }
 {
     let mut num_lines_out = io.mb_h; // a priori guess
@@ -233,8 +242,14 @@ pub fn get_alpha_source_row(io: &VP8Io, alpha_back: &mut bool, num_rows: &mut us
 /// `WebPGetAlphaWindowRows`), and a row that was given to `put` does not change afterwards
 /// (there is no alpha dithering here). So the kept row has the bytes that the C reads.
 pub fn emit_alpha_rgb(io: &VP8Io, p: &mut WebPDecParams, a: Option<&[u8]>, _expected_num_lines_out: usize) -> usize
+    requires given { (io.now.crop_top ≡ 0) × (io.now.mb_w ≤ io.now.crop_right) × (io.now.mb_y + io.now.mb_h ≤ io.now.crop_bottom) }
+    requires alpha { specs.AlphaRoom (specs.row_now a) io.now.width io.now.mb_w io.now.mb_h }
+    requires room { specs.OutRoom p.old.output io.now.crop_right io.now.crop_bottom }
+    requires some { (1 ≤ io.now.mb_w) × (1 ≤ io.now.mb_h) }
+    requires held { io.now.mb_w ≤ length p.old.tmp_a }
     ensures emitted { specs.AlphaEmitted io.now p.old p.new (specs.row_now a) }
     ensures kept { specs.AlphaKept p.old p.new }
+    ensures sized { (length p.new.output.rgba ≡ length p.old.output.rgba) × (length p.new.tmp_a ≡ length p.old.tmp_a) }
     total_if { ⊤ }
 {
     if let Some(alpha) = a {
@@ -274,8 +289,10 @@ pub fn emit_alpha_rgb(io: &VP8Io, p: &mut WebPDecParams, a: Option<&[u8]>, _expe
 
 /// `CustomSetup`. For `MODE_RGBA`, `is_rgb` and `is_alpha` are true.
 pub fn custom_setup(io: &mut VP8Io, p: &mut WebPDecParams) -> bool
+    requires fits { specs.OutRoom p.old.output io.old.width io.old.height }
     ensures exact { (result ≡ true) × (p.new ≡ specs.set_up io.new p.old) }
     ensures whole { specs.WholeIo io.old io.new }
+    ensures able { specs.HookAble p.new io.new.crop_right io.new.crop_bottom }
     total_if { ⊤ }
 {
     p.tmp_y = Vec::new();
@@ -318,8 +335,11 @@ pub fn custom_setup(io: &mut VP8Io, p: &mut WebPDecParams) -> bool
 
 /// `CustomPut`. A NULL `p->emit` cannot be called: `setup` always sets it before any `put`.
 pub fn custom_put(io: &VP8Io, p: &mut WebPDecParams, y: &[u8], u: &[u8], v: &[u8], a: Option<&[u8]>) -> bool
+    requires able { specs.HookAble p.old io.now.crop_right io.now.crop_bottom }
+    requires rows { specs.RowsGiven io.now y.now u.now v.now (specs.row_now a) }
     ensures paints { specs.PutsRows io.now p.old p.new y.now u.now v.now (specs.row_now a) result }
     ensures refuses { specs.PutsNothing io.now p.old p.new result }
+    ensures able { specs.HookAble p.new io.now.crop_right io.now.crop_bottom }
     total_if { ⊤ }
 {
     let mb_w = io.mb_w;
@@ -364,6 +384,8 @@ impl VP8IoHooks for WebPDecParams {
     ghost Sets = { λ p0 io0 r p1 io1. specs.HookSets p0 io0 r p1 io1 };
     ghost Puts = { λ p0 io y u v a r p1. specs.HookPuts p0 io y u v a r p1 };
     ghost Tears = { λ p0 io p1. specs.HookTears p0 io p1 };
+    ghost Fits = { λ p io. specs.OutRoom p.output io.width io.height };
+    ghost Able = { λ p w h. specs.HookAble p w h };
 
     fn setup(&mut self, io: &mut VP8Io) -> bool
         total_if { ⊤ }

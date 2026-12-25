@@ -11,9 +11,9 @@ pub const BPS: usize = 32;
 //------------------------------------------------------------------------------
 
 /// `clip_8b`.
+#[total]
 fn clip_8b(v: i32) -> u8
     ensures { pos result ≡ specs.clamp255 v }
-    total_if { ⊤ }
 {
     if (v & !0xff) == 0 {
         v as u8
@@ -25,9 +25,10 @@ fn clip_8b(v: i32) -> u8
 }
 
 /// `memcpy(dst + to, dst + from, n)` within one buffer.
+#[total]
 fn copy_within(dst: &mut [u8], to: usize, from: usize, n: usize)
+    requires room { (to + n ≤ length dst.old) × (from + n ≤ length dst.old) }
     ensures { dst.new ≡ specs.copied dst.old to from n }
-    total_if { ⊤ }
 {
     let mut i = 0;
     'cells: while i < n {
@@ -37,9 +38,10 @@ fn copy_within(dst: &mut [u8], to: usize, from: usize, n: usize)
 }
 
 /// `memset(dst + at, v, n)`.
+#[total]
 fn fill(dst: &mut [u8], at: usize, v: u8, n: usize)
+    requires room { at + n ≤ length dst.old }
     ensures { dst.new ≡ specs.filled dst.old at v n }
-    total_if { ⊤ }
 {
     let mut i = 0;
     'cells: while i < n {
@@ -63,38 +65,44 @@ const WEBP_TRANSFORM_AC3_C2: i32 = 35468;
 /// corrupted stream can hold any `int16_t`), which is undefined behaviour in C (UBSan reports
 /// it at `dec.c:79` and `dec.c:81`, see notes/V.md for inputs). The x86-64 build computes it
 /// with a 32-bit `imul`, which wraps, so this is `wrapping_mul`.
+#[total]
 fn webp_transform_ac3_mul1(a: i32) -> i32
+    requires small { specs.Within (2 ^ 30) a }
     ensures exact { result ≡ specs.asr (specs.wrapped32 (a *ℤ specs.cospi8sqrt2minus1)) 16 +ℤ a }
     ensures spec { specs.NoOverflow (a *ℤ specs.cospi8sqrt2minus1) → result ≡ specs.asr (a *ℤ specs.cospi8sqrt2minus1) 16 +ℤ a }
-    total_if { ⊤ }
+    ensures near { (n : ℕ) → specs.Within n a → specs.Within (n + 2 ^ 15) result }
 {
     (a.wrapping_mul(WEBP_TRANSFORM_AC3_C1) >> 16) + a
 }
 
 /// `WEBP_TRANSFORM_AC3_MUL2` of `src/dsp/dsp.h`: `((a) * WEBP_TRANSFORM_AC3_C2) >> 16`. The
 /// product wraps, as in `webp_transform_ac3_mul1`.
+#[total]
 fn webp_transform_ac3_mul2(a: i32) -> i32
     ensures exact { result ≡ specs.asr (specs.wrapped32 (a *ℤ specs.sinpi8sqrt2)) 16 }
     ensures spec { specs.NoOverflow (a *ℤ specs.sinpi8sqrt2) → result ≡ specs.asr (a *ℤ specs.sinpi8sqrt2) 16 }
-    total_if { ⊤ }
+    ensures small { specs.Within (2 ^ 15) result }
 {
     a.wrapping_mul(WEBP_TRANSFORM_AC3_C2) >> 16
 }
 
 /// The C's macro `STORE(x, y, v)`:
 /// `dst[(x) + (y) * BPS] = clip_8b(dst[(x) + (y) * BPS] + ((v) >> 3))`.
+#[total]
 fn store(dst: &mut [u8], off: usize, x: usize, y: usize, v: i32)
+    requires room { off + x + y * 32 < length dst.old }
     ensures { dst.new ≡ specs.store dst.old (off + x + y * 32) v }
-    total_if { ⊤ }
 {
     let i = off + x + y * BPS;
     dst[i] = clip_8b(dst[i] as i32 + (v >> 3));
 }
 
 /// The C's macro `STORE2(y, dc, d, c)`.
+#[total]
 fn store2(dst: &mut [u8], off: usize, y: usize, dc: i32, d: i32, c: i32)
+    requires room { off + y * 32 + 3 < length dst.old }
+    requires small { specs.Within (2 ^ 29) dc × specs.Within (2 ^ 29) d × specs.Within (2 ^ 29) c }
     ensures { dst.new ≡ specs.store2 dst.old (off + y * 32) dc d c }
-    total_if { ⊤ }
 {
     store(dst, off, 0, y, dc + d);
     store(dst, off, 1, y, dc + c);
@@ -103,10 +111,12 @@ fn store2(dst: &mut [u8], off: usize, y: usize, dc: i32, d: i32, c: i32)
 }
 
 /// `TransformOne_C`. `input` is the C's `in` (16 coefficients are read).
+#[total]
 fn transform_one_c(input: &[i16], dst: &mut [u8], off: usize)
+    requires coeffs { 16 ≤ length input.now }
+    requires room { specs.BlockIn (length dst.old) off 4 }
     ensures exact { dst.new ≡ specs.transform_one input.now dst.old off }
     ensures spec { specs.ColumnsFit input.now 0 → dst.new ≡ specs.idct_add dst.old off 32 input.now 0 }
-    total_if { ⊤ }
 {
     let mut c_ = [0i32; 4 * 4];
     let mut tmp = 0; // the C's `tmp`, as an index in `C`
@@ -156,14 +166,16 @@ fn transform_one_c(input: &[i16], dst: &mut [u8], off: usize)
 }
 
 /// `TransformAC3_C`: simplified transform when only in[0], in[1] and in[4] are non-zero.
+#[total]
 fn transform_ac3_c(input: &[i16], dst: &mut [u8], off: usize)
+    requires coeffs { 5 ≤ length input.now }
+    requires room { specs.BlockIn (length dst.old) off 4 }
     ensures exact { dst.new ≡ specs.transform_ac3 input.now dst.old off }
     ensures same { specs.OnlyAc3 input.now → dst.new ≡ specs.transform_one input.now dst.old off }
     ensures spec {
         specs.OnlyAc3 input.now → specs.ColumnsFit input.now 0
         → dst.new ≡ specs.idct_add dst.old off 32 input.now 0
     }
-    total_if { ⊤ }
 {
     let a = input[0] as i32 + 4;
     let c4 = webp_transform_ac3_mul2(input[4] as i32);
@@ -177,13 +189,15 @@ fn transform_ac3_c(input: &[i16], dst: &mut [u8], off: usize)
 }
 
 /// `TransformTwo_C`.
+#[total]
 fn transform_two_c(input: &[i16], dst: &mut [u8], off: usize, do_two: bool)
+    requires coeffs { (16 ≤ length input.now) × (do_two ≡ true → 32 ≤ length input.now) }
+    requires room { specs.BlockIn (length dst.old) off 4 × (do_two ≡ true → off + 104 ≤ length dst.old) }
     ensures exact { dst.new ≡ specs.transform_two input.now dst.old off do_two }
     ensures spec {
         specs.ColumnsFit input.now 0 → (do_two ≡ true → specs.ColumnsFit input.now 16)
         → dst.new ≡ specs.idct_add_two dst.old off input.now 0 do_two
     }
-    total_if { ⊤ }
 {
     transform_one_c(input, dst, off);
     if do_two {
@@ -192,21 +206,25 @@ fn transform_two_c(input: &[i16], dst: &mut [u8], off: usize, do_two: bool)
 }
 
 /// `TransformUV_C`.
+#[total]
 fn transform_uv_c(input: &[i16], dst: &mut [u8], off: usize)
+    requires coeffs { 64 ≤ length input.now }
+    requires room { specs.BlockIn (length dst.old) off 8 }
     ensures exact { dst.new ≡ specs.transform_uv input.now dst.old off }
     ensures spec { specs.FourFit input.now 0 → dst.new ≡ specs.idct_add_four dst.old off input.now 0 }
-    total_if { ⊤ }
 {
     vp8_transform(&input[0 * 16..], dst, off, true);
     vp8_transform(&input[2 * 16..], dst, off + 4 * BPS, true);
 }
 
 /// `TransformDC_C`.
+#[total]
 fn transform_dc_c(input: &[i16], dst: &mut [u8], off: usize)
+    requires coeffs { 1 ≤ length input.now }
+    requires room { specs.BlockIn (length dst.old) off 4 }
     ensures exact { dst.new ≡ specs.transform_dc input.now dst.old off }
     ensures same { specs.OnlyDc input.now → dst.new ≡ specs.transform_one input.now dst.old off }
     ensures spec { specs.OnlyDc input.now → dst.new ≡ specs.idct_add dst.old off 32 input.now 0 }
-    total_if { ⊤ }
 {
     let dc = input[0] as i32 + 4;
     let mut j = 0;
@@ -221,10 +239,12 @@ fn transform_dc_c(input: &[i16], dst: &mut [u8], off: usize)
 }
 
 /// `TransformDCUV_C`.
+#[total]
 fn transform_dc_uv_c(input: &[i16], dst: &mut [u8], off: usize)
+    requires coeffs { 49 ≤ length input.now }
+    requires room { specs.BlockIn (length dst.old) off 8 }
     ensures exact { dst.new ≡ specs.transform_dc_uv input.now dst.old off }
     ensures spec { specs.FourDc input.now → dst.new ≡ specs.idct_add_four dst.old off input.now 0 }
-    total_if { ⊤ }
 {
     if input[0 * 16] != 0 {
         vp8_transform_dc(&input[0 * 16..], dst, off);
@@ -248,10 +268,12 @@ fn transform_dc_uv_c(input: &[i16], dst: &mut [u8], off: usize)
 ///
 /// The C stores an `int` in an `int16_t`, which keeps the low 16 bits (the value does not fit
 /// when the stream is corrupted); that is the `as i16` here.
+#[total]
 fn transform_wht_c(input: &[i16], out: &mut [i16])
+    requires coeffs { 16 ≤ length input.now }
+    requires room { 241 ≤ length out.old }
     ensures exact { out.new ≡ specs.transform_wht input.now out.old }
     ensures spec { specs.WalshFits input.now 0 → out.new ≡ specs.put_dcs out.old (specs.walsh input.now 0) }
-    total_if { ⊤ }
 {
     let mut tmp = [0i32; 16];
     let mut i = 0;
@@ -287,17 +309,19 @@ fn transform_wht_c(input: &[i16], out: &mut [i16])
 // Intra predictions
 
 /// The C's macro `DST(x, y)`, as the target of an assignment: `dst[(x) + (y) * BPS] = v`.
+#[total]
 fn dst_xy(dst: &mut [u8], off: usize, x: usize, y: usize, v: u8)
+    requires room { off + x + y * 32 < length dst.old }
     ensures { dst.new ≡ specs.put_at dst.old (off + x + y * 32) v }
-    total_if { ⊤ }
 {
     dst[off + x + y * BPS] = v;
 }
 
 /// `TrueMotion`.
+#[total]
 fn true_motion(dst: &mut [u8], off: usize, size: usize)
+    requires room { (1 ≤ size) × (size ≤ 32) × specs.Framed (length dst.old) off size }
     ensures { dst.new ≡ specs.predict_tm_nxn dst.old off 32 size }
-    total_if { ⊤ }
 {
     let top = off - BPS;
     // The C takes `clip0 = VP8kclip1 - top[-1]` and `clip = clip0 + dst[-1]`, and reads
@@ -318,25 +342,28 @@ fn true_motion(dst: &mut [u8], off: usize, size: usize)
 }
 
 /// `TM4_C`.
+#[total]
 fn tm4_c(dst: &mut [u8], off: usize)
+    requires room { specs.Framed (length dst.old) off 4 }
     ensures { dst.new ≡ specs.predict_tm_nxn dst.old off 32 4 }
-    total_if { ⊤ }
 {
     true_motion(dst, off, 4);
 }
 
 /// `TM8uv_C`.
+#[total]
 fn tm8uv_c(dst: &mut [u8], off: usize)
+    requires room { specs.Framed (length dst.old) off 8 }
     ensures { dst.new ≡ specs.predict_tm_nxn dst.old off 32 8 }
-    total_if { ⊤ }
 {
     true_motion(dst, off, 8);
 }
 
 /// `TM16_C`.
+#[total]
 fn tm16_c(dst: &mut [u8], off: usize)
+    requires room { specs.Framed (length dst.old) off 16 }
     ensures { dst.new ≡ specs.predict_tm_nxn dst.old off 32 16 }
-    total_if { ⊤ }
 {
     true_motion(dst, off, 16);
 }
@@ -345,9 +372,10 @@ fn tm16_c(dst: &mut [u8], off: usize)
 // 16x16
 
 /// `VE16_C`: vertical.
+#[total]
 fn ve16_c(dst: &mut [u8], off: usize)
+    requires room { specs.Framed (length dst.old) off 16 }
     ensures { dst.new ≡ specs.predict_v_nxn dst.old off 32 16 }
-    total_if { ⊤ }
 {
     let mut j = 0;
     'rows: while j < 16 {
@@ -357,9 +385,10 @@ fn ve16_c(dst: &mut [u8], off: usize)
 }
 
 /// `HE16_C`: horizontal.
+#[total]
 fn he16_c(dst: &mut [u8], off: usize)
+    requires room { specs.Framed (length dst.old) off 16 }
     ensures { dst.new ≡ specs.predict_h_nxn dst.old off 32 16 }
-    total_if { ⊤ }
 {
     let mut row = off; // the C's `dst`, which moves down a row per iteration
     let mut j = 16;
@@ -372,10 +401,11 @@ fn he16_c(dst: &mut [u8], off: usize)
 }
 
 /// `Put16`.
+#[total]
 fn put16(v: i32, dst: &mut [u8], off: usize)
+    requires room { specs.BlockIn (length dst.old) off 16 }
     ensures exact { dst.new ≡ specs.put_bytes dst.old off 16 (specs.low_byte v) }
     ensures spec { (w : ℕ) → v ≡ pos w → dst.new ≡ specs.put_block dst.old off 16 v }
-    total_if { ⊤ }
 {
     let mut j = 0;
     'rows: while j < 16 {
@@ -385,9 +415,10 @@ fn put16(v: i32, dst: &mut [u8], off: usize)
 }
 
 /// `DC16_C`: DC.
+#[total]
 fn dc16_c(dst: &mut [u8], off: usize)
+    requires room { specs.Framed (length dst.old) off 16 }
     ensures { dst.new ≡ specs.predict_dc_nxn dst.old off 32 16 }
-    total_if { ⊤ }
 {
     let mut dc: i32 = 16;
     let mut j = 0;
@@ -399,10 +430,11 @@ fn dc16_c(dst: &mut [u8], off: usize)
 }
 
 /// `DC16NoTop_C`: DC with top samples not available.
+#[total]
 fn dc16_no_top_c(dst: &mut [u8], off: usize)
+    requires room { specs.Framed (length dst.old) off 16 }
     ensures exact { dst.new ≡ specs.put_block dst.old off 16 (specs.asr (pos 8 +ℤ specs.left_sum dst.old off 16) 4) }
     ensures spec { specs.SameBorders dst.old off 16 → dst.new ≡ specs.predict_dc_nxn dst.old off 32 16 }
-    total_if { ⊤ }
 {
     let mut dc: i32 = 8;
     let mut j = 0;
@@ -414,10 +446,11 @@ fn dc16_no_top_c(dst: &mut [u8], off: usize)
 }
 
 /// `DC16NoLeft_C`: DC with left samples not available.
+#[total]
 fn dc16_no_left_c(dst: &mut [u8], off: usize)
+    requires room { specs.Framed (length dst.old) off 16 }
     ensures exact { dst.new ≡ specs.put_block dst.old off 16 (specs.asr (pos 8 +ℤ specs.top_sum dst.old off 16) 4) }
     ensures spec { specs.SameBorders dst.old off 16 → dst.new ≡ specs.predict_dc_nxn dst.old off 32 16 }
-    total_if { ⊤ }
 {
     let mut dc: i32 = 8;
     let mut i = 0;
@@ -429,17 +462,21 @@ fn dc16_no_left_c(dst: &mut [u8], off: usize)
 }
 
 /// `DC16NoTopLeft_C`: DC with no top and left samples.
+#[total]
 fn dc16_no_top_left_c(dst: &mut [u8], off: usize)
+    requires room { specs.Framed (length dst.old) off 16 }
     ensures exact { dst.new ≡ specs.put_block dst.old off 16 (pos 128) }
     ensures spec { specs.Borders dst.old off 16 → dst.new ≡ specs.predict_dc_nxn dst.old off 32 16 }
-    total_if { ⊤ }
 {
     put16(0x80, dst, off);
 }
 
 /// `VP8PredLuma16[mode](dst)`: the table of `NUM_B_DC_MODES` (7) predictors that `VP8DspInit`
 /// fills, as a match. The C has no entry for another `mode`.
+#[total]
 pub fn vp8_pred_luma16(mode: usize, dst: &mut [u8], off: usize)
+    requires room { specs.Framed (length dst.old) off 16 }
+    requires known { mode ≤ 6 }
     ensures dc { mode ≡ 0 → dst.new ≡ specs.predict_dc_nxn dst.old off 32 16 }
     ensures tm { mode ≡ 1 → dst.new ≡ specs.predict_tm_nxn dst.old off 32 16 }
     ensures ve { mode ≡ 2 → dst.new ≡ specs.predict_v_nxn dst.old off 32 16 }
@@ -459,7 +496,6 @@ pub fn vp8_pred_luma16(mode: usize, dst: &mut [u8], off: usize)
     ensures dc_no_left_exact {
         mode ≡ 5 → dst.new ≡ specs.put_block dst.old off 16 (specs.asr (pos 8 +ℤ specs.top_sum dst.old off 16) 4)
     }
-    total_if { ⊤ }
 {
     match mode {
         0 => dc16_c(dst, off),
@@ -477,25 +513,28 @@ pub fn vp8_pred_luma16(mode: usize, dst: &mut [u8], off: usize)
 // 4x4
 
 /// The C's macro `AVG3(a, b, c)`: `((uint8_t)(((a) + 2 * (b) + (c) + 2) >> 2))`.
+#[total]
 fn avg3(a: i32, b: i32, c: i32) -> u8
+    requires bytes { specs.Between 0 255 a × specs.Between 0 255 b × specs.Between 0 255 c }
     ensures { result ≡ specs.low_byte (specs.asr (a +ℤ pos 2 *ℤ b +ℤ c +ℤ pos 2) 2) }
-    total_if { ⊤ }
 {
     ((a + 2 * b + c + 2) >> 2) as u8
 }
 
 /// The C's macro `AVG2(a, b)`: `(((a) + (b) + 1) >> 1)`, which every use stores in a byte.
+#[total]
 fn avg2(a: i32, b: i32) -> u8
+    requires bytes { specs.Between 0 255 a × specs.Between 0 255 b }
     ensures { result ≡ specs.low_byte (specs.asr (a +ℤ b +ℤ pos 1) 1) }
-    total_if { ⊤ }
 {
     ((a + b + 1) >> 1) as u8
 }
 
 /// `VE4_C`: vertical.
+#[total]
 fn ve4_c(dst: &mut [u8], off: usize)
+    requires room { specs.Framed (length dst.old) off 4 }
     ensures { dst.new ≡ specs.predict4x4 dst.old off 32 2 }
-    total_if { ⊤ }
 {
     let top = off - BPS;
     let vals: [u8; 4] = [
@@ -517,9 +556,10 @@ fn ve4_c(dst: &mut [u8], off: usize)
 
 /// `HE4_C`: horizontal. The C writes each row as one 32-bit word of four equal bytes
 /// (`WebPUint32ToMem(dst, 0x01010101U * AVG3(..))`); here it is four bytes.
+#[total]
 fn he4_c(dst: &mut [u8], off: usize)
+    requires room { specs.Framed (length dst.old) off 4 }
     ensures { dst.new ≡ specs.predict4x4 dst.old off 32 3 }
-    total_if { ⊤ }
 {
     let a_ = dst[off - 1 - BPS] as i32;
     let b_ = dst[off - 1] as i32;
@@ -533,9 +573,10 @@ fn he4_c(dst: &mut [u8], off: usize)
 }
 
 /// `DC4_C`: DC.
+#[total]
 fn dc4_c(dst: &mut [u8], off: usize)
+    requires room { specs.Framed (length dst.old) off 4 }
     ensures { dst.new ≡ specs.predict_dc_nxn dst.old off 32 4 }
-    total_if { ⊤ }
 {
     let mut dc: u32 = 4;
     let mut i = 0;
@@ -552,9 +593,10 @@ fn dc4_c(dst: &mut [u8], off: usize)
 }
 
 /// `RD4_C`: Down-right.
+#[total]
 fn rd4_c(dst: &mut [u8], off: usize)
+    requires room { specs.Framed (length dst.old) off 4 }
     ensures { dst.new ≡ specs.predict4x4 dst.old off 32 5 }
-    total_if { ⊤ }
 {
     let i_ = dst[off - 1] as i32;
     let j_ = dst[off + BPS - 1] as i32;
@@ -589,10 +631,11 @@ fn rd4_c(dst: &mut [u8], off: usize)
 }
 
 /// `LD4_C`: Down-Left.
+#[total]
 fn ld4_c(dst: &mut [u8], off: usize)
+    requires room { specs.Framed (length dst.old) off 4 }
     ensures exact { dst.new ≡ specs.writes_xy dst.old off (specs.ld4_cells (specs.code_edges dst.old off)) }
     ensures spec { 33 ≤ off → dst.new ≡ specs.predict4x4 dst.old off 32 4 }
-    total_if { ⊤ }
 {
     let a_ = dst[off - BPS] as i32;
     let b_ = dst[off + 1 - BPS] as i32;
@@ -626,9 +669,10 @@ fn ld4_c(dst: &mut [u8], off: usize)
 }
 
 /// `VR4_C`: Vertical-Right.
+#[total]
 fn vr4_c(dst: &mut [u8], off: usize)
+    requires room { specs.Framed (length dst.old) off 4 }
     ensures { dst.new ≡ specs.predict4x4 dst.old off 32 6 }
-    total_if { ⊤ }
 {
     let i_ = dst[off - 1] as i32;
     let j_ = dst[off + BPS - 1] as i32;
@@ -663,10 +707,11 @@ fn vr4_c(dst: &mut [u8], off: usize)
 }
 
 /// `VL4_C`: Vertical-Left.
+#[total]
 fn vl4_c(dst: &mut [u8], off: usize)
+    requires room { specs.Framed (length dst.old) off 4 }
     ensures exact { dst.new ≡ specs.writes_xy dst.old off (specs.vl4_cells (specs.code_edges dst.old off)) }
     ensures spec { 33 ≤ off → dst.new ≡ specs.predict4x4 dst.old off 32 7 }
-    total_if { ⊤ }
 {
     let a_ = dst[off - BPS] as i32;
     let b_ = dst[off + 1 - BPS] as i32;
@@ -701,9 +746,10 @@ fn vl4_c(dst: &mut [u8], off: usize)
 }
 
 /// `HU4_C`: Horizontal-Up.
+#[total]
 fn hu4_c(dst: &mut [u8], off: usize)
+    requires room { specs.Framed (length dst.old) off 4 }
     ensures { dst.new ≡ specs.predict4x4 dst.old off 32 9 }
-    total_if { ⊤ }
 {
     let i_ = dst[off - 1] as i32;
     let j_ = dst[off + BPS - 1] as i32;
@@ -733,9 +779,10 @@ fn hu4_c(dst: &mut [u8], off: usize)
 }
 
 /// `HD4_C`: Horizontal-Down.
+#[total]
 fn hd4_c(dst: &mut [u8], off: usize)
+    requires room { specs.Framed (length dst.old) off 4 }
     ensures { dst.new ≡ specs.predict4x4 dst.old off 32 8 }
-    total_if { ⊤ }
 {
     let i_ = dst[off - 1] as i32;
     let j_ = dst[off + BPS - 1] as i32;
@@ -771,7 +818,10 @@ fn hd4_c(dst: &mut [u8], off: usize)
 
 /// `VP8PredLuma4[mode](dst)`: the table of `NUM_BMODES` (10) predictors that `VP8DspInit`
 /// fills, as a match. The C has no entry for another `mode`.
+#[total]
 pub fn vp8_pred_luma4(mode: usize, dst: &mut [u8], off: usize)
+    requires room { specs.Framed (length dst.old) off 4 }
+    requires known { mode ≤ 9 }
     ensures dc { mode ≡ 0 → dst.new ≡ specs.predict_dc_nxn dst.old off 32 4 }
     ensures tm { mode ≡ 1 → dst.new ≡ specs.predict_tm_nxn dst.old off 32 4 }
     ensures ve { mode ≡ 2 → dst.new ≡ specs.predict4x4 dst.old off 32 2 }
@@ -782,7 +832,6 @@ pub fn vp8_pred_luma4(mode: usize, dst: &mut [u8], off: usize)
     ensures vl { mode ≡ 7 → 33 ≤ off → dst.new ≡ specs.predict4x4 dst.old off 32 7 }
     ensures hd { mode ≡ 8 → dst.new ≡ specs.predict4x4 dst.old off 32 8 }
     ensures hu { mode ≡ 9 → dst.new ≡ specs.predict4x4 dst.old off 32 9 }
-    total_if { ⊤ }
 {
     match mode {
         0 => dc4_c(dst, off),
@@ -803,9 +852,10 @@ pub fn vp8_pred_luma4(mode: usize, dst: &mut [u8], off: usize)
 // Chroma
 
 /// `VE8uv_C`: vertical.
+#[total]
 fn ve8uv_c(dst: &mut [u8], off: usize)
+    requires room { specs.Framed (length dst.old) off 8 }
     ensures { dst.new ≡ specs.predict_v_nxn dst.old off 32 8 }
-    total_if { ⊤ }
 {
     let mut j = 0;
     'rows: while j < 8 {
@@ -815,9 +865,10 @@ fn ve8uv_c(dst: &mut [u8], off: usize)
 }
 
 /// `HE8uv_C`: horizontal.
+#[total]
 fn he8uv_c(dst: &mut [u8], off: usize)
+    requires room { specs.Framed (length dst.old) off 8 }
     ensures { dst.new ≡ specs.predict_h_nxn dst.old off 32 8 }
-    total_if { ⊤ }
 {
     let mut row = off; // the C's `dst`, which moves down a row per iteration
     let mut j = 0;
@@ -830,9 +881,10 @@ fn he8uv_c(dst: &mut [u8], off: usize)
 }
 
 /// `Put8x8uv`: helper for chroma-DC predictions.
+#[total]
 fn put8x8uv(value: u8, dst: &mut [u8], off: usize)
+    requires room { specs.BlockIn (length dst.old) off 8 }
     ensures { dst.new ≡ specs.put_bytes dst.old off 8 value }
-    total_if { ⊤ }
 {
     let mut j = 0;
     'rows: while j < 8 {
@@ -842,9 +894,10 @@ fn put8x8uv(value: u8, dst: &mut [u8], off: usize)
 }
 
 /// `DC8uv_C`: DC.
+#[total]
 fn dc8uv_c(dst: &mut [u8], off: usize)
+    requires room { specs.Framed (length dst.old) off 8 }
     ensures { dst.new ≡ specs.predict_dc_nxn dst.old off 32 8 }
-    total_if { ⊤ }
 {
     let mut dc0: i32 = 8;
     let mut i = 0;
@@ -856,10 +909,11 @@ fn dc8uv_c(dst: &mut [u8], off: usize)
 }
 
 /// `DC8uvNoLeft_C`: DC with no left samples.
+#[total]
 fn dc8uv_no_left_c(dst: &mut [u8], off: usize)
+    requires room { specs.Framed (length dst.old) off 8 }
     ensures exact { dst.new ≡ specs.put_block dst.old off 8 (specs.asr (pos 4 +ℤ specs.top_sum dst.old off 8) 3) }
     ensures spec { specs.SameBorders dst.old off 8 → dst.new ≡ specs.predict_dc_nxn dst.old off 32 8 }
-    total_if { ⊤ }
 {
     let mut dc0: i32 = 4;
     let mut i = 0;
@@ -871,10 +925,11 @@ fn dc8uv_no_left_c(dst: &mut [u8], off: usize)
 }
 
 /// `DC8uvNoTop_C`: DC with no top samples.
+#[total]
 fn dc8uv_no_top_c(dst: &mut [u8], off: usize)
+    requires room { specs.Framed (length dst.old) off 8 }
     ensures exact { dst.new ≡ specs.put_block dst.old off 8 (specs.asr (pos 4 +ℤ specs.left_sum dst.old off 8) 3) }
     ensures spec { specs.SameBorders dst.old off 8 → dst.new ≡ specs.predict_dc_nxn dst.old off 32 8 }
-    total_if { ⊤ }
 {
     let mut dc0: i32 = 4;
     let mut i = 0;
@@ -886,17 +941,21 @@ fn dc8uv_no_top_c(dst: &mut [u8], off: usize)
 }
 
 /// `DC8uvNoTopLeft_C`: DC with nothing.
+#[total]
 fn dc8uv_no_top_left_c(dst: &mut [u8], off: usize)
+    requires room { specs.Framed (length dst.old) off 8 }
     ensures exact { dst.new ≡ specs.put_block dst.old off 8 (pos 128) }
     ensures spec { specs.Borders dst.old off 8 → dst.new ≡ specs.predict_dc_nxn dst.old off 32 8 }
-    total_if { ⊤ }
 {
     put8x8uv(0x80, dst, off);
 }
 
 /// `VP8PredChroma8[mode](dst)`: the table of `NUM_B_DC_MODES` (7) predictors that `VP8DspInit`
 /// fills, as a match. The C has no entry for another `mode`.
+#[total]
 pub fn vp8_pred_chroma8(mode: usize, dst: &mut [u8], off: usize)
+    requires room { specs.Framed (length dst.old) off 8 }
+    requires known { mode ≤ 6 }
     ensures dc { mode ≡ 0 → dst.new ≡ specs.predict_dc_nxn dst.old off 32 8 }
     ensures tm { mode ≡ 1 → dst.new ≡ specs.predict_tm_nxn dst.old off 32 8 }
     ensures ve { mode ≡ 2 → dst.new ≡ specs.predict_v_nxn dst.old off 32 8 }
@@ -916,7 +975,6 @@ pub fn vp8_pred_chroma8(mode: usize, dst: &mut [u8], off: usize)
     ensures dc_no_left_exact {
         mode ≡ 5 → dst.new ≡ specs.put_block dst.old off 8 (specs.asr (pos 4 +ℤ specs.top_sum dst.old off 8) 3)
     }
-    total_if { ⊤ }
 {
     match mode {
         0 => dc8uv_c(dst, off),
@@ -934,9 +992,10 @@ pub fn vp8_pred_chroma8(mode: usize, dst: &mut [u8], off: usize)
 // Edge filtering functions
 
 /// `DoFilter2_C`: 4 pixels in, 2 pixels out.
+#[total]
 fn do_filter2_c(p: &mut [u8], off: usize, step: usize)
+    requires reach { (2 * step ≤ off) × (off + 1 * step < length p.old) }
     ensures { p.new ≡ specs.filter_common p.old off step true }
-    total_if { ⊤ }
 {
     let p1 = p[off - 2 * step] as i32;
     let p0 = p[off - step] as i32;
@@ -950,9 +1009,10 @@ fn do_filter2_c(p: &mut [u8], off: usize, step: usize)
 }
 
 /// `DoFilter4_C`: 4 pixels in, 4 pixels out.
+#[total]
 fn do_filter4_c(p: &mut [u8], off: usize, step: usize)
+    requires reach { (2 * step ≤ off) × (off + 1 * step < length p.old) }
     ensures { p.new ≡ specs.filter_common p.old off step false }
-    total_if { ⊤ }
 {
     let p1 = p[off - 2 * step] as i32;
     let p0 = p[off - step] as i32;
@@ -969,9 +1029,10 @@ fn do_filter4_c(p: &mut [u8], off: usize, step: usize)
 }
 
 /// `DoFilter6_C`: 6 pixels in, 6 pixels out.
+#[total]
 fn do_filter6_c(p: &mut [u8], off: usize, step: usize)
+    requires reach { (3 * step ≤ off) × (off + 2 * step < length p.old) }
     ensures { p.new ≡ specs.filter_mb_edge p.old off step }
-    total_if { ⊤ }
 {
     let p2 = p[off - 3 * step] as i32;
     let p1 = p[off - 2 * step] as i32;
@@ -993,9 +1054,10 @@ fn do_filter6_c(p: &mut [u8], off: usize, step: usize)
 }
 
 /// `Hev`.
+#[total]
 fn hev(p: &[u8], off: usize, step: usize, thresh: u32) -> bool
+    requires reach { (2 * step ≤ off) × (off + 1 * step < length p.now) }
     ensures { result ≡ specs.high_edge_variance p.now off step (pos thresh) }
-    total_if { ⊤ }
 {
     let p1 = p[off - 2 * step] as i32;
     let p0 = p[off - step] as i32;
@@ -1005,9 +1067,10 @@ fn hev(p: &[u8], off: usize, step: usize, thresh: u32) -> bool
 }
 
 /// `NeedsFilter_C`.
+#[total]
 fn needs_filter_c(p: &[u8], off: usize, step: usize, t: u32) -> bool
+    requires reach { (2 * step ≤ off) × (off + 1 * step < length p.now) }
     ensures { result ≡ specs.needs_filter p.now off step t }
-    total_if { ⊤ }
 {
     let p1 = p[off - 2 * step] as i32;
     let p0 = p[off - step] as i32;
@@ -1017,9 +1080,10 @@ fn needs_filter_c(p: &[u8], off: usize, step: usize, t: u32) -> bool
 }
 
 /// `NeedsFilter2_C`.
+#[total]
 fn needs_filter2_c(p: &[u8], off: usize, step: usize, t: u32, it: u32) -> bool
+    requires reach { (4 * step ≤ off) × (off + 3 * step < length p.now) }
     ensures { result ≡ specs.needs_filter2 p.now off step t it }
-    total_if { ⊤ }
 {
     let p3 = p[off - 4 * step] as i32;
     let p2 = p[off - 3 * step] as i32;
@@ -1044,9 +1108,11 @@ fn needs_filter2_c(p: &[u8], off: usize, step: usize, t: u32, it: u32) -> bool
 // Simple In-loop filtering (Paragraph 15.2)
 
 /// `SimpleVFilter16_C`.
+#[total]
 fn simple_v_filter16_c(p: &mut [u8], off: usize, stride: usize, thresh: u32)
+    requires edge { specs.EdgeIn (length p.old) off stride 1 16 2 1 }
+    requires limit { thresh < 2 ^ 30 }
     ensures { p.new ≡ specs.filter_simple_edge_loop p.old off stride 1 (pos thresh) }
-    total_if { ⊤ }
 {
     let thresh2 = 2 * thresh + 1;
     let mut i = 0;
@@ -1059,9 +1125,11 @@ fn simple_v_filter16_c(p: &mut [u8], off: usize, stride: usize, thresh: u32)
 }
 
 /// `SimpleHFilter16_C`.
+#[total]
 fn simple_h_filter16_c(p: &mut [u8], off: usize, stride: usize, thresh: u32)
+    requires edge { specs.EdgeIn (length p.old) off 1 stride 16 2 1 }
+    requires limit { thresh < 2 ^ 30 }
     ensures { p.new ≡ specs.filter_simple_edge_loop p.old off 1 stride (pos thresh) }
-    total_if { ⊤ }
 {
     let thresh2 = 2 * thresh + 1;
     let mut i = 0;
@@ -1074,11 +1142,13 @@ fn simple_h_filter16_c(p: &mut [u8], off: usize, stride: usize, thresh: u32)
 }
 
 /// `SimpleVFilter16i_C`.
+#[total]
 fn simple_v_filter16i_c(p: &mut [u8], off: usize, stride: usize, thresh: u32)
+    requires edges { specs.EdgeIn (length p.old) (off + 12 * stride) stride 1 16 2 1 }
+    requires limit { thresh < 2 ^ 30 }
     ensures {
         p.new ≡ specs.three_edges (λ b src. specs.filter_simple_edge_loop b src stride 1 (pos thresh)) p.old off stride
     }
-    total_if { ⊤ }
 {
     let mut off = off; // the C's `p`, which moves
     let mut k = 3;
@@ -1090,11 +1160,13 @@ fn simple_v_filter16i_c(p: &mut [u8], off: usize, stride: usize, thresh: u32)
 }
 
 /// `SimpleHFilter16i_C`.
+#[total]
 fn simple_h_filter16i_c(p: &mut [u8], off: usize, stride: usize, thresh: u32)
+    requires edges { specs.EdgeIn (length p.old) (off + 12) 1 stride 16 2 1 }
+    requires limit { thresh < 2 ^ 30 }
     ensures {
         p.new ≡ specs.three_edges (λ b src. specs.filter_simple_edge_loop b src 1 stride (pos thresh)) p.old off 1
     }
-    total_if { ⊤ }
 {
     let mut off = off; // the C's `p`, which moves
     let mut k = 3;
@@ -1109,6 +1181,7 @@ fn simple_h_filter16i_c(p: &mut [u8], off: usize, stride: usize, thresh: u32)
 // Complex In-loop filtering (Paragraph 15.3)
 
 /// `FilterLoop26_C`.
+#[total]
 fn filter_loop26_c(
     p: &mut [u8],
     off: usize,
@@ -1119,12 +1192,13 @@ fn filter_loop26_c(
     ithresh: u32,
     hev_thresh: u32,
 )
+    requires edge { specs.EdgeIn (length p.old) off hstride vstride size 4 3 }
+    requires limit { thresh < 2 ^ 30 }
     ensures exact { p.new ≡ specs.filter_loop26 p.old off hstride vstride size thresh ithresh hev_thresh }
     ensures spec {
         (E : ℤ) (n : ℕ) → specs.Limits thresh ithresh E → size ≡ 8 * n
         → p.new ≡ specs.filter_mb_edge_loop p.old off hstride vstride E (pos ithresh) (pos hev_thresh) n
     }
-    total_if { ⊤ }
 {
     let thresh2 = 2 * thresh + 1;
     let mut off = off; // the C's `p`, which moves
@@ -1143,6 +1217,7 @@ fn filter_loop26_c(
 }
 
 /// `FilterLoop24_C`.
+#[total]
 fn filter_loop24_c(
     p: &mut [u8],
     off: usize,
@@ -1153,12 +1228,13 @@ fn filter_loop24_c(
     ithresh: u32,
     hev_thresh: u32,
 )
+    requires edge { specs.EdgeIn (length p.old) off hstride vstride size 4 3 }
+    requires limit { thresh < 2 ^ 30 }
     ensures exact { p.new ≡ specs.filter_loop24 p.old off hstride vstride size thresh ithresh hev_thresh }
     ensures spec {
         (E : ℤ) (n : ℕ) → specs.Limits thresh ithresh E → size ≡ 8 * n
         → p.new ≡ specs.filter_subblock_edge_loop p.old off hstride vstride E (pos ithresh) (pos hev_thresh) n
     }
-    total_if { ⊤ }
 {
     let thresh2 = 2 * thresh + 1;
     let mut off = off; // the C's `p`, which moves
@@ -1177,36 +1253,42 @@ fn filter_loop24_c(
 }
 
 /// `VFilter16_C`: on macroblock edges.
+#[total]
 fn v_filter16_c(p: &mut [u8], off: usize, stride: usize, thresh: u32, ithresh: u32, hev_thresh: u32)
+    requires edge { specs.EdgeIn (length p.old) off stride 1 16 4 3 }
+    requires limit { thresh < 2 ^ 30 }
     ensures spec {
         (E : ℤ) → specs.Limits thresh ithresh E
         → p.new ≡ specs.filter_mb_edge_loop p.old off stride 1 E (pos ithresh) (pos hev_thresh) 2
     }
-    total_if { ⊤ }
 {
     filter_loop26_c(p, off, stride, 1, 16, thresh, ithresh, hev_thresh);
 }
 
 /// `HFilter16_C`.
+#[total]
 fn h_filter16_c(p: &mut [u8], off: usize, stride: usize, thresh: u32, ithresh: u32, hev_thresh: u32)
+    requires edge { specs.EdgeIn (length p.old) off 1 stride 16 4 3 }
+    requires limit { thresh < 2 ^ 30 }
     ensures spec {
         (E : ℤ) → specs.Limits thresh ithresh E
         → p.new ≡ specs.filter_mb_edge_loop p.old off 1 stride E (pos ithresh) (pos hev_thresh) 2
     }
-    total_if { ⊤ }
 {
     filter_loop26_c(p, off, 1, stride, 16, thresh, ithresh, hev_thresh);
 }
 
 /// `VFilter16i_C`: on three inner edges.
+#[total]
 fn v_filter16i_c(p: &mut [u8], off: usize, stride: usize, thresh: u32, ithresh: u32, hev_thresh: u32)
+    requires edges { specs.EdgeIn (length p.old) (off + 12 * stride) stride 1 16 4 3 }
+    requires limit { thresh < 2 ^ 30 }
     ensures spec {
         (E : ℤ) → specs.Limits thresh ithresh E
         → p.new ≡ specs.three_edges
                     (λ b src. specs.filter_subblock_edge_loop b src stride 1 E (pos ithresh) (pos hev_thresh) 2) p.old off
                     stride
     }
-    total_if { ⊤ }
 {
     let mut off = off; // the C's `p`, which moves
     let mut k = 3;
@@ -1218,14 +1300,16 @@ fn v_filter16i_c(p: &mut [u8], off: usize, stride: usize, thresh: u32, ithresh: 
 }
 
 /// `HFilter16i_C`.
+#[total]
 fn h_filter16i_c(p: &mut [u8], off: usize, stride: usize, thresh: u32, ithresh: u32, hev_thresh: u32)
+    requires edges { specs.EdgeIn (length p.old) (off + 12) 1 stride 16 4 3 }
+    requires limit { thresh < 2 ^ 30 }
     ensures spec {
         (E : ℤ) → specs.Limits thresh ithresh E
         → p.new ≡ specs.three_edges
                     (λ b src. specs.filter_subblock_edge_loop b src 1 stride E (pos ithresh) (pos hev_thresh) 2) p.old off
                     1
     }
-    total_if { ⊤ }
 {
     let mut off = off; // the C's `p`, which moves
     let mut k = 3;
@@ -1238,6 +1322,7 @@ fn h_filter16i_c(p: &mut [u8], off: usize, stride: usize, thresh: u32, ithresh: 
 
 /// `VFilter8_C`: 8-pixels wide variant, for chroma filtering. `u`, `u_off` and `v`, `v_off`
 /// are the C's two pointers `u` and `v`; here they point into two buffers.
+#[total]
 fn v_filter8_c(
     u: &mut [u8],
     u_off: usize,
@@ -1248,18 +1333,21 @@ fn v_filter8_c(
     ithresh: u32,
     hev_thresh: u32,
 )
+    requires edge_u { specs.EdgeIn (length u.old) u_off stride 1 8 4 3 }
+    requires edge_v { specs.EdgeIn (length v.old) v_off stride 1 8 4 3 }
+    requires limit { thresh < 2 ^ 30 }
     ensures spec {
         (E : ℤ) → specs.Limits thresh ithresh E
         → (u.new ≡ specs.filter_mb_edge_loop u.old u_off stride 1 E (pos ithresh) (pos hev_thresh) 1)
           × (v.new ≡ specs.filter_mb_edge_loop v.old v_off stride 1 E (pos ithresh) (pos hev_thresh) 1)
     }
-    total_if { ⊤ }
 {
     filter_loop26_c(u, u_off, stride, 1, 8, thresh, ithresh, hev_thresh);
     filter_loop26_c(v, v_off, stride, 1, 8, thresh, ithresh, hev_thresh);
 }
 
 /// `HFilter8_C`.
+#[total]
 fn h_filter8_c(
     u: &mut [u8],
     u_off: usize,
@@ -1270,18 +1358,21 @@ fn h_filter8_c(
     ithresh: u32,
     hev_thresh: u32,
 )
+    requires edge_u { specs.EdgeIn (length u.old) u_off 1 stride 8 4 3 }
+    requires edge_v { specs.EdgeIn (length v.old) v_off 1 stride 8 4 3 }
+    requires limit { thresh < 2 ^ 30 }
     ensures spec {
         (E : ℤ) → specs.Limits thresh ithresh E
         → (u.new ≡ specs.filter_mb_edge_loop u.old u_off 1 stride E (pos ithresh) (pos hev_thresh) 1)
           × (v.new ≡ specs.filter_mb_edge_loop v.old v_off 1 stride E (pos ithresh) (pos hev_thresh) 1)
     }
-    total_if { ⊤ }
 {
     filter_loop26_c(u, u_off, 1, stride, 8, thresh, ithresh, hev_thresh);
     filter_loop26_c(v, v_off, 1, stride, 8, thresh, ithresh, hev_thresh);
 }
 
 /// `VFilter8i_C`.
+#[total]
 fn v_filter8i_c(
     u: &mut [u8],
     u_off: usize,
@@ -1292,18 +1383,21 @@ fn v_filter8i_c(
     ithresh: u32,
     hev_thresh: u32,
 )
+    requires edge_u { specs.EdgeIn (length u.old) (u_off + 4 * stride) stride 1 8 4 3 }
+    requires edge_v { specs.EdgeIn (length v.old) (v_off + 4 * stride) stride 1 8 4 3 }
+    requires limit { thresh < 2 ^ 30 }
     ensures spec {
         (E : ℤ) → specs.Limits thresh ithresh E
         → (u.new ≡ specs.filter_subblock_edge_loop u.old (u_off + 4 * stride) stride 1 E (pos ithresh) (pos hev_thresh) 1)
           × (v.new ≡ specs.filter_subblock_edge_loop v.old (v_off + 4 * stride) stride 1 E (pos ithresh) (pos hev_thresh) 1)
     }
-    total_if { ⊤ }
 {
     filter_loop24_c(u, u_off + 4 * stride, stride, 1, 8, thresh, ithresh, hev_thresh);
     filter_loop24_c(v, v_off + 4 * stride, stride, 1, 8, thresh, ithresh, hev_thresh);
 }
 
 /// `HFilter8i_C`.
+#[total]
 fn h_filter8i_c(
     u: &mut [u8],
     u_off: usize,
@@ -1314,12 +1408,14 @@ fn h_filter8i_c(
     ithresh: u32,
     hev_thresh: u32,
 )
+    requires edge_u { specs.EdgeIn (length u.old) (u_off + 4) 1 stride 8 4 3 }
+    requires edge_v { specs.EdgeIn (length v.old) (v_off + 4) 1 stride 8 4 3 }
+    requires limit { thresh < 2 ^ 30 }
     ensures spec {
         (E : ℤ) → specs.Limits thresh ithresh E
         → (u.new ≡ specs.filter_subblock_edge_loop u.old (u_off + 4) 1 stride E (pos ithresh) (pos hev_thresh) 1)
           × (v.new ≡ specs.filter_subblock_edge_loop v.old (v_off + 4) 1 stride E (pos ithresh) (pos hev_thresh) 1)
     }
-    total_if { ⊤ }
 {
     filter_loop24_c(u, u_off + 4, 1, stride, 8, thresh, ithresh, hev_thresh);
     filter_loop24_c(v, v_off + 4, 1, stride, 8, thresh, ithresh, hev_thresh);
@@ -1330,90 +1426,107 @@ fn h_filter8i_c(
 // installed (`VP8GetCPUInfo == NULL`).
 
 /// `VP8Transform`: `TransformTwo_C`.
+#[total]
 pub fn vp8_transform(input: &[i16], dst: &mut [u8], off: usize, do_two: bool)
+    requires coeffs { (16 ≤ length input.now) × (do_two ≡ true → 32 ≤ length input.now) }
+    requires room { specs.BlockIn (length dst.old) off 4 × (do_two ≡ true → off + 104 ≤ length dst.old) }
     ensures exact { dst.new ≡ specs.transform_two input.now dst.old off do_two }
     ensures spec {
         specs.ColumnsFit input.now 0 → (do_two ≡ true → specs.ColumnsFit input.now 16)
         → dst.new ≡ specs.idct_add_two dst.old off input.now 0 do_two
     }
-    total_if { ⊤ }
 {
     transform_two_c(input, dst, off, do_two);
 }
 
 /// `VP8TransformAC3`: `TransformAC3_C`.
+#[total]
 pub fn vp8_transform_ac3(input: &[i16], dst: &mut [u8], off: usize)
+    requires coeffs { 5 ≤ length input.now }
+    requires room { specs.BlockIn (length dst.old) off 4 }
     ensures exact { dst.new ≡ specs.transform_ac3 input.now dst.old off }
     ensures same { specs.OnlyAc3 input.now → dst.new ≡ specs.transform_one input.now dst.old off }
     ensures spec {
         specs.OnlyAc3 input.now → specs.ColumnsFit input.now 0
         → dst.new ≡ specs.idct_add dst.old off 32 input.now 0
     }
-    total_if { ⊤ }
 {
     transform_ac3_c(input, dst, off);
 }
 
 /// `VP8TransformUV`: `TransformUV_C`.
+#[total]
 pub fn vp8_transform_uv(input: &[i16], dst: &mut [u8], off: usize)
+    requires coeffs { 64 ≤ length input.now }
+    requires room { specs.BlockIn (length dst.old) off 8 }
     ensures exact { dst.new ≡ specs.transform_uv input.now dst.old off }
     ensures spec { specs.FourFit input.now 0 → dst.new ≡ specs.idct_add_four dst.old off input.now 0 }
-    total_if { ⊤ }
 {
     transform_uv_c(input, dst, off);
 }
 
 /// `VP8TransformDC`: `TransformDC_C`.
+#[total]
 pub fn vp8_transform_dc(input: &[i16], dst: &mut [u8], off: usize)
+    requires coeffs { 1 ≤ length input.now }
+    requires room { specs.BlockIn (length dst.old) off 4 }
     ensures exact { dst.new ≡ specs.transform_dc input.now dst.old off }
     ensures same { specs.OnlyDc input.now → dst.new ≡ specs.transform_one input.now dst.old off }
     ensures spec { specs.OnlyDc input.now → dst.new ≡ specs.idct_add dst.old off 32 input.now 0 }
-    total_if { ⊤ }
 {
     transform_dc_c(input, dst, off);
 }
 
 /// `VP8TransformDCUV`: `TransformDCUV_C`.
+#[total]
 pub fn vp8_transform_dc_uv(input: &[i16], dst: &mut [u8], off: usize)
+    requires coeffs { 49 ≤ length input.now }
+    requires room { specs.BlockIn (length dst.old) off 8 }
     ensures exact { dst.new ≡ specs.transform_dc_uv input.now dst.old off }
     ensures spec { specs.FourDc input.now → dst.new ≡ specs.idct_add_four dst.old off input.now 0 }
-    total_if { ⊤ }
 {
     transform_dc_uv_c(input, dst, off);
 }
 
 /// `VP8TransformWHT`: `TransformWHT_C`.
+#[total]
 pub fn vp8_transform_wht(input: &[i16], out: &mut [i16])
+    requires coeffs { 16 ≤ length input.now }
+    requires room { 241 ≤ length out.old }
     ensures exact { out.new ≡ specs.transform_wht input.now out.old }
     ensures spec { specs.WalshFits input.now 0 → out.new ≡ specs.put_dcs out.old (specs.walsh input.now 0) }
-    total_if { ⊤ }
 {
     transform_wht_c(input, out);
 }
 
 /// `VP8VFilter16`: `VFilter16_C`.
+#[total]
 pub fn vp8_v_filter16(p: &mut [u8], off: usize, stride: usize, thresh: u32, ithresh: u32, hev_thresh: u32)
+    requires edge { specs.EdgeIn (length p.old) off stride 1 16 4 3 }
+    requires limit { thresh < 2 ^ 30 }
     ensures spec {
         (E : ℤ) → specs.Limits thresh ithresh E
         → p.new ≡ specs.filter_mb_edge_loop p.old off stride 1 E (pos ithresh) (pos hev_thresh) 2
     }
-    total_if { ⊤ }
 {
     v_filter16_c(p, off, stride, thresh, ithresh, hev_thresh);
 }
 
 /// `VP8HFilter16`: `HFilter16_C`.
+#[total]
 pub fn vp8_h_filter16(p: &mut [u8], off: usize, stride: usize, thresh: u32, ithresh: u32, hev_thresh: u32)
+    requires edge { specs.EdgeIn (length p.old) off 1 stride 16 4 3 }
+    requires limit { thresh < 2 ^ 30 }
     ensures spec {
         (E : ℤ) → specs.Limits thresh ithresh E
         → p.new ≡ specs.filter_mb_edge_loop p.old off 1 stride E (pos ithresh) (pos hev_thresh) 2
     }
-    total_if { ⊤ }
 {
     h_filter16_c(p, off, stride, thresh, ithresh, hev_thresh);
 }
 
 /// `VP8VFilter8`: `VFilter8_C`.
+#[total]
 pub fn vp8_v_filter8(
     u: &mut [u8],
     u_off: usize,
@@ -1424,17 +1537,20 @@ pub fn vp8_v_filter8(
     ithresh: u32,
     hev_thresh: u32,
 )
+    requires edge_u { specs.EdgeIn (length u.old) u_off stride 1 8 4 3 }
+    requires edge_v { specs.EdgeIn (length v.old) v_off stride 1 8 4 3 }
+    requires limit { thresh < 2 ^ 30 }
     ensures spec {
         (E : ℤ) → specs.Limits thresh ithresh E
         → (u.new ≡ specs.filter_mb_edge_loop u.old u_off stride 1 E (pos ithresh) (pos hev_thresh) 1)
           × (v.new ≡ specs.filter_mb_edge_loop v.old v_off stride 1 E (pos ithresh) (pos hev_thresh) 1)
     }
-    total_if { ⊤ }
 {
     v_filter8_c(u, u_off, v, v_off, stride, thresh, ithresh, hev_thresh);
 }
 
 /// `VP8HFilter8`: `HFilter8_C`.
+#[total]
 pub fn vp8_h_filter8(
     u: &mut [u8],
     u_off: usize,
@@ -1445,43 +1561,50 @@ pub fn vp8_h_filter8(
     ithresh: u32,
     hev_thresh: u32,
 )
+    requires edge_u { specs.EdgeIn (length u.old) u_off 1 stride 8 4 3 }
+    requires edge_v { specs.EdgeIn (length v.old) v_off 1 stride 8 4 3 }
+    requires limit { thresh < 2 ^ 30 }
     ensures spec {
         (E : ℤ) → specs.Limits thresh ithresh E
         → (u.new ≡ specs.filter_mb_edge_loop u.old u_off 1 stride E (pos ithresh) (pos hev_thresh) 1)
           × (v.new ≡ specs.filter_mb_edge_loop v.old v_off 1 stride E (pos ithresh) (pos hev_thresh) 1)
     }
-    total_if { ⊤ }
 {
     h_filter8_c(u, u_off, v, v_off, stride, thresh, ithresh, hev_thresh);
 }
 
 /// `VP8VFilter16i`: `VFilter16i_C`.
+#[total]
 pub fn vp8_v_filter16i(p: &mut [u8], off: usize, stride: usize, thresh: u32, ithresh: u32, hev_thresh: u32)
+    requires edges { specs.EdgeIn (length p.old) (off + 12 * stride) stride 1 16 4 3 }
+    requires limit { thresh < 2 ^ 30 }
     ensures spec {
         (E : ℤ) → specs.Limits thresh ithresh E
         → p.new ≡ specs.three_edges
                     (λ b src. specs.filter_subblock_edge_loop b src stride 1 E (pos ithresh) (pos hev_thresh) 2) p.old off
                     stride
     }
-    total_if { ⊤ }
 {
     v_filter16i_c(p, off, stride, thresh, ithresh, hev_thresh);
 }
 
 /// `VP8HFilter16i`: `HFilter16i_C`.
+#[total]
 pub fn vp8_h_filter16i(p: &mut [u8], off: usize, stride: usize, thresh: u32, ithresh: u32, hev_thresh: u32)
+    requires edges { specs.EdgeIn (length p.old) (off + 12) 1 stride 16 4 3 }
+    requires limit { thresh < 2 ^ 30 }
     ensures spec {
         (E : ℤ) → specs.Limits thresh ithresh E
         → p.new ≡ specs.three_edges
                     (λ b src. specs.filter_subblock_edge_loop b src 1 stride E (pos ithresh) (pos hev_thresh) 2) p.old off
                     1
     }
-    total_if { ⊤ }
 {
     h_filter16i_c(p, off, stride, thresh, ithresh, hev_thresh);
 }
 
 /// `VP8VFilter8i`: `VFilter8i_C`.
+#[total]
 pub fn vp8_v_filter8i(
     u: &mut [u8],
     u_off: usize,
@@ -1492,17 +1615,20 @@ pub fn vp8_v_filter8i(
     ithresh: u32,
     hev_thresh: u32,
 )
+    requires edge_u { specs.EdgeIn (length u.old) (u_off + 4 * stride) stride 1 8 4 3 }
+    requires edge_v { specs.EdgeIn (length v.old) (v_off + 4 * stride) stride 1 8 4 3 }
+    requires limit { thresh < 2 ^ 30 }
     ensures spec {
         (E : ℤ) → specs.Limits thresh ithresh E
         → (u.new ≡ specs.filter_subblock_edge_loop u.old (u_off + 4 * stride) stride 1 E (pos ithresh) (pos hev_thresh) 1)
           × (v.new ≡ specs.filter_subblock_edge_loop v.old (v_off + 4 * stride) stride 1 E (pos ithresh) (pos hev_thresh) 1)
     }
-    total_if { ⊤ }
 {
     v_filter8i_c(u, u_off, v, v_off, stride, thresh, ithresh, hev_thresh);
 }
 
 /// `VP8HFilter8i`: `HFilter8i_C`.
+#[total]
 pub fn vp8_h_filter8i(
     u: &mut [u8],
     u_off: usize,
@@ -1513,56 +1639,66 @@ pub fn vp8_h_filter8i(
     ithresh: u32,
     hev_thresh: u32,
 )
+    requires edge_u { specs.EdgeIn (length u.old) (u_off + 4) 1 stride 8 4 3 }
+    requires edge_v { specs.EdgeIn (length v.old) (v_off + 4) 1 stride 8 4 3 }
+    requires limit { thresh < 2 ^ 30 }
     ensures spec {
         (E : ℤ) → specs.Limits thresh ithresh E
         → (u.new ≡ specs.filter_subblock_edge_loop u.old (u_off + 4) 1 stride E (pos ithresh) (pos hev_thresh) 1)
           × (v.new ≡ specs.filter_subblock_edge_loop v.old (v_off + 4) 1 stride E (pos ithresh) (pos hev_thresh) 1)
     }
-    total_if { ⊤ }
 {
     h_filter8i_c(u, u_off, v, v_off, stride, thresh, ithresh, hev_thresh);
 }
 
 /// `VP8SimpleVFilter16`: `SimpleVFilter16_C`.
+#[total]
 pub fn vp8_simple_v_filter16(p: &mut [u8], off: usize, stride: usize, thresh: u32)
+    requires edge { specs.EdgeIn (length p.old) off stride 1 16 2 1 }
+    requires limit { thresh < 2 ^ 30 }
     ensures { p.new ≡ specs.filter_simple_edge_loop p.old off stride 1 (pos thresh) }
-    total_if { ⊤ }
 {
     simple_v_filter16_c(p, off, stride, thresh);
 }
 
 /// `VP8SimpleHFilter16`: `SimpleHFilter16_C`.
+#[total]
 pub fn vp8_simple_h_filter16(p: &mut [u8], off: usize, stride: usize, thresh: u32)
+    requires edge { specs.EdgeIn (length p.old) off 1 stride 16 2 1 }
+    requires limit { thresh < 2 ^ 30 }
     ensures { p.new ≡ specs.filter_simple_edge_loop p.old off 1 stride (pos thresh) }
-    total_if { ⊤ }
 {
     simple_h_filter16_c(p, off, stride, thresh);
 }
 
 /// `VP8SimpleVFilter16i`: `SimpleVFilter16i_C`.
+#[total]
 pub fn vp8_simple_v_filter16i(p: &mut [u8], off: usize, stride: usize, thresh: u32)
+    requires edges { specs.EdgeIn (length p.old) (off + 12 * stride) stride 1 16 2 1 }
+    requires limit { thresh < 2 ^ 30 }
     ensures {
         p.new ≡ specs.three_edges (λ b src. specs.filter_simple_edge_loop b src stride 1 (pos thresh)) p.old off stride
     }
-    total_if { ⊤ }
 {
     simple_v_filter16i_c(p, off, stride, thresh);
 }
 
 /// `VP8SimpleHFilter16i`: `SimpleHFilter16i_C`.
+#[total]
 pub fn vp8_simple_h_filter16i(p: &mut [u8], off: usize, stride: usize, thresh: u32)
+    requires edges { specs.EdgeIn (length p.old) (off + 12) 1 stride 16 2 1 }
+    requires limit { thresh < 2 ^ 30 }
     ensures {
         p.new ≡ specs.three_edges (λ b src. specs.filter_simple_edge_loop b src 1 stride (pos thresh)) p.old off 1
     }
-    total_if { ⊤ }
 {
     simple_h_filter16i_c(p, off, stride, thresh);
 }
 
 /// `VP8DspInit`: the C fills in the function pointers above and calls `VP8InitClipTables`. The
 /// functions are fixed here, so that only the call is left.
+#[total]
 pub fn vp8_dsp_init()
-    total_if { ⊤ }
 {
     vp8_init_clip_tables();
 }

@@ -1,0 +1,225 @@
+-- What the parser of the coefficients needs so as not to panic, on any data: small contexts, bands and factors.
+from RattleGenerated.Prelude use
+    Bool, List, Some, [], cond, eqb, false, inl, inr, leb, length, pos, refl, true, ℕ, ℤ, ◌&&◌, ◌+◌, ◌-◌, ◌-ℤ◌, ◌<◌, ◌<ℤ◌,
+    ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌⊎◌, ◌^◌, ◌*◌, ◌∷◌, ◌*ℤ◌, ◌+ℤ◌
+from Prim.Native.Nat use suc, zero
+from Rattle.dec_vp8.types use vp8i_dec-VP8FilterHeader as VP8FilterHeader, vp8i_dec-VP8QuantMatrix as VP8QuantMatrix
+from Rattle.dec_vp8.types use tables-K_BANDS as K_BANDS
+from Rattle.dec_vp8.types use tables-K_AC_TABLE as K_AC_TABLE
+from Rattle.dec_vp8.types use tables-K_DC_TABLE as K_DC_TABLE
+from Rattle.dec_vp8.specs.TokenLaws use cat_tab
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set
+from native.List use elements, get_elem?, replicate, set
+from native.Bits use two-pow-le-two-pow
+from native.Nat use pow-suc
+from RattleIntegers.Integer use floor_div
+from RattleIntegers.Proofs.Integer use integers
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Tables
+
+unfoldable pub all_le : (l : List ℕ) (m : ℕ) → Bool
+all_le [] m = true
+all_le (x ∷ l) m = leb x m && all_le l m
+
+-- A bound on a table, by computation.
+pub table_le : (l : List ℕ) (m k v : ℕ) → all_le l m ≡ true → get_elem? l k ≡ Some v → v ≤ m
+unfolding all_le
+table_le [] m k v all at = absurd (grind (at))
+table_le (x ∷ l) m zero v all at = grind (all, at)
+table_le (x ∷ l) m (suc k) v all at = table_le l m k v (grind (all)) (grind (at))
+
+-- Indices of the 8 bands.
+abbrev pub Bands : List ℕ → Type 0
+Bands l = (k v : ℕ) → get_elem? l k ≡ Some v → v ≤ 7
+
+abbrev pub BandsSmall : List (List ℕ) → Type 0
+BandsSmall l = (k : ℕ) (row : List ℕ) → get_elem? l k ≡ Some row → Bands row
+
+pub bands_set : (l : List ℕ) (i x : ℕ) → Bands l → x ≤ 7 → Bands (set l i x)
+bands_set l i x all low k v at =
+    elim (at_set l i k x at) [
+      inl here ↦ omega (here.1, low)
+    | inr there ↦ all k v there.1
+    ]
+
+-- The entries `b ..` of a row are not stored yet.
+abbrev pub BandsTo : List ℕ → ℕ → Type 0
+BandsTo l b = (k v : ℕ) → k < b → get_elem? l k ≡ Some v → v ≤ 7
+
+pub bands_to_set : (l : List ℕ) (b b' x : ℕ) → BandsTo l b → x ≤ 7 → b' ≡ b + 1 → BandsTo (set l b x) b'
+bands_to_set l b b' x all low next k v lt at =
+    elim (at_set l b k x at) [
+      inl here ↦ omega (here.1, low)
+    | inr there ↦ all k v (omega (lt, next, there.0)) there.1
+    ]
+
+pub bands_small : (k v : ℕ) → get_elem? K_BANDS k ≡ Some v → v ≤ 7
+unfolding all_le
+bands_small k v at = table_le K_BANDS 7 k v refl at
+
+abbrev pub RowsTo : List (List ℕ) → ℕ → Type 0
+RowsTo l t = (k : ℕ) (row : List ℕ) → k < t → get_elem? l k ≡ Some row → Bands row
+
+-- ---- The factors
+
+abbrev pub Factors : List ℤ → Type 0
+Factors l = (k : ℕ) (v : ℤ) → get_elem? l k ≡ Some v → (pos 0 ≤ℤ v) × (v ≤ℤ pos 1000)
+
+abbrev pub MatSmall : VP8QuantMatrix → Type 0
+MatSmall m = Factors m.y1_mat × Factors m.y2_mat × Factors m.uv_mat
+
+abbrev pub MatsSmall : List VP8QuantMatrix → Type 0
+MatsSmall l = (k : ℕ) (m : VP8QuantMatrix) → get_elem? l k ≡ Some m → MatSmall m
+
+abbrev pub MatsTo : List VP8QuantMatrix → ℕ → Type 0
+MatsTo l i = (k : ℕ) (m : VP8QuantMatrix) → k < i → get_elem? l k ≡ Some m → MatSmall m
+
+pub mats_to_set : (l : List VP8QuantMatrix) (i i' : ℕ) (m : VP8QuantMatrix) → MatsTo l i → MatSmall m → i' ≡ i + 1 → MatsTo (set l i m) i'
+mats_to_set l i i' m all this next k v lt at =
+    elim (at_set l i k m at) [
+      inl here ↦ subst (λ z. MatSmall z) (sym here.1) this
+    | inr there ↦ all k v (omega (lt, next, there.0)) there.1
+    ]
+
+-- The two factors stored.
+pub pair_small : (l : List ℤ) (a b : ℤ) → length l ≡ 2 → pos 0 ≤ℤ a → a ≤ℤ pos 1000 → pos 0 ≤ℤ b → b ≤ℤ pos 1000
+    → Factors (set (set l 0 a) 1 b)
+pair_small l a b two la ha lb hb k v at =
+    elim (at_set (set l 0 a) 1 k b at) [
+      inl here ↦ subst (λ z. (pos 0 ≤ℤ z) × (z ≤ℤ pos 1000)) (sym here.1) (lb, hb)
+    | inr there ↦
+        elim (at_set l 0 k a there.1) [
+          inl here ↦ subst (λ z. (pos 0 ≤ℤ z) × (z ≤ℤ pos 1000)) (sym here.1) (la, ha)
+        | inr far ↦ absurd (omega (at_bound l k far.1, two, there.0, far.0))
+        ]
+    ]
+
+pub factors_set : (l : List ℤ) (i : ℕ) (x : ℤ) → Factors l → pos 0 ≤ℤ x → x ≤ℤ pos 1000 → Factors (set l i x)
+factors_set l i x all low high k v at =
+    elim (at_set l i k x at) [
+      inl here ↦ subst (λ z. (pos 0 ≤ℤ z) × (z ≤ℤ pos 1000)) (sym here.1) (low, high)
+    | inr there ↦ all k v there.1
+    ]
+
+pub mats_set : (l : List VP8QuantMatrix) (i : ℕ) (m : VP8QuantMatrix) → MatsSmall l → MatSmall m → MatsSmall (set l i m)
+mats_set l i m all this k v at =
+    elim (at_set l i k m at) [
+      inl here ↦ subst (λ z. MatSmall z) (sym here.1) this
+    | inr there ↦ all k v there.1
+    ]
+
+-- ---- The filter header
+
+abbrev pub Deltas : List ℤ → Type 0
+Deltas l = (k : ℕ) (v : ℤ) → get_elem? l k ≡ Some v → ((pos 0 -ℤ pos 64) ≤ℤ v) × (v ≤ℤ pos 64)
+
+abbrev pub DeltasSmall : VP8FilterHeader → Type 0
+DeltasSmall h = Deltas h.ref_lf_delta × Deltas h.mode_lf_delta
+
+abbrev pub FilterSmall : VP8FilterHeader → Type 0
+FilterSmall h = (pos 0 ≤ℤ h.level) × (h.level ≤ℤ pos 63) × Deltas h.ref_lf_delta × Deltas h.mode_lf_delta
+
+pub deltas_set : (l : List ℤ) (i : ℕ) (x : ℤ) → Deltas l → (pos 0 -ℤ pos 64) ≤ℤ x → x ≤ℤ pos 64 → Deltas (set l i x)
+deltas_set l i x all low high k v at =
+    elim (at_set l i k x at) [
+      inl here ↦ subst (λ z. ((pos 0 -ℤ pos 64) ≤ℤ z) × (z ≤ℤ pos 64)) (sym here.1) (low, high)
+    | inr there ↦ all k v there.1
+    ]
+
+-- ---- The large values
+
+tail_zero : (l : List ℕ) (i q : ℕ) → ((v : ℕ) → get_elem? l (length l - 1) ≡ Some v → v ≡ 0) → length l ≤ 12
+    → get_elem? l i ≡ Some q → q ≢ 0 → (i + 1 < length l) × (i ≤ 10)
+tail_zero l i q last short at some =
+    let inside : i < length l = at_bound l i at in
+    let not_last : i ≢ length l - 1 = λ e. some (last q (ap (λ k. get_elem? l k) (sym e) ∙ at)) in
+    (omega (inside, not_last), omega (inside, not_last, short))
+
+-- `kCat3456[cat]` ends with a zero, and has at most 11 entries before it.
+pub before_end : (cat i q : ℕ) → cat ≤ 3 → get_elem? (cat_tab cat) i ≡ Some q → q ≢ 0
+    → (i + 1 < length (cat_tab cat)) × (i ≤ 10)
+before_end zero i q le at some = tail_zero [ 173, 148, 140, 0 ] i q (λ v t. grind (t)) omega at some
+before_end (suc zero) i q le at some = tail_zero [ 176, 155, 140, 135, 0 ] i q (λ v t. grind (t)) omega at some
+before_end (suc (suc zero)) i q le at some = tail_zero [ 180, 157, 141, 134, 130, 0 ] i q (λ v t. grind (t)) omega at some
+before_end (suc (suc (suc zero))) i q le at some =
+    tail_zero [ 254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129, 0 ] i q (λ v t. grind (t)) omega at some
+before_end (suc (suc (suc (suc n)))) i q le at some = absurd (omega (le))
+
+-- One more bit of the extra bits.
+pub one_bit_more : (tab : List ℕ) (cat i i' q bit : ℕ) (v v' : ℤ) → cat ≤ 3 → tab ≡ cat_tab cat → get_elem? tab i ≡ Some q
+    → q ≢ 0 → bit ≤ 1 → v <ℤ pos (2 ^ i) → v' ≡ v +ℤ (v +ℤ pos bit) → i' ≡ i + 1
+    → (v' <ℤ pos (2 ^ i')) × (i' < length tab)
+one_bit_more tab cat i i' q bit v v' le tab_is at some small lt v_is next =
+    let end = before_end cat i q le (ap (λ l. get_elem? l i) (sym tab_is) ∙ at) some in
+    ( subst (λ k. v' <ℤ pos k) (sym (ap (λ k. 2 ^ k) (up i i' next) ∙ pow-suc 2 i)) (twice v v' bit (2 ^ i) small lt v_is)
+    , omega (end.0, next, ap (λ l. length l) tab_is) )
+  where
+    up : (i i' : ℕ) → i' ≡ i + 1 → i' ≡ suc i
+    up i i' next = omega (next)
+    twice : (v v' : ℤ) (bit p : ℕ) → bit ≤ 1 → v <ℤ pos p → v' ≡ v +ℤ (v +ℤ pos bit) → v' <ℤ pos (p * 2)
+    twice v v' bit p small lt is = grind (integers, small, lt, is)
+
+-- All the extra bits are read: at most 11.
+pub extra_small : (tab : List ℕ) (cat i : ℕ) (v : ℤ) → cat ≤ 3 → tab ≡ cat_tab cat → i < length tab → v <ℤ pos (2 ^ i)
+    → v <ℤ pos 2048
+extra_small tab cat i v le tab_is inside lt =
+    let few : i ≤ 11 = omega (inside, ap (λ l. length l) tab_is, tab_short cat) in
+    less v (2 ^ i) lt (two-pow-le-two-pow i 11 few)
+  where
+    tab_short : (cat : ℕ) → length (cat_tab cat) ≤ 12
+    tab_short zero = omega
+    tab_short (suc zero) = omega
+    tab_short (suc (suc zero)) = omega
+    tab_short (suc (suc (suc n))) = grind
+    less : (v : ℤ) (p : ℕ) → v <ℤ pos p → p ≤ 2 ^ 11 → v <ℤ pos 2048
+    less v p lt le = grind (integers, lt, le)
+
+-- `kAcTable` is at most 284.
+pub ac_small : (k v : ℕ) → get_elem? K_AC_TABLE k ≡ Some v → v ≤ 284
+unfolding all_le
+ac_small k v at = table_le K_AC_TABLE 284 k v refl at
+
+pub dc_small : (k v : ℕ) → get_elem? K_DC_TABLE k ≡ Some v → v ≤ 157
+unfolding all_le
+dc_small k v at = table_le K_DC_TABLE 157 k v refl at
+
+pub some_first : (cat : ℕ) → 0 < length (cat_tab cat)
+some_first zero = omega
+some_first (suc zero) = omega
+some_first (suc (suc zero)) = omega
+some_first (suc (suc (suc n))) = grind
+
+-- The entry stored is the one found there.
+pub row_is : (l : List (List ℕ)) (t : ℕ) (r row : List ℕ) → get_elem? (set l t r) t ≡ Some row → r ≡ row
+row_is l t r row at =
+    elim (at_set l t t r at) [
+      inl here ↦ sym here.1
+    | inr far ↦ absurd (far.0 refl)
+    ]
+
+-- The second-order factors: twice the first, and 155/100 of the second or 8.
+pub y2_small : (l l' : List ℤ) (v3 v4 : ℕ) (x : ℤ) → length l ≡ 2 → v3 ≤ 157 → v4 ≤ 284
+    → get_elem? (set (set l 0 (pos v3 *ℤ pos 2)) 1 (floor_div (pos v4 *ℤ pos 101581) (2 ^ 16))) 1 ≡ Some x
+    → (l' ≡ set (set (set l 0 (pos v3 *ℤ pos 2)) 1 (floor_div (pos v4 *ℤ pos 101581) (2 ^ 16))) 1 (pos 8))
+      ⊎ (l' ≡ set (set l 0 (pos v3 *ℤ pos 2)) 1 (floor_div (pos v4 *ℤ pos 101581) (2 ^ 16)))
+    → Factors l'
+y2_small l l' v3 v4 x two s3 s4 at way =
+    let one = pair_small l (pos v3 *ℤ pos 2) (floor_div (pos v4 *ℤ pos 101581) (2 ^ 16)) two
+        (grind (integers)) (grind (integers, s3)) (scaled v4 s4).0 (scaled v4 s4).1 in
+    elim way [
+      inl e ↦ subst (λ z. Factors z) (sym e) (factors_set _ 1 (pos 8) one (grind integers) (grind integers))
+    | inr e ↦ subst (λ z. Factors z) (sym e) one
+    ]
+  where
+    scaled : (v : ℕ) → v ≤ 284 → (pos 0 ≤ℤ floor_div (pos v *ℤ pos 101581) (2 ^ 16)) × (floor_div (pos v *ℤ pos 101581) (2 ^ 16) ≤ℤ pos 1000)
+    scaled v le = (grind (integers, le), grind (integers, le))
+
+pub deltas_none : (n : ℕ) → Deltas (replicate n (pos 0))
+unfolding replicate
+deltas_none zero k v at = absurd (grind (at))
+deltas_none (suc n) zero v at = subst (λ z. ((pos 0 -ℤ pos 64) ≤ℤ z) × (z ≤ℤ pos 64)) (zero_is v at) (grind integers, grind integers)
+  where
+    zero_is : (v : ℤ) → Some (pos 0) ≡ Some v → pos 0 ≡ v
+    zero_is v at = grind (at)
+deltas_none (suc n) (suc k) v at = deltas_none n k v at

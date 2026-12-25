@@ -81,7 +81,7 @@ statement.
 
 The main theorem, `port_decodes` in `demux/specs/Port.antt`, goes from the bytes of a file to its pixels, for stills and
 animations, lossless and lossy, with and without alpha. Every call is proved to end, on
-any input, but the theorem speaks of calls that do not panic: that the port never panics is proved only of `utils_vp8`, `utils_vp8l`, `dsp_lossless` and `dec_common` so far (the bit readers, the colour cache, the Huffman table builder, the lossless transforms and alpha filters), and of part of `dec_vp8l`. Inputs have to be shorter than 2 GiB. `PROOFS-STATUS.md` has its conditions, what is proved function by
+any input, but the theorem speaks of calls that do not panic: that the port never panics is proved only of `utils_vp8`, `utils_vp8l`, `dsp_lossless`, `dsp_yuv`, `dsp_dec` and `dec_common` so far (the bit readers, the colour cache, the Huffman table builder, the transforms, predictors and filters, the colour conversion), of `dec_vp8` but for its calls for alpha rows, and of part of `dec_vp8l`. Inputs have to be shorter than 2 GiB. `PROOFS-STATUS.md` has its conditions, what is proved function by
 function, and what is open.
 
 ## Building

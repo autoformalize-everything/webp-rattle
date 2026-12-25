@@ -26,9 +26,10 @@ use dsp_dec::{
 // Main reconstruction function.
 
 /// `CheckMode`.
+#[total]
 fn check_mode(mb_x: usize, mb_y: usize, mode: u8) -> u8
     ensures { result ≡ specs.checked_mode mb_x mb_y mode }
-    total_if { ⊤ }
+    ensures known { mode ≤ 3 → result ≤ 6 }
 {
     if mode == B_DC_PRED {
         if mb_x == 0 {
@@ -41,9 +42,11 @@ fn check_mode(mb_x: usize, mb_y: usize, mode: u8) -> u8
 }
 
 /// `Copy32b`, within one buffer: `memcpy(buf + dst, buf + src, 4)`.
+#[total]
 fn copy_32b(buf: &mut [u8], dst: usize, src: usize)
+    requires room { (dst + 4 ≤ length buf.old) × (src + 4 ≤ length buf.old) }
     ensures { buf.new ≡ specs.copied_in 4 dst src buf.old }
-    total_if { ⊤ }
+    ensures sized { length buf.new ≡ length buf.old }
 {
     let mut i = 0;
     'bytes: while i < 4 {
@@ -53,9 +56,11 @@ fn copy_32b(buf: &mut [u8], dst: usize, src: usize)
 }
 
 /// `memcpy(dst + dst_off, src + src_off, n)`, between two buffers.
+#[total]
 fn copy_bytes(dst: &mut [u8], dst_off: usize, src: &[u8], src_off: usize, n: usize)
+    requires room { (dst_off + n ≤ length dst.old) × (src_off + n ≤ length src.now) }
     ensures { dst.new ≡ specs.copied_from n dst.old dst_off src.now src_off }
-    total_if { ⊤ }
+    ensures sized { length dst.new ≡ length dst.old }
 {
     let mut i = 0;
     'bytes: while i < n {
@@ -65,9 +70,11 @@ fn copy_bytes(dst: &mut [u8], dst_off: usize, src: &[u8], src_off: usize, n: usi
 }
 
 /// `memcpy(buf + dst, buf + src, n)`, within one buffer. The two areas don't overlap.
+#[total]
 fn copy_within(buf: &mut [u8], dst: usize, src: usize, n: usize)
+    requires room { (dst + n ≤ length buf.old) × (src + n ≤ length buf.old) }
     ensures { buf.new ≡ specs.copied_in n dst src buf.old }
-    total_if { ⊤ }
+    ensures sized { length buf.new ≡ length buf.old }
 {
     let mut i = 0;
     'bytes: while i < n {
@@ -77,9 +84,11 @@ fn copy_within(buf: &mut [u8], dst: usize, src: usize, n: usize)
 }
 
 /// `memset(buf + at, v, n)`.
+#[total]
 fn fill(buf: &mut [u8], at: usize, v: u8, n: usize)
+    requires room { at + n ≤ length buf.old }
     ensures { buf.new ≡ specs.filled n at v buf.old }
-    total_if { ⊤ }
+    ensures sized { length buf.new ≡ length buf.old }
 {
     let mut i = 0;
     'bytes: while i < n {
@@ -89,13 +98,15 @@ fn fill(buf: &mut [u8], at: usize, v: u8, n: usize)
 }
 
 /// `DoTransform`. `dst`, `off` is the C's `dst`.
+#[total]
 fn do_transform(bits: u32, src: &[i16], dst: &mut [u8], off: usize)
+    requires coeffs { 16 ≤ length src.now }
+    requires room { specs.BlockIn (length dst.old) off 4 }
     ensures {
         (c : List ℤ) → specs.StandsFor (bits / 2 ^ 30) src.now c
         → specs.CodeFits (bits / 2 ^ 30) c → specs.ColumnsFit c 0
         → dst.new ≡ specs.idct_add dst.old off 32 c 0
     }
-    total_if { ⊤ }
 {
     match bits >> 30 {
         3 => vp8_transform(src, dst, off, false),
@@ -106,13 +117,15 @@ fn do_transform(bits: u32, src: &[i16], dst: &mut [u8], off: usize)
 }
 
 /// `DoUVTransform`. `dst`, `off` is the C's `dst`.
+#[total]
 fn do_uv_transform(bits: u32, src: &[i16], dst: &mut [u8], off: usize)
+    requires coeffs { 64 ≤ length src.now }
+    requires room { specs.BlockIn (length dst.old) off 8 }
     ensures {
         (c : List ℤ) → specs.StandsFor (bit_and bits 255) src.now c
         → specs.CodesFit bits c → specs.FourFit c 0
         → dst.new ≡ specs.idct_add_four dst.old off c 0
     }
-    total_if { ⊤ }
 {
     if (bits & 0xff) != 0 {
         // any non-zero coeff at all?
@@ -131,10 +144,16 @@ fn do_uv_transform(bits: u32, src: &[i16], dst: &mut [u8], off: usize)
 /// The C's `y_dst`, `u_dst` and `v_dst` point into the work area `dec->yuv_b`, with the borders
 /// (left, top-left, top, top-right samples) at negative offsets from them. Here they are the
 /// indices `Y_OFF`, `U_OFF` and `V_OFF` in `dec.yuv_b`.
+#[total]
 fn reconstruct_row(dec: &mut VP8Decoder<'_>)
+    requires some { 1 ≤ dec.old.mb_h }
+    requires tidy { specs.Tidy dec.old }
+    requires laid { specs.Laid dec.old }
+    requires modes { specs.ModesKnown dec.old.mb_data }
     ensures { specs.Reconstructs dec.old dec.new }
     ensures kept { specs.KeptRow dec.old dec.new }
-    total_if { ⊤ }
+    ensures sized { specs.SameSize dec.old dec.new × (length dec.new.yuv_b ≡ length dec.old.yuv_b) }
+    ensures top { length dec.new.yuv_t ≡ length dec.old.yuv_t }
 {
     let mb_y = dec.thread_ctx.mb_y;
     let cache_id = dec.thread_ctx.id;
@@ -299,7 +318,12 @@ fn reconstruct_row(dec: &mut VP8Decoder<'_>)
 // (The table is `K_FILTER_EXTRA_ROWS` in `tables.rt`.)
 
 /// `DoFilter`. The C's `ctx->f_info` is `dec->f_info` (no threads).
+#[total]
 fn do_filter(dec: &mut VP8Decoder<'_>, mb_x: usize, mb_y: usize)
+    requires limits { specs.Limits dec.old.f_info × (mb_x < length dec.old.f_info) }
+    requires laid { specs.Laid dec.old }
+    requires kind { (dec.old.filter_type ≡ 1) ⊎ (dec.old.filter_type ≡ 2) }
+    requires column { mb_x < dec.old.mb_w }
     ensures {
         specs.FiltersMb dec.old.f_info dec.old.filter_type mb_x mb_y dec.old.thread_ctx.id dec.old.cache_y_stride
             dec.old.cache_uv_stride dec.old.cache_y_off dec.old.cache_u_off dec.old.cache_v_off dec.old.cache_y
@@ -309,12 +333,17 @@ fn do_filter(dec: &mut VP8Decoder<'_>, mb_x: usize, mb_y: usize)
     ensures kept {
         dec.new ≡ record dec.old { cache_y = dec.new.cache_y; cache_u = dec.new.cache_u; cache_v = dec.new.cache_v }
     }
-    total_if { ⊤ }
+    ensures sized { specs.SameSize dec.old dec.new }
 {
     let cache_id = dec.thread_ctx.id;
     let y_bps = dec.cache_y_stride;
     let f_info = dec.f_info[mb_x];
     let y_dst = dec.cache_y_off + cache_id * 16 * y_bps + mb_x * 16;
+    prove! {
+        specs.Above dec.old.filter_type dec.old.cache_y_stride dec.old.cache_uv_stride dec.old.cache_y_off
+            dec.old.cache_u_off dec.old.cache_v_off
+    }
+    prove! { y_dst ≡ dec.old.cache_y_off + mb_x * 16 }
     let ilevel = f_info.f_ilevel as u32;
     let limit = f_info.f_limit as u32;
     if limit == 0 {
@@ -342,6 +371,7 @@ fn do_filter(dec: &mut VP8Decoder<'_>, mb_x: usize, mb_y: usize)
         let uv_bps = dec.cache_uv_stride;
         let u_dst = dec.cache_u_off + cache_id * 8 * uv_bps + mb_x * 8;
         let v_dst = dec.cache_v_off + cache_id * 8 * uv_bps + mb_x * 8;
+        prove! { (u_dst ≡ dec.old.cache_u_off + mb_x * 8) × (v_dst ≡ dec.old.cache_v_off + mb_x * 8) }
         let hev_thresh = f_info.hev_thresh as u32;
         if mb_x > 0 {
             vp8_h_filter16(&mut dec.cache_y, y_dst, y_bps, limit + 4, ilevel, hev_thresh);
@@ -363,7 +393,12 @@ fn do_filter(dec: &mut VP8Decoder<'_>, mb_x: usize, mb_y: usize)
 }
 
 /// `FilterRow`: filter the decoded macroblock row (if needed).
+#[total]
 fn filter_row(dec: &mut VP8Decoder<'_>)
+    requires limits { specs.Limits dec.old.f_info × (dec.old.mb_w ≤ length dec.old.f_info) }
+    requires on { dec.old.thread_ctx.filter_row ≡ true }
+    requires laid { specs.Laid dec.old }
+    requires kind { (dec.old.filter_type ≡ 1) ⊎ (dec.old.filter_type ≡ 2) }
     ensures {
         specs.FiltersRow dec.old.f_info dec.old.filter_type dec.old.tl_mb_x (dec.old.br_mb_x - dec.old.tl_mb_x)
             dec.old.thread_ctx.mb_y dec.old.thread_ctx.id dec.old.cache_y_stride dec.old.cache_uv_stride
@@ -373,7 +408,7 @@ fn filter_row(dec: &mut VP8Decoder<'_>)
     ensures kept {
         dec.new ≡ record dec.old { cache_y = dec.new.cache_y; cache_u = dec.new.cache_u; cache_v = dec.new.cache_v }
     }
-    total_if { ⊤ }
+    ensures sized { specs.SameSize dec.old dec.new }
 {
     let mb_y = dec.thread_ctx.mb_y;
     if !dec.thread_ctx.filter_row {
@@ -390,10 +425,13 @@ fn filter_row(dec: &mut VP8Decoder<'_>)
 // Precompute the filtering strength for each segment and each i4x4/i16x16 mode.
 
 /// `PrecomputeFilterStrengths`.
+#[total]
 fn precompute_filter_strengths(dec: &mut VP8Decoder<'_>)
+    requires strengths { specs.Strengths dec.old.fstrengths }
+    requires small { specs.FilterSmall dec.old.filter_hdr }
     ensures { specs.Precomputes dec.old.filter_type dec.old.filter_hdr dec.old.segment_hdr dec.new.fstrengths }
     ensures kept { dec.new ≡ record dec.old { fstrengths = dec.new.fstrengths } }
-    total_if { ⊤ }
+    ensures strengths { specs.Strengths dec.new.fstrengths }
 {
     if dec.filter_type > 0 {
         let hdr = &dec.filter_hdr;
@@ -473,9 +511,10 @@ fn precompute_filter_strengths(dec: &mut VP8Decoder<'_>)
 //    struct must have the following fields set correctly before calling put():
 
 /// The C's macro `MACROBLOCK_VPOS(mb_y)`: vertical position of a MB.
+#[total]
 fn macroblock_vpos(mb_y: usize) -> usize
+    requires small { mb_y < 2 ^ 16 }
     ensures { result ≡ mb_y * 16 }
-    total_if { ⊤ }
 {
     mb_y * 16
 }
@@ -486,15 +525,24 @@ fn macroblock_vpos(mb_y: usize) -> usize
 /// plane before it calls `io->put`. Here they are the indices `io_y`, `io_u`, `io_v` and `io_a`,
 /// and `put` gets the buffers from those indices on.
 fn finish_row<'a, H: VP8IoHooks>(dec: &mut VP8Decoder<'a>, io: &mut VP8Io, hooks: &mut H) -> bool
+    requires tidy { specs.Tidy dec.old }
     requires window { specs.StateSafe dec.old.alpha }
     requires rows { specs.AlphaNow dec.old io.old dec.old.thread_ctx.mb_y }
     requires within { dec.old.thread_ctx.mb_y < dec.old.br_mb_y }
+    requires laid { specs.Laid dec.old }
+    requires kind { dec.old.thread_ctx.filter_row ≡ true → (dec.old.filter_type ≡ 1) ⊎ (dec.old.filter_type ≡ 2) }
+    requires able { H-VP8IoHooks.Able hooks.old io.old.crop_right io.old.crop_bottom }
+    requires shown { specs.Shown dec.old io.old }
     ensures { specs.FinishesRow dec.old dec.new result }
     ensures kept { specs.KeptFinish dec.old dec.new result }
     ensures hands { specs.HandsRow H-VP8IoHooks.Puts dec.old io.old io.new hooks.old hooks.new result }
     ensures alpha { specs.AlphaRow H-VP8IoHooks.Puts dec.old dec.new io.old io.new hooks.old hooks.new result }
     ensures window { specs.StateSafe dec.new.alpha }
     ensures next { result ≡ true → specs.AlphaNow dec.new io.new (dec.old.thread_ctx.mb_y + 1) }
+    ensures laid { result ≡ true → specs.Laid dec.new × (dec.new.mb_data ≡ dec.old.mb_data) }
+    ensures able { H-VP8IoHooks.Able hooks.new io.new.crop_right io.new.crop_bottom }
+    ensures shown { result ≡ true → specs.Shown dec.new io.new }
+    ensures tidy { result ≡ true → specs.Tidy dec.new }
     total_if { bounds-end }
 {
     let mut ok = true;
@@ -608,13 +656,22 @@ fn finish_row<'a, H: VP8IoHooks>(dec: &mut VP8Decoder<'a>, io: &mut VP8Io, hooks
 /// `VP8ProcessRow`: process the last decoded row (filtering + output). Only the
 /// single-thread path (`dec->mt_method == 0`) is ported.
 pub fn vp8_process_row<H: VP8IoHooks>(dec: &mut VP8Decoder<'_>, io: &mut VP8Io, hooks: &mut H) -> bool
+    requires tidy { specs.Tidy dec.old }
     requires window { specs.StateSafe dec.old.alpha }
     requires rows { specs.AlphaNow dec.old io.old dec.old.mb_y }
     requires within { dec.old.mb_y < dec.old.br_mb_y }
+    requires laid { specs.Laid dec.old }
+    requires modes { specs.ModesKnown dec.old.mb_data }
+    requires able { H-VP8IoHooks.Able hooks.old io.old.crop_right io.old.crop_bottom }
+    requires shown { specs.Shown dec.old io.old }
     ensures { specs.ProcessesRow H-VP8IoHooks.Puts dec.old dec.new io.old io.new hooks.old hooks.new result }
     ensures typed { specs.TypedRow dec.old }
     ensures window { specs.StateSafe dec.new.alpha }
     ensures next { result ≡ true → specs.AlphaNow dec.new io.new (dec.new.mb_y + 1) }
+    ensures laid { result ≡ true → specs.Laid dec.new × (dec.new.mb_data ≡ dec.old.mb_data) }
+    ensures able { H-VP8IoHooks.Able hooks.new io.new.crop_right io.new.crop_bottom }
+    ensures shown { result ≡ true → specs.Shown dec.new io.new }
+    ensures tidy { result ≡ true → specs.Tidy dec.new }
     total_if { bounds-end }
 {
     let filter_row = (dec.filter_type > 0) && (dec.mb_y >= dec.tl_mb_y) && (dec.mb_y <= dec.br_mb_y);
@@ -632,16 +689,25 @@ pub fn vp8_process_row<H: VP8IoHooks>(dec: &mut VP8Decoder<'_>, io: &mut VP8Io, 
 /// returns, one must always call VP8ExitCritical() with the same parameters. Both functions
 /// should be used in pair. Returns VP8_STATUS_OK if ok, otherwise sets and returns the error
 /// status on *dec.
+#[total]
 pub fn vp8_enter_critical<H: VP8IoHooks>(
     dec: &mut VP8Decoder<'_>,
     io: &mut VP8Io,
     hooks: &mut H,
 ) -> VP8StatusCode
+    requires header { specs.HeaderSmall dec.old }
+    requires shows {
+        (io' : _) → (h' : _) → H-VP8IoHooks.Sets hooks.old io.old true h' io' → (io'.crop_right ≤ 2 ^ 20) × (io'.crop_bottom ≤ 2 ^ 20)
+    }
+    requires fits { H-VP8IoHooks.Fits hooks.old io.old }
     ensures { result ≡ specs.status_ok → specs.Entered dec.old io.new dec.new }
     ensures failed { result ≢ specs.status_ok → dec.new.status ≢ specs.status_ok }
     ensures sets { specs.SetsUp H-VP8IoHooks.Sets hooks.old io.old result hooks.new io.new }
     ensures alpha { dec.new.alpha ≡ dec.old.alpha }
-    total_if { bounds-end }
+    ensures column { result ≡ specs.status_ok → dec.new.br_mb_x ≤ dec.new.mb_w }
+    ensures able { result ≡ specs.status_ok → H-VP8IoHooks.Able hooks.new io.new.crop_right io.new.crop_bottom }
+    ensures header { result ≡ specs.status_ok → specs.HeaderSmall dec.new }
+    ensures rows { result ≡ specs.status_ok → dec.new.br_mb_y ≤ dec.new.mb_h }
 {
     // Call setup() first. This may trigger additional decoding features on 'io'.
     // Note: Afterward, we must call teardown() no matter what.
@@ -697,10 +763,10 @@ pub fn vp8_enter_critical<H: VP8IoHooks>(
 
 /// `VP8ExitCritical`: must always be called in pair with VP8EnterCritical(). Returns false in
 /// case of error.
+#[total]
 pub fn vp8_exit_critical<H: VP8IoHooks>(_dec: &mut VP8Decoder<'_>, io: &mut VP8Io, hooks: &mut H) -> bool
     ensures { (result ≡ true) × (_dec.new ≡ _dec.old) × (io.new ≡ io.old) }
     ensures tears { H-VP8IoHooks.Tears hooks.old io.old hooks.new }
-    total_if { bounds-end }
 {
     let ok = true;
     // (dec->mt_method > 0: syncing the worker is not ported.)
@@ -716,9 +782,9 @@ const ST_CACHE_LINES: usize = 1;
 
 /// `InitThreadContext`: initialize multi/single-thread worker. Only the single-thread case is
 /// ported.
+#[total]
 fn init_thread_context(dec: &mut VP8Decoder<'_>) -> bool
     ensures { (result ≡ true) × (dec.new ≡ record dec.old { cache_id = 0; num_caches = 1 }) }
-    total_if { ⊤ }
 {
     dec.cache_id = 0;
     dec.num_caches = ST_CACHE_LINES;
@@ -743,10 +809,15 @@ fn init_thread_context(dec: &mut VP8Decoder<'_>) -> bool
 ///
 /// The alpha plane (`alpha_size` bytes at the end of the C's block, `dec->alpha_plane`) is
 /// allocated by the alpha decoder, in `dec.alpha`.
+#[total]
 fn allocate_memory(dec: &mut VP8Decoder<'_>, _io: &VP8Io) -> bool
+    requires header { specs.HeaderSmall dec.old }
+    requires rows { dec.old.br_mb_y ≤ dec.old.mb_h }
+    requires one { dec.old.num_caches ≡ 1 }
     ensures { result ≡ true }
     ensures buffers { dec.old.num_caches ≡ 1 → specs.Inited dec.old dec.new }
-    total_if { ⊤ }
+    ensures modes { specs.ModesKnown dec.new.mb_data }
+    ensures tidy { specs.Tidy dec.new }
 {
     let num_caches = dec.num_caches;
     let mb_w = dec.mb_w;
@@ -808,12 +879,12 @@ fn allocate_memory(dec: &mut VP8Decoder<'_>, _io: &VP8Io) -> bool
 
 /// `InitIo`. The C also sets `io->y`, `io->u`, `io->v` (to the caches) and `io->a` (to NULL),
 /// which `VP8Io` does not hold here: `put` gets them as arguments.
+#[total]
 fn init_io(dec: &mut VP8Decoder<'_>, io: &mut VP8Io)
     ensures { dec.new ≡ dec.old }
     ensures given {
         io.new ≡ record io.old { mb_y = 0; y_stride = dec.old.cache_y_stride; uv_stride = dec.old.cache_uv_stride }
     }
-    total_if { ⊤ }
 {
     // prepare 'io'
     io.mb_y = 0;
@@ -822,14 +893,18 @@ fn init_io(dec: &mut VP8Decoder<'_>, io: &mut VP8Io)
 }
 
 /// `VP8InitFrame`.
+#[total]
 pub fn vp8_init_frame(dec: &mut VP8Decoder<'_>, io: &mut VP8Io) -> bool
+    requires header { specs.HeaderSmall dec.old }
+    requires rows { dec.old.br_mb_y ≤ dec.old.mb_h }
     ensures { result ≡ true }
     ensures buffers { specs.Inited dec.old dec.new }
+    ensures modes { specs.ModesKnown dec.new.mb_data }
     ensures given {
         io.new ≡ record io.old { mb_y = 0; y_stride = dec.new.cache_y_stride; uv_stride = dec.new.cache_uv_stride }
     }
     ensures alpha { dec.new.alpha ≡ dec.old.alpha }
-    total_if { ⊤ }
+    ensures tidy { specs.Tidy dec.new }
 {
     if !init_thread_context(dec) {
         return false; // call first. Sets dec->num_caches.

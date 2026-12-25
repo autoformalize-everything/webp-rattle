@@ -8,6 +8,7 @@ from Rattle.dec_vp8l.specs.AlphaRows use OutputOnly
 from Rattle.dec_vp8l.specs.SafePixels use Paused, PausedBytes, Rested, sited_first, PausedWords, Resumable, ResumableBytes, Sited, Steady, kind, kind_alpha
 from Rattle.dec_vp8l.specs.SafePlane use LastFits, Plane, PlaneAt, Working, plane_more, plane_prev, plane_shift
 from Rattle.dec_vp8l.specs.Plane use PrevHeld, WindowKept
+from Rattle.dec_vp8l.specs.RawPlane use plane_of
 from Rattle.dec_vp8l.specs.Optimizable use BytesMade
 from Rattle.dec_vp8l.specs.Whole use BuffersMade
 from Rattle.dec_vp8l.specs.Window use max_distance_rows, window_rows
@@ -258,6 +259,9 @@ stream_ended A N dat h row num need H coded inside R =
 abbrev pub alpha_ok : VP8StatusCode
 alpha_ok = VP8StatusCode.Ok
 
+abbrev pub status_suspended : VP8StatusCode
+status_suspended = VP8StatusCode.Suspended
+
 -- `VP8LDecodeAlphaHeader`: the lossless decoder has read its header, and has buffers.
 abbrev pub AlphHeaded : Alph → Alph → Type 0
 AlphHeaded old new =
@@ -378,12 +382,30 @@ decoding_coded old new io output dat N F sizes coded H =
 
 -- ---- `VP8DecompressAlphaRows`
 
--- The rows below `row` are done: either no call was made, or its decoder is kept. (Once all are done, nothing is needed.)
+-- The rows below `row` are done: either no call was made, or its decoder is kept, or all rows are done.
 unfoldable pub StateHeld : AlphaState → (dat : List ℕ) → VP8Io → (row : ℕ) → Type 0
 StateHeld st dat io row =
-    st.is_alpha_decoded ≡ false
-    → ((st.alph_dec ≡ None) × (st.is_allocated ≡ false) × (row ≡ 0))
-      ⊎ ((A : Alph) × (st.alph_dec ≡ Some A) × Decoding A dat io.height row)
+    (st.is_alpha_decoded ≡ false
+     → ((st.alph_dec ≡ None) × (st.is_allocated ≡ false) × (row ≡ 0))
+       ⊎ ((A : Alph) × (st.alph_dec ≡ Some A) × Decoding A dat io.height row × (A.width ≡ io.width)))
+    × (st.is_alpha_decoded ≡ true → io.height ≤ row)
+
+-- The window of a decoder that has written `last` rows has the last `num` of them.
+pub decoded_room : (A : Alph) (dat : List ℕ) (h w row num : ℕ) → Decoding A dat h (row + num) → A.width ≡ w
+    → A.output_start_row ≤ row → (row - A.output_start_row) * w + num * w ≤ length A.output
+decoded_room A dat h w row num H wide low =
+    let part : (row + num ≤ A.output_start_row + A.num_output_rows) × (A.num_output_rows * A.width ≤ length A.output) =
+        (let cases : (A.method ≡ 0) ⊎ (A.method ≢ 0) = omega in
+         elim cases [ inl raw ↦ ((H.4 raw).2.2, (H.4 raw).2.3) | inr coded ↦ ((H.5 coded).0.5.2, (H.5 coded).0.5.3) ]) in
+    let a : (row - A.output_start_row + num) * w ≤ A.num_output_rows * w = mul-le-mul_right w (omega (part.0, low)) in
+    let b : (row - A.output_start_row + num) * w ≡ (row - A.output_start_row) * w + num * w = grind in
+    omega (a, b, part.1, ap (λ x. A.num_output_rows * x) wide)
+
+pub plane_none : (st : AlphaState) → st.alph_dec ≡ None → plane_of st ≡ st.alpha_plane
+plane_none st e = ap (λ (o : Option Alph). elim o [ None ↦ st.alpha_plane | Some D ↦ D.output ]) e
+
+pub plane_some : (st : AlphaState) (A : Alph) → st.alph_dec ≡ Some A → plane_of st ≡ A.output
+plane_some st A e = ap (λ (o : Option Alph). elim o [ None ↦ st.alpha_plane | Some D ↦ D.output ]) e
 
 -- The image isn't cropped.
 abbrev pub WholeShown : VP8Io → Type 0
