@@ -126,10 +126,12 @@ conditions stood in `panics_only_if` clauses, which no caller had to meet.) They
 - `demux`: all 77 functions are `#[total]`, on any data. The cursor stays in the file, and so does each frame and chunk that is
   stored (`Parsing`, `Browsable`), and in a file that was demuxed whole each frame lies in the canvas (`AllFit`). `get_next`
   requires `Playable`, which `webp_anim_decoder_new` gives and `get_next` and `reset` keep (`demux/specs/SafeDemux.antt`).
-- **The abort in `get_next` is never reached.** libwebp decodes a frame straight into the canvas; the port stops the program if
-  that would have written past its end. This cannot happen, whatever the file: a frame that `StoreFrame` took whole has the size
-  that the header of its image chunk states (`Genuine`, `demux/specs/ImageSize.antt`), `webp_decode` decodes to that size
-  (`SizedAt`, `dec_webp/specs/Size.antt`), and the demuxer checked that a frame of that size lies in the canvas.
+- **No frame is decoded past the end of the canvas**, whatever the file. libwebp decodes a frame straight into the canvas. The
+  port decodes into a buffer and copies back; it used to stop the program if libwebp would have written past the canvas. That
+  check is gone, because it is proved that this cannot happen (the last `prove!` after `webp_decode` in `get_next`): a frame that
+  `StoreFrame` took whole has the size that the header of its image chunk states (`Genuine`, `demux/specs/ImageSize.antt`),
+  `webp_decode` decodes to that size (`SizedAt`, `dec_webp/specs/Size.antt`), and the demuxer checked that a frame of that size
+  lies in the canvas.
 - Not covered: the command-line programs, which are plain Rust, and memory and stack.
 
 ## Proved
