@@ -9,7 +9,7 @@ conditional in the way `PROOFS.md` describes. Exact contracts and lemma statemen
 
 `demux/specs/Port.antt`, for every kind of file: stills and animations, lossless, lossy, and lossy with alpha. If the
 specification decodes a file, in libwebp's mode (the quirks below), and the file meets the conditions in the
-table, then, if the calls do not panic (every call ends: see "Every call ends" below):
+table, then, if memory and stack suffice (every call ends, and none panics: see "Every call ends" and "Panics" below):
 
 - **a still image**: `webp_decode_rgba` gives `Ok` with exactly the specification's size and RGBA bytes;
 - **an animation**: `webp_anim_decoder_new` gives a decoder, and any sequence of calls of `get_next` shows the
@@ -39,9 +39,7 @@ and one whose lossy frame has alpha. libwebp, the Lean decoder and the port show
 
 **Not proved:**
 
-- **that the calls do not panic.** Every function is proved free of undefined behaviour and proved to end, but it may end with
-  a panic (an index out of range, an overflow, no memory). None of the tests had one. Both decoders, `dec_vp8` and `dec_vp8l`, and
-  everything below them never panic; `dec_webp` and `demux` are open: see "Panics" below;
+- that memory and stack suffice: a call that runs out of either aborts;
 - files of 2 GiB and more: `webp_decode_rgba`, and `get_next` for its decoder's input, require less (see "Panics");
 - anything about files that the specification refuses, or that the conditions leave out;
 - a still image given to the animation decoder;
@@ -56,10 +54,10 @@ A failed lossy decode cannot be reported as Ok (`lossy_ok`, on `decode_into`, `w
 
 ## Every call ends
 
-Every function of the port (all crates but `pilot` and the test programs) is marked `total_if { .. }`, or `#[total]` where it is
-also free of panics: on any input, of any file, valid or not, a call ends. It may end with a panic; that is the other half, which is open.
+Every function of the port (all crates but `pilot` and the test programs) is `#[total]`: on any input that meets its `requires`,
+of any file, valid or not, a call ends, and it does not end with a panic (next section).
 
-- The condition is `⊤` (always) but for the functions that are generic over the output hooks (`vp8_decode` and the five below it in `dec_vp8`), which end if the hooks' methods do. The port's own hooks do.
+- There is no condition but for the functions that are generic over the output hooks (`vp8_decode` and the five below it in `dec_vp8`), which end if the hooks' methods do. The port's own hooks do.
 - Each loop has a measure in `proofs/Invariants.antt`. Those that are not a plain counter: the pixel loops of `dec_vp8l` count
   `src_last - src`, which the sliding window does not change; the loop over the transforms counts the free slots of the four;
   the demuxer's chunk loop counts the bytes that are left. `ReadHuffmanCodes`, `ReadTransform` and `DecodeImageStream`, which call
@@ -121,8 +119,18 @@ conditions stood in `panics_only_if` clauses, which no caller had to meet.) They
 - The output hooks (`VP8IoHooks` in `dec_common`) say what `put` needs (`Able`, `RowsGiven`, `AlphaRoom`) and `setup` (`Fits`).
   `dec_vp8` proves it for each row that it hands on, and `dec_webp` so meets the preconditions of `dsp_yuv`.
 - `vp8_decode` requires that the header was read, that `setup` leaves the picture whole, and that the picture is at most
-  `16 * mb_w` wide. `decode_into` proves these. `decode_into` and `webp_decode` require a stride below 2^62.
-- Open: the own indexing and arithmetic of `dec_webp` (43 functions) and `demux` (75).
+  `16 * mb_w` wide. `decode_into` proves these. `decode_into` and `webp_decode` require a stride below 2^31.
+- `dec_webp`: all 43 functions are `#[total]`, on any data. `decode_into` also requires hooks that have not run yet
+  (`last_y ≡ 0`); `webp_decode` makes them. The hooks count their rows (`Able`), and they never change the length, the
+  dimensions or the stride of the output buffer, nor whose memory it is (`Size`).
+- `demux`: all 77 functions are `#[total]`, on any data. The cursor stays in the file, and so does each frame and chunk that is
+  stored (`Parsing`, `Browsable`), and in a file that was demuxed whole each frame lies in the canvas (`AllFit`). `get_next`
+  requires `Playable`, which `webp_anim_decoder_new` gives and `get_next` and `reset` keep (`demux/specs/SafeDemux.antt`).
+- **The abort in `get_next` is never reached.** libwebp decodes a frame straight into the canvas; the port stops the program if
+  that would have written past its end. This cannot happen, whatever the file: a frame that `StoreFrame` took whole has the size
+  that the header of its image chunk states (`Genuine`, `demux/specs/ImageSize.antt`), `webp_decode` decodes to that size
+  (`SizedAt`, `dec_webp/specs/Size.antt`), and the demuxer checked that a frame of that size lies in the canvas.
+- Not covered: the command-line programs, which are plain Rust, and memory and stack.
 
 ## Proved
 
