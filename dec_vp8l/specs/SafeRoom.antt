@@ -1,0 +1,184 @@
+-- What the pixel loops' own indexing needs: every offset is in the image, and every symbol in the buffer.
+from native.Nat use div-le_self, mul-le-mul_right, mul_comm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.dec_vp8l.specs.Main use TallWindow
+from Rattle.dec_vp8l.specs.Shift use gap
+from Rattle.dec_vp8l.specs.Window use BufferShifted, MinStart, keep_high, keep_low, max_distance_rows
+from Rattle.dec_vp8l.specs.SafePixels use Ample, Sited, Slide, limit_room
+from RattleIntegers.Proofs.Integer use integers
+from RattleGenerated.Prelude use List, None, Option, Some, inl, inr, max, min, pos, refl, ℕ, ℤ, ◌+ℤ◌, ◌-ℤ◌, ◌≤ℤ◌, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+
+-- The sizes of a picture: `k` is the kind of the row function, and an image without one is all in `len` pixels.
+abbrev pub Compact : (k w h len : ℕ) → Type 0
+Compact k w h len = (w ≤ 2 ^ 14) × (h < 2 ^ 31) × (k ≡ 0 → w * h ≤ len)
+
+pub area_small : (w h : ℕ) → w ≤ 2 ^ 14 → h < 2 ^ 31 → w * h < 2 ^ 45
+area_small w h narrow low =
+    let a : w * h ≤ 2 ^ 14 * h = mul-le-mul_right h narrow in
+    omega (a, low)
+
+pub last_in : (k w h rows limit last start lr src row col e l : ℕ) → Slide k w h rows limit last start lr src row col e l → l ≤ e
+last_in k w h rows limit last start lr src row col e l S =
+    let m : last * w ≤ h * w = mul-le-mul_right w S.1 in
+    omega (m, mul_comm last w, mul_comm h w, S.3, S.4)
+
+-- The rest of the row is before the last pixel to decode.
+pub row_in : (k w h rows limit last start lr src row col e l : ℕ) → Slide k w h rows limit last start lr src row col e l
+    → col < w → src < l → src + (w - col) ≤ l
+row_in k w h rows limit last start lr src row col e l S lt more =
+    let next : (row + 1) * w ≡ row * w + w = grind in
+    let cases : (row + 1 ≤ last) ⊎ (last ≤ row) = omega in
+    elim cases [
+      inl low ↦
+        let m : (row + 1) * w ≤ last * w = mul-le-mul_right w low in
+        omega (m, mul_comm last w, next, S.2, S.4, lt)
+    | inr past ↦
+        let m : last * w ≤ row * w = mul-le-mul_right w past in
+        absurd (omega (m, mul_comm last w, S.2, S.4, more))
+    ]
+
+-- A symbol of `n` pixels at `src`, in the block that starts at `src0`.
+pub room_near : (k w h rows limit last start lr src0 row col e l len src n : ℕ)
+    → Slide k w h rows limit last start lr src0 row col e l → (limit ≡ 0) ⊎ (src + 2 ≤ limit + w)
+    → (k ≢ 0 → w * rows ≤ len) → (k ≡ 0 → w * h ≤ len) → n ≤ 4096 → src + n ≤ e → src + n ≤ len
+room_near k w h rows limit last start lr src0 row col e l len src n S near long whole short inside =
+    elim S.6 [
+      inl fit ↦
+        let z : start * w ≡ 0 * w = ap (λ x. x * w) fit.1 in
+        let which : (k ≡ 0) ⊎ (k ≢ 0) = omega in
+        elim which [
+          inl none ↦ omega (whole none, S.3, inside, z)
+        | inr some ↦
+            elim fit.2 [
+              inl none ↦ absurd (some none)
+            | inr all ↦
+                let m : h * w ≤ rows * w = mul-le-mul_right w all in
+                omega (m, mul_comm h w, mul_comm rows w, long some, S.3, inside, z)
+            ]
+        ]
+    | inr t ↦
+        let R = limit_room w h rows limit S.0 t.1 t.2 in
+        elim near [
+          inl z ↦ absurd (omega (z, R.1))
+        | inr n ↦ omega (n, R.0, short, long t.0, mul_comm rows w)
+        ]
+    ]
+
+pub near_ample : (limit src col w : ℕ) → Ample limit src col → col < w → (limit ≡ 0) ⊎ (src + 2 ≤ limit + w)
+near_ample limit src col w room lt = elim room [ inl z ↦ inl z | inr r ↦ inr (omega (r, lt)) ]
+
+-- Offsets back in the image.
+pub offsets_small : (k w h rows limit last start lr src row col e l src' : ℕ) → Slide k w h rows limit last start lr src row col e l
+    → w ≤ 2 ^ 14 → h < 2 ^ 31 → src' ≤ e → (start * w < 2 ^ 63) × (src' < 2 ^ 63)
+offsets_small k w h rows limit last start lr src row col e l src' S narrow low inside =
+    let a = area_small w h narrow low in
+    (omega (a, S.3), omega (a, S.3, inside))
+
+-- Where a call starts.
+pub start_small : (k w h rows start lr p last r : ℕ) → Sited k w h rows start lr p last → w ≤ 2 ^ 14 → h < 2 ^ 31 → last ≤ r → r ≤ h
+    → (start ≤ r) × ((r - start) * w < 2 ^ 63)
+start_small k w h rows start lr p last r R narrow low from to =
+    let m : (r - start) * w ≤ h * w = mul-le-mul_right w (let t : r - start ≤ h = omega (to) in t) in
+    ( elim R.4 [
+        inl fit ↦ omega (fit.0)
+      | inr t ↦ omega (R.3 t.0, from)
+      ]
+    , omega (m, mul_comm h w, area_small w h narrow low) )
+
+pub limit_small : (k w h rows start lr p last : ℕ) → Sited k w h rows start lr p last → w ≤ 2 ^ 14 → h < 2 ^ 31 → k ≢ 0 → rows < h
+    → (1 ≤ rows) × (4095 ≤ (rows - 1) * w) × (rows * w < 2 ^ 63)
+limit_small k w h rows start lr p last R narrow low some less =
+    elim R.4 [
+      inl fit ↦ elim fit.1 [ inl none ↦ absurd (some none) | inr all ↦ absurd (omega (all, less)) ]
+    | inr t ↦
+        let L = limit_room w h rows ((rows - 1) * w - 4095) R.0 t.1 refl in
+        let m : rows * w ≤ h * w = mul-le-mul_right w (let t : rows ≤ h = omega (less) in t) in
+        (omega (t.1.1), omega (L.1), omega (m, mul_comm h w, area_small w h narrow low))
+    ]
+
+-- What the window's move needs of the offsets it moves.
+abbrev pub ShiftRoom : (limit w lr start src e l len : ℕ) → Type 0
+ShiftRoom limit w lr start src e l len =
+    (1 ≤ w) × (w ≤ 2 ^ 14) × (limit ≢ 0
+        → (lr < 2 ^ 31) × (start ≤ lr) × (lr * w ≤ start * w + src) × (lr * w ≤ start * w + e) × (lr * w ≤ start * w + l)
+          × (src ≤ len) × (src < 2 ^ 62))
+
+pub shift_ready : (k w h rows limit last start lr lr' src row col e l len : ℕ) → Slide k w h rows limit last start lr src row col e l
+    → w ≤ 2 ^ 14 → h < 2 ^ 31 → (k ≢ 0 → w * rows ≤ len) → (lr' ≡ lr) ⊎ ((lr' ≡ row + 1) × (w ≤ col) × (lr' ≤ last))
+    → ShiftRoom limit w lr' start src e l len
+shift_ready k w h rows limit last start lr lr' src row col e l len S narrow low long which =
+    ( S.0, narrow
+    , λ on.
+        elim S.6 [
+          inl fit ↦ absurd (on fit.0)
+        | inr t ↦
+            let O = S.5 t.0 in
+            let low' : lr' ≤ last = elim which [ inl s ↦ omega (s, O.1) | inr n ↦ n.2 ] in
+            let from : start ≤ lr' = elim which [ inl s ↦ omega (s, O.0) | inr n ↦ omega (n.0, O.0, O.1) ] in
+            let pos : lr' * w ≤ row * w + col =
+                elim which [
+                  inl s ↦
+                    let m : lr' * w ≤ row * w = mul-le-mul_right w (let t : lr' ≤ row = omega (s, O.1) in t) in
+                    omega (m)
+                | inr n ↦
+                    let e : lr' * w ≡ (row + 1) * w = ap (λ x. x * w) n.0 in
+                    let next : (row + 1) * w ≡ row * w + w = grind in
+                    omega (e, next, n.1)
+                ] in
+            let m : lr' * w ≤ last * w = mul-le-mul_right w low' in
+            let le = last_in k w h rows limit last start lr src row col e l S in
+            let m2 : rows * w ≤ h * w = mul-le-mul_right w (let q : rows ≤ h = omega (t.1.2) in q) in
+            ( omega (low', S.1, low), from, omega (pos, S.2), omega (m, mul_comm last w, S.4, le)
+            , omega (m, mul_comm last w, S.4), omega (t.4, long t.0, mul_comm rows w)
+            , omega (t.4, m2, mul_comm h w, area_small w h narrow low) )
+        ] )
+
+-- `VP8LShiftWindowBuffer`: what is moved is in the buffer.
+abbrev pub ShiftSafe : (w : ℕ) (keep src : ℤ) (start len : ℕ) → Type 0
+ShiftSafe w keep src start len =
+    (w < 2 ^ 31) × (start < 2 ^ 31) × (pos start ≤ℤ keep +ℤ pos (2 ^ 31)) × (src ≤ℤ pos len)
+
+dist_small : (w : ℕ) → w ≤ 2 ^ 14 → max_distance_rows w < 2 ^ 22
+dist_small w narrow = omega (div-le_self (max 1048456 (7 * w + 8) + w - 1) w, narrow)
+
+pub shift_safe : (limit w lr start src e l len : ℕ) (ms : Option ℤ) (keep srcz : ℤ) → ShiftRoom limit w lr start src e l len
+    → MinStart lr w src limit ms → ms ≡ Some keep → (src < 2 ^ 63 → srcz ≡ pos src) → ShiftSafe w keep srcz start len
+shift_safe limit w lr start src e l len ms keep srcz R M is cast =
+    let which : ((limit ≡ 0) ⊎ (src < limit)) ⊎ ((limit ≢ 0) × (limit ≤ src)) = omega in
+    elim which [
+      inl off ↦ absurd (cc (sym (M.0 off) ∙ is))
+    | inr on ↦
+        let Q = R.2 on.0 in
+        let d = dist_small w R.1 in
+        let m = M.1 on.0 on.1 Q.0 (omega (d)) in
+        let keep_is : keep ≡ pos lr -ℤ pos (max_distance_rows w) = cc (sym is ∙ m.1) in
+        let src_is = cast (omega (Q.6)) in
+        ( omega (R.1), omega (Q.0, Q.1), grind (integers, keep_is, Q.1, d), grind (integers, src_is, Q.5) )
+    ]
+
+pub shift_fits : (limit w lr start src e l len : ℕ) (ms : Option ℤ) (keep srcz : ℤ) (start1 : ℕ) (old new : List ℕ) (sp : ℕ)
+    → ShiftRoom limit w lr start src e l len → MinStart lr w src limit ms → ms ≡ Some keep → (src < 2 ^ 63 → srcz ≡ pos src)
+    → BufferShifted w keep srcz start start1 old new sp → (sp ≤ src) × (sp ≤ e) × (sp ≤ l)
+shift_fits limit w lr start src e l len ms keep srcz start1 old new sp R M is cast B =
+    let which : ((limit ≡ 0) ⊎ (src < limit)) ⊎ ((limit ≢ 0) × (limit ≤ src)) = omega in
+    elim which [
+      inl off ↦ absurd (cc (sym (M.0 off) ∙ is))
+    | inr on ↦
+        let Q = R.2 on.0 in
+        let D = max_distance_rows w in
+        let m = M.1 on.0 on.1 Q.0 (omega (dist_small w R.1)) in
+        let keep_is : keep ≡ pos lr -ℤ pos D = cc (sym is ∙ m.1) in
+        let b = B (omega (Q.0, Q.1)) in
+        let far : (lr ≤ start + D) ⊎ (start + D < lr) = omega in
+        elim far [
+          inl le ↦
+            let z = b.0 (subst (λ k. k ≤ℤ pos start) (sym keep_is) (keep_low lr D start le)) in
+            (omega (z.0), omega (z.0), omega (z.0))
+        | inr gt ↦
+            let k = lr - (start + D) in
+            let n = b.1 k src (omega (gt)) (keep_is ∙ keep_high lr D start k (omega (gt))) (cast (omega (Q.6))) in
+            let m1 : (start + k) * w ≤ lr * w = mul-le-mul_right w (let t : start + k ≤ lr = omega (gt) in t) in
+            let split : (start + k) * w ≡ start * w + k * w = grind in
+            (omega (n.0, m1, split, Q.2), omega (n.0, m1, split, Q.3), omega (n.0, m1, split, Q.4))
+        ]
+    ]

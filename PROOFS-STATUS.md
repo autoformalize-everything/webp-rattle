@@ -40,9 +40,8 @@ and one whose lossy frame has alpha. libwebp, the Lean decoder and the port show
 **Not proved:**
 
 - **that the calls do not panic.** Every function is proved free of undefined behaviour and proved to end, but it may end with
-  a panic (an index out of range, an overflow, no memory). None of the tests had one. The bit readers of both formats and the
-  colour cache's insert and lookup are done, the rest is open:
-  see "Panics" below;
+  a panic (an index out of range, an overflow, no memory). None of the tests had one. `utils_vp8`, `utils_vp8l`, `dsp_lossless`
+  and `dec_common` are done, `dec_vp8l` in part, the rest is open: see "Panics" below;
 - files of 2 GiB and more: `webp_decode_rgba`, and `get_next` for its decoder's input, require less (see "Panics");
 - anything about files that the specification refuses, or that the conditions leave out;
 - a still image given to the animation decoder;
@@ -84,7 +83,7 @@ conditions stood in `panics_only_if` clauses, which no caller had to meet.) They
   (`lemmas/specs/HuffmanCover.antt`). `SafeDec` (`dec_vp8l/specs/SafeTables.antt`) says it of all tables of a decoder, and that each
   pixel's code group exists; `vp8l_decode_header` gives it and `vp8l_decode_image` requires it. For the alpha plane it goes
   through `dec_vp8` as `StateSafe`. In the pixel loops the position is at most 96 at the head and 64 after a fill. The
-  functions' own indexing and arithmetic are not yet proved free of panics.
+  functions' own indexing and arithmetic: see the last points.
 - `VP8InitBitReader` asserts that its input is shorter than 2^31 bytes. That is a `requires` of `decode_into`, `webp_decode`,
   `webp_decode_rgba` and `webp_anim_decoder_get_next`, for lossless files too, where libwebp has no such limit. `cli/src/main.rs`
   is plain Rust, where no `requires` is checked, so it tests the size itself.
@@ -100,8 +99,14 @@ conditions stood in `panics_only_if` clauses, which no caller had to meet.) They
   hook `setup` leaves the picture whole (`AlphaReady`); `decode_into` proves both.
 - `vp8l_decode_image` requires room for the picture in the output buffer, where the last row can be shorter than the stride, as in
   libwebp's `CheckDecBuffer`. `decode_into` proves it, for the caller's memory too.
-- Open: `dsp_yuv` (in part), `dsp_dec`, `dec_common`, and the own indexing and arithmetic of the functions of `dec_vp8l`, `dec_vp8`,
-  `dec_webp` and `demux`.
+- `dec_common`: every function is `#[total]`.
+- `dec_vp8l`, own indexing and arithmetic: 53 of its 84 functions are `#[total]`: the window's offsets and shifts, the copies of both
+  pixel loops, the colour map, the buffers, the row functions and the alpha window. The sizes and positions they need are in
+  `dec_vp8l/specs/SafeRoom.antt` and `SafeCopies.antt`, the proofs in `dec_vp8l/proofs/NoPanicArith.antt` and `NoPanicLoops.antt`.
+  The other 31 still have `total_if`: reading symbols and building tables from the stream, the lookup of a pixel's code group,
+  the pixel loops themselves, the transform and header readers, freeing a decoder, and the entry points. They meet the
+  preconditions of what they call; their own indexing and arithmetic are open.
+- Open: those 31, `dsp_yuv` (in part), `dsp_dec`, and the own indexing and arithmetic of `dec_vp8`, `dec_webp` and `demux`.
 
 ## Proved
 
