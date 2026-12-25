@@ -1,0 +1,99 @@
+-- What the calls of `VP8DecompressAlphaRows` need so as not to panic: the rows come in order, and each call takes up
+-- where the one before stopped.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use bit_or, ◌%◌, Bool, List, Option, Some, false, inl, inr, true, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from RattleOwnership.References use RefValue
+from Rattle.dec_common.types use VP8Io
+from Rattle.dec_vp8.types use vp8i_dec-VP8Decoder as VP8Decoder
+from Rattle.dec_vp8l.types use alpha_dec-AlphaState as AlphaState
+from Rattle.dec_vp8l.specs.SafeAlpha use Decoding, StateHeld, WholeShown
+from Rattle.dec_vp8.specs.Decode use SetsRel
+from Rattle.dec_vp8.specs.Headers use SizesRead
+from Rattle.dec_vp8.specs.Info use height_of, width_of
+from Rattle.dec_vp8.specs.LoopRow use extra_rows
+from Rattle.webp_spec_vp8.specs.BoolDecoder use byte_at as spec_byte
+from native.Bits use bit_and-le_right
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub AlphaSized : VP8Io → Type 0
+AlphaSized io = (1 ≤ io.width) × (io.width ≤ 2 ^ 14) × (1 ≤ io.height) × (io.height < 2 ^ 31)
+
+-- Before macroblock row `y` of `br`: the lines above it are done, but for those that its filter still changes.
+abbrev pub AlphaAt : Option (RefValue (List ℕ)) → AlphaState → (ft br : ℕ) → VP8Io → (y : ℕ) → Type 0
+AlphaAt chunk st ft br io y =
+    (A : RefValue (List ℕ)) → chunk ≡ Some A → y < br
+    → AlphaSized io × WholeShown io × (br * 16 ≤ io.height + 15) × (ft < 3) × StateHeld st A.now io (y * 16 - extra_rows ft)
+
+abbrev pub AlphaNow : VP8Decoder → VP8Io → (y : ℕ) → Type 0
+AlphaNow d io y = AlphaAt d.alpha_data d.alpha d.filter_type d.br_mb_y io y
+
+-- The picture that `io` shows is the same.
+abbrev pub SameShown : VP8Io → VP8Io → Type 0
+SameShown io io' = (io'.width ≡ io.width) × (io'.height ≡ io.height) × (io'.crop_top ≡ io.crop_top) × (io'.crop_bottom ≡ io.crop_bottom)
+
+-- `VP8Decode` with an alpha chunk: the header was read, no row is done, and `setup` leaves the picture whole.
+abbrev pub AlphaReady : {S : Type 0} (Sets : SetsRel S) → VP8Decoder → VP8Io → S → Type 0
+AlphaReady {S} Sets d io h =
+    (A : RefValue (List ℕ)) → d.alpha_data ≡ Some A
+    → (d.ready ≡ true) × AlphaSized io × WholeShown io × (d.mb_h ≡ (io.height + 15) / 16) × StateHeld d.alpha A.now io 0
+      × ((io' : VP8Io) (h' : S) → Sets h io true h' io' → SameShown io io')
+
+pub state_same : (st : AlphaState) (dat : List ℕ) (io io' : VP8Io) (r r' : ℕ) → io'.height ≡ io.height → r' ≡ r
+    → StateHeld st dat io r → StateHeld st dat io' r'
+unfolding StateHeld
+state_same st dat io io' r r' high same H off =
+    elim (H off) [
+      inl a ↦ inl (a.0, a.1, same ∙ a.2)
+    | inr b ↦ inr (b.0, b.1, subst (λ k. Decoding b.0 dat io'.height k) (sym same) (subst (λ h. Decoding b.0 dat h r) (sym high) b.2))
+    ]
+
+pub alpha_kept : (d d' : VP8Decoder) (io io' : VP8Io) (y y' : ℕ) → d'.alpha_data ≡ d.alpha_data → d'.alpha ≡ d.alpha
+    → d'.filter_type ≡ d.filter_type → d'.br_mb_y ≡ d.br_mb_y → SameShown io io' → y' ≡ y → AlphaNow d io y → AlphaNow d' io' y'
+alpha_kept d d' io io' y y' chunk st ft br S same H A is lt =
+    let X = H A (sym chunk ∙ is) (omega (lt, same, br)) in
+    ( omega (X.0, S.0, S.1), (S.2 ∙ X.1.0, S.3 ∙ X.1.1 ∙ sym S.1), omega (X.2, S.1, br), omega (X.3, ft)
+    , subst (λ s. StateHeld s A.now io' (y' * 16 - extra_rows d'.filter_type)) (sym st)
+        (state_same d.alpha A.now io io' (y * 16 - extra_rows d.filter_type) (y' * 16 - extra_rows d'.filter_type) S.1
+          (ap (λ k. k * 16 - extra_rows d'.filter_type) same ∙ ap (λ f. y * 16 - extra_rows f) ft) X.4) )
+
+pub extra_few : (ft : ℕ) → ft < 3 → extra_rows ft ≤ 8
+extra_few ft lt =
+    let ways : (ft ≡ 0) ⊎ (ft ≡ 1) ⊎ (ft ≡ 2) = omega (lt) in
+    elim ways [
+      inl k ↦ omega (ap extra_rows k)
+    | inr k ↦ (elim k [ inl k ↦ omega (ap extra_rows k) | inr k ↦ omega (ap extra_rows k) ])
+    ]
+
+-- `y_start` and `y_end` of `FinishRow`.
+abbrev pub Lines : (y br bottom e first last : ℕ) → Type 0
+Lines y br bottom e first last =
+    (first ≡ y * 16 - e)
+    × (((y + 1 < br) × (last ≡ (y + 1) * 16 - e) × (last ≤ bottom)) ⊎ ((br ≤ y + 1) × (last ≤ (y + 1) * 16) × (last ≤ bottom)))
+
+pub lines_few : (y br bottom e first last : ℕ) → e ≤ 8 → Lines y br bottom e first last → last - first ≤ 24
+lines_few y br bottom e first last few L = elim L.1 [ inl a ↦ omega (few, L.0, a) | inr b ↦ omega (few, L.0, b) ]
+
+pub lines_next : (y br bottom e first last : ℕ) → e ≤ 8 → y + 1 < br → Lines y br bottom e first last
+    → (first < last) × (first + (last - first) ≡ (y + 1) * 16 - e)
+lines_next y br bottom e first last few lt L = elim L.1 [ inl a ↦ (omega (few, L.0, a), omega (few, L.0, a)) | inr b ↦ absurd (omega (b, lt)) ]
+
+pub ready_now : {S : Type 0} (Sets : SetsRel S) (d d' : VP8Decoder) (io io' io2 : VP8Io) (h h' : S) → AlphaReady Sets d io h
+    → d'.alpha_data ≡ d.alpha_data → d'.alpha ≡ d.alpha → d'.filter_type < 3 → (d.mb_h ≤ (io'.crop_bottom + 15) / 16 → d'.br_mb_y ≡ d.mb_h)
+    → Sets h io true h' io' → SameShown io' io2 → AlphaNow d' io2 0
+ready_now Sets d d' io io' io2 h h' R chunk st kind bottom sets same A is lt =
+    let X = R A (sym chunk ∙ is) in
+    let T = X.5 io' h' sets in
+    let high : io2.height ≡ io.height = same.1 ∙ T.1 in
+    let br : d'.br_mb_y ≡ d.mb_h = bottom (omega (X.3, T.3, X.2.1)) in
+    ( omega (X.1, same.0, T.0, high), (same.2 ∙ T.2 ∙ X.2.0, same.3 ∙ T.3 ∙ X.2.1 ∙ sym high), omega (br, X.3, high), kind
+    , subst (λ s. StateHeld s A.now io2 (0 * 16 - extra_rows d'.filter_type)) (sym st)
+        (state_same d.alpha A.now io io2 0 (0 * 16 - extra_rows d'.filter_type) high (omega) X.4) )
+
+-- A frame header can't give more.
+pub sizes_few : (dat : List ℕ) (d : VP8Decoder) → SizesRead dat d
+    → (d.pic_hdr.width ≤ 2 ^ 14) × (d.pic_hdr.height < 2 ^ 31) × (d.mb_h ≡ (d.pic_hdr.height + 15) / 16)
+sizes_few dat d S =
+    let b = spec_byte dat in
+    let w : width_of b ≤ 16383 = bit_and-le_right (bit_or (b 7 * 2 ^ 8 % 2 ^ 32) (b 6)) 16383 in
+    let h : height_of b ≤ 16383 = bit_and-le_right (bit_or (b 9 * 2 ^ 8 % 2 ^ 32) (b 8)) 16383 in
+    (omega (S.0, w), omega (S.1, h), S.2 ∙ ap (λ h. (h + 15) / 16) (sym S.1))

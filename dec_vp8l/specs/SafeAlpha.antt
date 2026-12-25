@@ -1,0 +1,394 @@
+-- The alpha decoder between two calls, on any data: each call goes on where the one before it stopped.
+
+from RattleOwnership.References use MutValue
+from Rattle.dec_common.types use VP8Io, VP8StatusCode
+from Rattle.dec_vp8l.types use alpha_dec-ALPHDecoder as Alph, alpha_dec-AlphaState as AlphaState
+from Rattle.dec_vp8l.types use vp8l_dec-ProcessRowsFunc as RowsFunc, vp8l_dec-VP8LDecoder as Decoder
+from Rattle.dec_vp8l.specs.AlphaRows use OutputOnly
+from Rattle.dec_vp8l.specs.SafePixels use Paused, PausedBytes, Rested, sited_first, PausedWords, Resumable, ResumableBytes, Sited, Steady, kind, kind_alpha
+from Rattle.dec_vp8l.specs.SafePlane use LastFits, Plane, PlaneAt, Working, plane_more, plane_prev, plane_shift
+from Rattle.dec_vp8l.specs.Plane use PrevHeld, WindowKept
+from Rattle.dec_vp8l.specs.Optimizable use BytesMade
+from Rattle.dec_vp8l.specs.Whole use BuffersMade
+from Rattle.dec_vp8l.specs.Window use max_distance_rows, window_rows
+from Rattle.dsp_lossless.types use lossless-VP8LImageTransformType as Kind, lossless-VP8LTransform as PortTransform
+from Rattle.dec_vp8l.specs.SafeTransforms use Paletted, Piped, Valid
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, false, inl, inr, length, refl, true, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?
+from native.Nat use mul-le-mul_right, mul_comm
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- `A` has written `row` of the `h` rows, and the lossless decoder that it holds has stopped there.
+abbrev pub StreamHeld : Alph → (h row : ℕ) → Type 0
+StreamHeld A h row =
+    PlaneAt A row
+    × ((D : Decoder) → A.vp8l_dec ≡ Some D
+       → Paused D D.width h row
+         × (A.use_8b_decode ≡ true → Paletted D A.io.width (length D.pixels8) × (D.last_out_row ≡ row))
+         × (A.use_8b_decode ≡ false → Piped D A.io.width (length D.pixels)))
+
+-- Only the plane's window and the lossless decoder have moved.
+abbrev pub AlphOnly : Alph → Alph → Type 0
+AlphOnly A A' =
+    A' ≡ record A { output = A'.output; prev_line = A'.prev_line; output_start_row = A'.output_start_row; vp8l_dec = A'.vp8l_dec }
+
+pub paused_own : (d : Decoder) (w h h' last : ℕ) → Paused d w h last → h ≡ h' → Paused d d.width h' last
+paused_own d w h h' last P same =
+    subst (λ y. Paused d d.width y last) same (subst (λ x. Paused d x h last) (sym P.0) P)
+
+resumed_at : (v : Decoder) (h row last : ℕ) → Paused v v.width h row → row < last → last ≤ h
+    → Sited 2 v.width v.height v.num_window_rows v.window_start_row v.last_row v.last_pixel last
+resumed_at v h row last P more inside =
+    subst (λ y. Sited 2 v.width y v.num_window_rows v.window_start_row v.last_row v.last_pixel last) (sym P.1)
+      (subst (λ r. Sited 2 v.width h v.num_window_rows v.window_start_row r v.last_pixel last) (sym P.2)
+        (P.3 last (omega (more)) inside))
+
+-- `v` is the decoder that was in `A`, without its pixels (`t`), which are lent.
+pub bytes_again : (A : Alph) (v : Decoder) (h row last len : ℕ) (t : List ℕ) (o : Option Decoder) → StreamHeld A h row
+    → A.vp8l_dec ≡ Some v → A.use_8b_decode ≡ true → row < last → last ≤ h → LastFits A last → len ≡ length v.pixels8
+    → ResumableBytes (record v { pixels8 = t }) (record A { vp8l_dec = o }) v.width v.height last len
+bytes_again A v h row last len t o H v_is bytes more inside fits len_is =
+    let X = H.1 v v_is in
+    let B = X.1 bytes in
+    ( refl, refl
+    , ( subst (λ n. Paletted v A.io.width n) (sym len_is) B.0, subst (λ r. PlaneAt A r) (sym X.0.2) H.0, fits, B.1 ∙ sym X.0.2 )
+    , resumed_at v h row last X.0 more inside )
+
+pub words_again : (A n : Alph) (v : Decoder) (h row last len : ℕ) (t : List ℕ) (o : Option Decoder) → StreamHeld A h row
+    → A.vp8l_dec ≡ Some v → A.use_8b_decode ≡ false → row < last → last ≤ h → LastFits A last → len ≡ length v.pixels
+    → Resumable (RowsFunc.ExtractAlphaRows (record { old = record A { vp8l_dec = o }; new = n })) (record v { pixels = t })
+        v.width v.height last len
+words_again A n v h row last len t o H v_is words more inside fits len_is =
+    let X = H.1 v v_is in
+    let al : MutValue Alph = record { old = record A { vp8l_dec = o }; new = n } in
+    ( refl, (λ s. refl)
+    , ( subst (λ n. Piped v A.io.width n) (sym len_is) (X.2 words), subst (λ r. PlaneAt A r) (sym X.0.2) H.0, fits )
+    , subst (λ k. Sited k v.width v.height v.num_window_rows v.window_start_row v.last_row v.last_pixel last) (sym (kind_alpha al))
+        (resumed_at v h row last X.0 more inside) )
+
+pub bytes_left : (A N A' : Alph) (v dec1 : Decoder) (h row last len : ℕ) (buf : List ℕ) (o : Option Decoder) → StreamHeld A h row
+    → A.vp8l_dec ≡ Some v → A.use_8b_decode ≡ true → len ≡ length buf
+    → PausedBytes dec1 N v.width v.height last len × OutputOnly (record A { vp8l_dec = o }) N
+    → A' ≡ record N { vp8l_dec = Some (record dec1 { pixels8 = buf }) } → StreamHeld A' h last × AlphOnly A A'
+bytes_left A N A' v dec1 h row last len buf o H v_is bytes len_is R whole =
+    let X = H.1 v v_is in
+    let P = R.0 in
+    let d : Decoder = record dec1 { pixels8 = buf } in
+    let W : Alph = record N { vp8l_dec = Some d } in
+    let kept : N.use_8b_decode ≡ true = ap (λ x. x.use_8b_decode) R.1 ∙ bytes in
+    let there : StreamHeld W h last =
+        ( P.2
+        , (λ D is.
+            let same : d ≡ D = cc (is) in
+            subst (λ x. Paused x x.width h last
+                        × (N.use_8b_decode ≡ true → Paletted x N.io.width (length x.pixels8) × (x.last_out_row ≡ last))
+                        × (N.use_8b_decode ≡ false → Piped x N.io.width (length x.pixels))) same
+              ( paused_own dec1 v.width v.height h last P.0 X.0.1
+              , (λ yes. (subst (λ n. Paletted dec1 N.io.width n) len_is P.1, P.3))
+              , (λ no. absurd (cc (no, kept))) )) ) in
+    let only : AlphOnly A W =
+        ap (λ x. record x { vp8l_dec = Some d }) R.1 in
+    (subst (λ x. StreamHeld x h last) (sym whole) there, subst (λ x. AlphOnly A x) (sym whole) only)
+
+pub words_left : (A n A' : Alph) (v dec1 : Decoder) (pf1 : RowsFunc) (h row last len : ℕ) (buf : List ℕ) (o : Option Decoder)
+    → StreamHeld A h row → A.vp8l_dec ≡ Some v → A.use_8b_decode ≡ false → len ≡ length buf
+    → PausedWords pf1 dec1 v.width v.height last len
+      × Steady (RowsFunc.ExtractAlphaRows (record { old = record A { vp8l_dec = o }; new = n })) pf1
+    → ((B : MutValue Alph) → pf1 ≡ RowsFunc.ExtractAlphaRows B → B.new ≡ B.old)
+    → A' ≡ record n { vp8l_dec = Some (record dec1 { pixels = buf }) } → StreamHeld A' h last × AlphOnly A A'
+words_left A n A' v dec1 pf1 h row last len buf o H v_is words len_is R back whole =
+    let X = H.1 v v_is in
+    let P = R.0 in
+    let al : MutValue Alph = record { old = record A { vp8l_dec = o }; new = n } in
+    let Y = R.1 al refl in
+    let B = Y.0 in
+    let N = B.old in
+    let n_is : n ≡ N = sym Y.3 ∙ back B Y.1 in
+    let work : Working (RowsFunc.ExtractAlphaRows B) dec1 len last = subst (λ x. Working x dec1 len last) Y.1 P.1 in
+    let d : Decoder = record dec1 { pixels = buf } in
+    let W : Alph = record N { vp8l_dec = Some d } in
+    let kept : N.use_8b_decode ≡ false = ap (λ x. x.use_8b_decode) Y.2 ∙ words in
+    let there : StreamHeld W h last =
+        ( subst (λ r. PlaneAt N r) P.0.2 work.1
+        , (λ D is.
+            let same : d ≡ D = cc (is) in
+            subst (λ x. Paused x x.width h last
+                        × (N.use_8b_decode ≡ true → Paletted x N.io.width (length x.pixels8) × (x.last_out_row ≡ last))
+                        × (N.use_8b_decode ≡ false → Piped x N.io.width (length x.pixels))) same
+              ( paused_own dec1 v.width v.height h last P.0 X.0.1
+              , (λ yes. absurd (cc (yes, kept)))
+              , (λ no. subst (λ n. Piped dec1 N.io.width n) len_is work.0) )) ) in
+    let only : AlphOnly A W = ap (λ x. record x { vp8l_dec = Some d }) Y.2 in
+    let whole' : A' ≡ W = whole ∙ ap (λ x. record x { vp8l_dec = Some d }) n_is in
+    (subst (λ x. StreamHeld x h last) (sym whole') there, subst (λ x. AlphOnly A x) (sym whole') only)
+
+-- ---- `ALPHDecode`
+
+-- Without compression: `dat` has the header's byte and the `h` rows. (`prev_line` is kept even without a filter.)
+abbrev pub RawSafe : Alph → (dat : List ℕ) → (h row : ℕ) → Type 0
+RawSafe A dat h row =
+    (1 ≤ A.width) × (A.width < 2 ^ 31)
+    × Plane A.width A.output_start_row row A.num_output_rows A.min_needed_row A.output A.prev_line
+    × (1 + h * A.width ≤ length dat)
+
+-- `A` has written `row` of the `h` rows. The window has room for a macroblock row and what the filters hold back.
+abbrev pub Decoding : Alph → (dat : List ℕ) → (h row : ℕ) → Type 0
+Decoding A dat h row =
+    (h < 2 ^ 31) × (row ≤ h) × ((h ≤ A.num_output_rows) ⊎ (50 ≤ A.num_output_rows)) × (A.io.crop_bottom ≡ h)
+    × (A.method ≡ 0 → RawSafe A dat h row) × (A.method ≢ 0 → StreamHeld A h row)
+
+plane_need : (w s n rows need need' : ℕ) (buf : List ℕ) (prev : Option ℕ) → need' ≡ n - 1 → Plane w s n rows need buf prev
+    → Plane w s n rows need' buf prev
+plane_need w s n rows need need' buf prev is P = (omega (P.0, P.1, is), omega (is), P.2, P.3, P.4)
+
+pub decoding_fits : (A : Alph) (need h row num : ℕ) → need ≡ row - 1 → 1 ≤ num → num ≤ 24 → row + num ≤ h
+    → (h ≤ A.num_output_rows) ⊎ (50 ≤ A.num_output_rows) → LastFits (record A { min_needed_row = need }) (row + num)
+decoding_fits A need h row num is some few inside room =
+    elim room [ inl all ↦ inr (omega (all, inside)) | inr wide ↦ inl (omega (wide, is, some, few)) ]
+
+-- The lossless decoder's call: it needs one row less than `ALPHDecode` starts with.
+pub decoding_stream : (A : Alph) (dat : List ℕ) (need h row num : ℕ) → Decoding A dat h row → A.method ≢ 0 → need ≡ row - 1
+    → StreamHeld (record A { min_needed_row = need }) h row
+decoding_stream A dat need h row num H coded is =
+    let X = H.5 coded in
+    let P = X.0 in
+    ( ( P.0, P.1, P.2, P.3, P.4
+      , plane_need A.width A.output_start_row row A.num_output_rows A.min_needed_row need A.output A.prev_line is P.5, P.6 )
+    , X.1 )
+
+-- The window after `WebPShiftAlphaWindow`.
+abbrev pub RawWindow : Alph → Alph → (h row num need : ℕ) → Type 0
+RawWindow A W h row num need =
+    (W ≡ record A { min_needed_row = need; output = W.output; prev_line = W.prev_line; output_start_row = W.output_start_row })
+    × Plane A.width W.output_start_row row A.num_output_rows need W.output W.prev_line
+    × (row + num ≤ W.output_start_row + A.num_output_rows)
+
+pub raw_window : (A W : Alph) (dat : List ℕ) (h row num need : ℕ) → ((k v : ℕ) → get_elem? A.output k ≡ Some v → v < 256)
+    → Decoding A dat h row → A.method ≡ 0 → need ≡ row - 1 → 1 ≤ num → num ≤ 24 → row + num ≤ h
+    → WindowKept A.width need A.num_output_rows row (row + num) A.output_start_row W.output_start_row A.prev_line W.prev_line
+        A.output W.output
+    → W ≡ record A { min_needed_row = need; output = W.output; prev_line = W.prev_line; output_start_row = W.output_start_row }
+    → RawWindow A W h row num need
+raw_window A W dat h row num need bytes H raw is some few inside kept frame =
+    let R = H.4 raw in
+    let M = plane_shift A.width A.output_start_row W.output_start_row row A.num_output_rows need (row + num) A.output W.output
+        A.prev_line W.prev_line bytes R.0 R.1 (omega (H.0, H.1)) kept
+        (plane_need A.width A.output_start_row row A.num_output_rows A.min_needed_row need A.output A.prev_line is R.2)
+        (decoding_fits A need h row num is some few inside H.2) in
+    (frame, M.0, M.2)
+
+-- `y` rows are unfiltered, into the window that starts at row `s`.
+abbrev pub RawRow : (w s row : ℕ) → (prev0 : Option ℕ) → (len y dst deltas : ℕ) → (prev : Option ℕ) → List ℕ → Type 0
+RawRow w s row prev0 len y dst deltas prev cur =
+    (dst ≡ (row + y - s) * w) × (deltas ≡ 1 + (row + y) * w) × (length cur ≡ len)
+    × (((y ≡ 0) × (prev ≡ prev0)) ⊎ ((1 ≤ y) × (prev ≡ Some ((row + y - 1 - s) * w))))
+
+pub raw_row_next : (w s row : ℕ) (prev0 : Option ℕ) (len y dst dst' deltas deltas' : ℕ) (prev : Option ℕ) (cur cur' : List ℕ)
+    → s ≤ row → RawRow w s row prev0 len y dst deltas prev cur → dst' ≡ dst + w → deltas' ≡ deltas + w → length cur' ≡ length cur
+    → RawRow w s row prev0 len (y + 1) dst' deltas' (Some dst) cur'
+raw_row_next w s row prev0 len y dst dst' deltas deltas' prev cur cur' low R dst_is deltas_is long =
+    let a : (row + (y + 1) - s) * w ≡ (row + y - s) * w + w =
+        ap (λ r. r * w) (let t : row + (y + 1) - s ≡ (row + y - s) + 1 = omega (low) in t) ∙ grind in
+    let b : (row + (y + 1)) * w ≡ (row + y) * w + w = grind in
+    ( omega (dst_is, R.0, a), omega (deltas_is, R.1, b), long ∙ R.2
+    , inr (omega, ap (λ p. Some p) (R.0 ∙ ap (λ r. (r - s) * w) (let t : row + y ≡ row + (y + 1) - 1 = omega in t))) )
+
+pub raw_row_room : (A W : Alph) (dat cur : List ℕ) (h row num need y dst deltas : ℕ) (prev : Option ℕ) → Decoding A dat h row
+    → A.method ≡ 0 → row + num ≤ h → RawWindow A W h row num need
+    → RawRow A.width W.output_start_row row W.prev_line (length W.output) y dst deltas prev cur → y < num
+    → (deltas + A.width ≤ length dat) × (dst + A.width ≤ length cur)
+      × ((p : ℕ) → prev ≡ Some p → (p < length cur) × (p + A.width ≤ length cur))
+raw_row_room A W dat cur h row num need y dst deltas prev H raw inside V R lt =
+    let w = A.width in
+    let s = W.output_start_row in
+    let X = H.4 raw in
+    let P = V.1 in
+    let low : s ≤ row = omega (P.0, P.1) in
+    let a : (row + y + 1) * w ≤ h * w = mul-le-mul_right w (omega (lt, inside)) in
+    let b : (row + y + 1) * w ≡ (row + y) * w + w = grind in
+    let c : (row + y - s + 1) * w ≤ A.num_output_rows * w = mul-le-mul_right w (omega (lt, V.2, low)) in
+    let d : (row + y - s + 1) * w ≡ (row + y - s) * w + w = grind in
+    ( omega (R.1, a, b, X.3), omega (R.0, c, d, P.3, R.2)
+    , (λ p is.
+        elim R.3 [
+          inl first ↦
+            let q = plane_prev w s row A.num_output_rows need W.output W.prev_line X.0 P p (sym first.1 ∙ is) in
+            (omega (q.0, R.2), omega (q.1, R.2))
+        | inr more ↦
+            let p_is : (row + y - 1 - s) * w ≡ p = cc (sym more.1 ∙ is) in
+            let e : (row + y - 1 - s + 1) * w ≤ A.num_output_rows * w = mul-le-mul_right w (omega (lt, V.2, low, more.0)) in
+            let f : (row + y - 1 - s + 1) * w ≡ (row + y - 1 - s) * w + w = grind in
+            (omega (p_is, e, f, P.3, R.2, X.0), omega (p_is, e, f, P.3, R.2))
+        ]) )
+
+pub raw_ended : (A W N : Alph) (dat cur : List ℕ) (h row num need y dst deltas : ℕ) (prev : Option ℕ) → Decoding A dat h row
+    → A.method ≡ 0 → need ≡ row - 1 → 1 ≤ num → row + num ≤ h → RawWindow A W h row num need
+    → RawRow A.width W.output_start_row row W.prev_line (length W.output) y dst deltas prev cur → y ≡ num
+    → N ≡ record W { output = cur; prev_line = prev } → Decoding N dat h (row + num)
+raw_ended A W N dat cur h row num need y dst deltas prev H raw need_is some inside V R y_is N_is =
+    let w = A.width in
+    let s = W.output_start_row in
+    let X = H.4 raw in
+    let P = V.1 in
+    let Z : Alph = record A { min_needed_row = need; output = cur; prev_line = prev; output_start_row = s } in
+    let at : (prev ≡ None) ⊎ ((1 ≤ row + num) × (prev ≡ Some ((row + num - 1 - s) * w))) =
+        elim R.3 [
+          inl first ↦ absurd (omega (first.0, y_is, some))
+        | inr more ↦ inr (omega (some), more.1 ∙ ap (λ k. Some ((row + k - 1 - s) * w)) y_is)
+        ] in
+    let there : Decoding Z dat h (row + num) =
+        ( H.0, inside, H.2, H.3
+        , (λ yes. ( X.0, X.1
+                  , plane_more w s row (row + num) A.num_output_rows need W.output cur W.prev_line prev P (omega) V.2 R.2 at, X.3 ))
+        , (λ no. absurd (no raw)) ) in
+    subst (λ x. Decoding x dat h (row + num)) (sym (N_is ∙ ap (λ x. record x { output = cur; prev_line = prev }) V.0)) there
+
+pub stream_ended : (A N : Alph) (dat : List ℕ) (h row num need : ℕ) → Decoding A dat h row → A.method ≢ 0 → row + num ≤ h
+    → StreamHeld N h (row + num) × AlphOnly (record A { min_needed_row = need }) N → Decoding N dat h (row + num)
+stream_ended A N dat h row num need H coded inside R =
+    let method_is : N.method ≡ A.method = ap (λ x. x.method) R.1 in
+    let rows_is : N.num_output_rows ≡ A.num_output_rows = ap (λ x. x.num_output_rows) R.1 in
+    ( H.0, inside, elim H.2 [ inl a ↦ inl (omega (a, rows_is)) | inr b ↦ inr (omega (b, rows_is)) ]
+    , ap (λ x. x.io.crop_bottom) R.1 ∙ H.3
+    , (λ raw. absurd (coded (sym method_is ∙ raw))), (λ yes. R.0) )
+
+-- ---- Before the first row
+
+abbrev pub alpha_ok : VP8StatusCode
+alpha_ok = VP8StatusCode.Ok
+
+-- `VP8LDecodeAlphaHeader`: the lossless decoder has read its header, and has buffers.
+abbrev pub AlphHeaded : Alph → Alph → Type 0
+AlphHeaded old new =
+    (new ≡ record old { vp8l_dec = new.vp8l_dec; use_8b_decode = new.use_8b_decode;
+                        io = record (old.io) { width = old.width; height = old.height } })
+    × ((D : Decoder) → new.vp8l_dec ≡ Some D
+       → Paused D D.width old.height 0
+         × (new.use_8b_decode ≡ true → Paletted D old.width (length D.pixels8) × (D.last_out_row ≡ 0))
+         × (new.use_8b_decode ≡ false → Piped D old.width (length D.pixels)))
+
+-- What `DecodeImageStream` leaves at level 0.
+abbrev pub HeadRead : Decoder → (w0 h : ℕ) → Type 0
+HeadRead N w0 h =
+    Valid N.transforms N.next_transform h w0 N.width × (1 ≤ N.width) × (N.width ≤ w0) × (N.height ≡ h)
+    × Rested N × (N.last_pixel ≡ 0) × (w0 ≤ 2 ^ 14) × (h < 2 ^ 31)
+
+first_paused : (N v : Decoder) (w0 h : ℕ) → HeadRead N w0 h → v.width ≡ N.width → v.height ≡ N.height
+    → v.num_window_rows ≡ window_rows N.width N.height (max_distance_rows N.width) → v.window_start_row ≡ 0
+    → v.last_row ≡ 0 → v.last_pixel ≡ 0 → Paused v v.width h 0
+first_paused N v w0 h H width_is height_is rows_is start_is row_is pixel_is =
+    let rows' : v.num_window_rows ≡ window_rows v.width h (max_distance_rows v.width) =
+        rows_is ∙ ap (λ y. window_rows N.width y (max_distance_rows N.width)) H.3
+        ∙ ap (λ x. window_rows x h (max_distance_rows x)) (sym width_is) in
+    ( refl, height_is ∙ H.3, row_is
+    , (λ last' low inside.
+        sited_first 2 v.width h v.num_window_rows v.window_start_row 0 v.last_pixel last' (omega) (omega (width_is, H.1))
+          (omega (width_is, H.2, H.6)) H.7 inside rows' start_is refl pixel_is) )
+
+pub first_words : (N v : Decoder) (w0 h : ℕ) (r : Bool) → HeadRead N w0 h → BuffersMade N v w0 r
+    → Paused v v.width h 0 × Piped v w0 (length v.pixels)
+first_words N v w0 h r H M =
+    let same = M.4 in
+    let W : v.width ≡ N.width = ap (λ d. d.width) same in
+    let Y : v.height ≡ N.height = ap (λ d. d.height) same in
+    let area : v.width * v.num_window_rows ≡ N.width * v.num_window_rows = ap (λ x. x * v.num_window_rows) W in
+    let valid : Valid v.transforms v.next_transform v.height w0 v.width =
+        subst (λ d. Valid d.transforms d.next_transform d.height w0 d.width) (sym same)
+          (subst (λ y. Valid N.transforms N.next_transform y w0 N.width) (sym H.3) H.0) in
+    ( first_paused N v w0 h H W Y M.1 (ap (λ d. d.window_start_row) same) (ap (λ d. d.last_row) same ∙ H.4.1)
+        (ap (λ d. d.last_pixel) same ∙ H.5)
+    , ( valid, omega (W, H.1), omega (W, H.2), omega (H.6), omega (Y, H.3, H.7), omega (M.2), omega (M.2, M.3), omega (M.2, area) ) )
+
+pub first_bytes : (N v : Decoder) (w0 h : ℕ) (r : Bool) (T : PortTransform) → HeadRead N w0 h → BytesMade N v r
+    → N.next_transform ≡ 1 → get_elem? N.transforms 0 ≡ Some T → T.type_ ≡ Kind.ColorIndexingTransform
+    → Paused v v.width h 0 × (Paletted v w0 (length v.pixels8) × (v.last_out_row ≡ 0))
+first_bytes N v w0 h r T H M one at index =
+    let same = M.3 in
+    let W : v.width ≡ N.width = ap (λ d. d.width) same in
+    let Y : v.height ≡ N.height = ap (λ d. d.height) same in
+    let area : v.width * v.num_window_rows ≡ N.width * v.num_window_rows = ap (λ x. x * v.num_window_rows) W in
+    let valid : Valid v.transforms v.next_transform v.height w0 v.width =
+        subst (λ d. Valid d.transforms d.next_transform d.height w0 d.width) (sym same)
+          (subst (λ y. Valid N.transforms N.next_transform y w0 N.width) (sym H.3) H.0) in
+    ( first_paused N v w0 h H W Y M.1 (ap (λ d. d.window_start_row) same) (ap (λ d. d.last_row) same ∙ H.4.1)
+        (ap (λ d. d.last_pixel) same ∙ H.5)
+    , ( ( valid, ap (λ d. d.next_transform) same ∙ one
+        , (λ U is. ap (λ t. t.type_) (let t : U ≡ T = cc (sym is ∙ ap (λ d. get_elem? d.transforms 0) same ∙ at) in t) ∙ index)
+        , omega (W, H.1), omega (W, H.2), omega (H.6), omega (Y, H.3, H.7), omega (M.2, area) )
+      , ap (λ d. d.last_out_row) same ∙ H.4.2 ) )
+
+-- `ALPHInit` gets a new decoder, and a plane with room for its window.
+abbrev pub AlphNew : Alph → VP8Io → (output : List ℕ) → Type 0
+AlphNew A io output =
+    (A.prev_line ≡ None) × (A.output_start_row ≡ 0) × (A.min_needed_row ≡ 0) × (io.crop_top ≡ 0) × (io.crop_bottom ≡ io.height)
+    × ((io.height ≤ A.num_output_rows) ⊎ (50 ≤ A.num_output_rows)) × (A.num_output_rows * io.width ≤ length output) × (A.vp8l_dec ≡ None)
+
+plane_first : (A : Alph) (io : VP8Io) (output : List ℕ) → AlphNew A io output
+    → Plane io.width A.output_start_row 0 A.num_output_rows A.min_needed_row output A.prev_line
+plane_first A io output N =
+    ( omega (N.1), omega (N.2), omega, N.6, subst (λ p. PrevHeld 0 0 A.output_start_row io.width true p) (sym N.0) (inl refl) )
+
+-- `new` is `old` with the image's sizes and the header's fields.
+abbrev pub AlphFilled : Alph → VP8Io → List ℕ → Alph → Type 0
+AlphFilled old io output new =
+    (new.width ≡ io.width) × (new.io.width ≡ io.width) × (new.io.crop_top ≡ io.crop_top) × (new.io.crop_bottom ≡ io.crop_bottom)
+    × (new.output ≡ output) × (new.prev_line ≡ old.prev_line) × (new.output_start_row ≡ old.output_start_row)
+    × (new.min_needed_row ≡ old.min_needed_row) × (new.num_output_rows ≡ old.num_output_rows)
+
+filled_plane : (old new : Alph) (io : VP8Io) (output : List ℕ) → AlphNew old io output → AlphFilled old io output new
+    → Plane new.width new.output_start_row 0 new.num_output_rows new.min_needed_row new.output new.prev_line
+filled_plane old new io output N F =
+    ( omega (F.6, N.1), omega (F.7, N.2), omega
+    , subst (λ o. new.num_output_rows * new.width ≤ length o) (sym F.4)
+        (omega (N.6, ap (λ n. n * new.width) F.8, ap (λ x. old.num_output_rows * x) F.0))
+    , subst (λ p. PrevHeld 0 0 new.output_start_row new.width true p) (sym (F.5 ∙ N.0)) (inl refl) )
+
+filled_room : (old new : Alph) (io : VP8Io) (output : List ℕ) → AlphNew old io output → AlphFilled old io output new
+    → (io.height ≤ new.num_output_rows) ⊎ (50 ≤ new.num_output_rows)
+filled_room old new io output N F = elim N.5 [ inl a ↦ inl (omega (a, F.8)) | inr b ↦ inr (omega (b, F.8)) ]
+
+pub decoding_raw : (old new : Alph) (io : VP8Io) (output dat : List ℕ) → AlphNew old io output → AlphFilled old io output new
+    → (1 ≤ io.width) × (io.width < 2 ^ 31) × (io.height < 2 ^ 31) → new.method ≡ 0 → 1 + io.width * io.height ≤ length dat
+    → Decoding new dat io.height 0
+decoding_raw old new io output dat N F sizes raw long =
+    ( sizes.2, omega, filled_room old new io output N F, F.3 ∙ N.4
+    , (λ yes. ( omega (F.0, sizes.0), omega (F.0, sizes.1), filled_plane old new io output N F
+              , omega (long, ap (λ x. io.height * x) F.0, mul_comm io.width io.height) ))
+    , (λ no. absurd (no raw)) )
+
+-- With `VP8LDecodeAlphaHeader`'s lossless decoder.
+pub decoding_coded : (old new : Alph) (io : VP8Io) (output dat : List ℕ) → AlphNew old io output → AlphFilled old io output new
+    → (1 ≤ io.width) × (io.width < 2 ^ 31) × (io.height < 2 ^ 31) → new.method ≢ 0
+    → ((D : Decoder) → new.vp8l_dec ≡ Some D
+       → Paused D D.width io.height 0
+         × (new.use_8b_decode ≡ true → Paletted D io.width (length D.pixels8) × (D.last_out_row ≡ 0))
+         × (new.use_8b_decode ≡ false → Piped D io.width (length D.pixels)))
+    → Decoding new dat io.height 0
+decoding_coded old new io output dat N F sizes coded H =
+    ( sizes.2, omega, filled_room old new io output N F, F.3 ∙ N.4, (λ yes. absurd (coded yes))
+    , (λ no.
+        ( ( omega (F.0, sizes.0), omega (F.0, sizes.1), F.1 ∙ sym F.0, F.2 ∙ N.3, omega, filled_plane old new io output N F
+          , (λ off. F.5 ∙ N.0) )
+        , (λ D is.
+            let X = H D is in
+            ( X.0
+            , (λ yes. let P = X.1 yes in (subst (λ x. Paletted D x (length D.pixels8)) (sym F.1) P.0, P.1))
+            , (λ no'. subst (λ x. Piped D x (length D.pixels)) (sym F.1) (X.2 no')) )) )) )
+
+-- ---- `VP8DecompressAlphaRows`
+
+-- The rows below `row` are done: either no call was made, or its decoder is kept. (Once all are done, nothing is needed.)
+unfoldable pub StateHeld : AlphaState → (dat : List ℕ) → VP8Io → (row : ℕ) → Type 0
+StateHeld st dat io row =
+    st.is_alpha_decoded ≡ false
+    → ((st.alph_dec ≡ None) × (st.is_allocated ≡ false) × (row ≡ 0))
+      ⊎ ((A : Alph) × (st.alph_dec ≡ Some A) × Decoding A dat io.height row)
+
+-- The image isn't cropped.
+abbrev pub WholeShown : VP8Io → Type 0
+WholeShown io = (io.crop_top ≡ 0) × (io.crop_bottom ≡ io.height)
+
+pub alpha_window : (w h rows : ℕ) → rows ≡ window_rows w h 25 → (h ≤ rows) ⊎ (50 ≤ rows)
+alpha_window w h rows is =
+    (let cases : (h ≤ rows) ⊎ (rows < h) = omega in elim cases [ inl a ↦ inl a | inr b ↦ inr (omega (b, is)) ])

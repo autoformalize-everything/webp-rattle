@@ -88,7 +88,20 @@ conditions stood in `panics_only_if` clauses, which no caller had to meet.) They
 - `VP8InitBitReader` asserts that its input is shorter than 2^31 bytes. That is a `requires` of `decode_into`, `webp_decode`,
   `webp_decode_rgba` and `webp_anim_decoder_get_next`, for lossless files too, where libwebp has no such limit. `cli/src/main.rs`
   is plain Rust, where no `requires` is checked, so it tests the size itself.
-- Open: `dsp_yuv` (in part), `dsp_dec`, `dsp_lossless`, `dec_common`, and the decoders above them.
+- `dsp_lossless`: every function is `#[total]`. A row function needs offsets with room behind them, and transform data that covers
+  the rows (`dsp_lossless/specs/Safe.antt`).
+- `dec_vp8l` meets those conditions at every call, on any data. After a header the transforms are `Valid`
+  (`dec_vp8l/specs/SafeTransforms.antt`). In both pixel loops the window has room at each call of the row functions and after each
+  shift; that proof follows positions only, never pixels (`SafePixels.antt`). A call that stops at a row leaves a state that the
+  next call can take up (`Paused`), which the alpha decoder needs.
+- The alpha rows (`dec_vp8l/specs/SafeAlpha.antt`, `dec_vp8/specs/SafeAlphaRows.antt`): `vp8_decompress_alpha_rows` requires that the
+  picture is not cropped, that at most 24 rows are asked for, and that they follow those of the call before (`StateHeld`). `dec_vp8`
+  proves it for each macroblock row. For a decoder with an ALPH chunk, `vp8_decode` requires that the header was read and that the
+  hook `setup` leaves the picture whole (`AlphaReady`); `decode_into` proves both.
+- `vp8l_decode_image` requires room for the picture in the output buffer, where the last row can be shorter than the stride, as in
+  libwebp's `CheckDecBuffer`. `decode_into` proves it, for the caller's memory too.
+- Open: `dsp_yuv` (in part), `dsp_dec`, `dec_common`, and the own indexing and arithmetic of the functions of `dec_vp8l`, `dec_vp8`,
+  `dec_webp` and `demux`.
 
 ## Proved
 
