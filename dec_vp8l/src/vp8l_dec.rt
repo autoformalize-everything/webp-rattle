@@ -319,6 +319,7 @@ fn read_image_info(br: &mut VP8LBitReader<'_>, width: &mut usize, height: &mut u
     requires sound { specs.Sound br.old }
     ensures { specs.InfoRead br.old br.new width.new height.new has_alpha.new result }
     ensures sound { specs.Upto 96 br.new }
+    ensures small { result ≡ true → (width.new ≤ 16384) × (height.new ≤ 16384) }
     total_if { ⊤ }
 {
     if vp8l_read_bits(br, 8) != VP8L_MAGIC_BYTE {
@@ -722,6 +723,8 @@ fn read_huffman_codes(
 ) -> bool
     requires sound { specs.Upto 96 dec.old.br }
     requires cache { color_cache_bits ≤ 11 }
+    requires size { (xsize < 2 ^ 31) × (ysize < 2 ^ 31) }
+    requires blocks { dec.old.hdr.huffman_subsample_bits ≤ 9 }
     ensures {
         allow_recursion ≡ false → (r : _) → specs.GroupsGiven color_cache_bits 1 dec.old.br r
         → specs.CodesHeld dec.old dec.new r result
@@ -738,6 +741,7 @@ fn read_huffman_codes(
     ensures slots { dec.new.next_transform ≡ dec.old.next_transform }
     ensures sound { specs.Upto 96 dec.new.br }
     ensures trees { result ≡ true → specs.SafeHdr dec.new.hdr }
+    ensures blocks { dec.new.hdr.huffman_subsample_bits ≤ 9 }
     total_if { ⊤ }
 {
     let mut huffman_image: Vec<u32> = Vec::new();
@@ -2219,6 +2223,8 @@ fn expand_color_map(num_colors: usize, transform: &mut VP8LTransform) -> bool
 /// `ReadTransform`. Only 'xsize' can be modified (by COLOR_INDEXING_TRANSFORM).
 fn read_transform(xsize: &mut usize, ysize: usize, dec: &mut VP8LDecoder<'_>) -> bool
     requires sound { specs.Upto 96 dec.old.br }
+    requires size { (xsize.old < 2 ^ 31) × (ysize < 2 ^ 31) }
+    requires blocks { dec.old.hdr.huffman_subsample_bits ≤ 9 }
     ensures {
         (w0 : _) (acc : _) (seen : _) (fuel : _) (F : _) → specs.AfterMore dec.old ysize w0 xsize.old acc seen fuel F
         → specs.TransformRead dec.old ysize w0 acc seen fuel F dec.new xsize.new result
@@ -2227,6 +2233,8 @@ fn read_transform(xsize: &mut usize, ysize: usize, dec: &mut VP8LDecoder<'_>) ->
         result ≡ true → (dec.old.next_transform < 4) × (dec.new.next_transform ≡ dec.old.next_transform + 1)
     }
     ensures sound { specs.Upto 96 dec.new.br }
+    ensures narrower { xsize.new ≤ xsize.old }
+    ensures blocks { dec.new.hdr.huffman_subsample_bits ≤ 9 }
     total_if { ⊤ }
 {
     let mut ok = true;
@@ -2278,6 +2286,7 @@ fn read_transform(xsize: &mut usize, ysize: usize, dec: &mut VP8LDecoder<'_>) ->
                 3
             };
             *xsize = vp8l_sub_sample_size(dec.transforms[n].xsize, bits);
+            prove! { xsize.old ≤ args.xsize.old };
             dec.transforms[n].bits = bits;
             let mut data: Vec<u32> = Vec::new();
             ok = decode_image_stream(num_colors, 1, false, dec, Some(&mut data));
@@ -2358,6 +2367,8 @@ pub fn vp8l_delete(dec: VP8LDecoder<'_>)
 
 /// `UpdateDecoder`
 fn update_decoder(dec: &mut VP8LDecoder<'_>, width: usize, height: usize)
+    requires blocks { dec.old.hdr.huffman_subsample_bits ≤ 9 }
+    requires wide { width < 2 ^ 31 }
     ensures {
         (dec.new.width ≡ width) × (dec.new.height ≡ height)
         × specs.Masked dec.old.hdr.huffman_subsample_bits dec.new.hdr.huffman_mask
@@ -2389,6 +2400,8 @@ fn decode_image_stream(
     decoded_data: Option<&mut Vec<u32>>,
 ) -> bool
     requires sound { specs.Upto 96 dec.old.br }
+    requires size { (xsize < 2 ^ 31) × (ysize < 2 ^ 31) }
+    requires blocks { dec.old.hdr.huffman_subsample_bits ≤ 9 }
     ensures {
         is_level0 ≡ false → (R : _) → specs.SubGiven dec.old xsize ysize R → specs.SubDone dec.old dec.new R result
           × (length R.0 ≡ xsize * ysize) × ((t : _) → decoded_data ≡ Some t → t.new ≡ R.0)
@@ -2402,6 +2415,7 @@ fn decode_image_stream(
     ensures sound { specs.Upto 96 dec.new.br }
     ensures ready { is_level0 ≡ true → result ≡ true → specs.SafeDec 96 dec.new }
     ensures long { is_level0 ≡ false → result ≡ true → (t : _) → decoded_data ≡ Some t → length t.new ≡ xsize * ysize }
+    ensures blocks { dec.new.hdr.huffman_subsample_bits ≤ 9 }
     total_if { ⊤ }
 {
     let mut ok = true;
@@ -2596,6 +2610,7 @@ fn extract_alpha_rows(
 /// compression. Returns VP8_STATUS_OK on success, the reason for the failure otherwise.
 pub fn vp8l_decode_alpha_header<'a>(alph_dec: &mut ALPHDecoder<'a>, data: &'a [u8]) -> VP8StatusCode
     requires safe { specs.AlphSafe alph_dec.old }
+    requires size { (alph_dec.old.width < 2 ^ 31) × (alph_dec.old.height < 2 ^ 31) }
     ensures { specs.StreamStarted alph_dec.old data.now alph_dec.new result }
     ensures safe { specs.AlphSafe alph_dec.new }
     total_if { ⊤ }
@@ -2701,6 +2716,7 @@ pub fn vp8l_decode_alpha_image_stream(alph_dec: &mut ALPHDecoder<'_>, last_row: 
 /// `VP8LDecodeHeader`: Decodes the image header. Returns false in case of error.
 /// `data` is `io->data` (with `io->data_size`).
 pub fn vp8l_decode_header<'a>(dec: &mut VP8LDecoder<'a>, data: &'a [u8], io: &mut VP8Io) -> bool
+    requires blocks { dec.old.hdr.huffman_subsample_bits ≤ 9 }
     ensures { specs.HeaderDone data.now dec.old dec.new io.new.width io.new.height result }
     ensures ready { result ≡ true → specs.SafeDec 96 dec.new }
     total_if { ⊤ }

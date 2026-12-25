@@ -1,0 +1,77 @@
+-- The arithmetic of the inverse transforms' offsets: a row of a band is inside the buffer, a tile's code inside the
+-- transform's data, and the sums of a pixel's channels fit in their words.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    List, bit_and, bit_or, bit_xor, inl, inr, length, pos, refl, ℕ, ℤ, ◌%◌, ◌*◌, ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌≤ℤ◌
+from RattleIntegers.Integer use negsuc
+from RattleIntegers.Proofs.Integer use integers
+from Rattle.dsp_lossless.specs.Bands use block_pos
+from Rattle.dsp_lossless.specs.Safe use Near, RowsRoom, Tiled
+from Rattle.webp_spec.specs.Alpha use clip
+from Rattle.webp_spec.specs.Lossless use sub_sample_size
+from native.Bits use two-pow-le-two-pow, bit_and-le_left, bit_and-le_right, bit_or-add-bit_and, bit_xor-add-bit_and
+from native.Nat use add-mul, div-mul-le_self, le-div_iff_mul-le, mul-le-mul_right, mul-div_left
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Row `y` of the band.
+pub row_room : (len p w y0 y1 y d : ℕ) → RowsRoom len p y0 y1 w → y0 ≤ y → y < y1 → y * w ≡ y0 * w + d
+    → p + d + w ≤ len
+row_room len p w y0 y1 y d room ge lt at =
+    let back : y1 - y0 + y0 ≡ y1 = omega (ge, lt) in
+    let up : (y + 1) * w ≤ y1 * w = mul-le-mul_right w (omega (lt)) in
+    omega (room, at, up, add-mul y 1 w, add-mul (y1 - y0) y0 w, ap (λ t. t * w) back)
+
+-- The codes of the tiles that row `y` crosses.
+pub tiles_room : (dat : List ℕ) (bits w y1 y : ℕ) → Tiled dat bits w y1 → y < y1
+    → y / 2 ^ bits * sub_sample_size w bits + sub_sample_size w bits ≤ length dat
+tiles_room dat bits w y1 y tiled lt =
+    let b = block_pos bits in
+    let q = y / 2 ^ bits in
+    let n = sub_sample_size w bits in
+    let le : q ≤ (y1 - 1) / 2 ^ bits = (le-div_iff_mul-le {x = q} {y = y1 - 1} b).1 (omega (div-mul-le_self y (2 ^ bits), lt)) in
+    let up : (q + 1) * n ≤ ((y1 - 1) / 2 ^ bits + 1) * n = mul-le-mul_right n (omega (le)) in
+    omega (up, tiled.2, add-mul q 1 n)
+
+-- A tile that starts inside the row is one of its tiles.
+pub tile_lt : (t bits w : ℕ) → t * 2 ^ bits < w → t < sub_sample_size w bits
+tile_lt t bits w lt =
+    let b = block_pos bits in
+    let le : t + 1 ≤ (w + 2 ^ bits - 1) / 2 ^ bits =
+        (le-div_iff_mul-le {x = t + 1} {y = w + 2 ^ bits - 1} b).1 (omega (lt, b, add-mul t 1 (2 ^ bits))) in
+    omega (le)
+
+pub tile_of : (x bits w : ℕ) → x < w → x / 2 ^ bits < sub_sample_size w bits
+tile_of x bits w lt = tile_lt (x / 2 ^ bits) bits w (omega (div-mul-le_self x (2 ^ bits), lt))
+
+pub block_le : (bits : ℕ) → bits ≤ 9 → 2 ^ bits ≤ 512
+block_le bits le = two-pow-le-two-pow bits 9 le
+
+-- `Average2` doesn't overflow.
+pub average_fits : (a b m : ℕ) → a < 2 ^ 32 → b < 2 ^ 32 → bit_and (bit_xor a b) m / 2 ^ 1 + bit_and a b < 2 ^ 32
+average_fits a b m ha hb = omega (bit_and-le_left (bit_xor a b) m, bit_xor-add-bit_and a b, ha, hb)
+
+-- `red_blue += (green << 16) | green` doesn't either.
+pub green_fits : (v x : ℕ) → bit_and v 0x00ff00ff + bit_or ((bit_and x 255 * 2 ^ 16) % 2 ^ 32) (bit_and x 255) < 2 ^ 32
+green_fits v x =
+    let g = bit_and x 255 in
+    omega (bit_and-le_right v 0x00ff00ff, bit_and-le_right x 255, bit_or-add-bit_and ((g * 2 ^ 16) % 2 ^ 32) g)
+
+abbrev pub Fits32 : ℤ → Type 0
+Fits32 n = (negsuc (2 ^ (32 - 1) - 1) ≤ℤ n) × (n ≤ℤ pos (2 ^ (32 - 1) - 1))
+
+pub near_sum : (a b c d : ℤ) → Near 255 a → Near 255 b → Near 255 c → Near 255 d
+    → Fits32 (a +ℤ b +ℤ c) × Fits32 (a +ℤ b +ℤ c +ℤ d)
+near_sum a b c d p q r s = grind (integers)
+
+pub clip_le : (v : ℤ) → clip v ≤ 255
+unfolding clip
+clip_le v = grind
+
+pub byte_sum : (x : ℕ) (v r : ℤ) → x < 256 → r ≡ pos (clip v) → Fits32 (pos x +ℤ r)
+byte_sum x v r lt is =
+    let c = clip_le v in
+    subst (λ z. Fits32 (pos x +ℤ z)) (sym is) (small x (clip v) lt c)
+  where
+    small : (x y : ℕ) → x < 256 → y ≤ 255 → Fits32 (pos x +ℤ pos y)
+    small x y a b = grind
