@@ -65,8 +65,8 @@ pub struct HuffmanTables {
 
 impl HuffmanTables {
     /// The zeroed struct that `InitMetadata` leaves: nothing allocated.
+    #[total]
     pub fn new() -> HuffmanTables
-        total_if { ⊤ }
     {
         HuffmanTables { segments: Vec::new(), curr_segment: 0 }
     }
@@ -110,9 +110,9 @@ pub const MAX_HTREE_GROUPS: usize = 0x10000;
 
 /// `VP8LHtreeGroupsNew`: Creates the instance of HTreeGroup with specified number of
 /// tree-groups. (The C leaves them uninitialized; here each is zero.)
+#[total]
 pub fn vp8l_htree_groups_new(num_htree_groups: usize) -> Vec<HTreeGroup>
     ensures { length result ≡ num_htree_groups }
-    total_if { ⊤ }
 {
     let mut htree_groups: Vec<HTreeGroup> = Vec::new();
     'groups: for _i in 0..num_htree_groups {
@@ -128,17 +128,19 @@ pub fn vp8l_htree_groups_new(num_htree_groups: usize) -> Vec<HTreeGroup>
 }
 
 /// `VP8LHtreeGroupsFree`: Releases the memory allocated for HTreeGroup.
+#[total]
 pub fn vp8l_htree_groups_free(htree_groups: &mut Vec<HTreeGroup>)
-    total_if { ⊤ }
 {
     *htree_groups = Vec::new();
 }
 
 /// `GetNextKey`: Returns reverse(reverse(key, len) + 1, len), where reverse(key, len) is the
 /// bit-wise reversal of the len least significant bits of key.
+#[total]
 fn get_next_key(key: u32, len: usize) -> u32
+    requires some { 1 ≤ len }
+    requires short { len ≤ 32 }
     ensures { result ≡ specs.next_key key len }
-    total_if { ⊤ }
 {
     let mut step: u32 = 1 << (len - 1);
     'step: while (key & step) != 0 {
@@ -150,9 +152,12 @@ fn get_next_key(key: u32, len: usize) -> u32
 /// `ReplicateValue`: Stores code in table[0], table[step], table[2*step], ..., table[end-step].
 /// Assumes that end is an integer multiple of step.
 /// The C's `table` pointer is `table` and `pos`.
+#[total]
 fn replicate_value(table: &mut [HuffmanCode], pos: usize, step: usize, end: usize, code: HuffmanCode)
+    requires steps { 1 ≤ step }
+    requires inside { pos + end < length table.old + step }
+    requires whole { specs.Steps step end }
     ensures { specs.Replicated table.old pos step end code table.new }
-    total_if { 1 ≤ step }
 {
     let mut current_end = end;
     // do { .. } while (current_end > 0);
@@ -168,9 +173,13 @@ fn replicate_value(table: &mut [HuffmanCode], pos: usize, step: usize, end: usiz
 /// `NextTableBitSize`: Returns the table width of the next 2nd level table. count is the
 /// histogram of bit lengths for the remaining symbols, len is the code length of the next
 /// processed symbol
+#[total]
 fn next_table_bit_size(count: &[usize; MAX_ALLOWED_CODE_LENGTH + 1], len: usize, root_bits: usize) -> usize
+    requires deep { root_bits ≤ len }
+    requires short { len ≤ 15 }
+    requires few { specs.SmallCounts count.now }
     ensures { specs.SmallCounts count.now → result ≡ specs.ntbs count.now len root_bits - root_bits }
-    total_if { ⊤ }
+    ensures range { (len ≤ root_bits + result) × (root_bits + result ≤ 15) }
 {
     let mut len = len;
     let mut left: i32 = 1 << (len - root_bits);
@@ -189,6 +198,7 @@ fn next_table_bit_size(count: &[usize; MAX_ALLOWED_CODE_LENGTH + 1], len: usize,
 /// by code length.
 /// `root_table` is the table to fill, with the root table at its start (the C's `table` pointer,
 /// which walks from there over the 2nd level tables, is the offset `table`).
+#[total]
 fn build_huffman_table(
     root_table: Option<&mut [HuffmanCode]>,
     root_bits: usize,
@@ -196,6 +206,12 @@ fn build_huffman_table(
     code_lengths_size: usize,
     sorted: Option<&mut [u16]>,
 ) -> usize
+    requires bits { (1 ≤ root_bits) × (root_bits ≤ 15) }
+    requires few { code_lengths_size ≤ 65536 }
+    requires within { code_lengths_size ≤ length code_lengths.now }
+    requires fed {
+        specs.Fed (take code_lengths_size code_lengths.now) root_bits code_lengths_size root_table sorted
+    }
     ensures {
         (specs.Asked root_bits code_lengths.now code_lengths_size →
             (result ≡ specs.table_size (take code_lengths_size code_lengths.now) root_bits)
@@ -203,13 +219,14 @@ fn build_huffman_table(
                 specs.Tabled root_bits code_lengths.now code_lengths_size t.new))
         × (result ≢ 0 → code_lengths_size < 2 ^ 31 → specs.Accepted code_lengths.now code_lengths_size)
     }
-    total_if { ⊤ }
+    ensures bounded { result ≤ 32768 * (1 + code_lengths_size) }
 {
     let mut root_table = root_table;
     let mut sorted = sorted;
     // next available space in table
     let mut table: usize = 0;
     let mut total_size: usize = 1 << root_bits; // total size root table + 2nd level table
+    prove! { total_size ≡ 2 ^ root_bits };
     let mut len: usize; // current code length
     let mut symbol: usize; // symbol index in original or sorted table
     // number of codes of each length:
@@ -334,6 +351,7 @@ fn build_huffman_table(
                 return 0;
             }
             'long: while count[len] > 0 {
+                prove! { specs.Reached root_bits code_lengths_size root_table symbol table table_size total_size };
                 if (key & mask) != low {
                     if root_table.is_some() {
                         table += table_size;
@@ -351,6 +369,7 @@ fn build_huffman_table(
                         None => {}
                     }
                 }
+                prove! { specs.Placed root_bits root_table table key step table_size };
                 match &mut root_table {
                     Some(root_table) => {
                         let mut code = HuffmanCode { bits: (len - root_bits) as u8, value: 0 };
@@ -389,9 +408,9 @@ pub const MAX_CODE_LENGTHS_SIZE: usize = 2328;
 const SORTED_SIZE_CUTOFF: usize = 512;
 
 /// The codes of a fresh segment. (The C leaves them uninitialized.)
+#[total]
 fn new_segment(size: usize) -> HuffmanTablesSegment
     ensures { specs.FreshSegment size result }
-    total_if { ⊤ }
 {
     let mut start: Vec<HuffmanCode> = Vec::new();
     start.resize(size, HuffmanCode { bits: 0, value: 0 });
@@ -401,10 +420,13 @@ fn new_segment(size: usize) -> HuffmanTablesSegment
 /// `VP8LHuffmanTablesEnsureCapacity`: Ensures 'huffman_tables->curr_segment' has at least 'size'
 /// contiguous HuffmanCodes available, allocating a new segment if needed. Returns 0 on
 /// memory allocation error (never here), 1 otherwise.
+#[total]
 pub fn vp8l_huffman_tables_ensure_capacity(size: usize, huffman_tables: &mut HuffmanTables) -> bool
+    requires ready { specs.Stocked huffman_tables.old }
+    requires small { size < 2 ^ 62 }
     ensures { result ≡ true }
     ensures effect { specs.Ensured size huffman_tables.old huffman_tables.new }
-    total_if { ⊤ }
+    ensures roomy { specs.Roomy size huffman_tables.new }
 {
     let curr = huffman_tables.curr_segment;
     if huffman_tables.segments[curr].curr_table + size > huffman_tables.segments[curr].size {
@@ -430,12 +452,17 @@ pub fn vp8l_huffman_tables_ensure_capacity(size: usize, huffman_tables: &mut Huf
 /// the huffman table.
 /// Returns the built table size, 0 for an invalid tree. (The C gives a negative value
 /// in case of memory error.)
+#[total]
 pub fn vp8l_build_huffman_table(
     root_table: Option<&mut HuffmanTables>,
     root_bits: usize,
     code_lengths: &[usize],
     code_lengths_size: usize,
 ) -> usize
+    requires bits { (1 ≤ root_bits) × (root_bits ≤ 15) }
+    requires few { code_lengths_size ≤ 65536 }
+    requires within { code_lengths_size ≤ length code_lengths.now }
+    requires ready { (t : _) → root_table ≡ Some t → specs.Stocked t.old }
     ensures {
         (specs.Asked root_bits code_lengths.now code_lengths_size →
             (result ≡ specs.table_size (take code_lengths_size code_lengths.now) root_bits)
@@ -447,7 +474,8 @@ pub fn vp8l_build_huffman_table(
         specs.Asked root_bits code_lengths.now code_lengths_size → (t : _) → root_table ≡ Some t
         → specs.HeldNow root_bits (take code_lengths_size code_lengths.now) result t.new
     }
-    total_if { ⊤ }
+    ensures bounded { result ≤ 32768 * (1 + code_lengths_size) }
+    ensures ready { (t : _) → root_table ≡ Some t → specs.Roomy result t.new }
 {
     let total_size = build_huffman_table(None, root_bits, code_lengths, code_lengths_size, None);
     let root_table = match root_table {
@@ -492,9 +520,11 @@ pub fn vp8l_build_huffman_table(
 
 /// `VP8LHuffmanTablesAllocate`: Allocates a HuffmanTables with 'size' contiguous HuffmanCodes.
 /// Returns 0 on memory allocation error (never here), 1 otherwise.
+#[total]
 pub fn vp8l_huffman_tables_allocate(size: usize, huffman_tables: &mut HuffmanTables) -> bool
+    requires small { size < 2 ^ 62 }
     ensures { specs.Allocated size huffman_tables.new result }
-    total_if { ⊤ }
+    ensures ready { specs.Stocked huffman_tables.new }
 {
     // Have 'segment' point to the first segment for now, 'root'.
     huffman_tables.segments = Vec::new();
@@ -505,8 +535,8 @@ pub fn vp8l_huffman_tables_allocate(size: usize, huffman_tables: &mut HuffmanTab
 }
 
 /// `VP8LHuffmanTablesDeallocate`
+#[total]
 pub fn vp8l_huffman_tables_deallocate(huffman_tables: &mut HuffmanTables)
-    total_if { ⊤ }
 {
     // Free the root node and the following nodes.
     huffman_tables.segments = Vec::new();

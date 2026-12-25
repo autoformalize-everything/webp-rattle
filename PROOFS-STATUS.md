@@ -57,11 +57,10 @@ A failed lossy decode cannot be reported as Ok (`lossy_ok`, on `decode_into`, `w
 
 ## Every call ends
 
-Every function of the port (all crates but `pilot` and the test programs) is marked `total_if { .. }`: on any input, of any
-file, valid or not, a call ends. It may end with a panic; that is the other half, which is open.
+Every function of the port (all crates but `pilot` and the test programs) is marked `total_if { .. }`, or `#[total]` where it is
+also free of panics: on any input, of any file, valid or not, a call ends. It may end with a panic; that is the other half, which is open.
 
-- The condition is `⊤` (always) but for `replicate_value`, which needs `1 ≤ step`, and for the functions that are generic over
-  the output hooks (`vp8_decode` and the five below it in `dec_vp8`), which end if the hooks' methods do. The port's own hooks do.
+- The condition is `⊤` (always) but for the functions that are generic over the output hooks (`vp8_decode` and the five below it in `dec_vp8`), which end if the hooks' methods do. The port's own hooks do.
 - Each loop has a measure in `proofs/Invariants.antt`. Those that are not a plain counter: the pixel loops of `dec_vp8l` count
   `src_last - src`, which the sliding window does not change; the loop over the transforms counts the free slots of the four;
   the demuxer's chunk loop counts the bytes that are left. `ReadHuffmanCodes`, `ReadTransform` and `DecodeImageStream`, which call
@@ -76,9 +75,11 @@ conditions stood in `panics_only_if` clauses, which no caller had to meet.) They
 - `utils_vp8`, the boolean decoder: every function is `#[total]`. A reader has to be `Sound` (`utils_vp8/specs/NoPanic.antt`).
 - `dec_vp8` proves that its readers are `Sound` at every call: the header's, and each token partition's (`Readable`,
   `dec_vp8/specs/NoPanic.antt`). Its own functions are not yet proved free of panics.
-- `utils_vp8l`: the lossless bit reader, and the colour cache but for `clear` and `copy`, are `#[total]`
-  (`utils_vp8l/specs/NoPanic.antt`). The Huffman table builder is open.
-- `dec_vp8l` meets those conditions at every call, on any data. libwebp reads several symbols between two refills without a look
+- `utils_vp8l`: every function is `#[total]`: the lossless bit reader and the colour cache (`utils_vp8l/specs/NoPanic.antt`), and
+  the Huffman table builder with its segments (`utils_vp8l/specs/SafeBuild.antt`). The builder needs at most 65536 code lengths,
+  1 to 15 root bits, and, when it stores a table, room for the size that the first pass returned and code lengths that the pass
+  accepted (`Fed`). The segments have to be `Stocked`: the current one is the last, and its free part starts inside it.
+- `dec_vp8l` meets those conditions at every call, on any data (`Stocked` is kept from group to group, `dec_vp8l/specs/Stock.antt`). libwebp reads several symbols between two refills without a look
   at the bit position, so this needs that a symbol takes at most 15 bits, which holds because an accepted code is complete
   (`lemmas/specs/HuffmanCover.antt`). `SafeDec` (`dec_vp8l/specs/SafeTables.antt`) says it of all tables of a decoder, and that each
   pixel's code group exists; `vp8l_decode_header` gives it and `vp8l_decode_image` requires it. For the alpha plane it goes
@@ -87,7 +88,7 @@ conditions stood in `panics_only_if` clauses, which no caller had to meet.) They
 - `VP8InitBitReader` asserts that its input is shorter than 2^31 bytes. That is a `requires` of `decode_into`, `webp_decode`,
   `webp_decode_rgba` and `webp_anim_decoder_get_next`, for lossless files too, where libwebp has no such limit. `cli/src/main.rs`
   is plain Rust, where no `requires` is checked, so it tests the size itself.
-- Open: the rest of `utils_vp8l`, `dsp_yuv` (in part), `dsp_dec`, `dsp_lossless`, `dec_common`, and the decoders above them.
+- Open: `dsp_yuv` (in part), `dsp_dec`, `dsp_lossless`, `dec_common`, and the decoders above them.
 
 ## Proved
 
