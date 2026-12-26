@@ -1,0 +1,432 @@
+//! `src/dec/idec_dec.c`: incremental decoding of a still image into RGBA.
+//!
+//! What differs from the C:
+//! - In append mode the decoder keeps all bytes that it was given, from the start of the file. (libwebp drops
+//!   those that it does not need any more, and copies partition #0.) `MemDataSize` and `mem->start` only
+//!   show in one place, the limit on the size of a macroblock, which `vp8_decode_part` counts itself.
+//! - Between two calls the decoder has no reference to the input: `vp8_suspend` and `vp8l_suspend` take it out, and
+//!   `vp8_resume` and `vp8l_resume` put the new one in. So `webp_i_update` needs nothing of the buffer of the last
+//!   call, and there are no positions to save (`InputPositions`): a reader counts from the start of its partition.
+//! - `dec->incremental` is an argument, `more`.
+//! - `min_header_size` is not ported: it is a lower bound on the size of a lossless header, which only
+//!   saves attempts to read it.
+//! - Only `MODE_RGBA`, into memory of the decoder's own. So `WebPINewRGB(MODE_RGBA, NULL, 0, 0)` is `webp_i_new_decoder`, and
+//!   flipping, slow memory, `WebPIDecode` with options, `WebPINewYUVA` and `WebPIDecGetYUVA` are not ported.
+
+use crate::buffer_dec::webp_allocate_dec_buffer;
+use crate::format_constants::{CHUNK_SIZE_UNKNOWN, MAX_CHUNK_PAYLOAD, VP8_FRAME_HEADER_SIZE};
+use crate::webp_dec::{webp_parse_headers, WebPDecParams, WebPHeaderStructure};
+use dec_common::{VP8Io, VP8StatusCode};
+use dec_vp8::{VP8Decoder, vp8_decode_part, vp8_enter_critical, vp8_exit_critical, vp8_get_headers, vp8_get_info, vp8_init_frame, vp8_last_partition_is_one_byte, vp8_resume, vp8_suspend};
+use dec_vp8l::{vp8l_decode_header, vp8l_decode_image_part, vp8l_resume, vp8l_suspend, VP8LDecoder};
+
+/// `DecState`. State normally flows as:
+/// WebpHeader->Vp8Header->Vp8Parts0->Vp8Data->Done for a lossy image, and
+/// WebpHeader->Vp8lHeader->Vp8lData->Done for a lossless image.
+/// If there is any error the decoder goes into state Error.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DecState {
+    /// All the data before that of the VP8/VP8L chunk.
+    WebpHeader,
+    /// The VP8 Frame header (within the VP8 chunk).
+    Vp8Header,
+    Vp8Parts0,
+    Vp8Data,
+    Vp8lHeader,
+    Vp8lData,
+    Done,
+    Error,
+}
+
+/// `MemBufferMode`
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MemBufferMode {
+    None,
+    Append,
+    Map,
+}
+
+/// `WebPIDecoder`
+pub struct WebPIDecoder {
+    /// current decoding state
+    pub state: DecState,
+    /// Params to store output info
+    pub params: WebPDecParams,
+    pub io: VP8Io,
+
+    /// Operation mode
+    pub mode: MemBufferMode,
+    /// All bytes so far, in append mode.
+    pub buf: Vec<u8>,
+    /// The number of bytes that the last call of `webp_i_update` had.
+    pub mapped: usize,
+
+    /// The C's `dec`, while it waits for more input: a lossy or a lossless decoder.
+    vp8: Option<VP8Decoder<'static>>,
+    vp8l: Option<VP8LDecoder<'static>>,
+
+    /// Where the frame starts: the payload of the 'VP8 ' or 'VP8L' chunk.
+    pub offset: usize,
+    /// Compressed VP8/VP8L size extracted from Header (or CHUNK_SIZE_UNKNOWN for raw bitstreams).
+    pub chunk_size: usize,
+    /// The payload of the 'ALPH' chunk, if there is one: where it is, and its size.
+    pub alpha_start: Option<usize>,
+    pub alpha_size: usize,
+
+    /// size of partition #0, with the frame header
+    pub part0_size: usize,
+    /// number of rows whose intra modes are read (`last_mb_y + 1`)
+    pub mode_rows: usize,
+    /// next size at which to retry VP8L header
+    pub vp8l_header_min_size: usize,
+}
+
+/// `WebPINewDecoder(NULL)`, or `WebPINewRGB(MODE_RGBA, NULL, 0, 0)`.
+#[total]
+pub fn webp_i_new_decoder() -> WebPIDecoder
+{
+    WebPIDecoder {
+        state: DecState::WebpHeader,
+        params: WebPDecParams::new(),
+        io: VP8Io::new(),
+        mode: MemBufferMode::None,
+        buf: Vec::new(),
+        mapped: 0,
+        vp8: None,
+        vp8l: None,
+        offset: 0,
+        chunk_size: 0,
+        alpha_start: None,
+        alpha_size: 0,
+        part0_size: 0,
+        mode_rows: 0,
+        vp8l_header_min_size: 0,
+    }
+}
+
+#[total]
+fn status_is_ok(status: VP8StatusCode) -> bool
+{
+    match status {
+        VP8StatusCode::Ok => true,
+        _ => false,
+    }
+}
+
+/// `IDecError`
+#[total]
+fn i_dec_error(idec: &mut WebPIDecoder, error: VP8StatusCode) -> VP8StatusCode
+{
+    idec.state = DecState::Error;
+    error
+}
+
+/// SUSPENDED if there can be more input, and otherwise an error.
+#[total]
+fn wait_or_fail(idec: &mut WebPIDecoder, more: bool) -> VP8StatusCode
+{
+    if more { VP8StatusCode::Suspended } else { i_dec_error(idec, VP8StatusCode::BitstreamError) }
+}
+
+/// `DecodeWebPHeaders`
+#[total]
+fn decode_webp_headers(idec: &mut WebPIDecoder, buf: &[u8]) -> VP8StatusCode
+{
+    let mut headers = WebPHeaderStructure::new(buf);
+    headers.have_all_data = false;
+    let status = webp_parse_headers(&mut headers);
+    match status {
+        VP8StatusCode::Ok => {}
+        // We haven't found a VP8 chunk yet.
+        VP8StatusCode::NotEnoughData => {
+            return VP8StatusCode::Suspended;
+        }
+        _ => {
+            return i_dec_error(idec, status);
+        }
+    }
+    idec.offset = headers.offset;
+    idec.chunk_size = headers.compressed_size;
+    idec.alpha_start = headers.alpha_data;
+    idec.alpha_size = headers.alpha_data_size;
+    idec.state = if headers.is_lossless { DecState::Vp8lHeader } else { DecState::Vp8Header };
+    VP8StatusCode::Ok
+}
+
+/// `DecodeVP8FrameHeader`. `data` is what there is of the frame.
+#[total]
+fn decode_vp8_frame_header(idec: &mut WebPIDecoder, data: &[u8], more: bool) -> VP8StatusCode
+{
+    if data.len() < VP8_FRAME_HEADER_SIZE {
+        // Not enough data bytes to extract VP8 Frame Header.
+        return wait_or_fail(idec, more);
+    }
+    match vp8_get_info(data, idec.chunk_size) {
+        Some(_) => {}
+        None => {
+            return i_dec_error(idec, VP8StatusCode::BitstreamError);
+        }
+    }
+    let bits = data[0] as usize | ((data[1] as usize) << 8) | ((data[2] as usize) << 16);
+    idec.part0_size = (bits >> 5) + VP8_FRAME_HEADER_SIZE;
+    idec.state = DecState::Vp8Parts0;
+    VP8StatusCode::Ok
+}
+
+/// `DecodePartition0`
+#[total]
+fn decode_partition0(idec: &mut WebPIDecoder, data: &[u8], alpha_data: Option<&[u8]>, more: bool) -> VP8StatusCode
+{
+    // Wait till we have enough data for the whole partition #0
+    if data.len() < idec.part0_size {
+        return wait_or_fail(idec, more);
+    }
+    let mut dec = VP8Decoder::new();
+    dec.alpha_data = alpha_data;
+    if !vp8_get_headers(&mut dec, &mut idec.io, data) {
+        return match dec.status {
+            VP8StatusCode::NotEnoughData => wait_or_fail(idec, more),
+            _ => i_dec_error(idec, dec.status),
+        };
+    }
+    if more && vp8_last_partition_is_one_byte(&dec) {
+        return VP8StatusCode::Suspended;
+    }
+
+    // Allocate/Verify output buffer now
+    let status = webp_allocate_dec_buffer(idec.io.width, idec.io.height, &mut idec.params.output, idec.params.is_external_memory);
+    if !status_is_ok(status) {
+        return i_dec_error(idec, status);
+    }
+
+    // Finish setting up the decoding parameters. Will call io->setup().
+    let entered = vp8_enter_critical(&mut dec, &mut idec.io, &mut idec.params);
+    if !status_is_ok(entered) {
+        let reason = if status_is_ok(idec.params.status) { dec.status } else { idec.params.status };
+        return i_dec_error(idec, reason);
+    }
+
+    // Note: past this point, teardown() must always be called in case of error.
+    idec.state = DecState::Vp8Data;
+    // Allocate memory and prepare everything.
+    if !vp8_init_frame(&mut dec, &mut idec.io) {
+        vp8_exit_critical(&mut dec, &mut idec.io, &mut idec.params);
+        return i_dec_error(idec, dec.status);
+    }
+    idec.vp8 = Some(vp8_suspend(dec));
+    VP8StatusCode::Ok
+}
+
+/// `DecodeRemaining`: Remaining partitions
+#[total]
+fn decode_remaining(idec: &mut WebPIDecoder, data: &[u8], alpha_data: Option<&[u8]>, more: bool) -> VP8StatusCode
+{
+    let mut dec = match idec.vp8.take() {
+        Some(dec) => vp8_resume(dec, data, alpha_data),
+        None => {
+            return i_dec_error(idec, VP8StatusCode::BitstreamError); // can't continue if we have no decoder.
+        }
+    };
+    let status = vp8_decode_part(&mut dec, &mut idec.io, &mut idec.params, more, &mut idec.mode_rows);
+    match status {
+        VP8StatusCode::Suspended => {
+            idec.vp8 = Some(vp8_suspend(dec));
+            return status;
+        }
+        _ => {}
+    }
+    vp8_exit_critical(&mut dec, &mut idec.io, &mut idec.params);
+    if !status_is_ok(status) {
+        return i_dec_error(idec, status);
+    }
+    idec.state = DecState::Done; // FinishDecoding()
+    status
+}
+
+/// `DecodeVP8LHeader`
+#[total]
+fn decode_vp8l_header(idec: &mut WebPIDecoder, data: &[u8], more: bool) -> VP8StatusCode
+{
+    let curr_size = data.len();
+    // Wait until there's enough data for decoding header.
+    if idec.chunk_size != CHUNK_SIZE_UNKNOWN && curr_size < (idec.chunk_size >> 3) {
+        return VP8StatusCode::Suspended;
+    }
+    // A failed header attempt is retried from scratch, so retrying after every small append makes the total work
+    // quadratic in the header size. Wait until the next retry threshold is reached.
+    if more && curr_size < idec.vp8l_header_min_size {
+        return VP8StatusCode::Suspended;
+    }
+    let mut dec = VP8LDecoder::new();
+    if !vp8l_decode_header(&mut dec, data, &mut idec.io) {
+        return match dec.status {
+            VP8StatusCode::BitstreamError => {
+                if more {
+                    if idec.chunk_size != CHUNK_SIZE_UNKNOWN {
+                        // Back off geometrically (1.5x) until the full chunk arrives.
+                        let remaining = if idec.chunk_size > curr_size { idec.chunk_size - curr_size } else { 0 };
+                        let growth = (curr_size >> 1) + 1;
+                        idec.vp8l_header_min_size = if growth >= remaining { idec.chunk_size } else { curr_size + growth };
+                    }
+                    VP8StatusCode::Suspended
+                } else {
+                    i_dec_error(idec, VP8StatusCode::BitstreamError)
+                }
+            }
+            VP8StatusCode::Suspended | VP8StatusCode::NotEnoughData => VP8StatusCode::Suspended,
+            _ => i_dec_error(idec, dec.status),
+        };
+    }
+    // Allocate/verify output buffer now.
+    let status = webp_allocate_dec_buffer(idec.io.width, idec.io.height, &mut idec.params.output, idec.params.is_external_memory);
+    if !status_is_ok(status) {
+        return i_dec_error(idec, status);
+    }
+    idec.vp8l = Some(vp8l_suspend(dec));
+    idec.state = DecState::Vp8lData;
+    VP8StatusCode::Ok
+}
+
+/// `DecodeVP8LData`
+#[total]
+fn decode_vp8l_data(idec: &mut WebPIDecoder, data: &[u8], more: bool) -> VP8StatusCode
+{
+    let mut dec = match idec.vp8l.take() {
+        Some(dec) => vp8l_resume(dec, data),
+        None => {
+            return i_dec_error(idec, VP8StatusCode::BitstreamError); // can't continue if we have no decoder.
+        }
+    };
+    if !vp8l_decode_image_part(&mut dec, &mut idec.io, &mut idec.params.output, more) {
+        return i_dec_error(idec, dec.status);
+    }
+    idec.params.last_y = dec.last_out_row;
+    match dec.status {
+        VP8StatusCode::Suspended => {
+            idec.vp8l = Some(vp8l_suspend(dec));
+            VP8StatusCode::Suspended
+        }
+        _ => {
+            idec.state = DecState::Done; // FinishDecoding()
+            VP8StatusCode::Ok
+        }
+    }
+}
+
+/// `IDecode`: Main decoding loop. `buf` is all of the input so far, from its start.
+#[total]
+fn i_decode(idec: &mut WebPIDecoder, buf: &[u8]) -> VP8StatusCode
+{
+    let mut status = VP8StatusCode::Suspended;
+    if idec.state == DecState::WebpHeader {
+        status = decode_webp_headers(idec, buf);
+        if idec.state == DecState::WebpHeader || idec.state == DecState::Error {
+            return status;
+        }
+    }
+
+    // What there is of the frame, and whether there can be more of it (`HasMoreData`).
+    let offset = idec.offset;
+    let unknown = idec.chunk_size == CHUNK_SIZE_UNKNOWN;
+    let more = unknown || buf.len() - offset < idec.chunk_size;
+    let data = if more { &buf[offset..] } else { &buf[offset..offset + idec.chunk_size] };
+    let alpha_data: Option<&[u8]> = match idec.alpha_start {
+        Some(start) => Some(&buf[start..start + idec.alpha_size]),
+        None => None,
+    };
+
+    if idec.state == DecState::Vp8Header {
+        status = decode_vp8_frame_header(idec, data, more);
+    }
+    if idec.state == DecState::Vp8Parts0 {
+        status = decode_partition0(idec, data, alpha_data, more);
+    }
+    if idec.state == DecState::Vp8Data {
+        status = decode_remaining(idec, data, alpha_data, more);
+    }
+    if idec.state == DecState::Vp8lHeader {
+        status = decode_vp8l_header(idec, data, more);
+    }
+    if idec.state == DecState::Vp8lData {
+        status = decode_vp8l_data(idec, data, more);
+    }
+    status
+}
+
+/// `IDecCheckStatus`
+#[total]
+fn i_dec_check_status(idec: &WebPIDecoder) -> VP8StatusCode
+{
+    match idec.state {
+        DecState::Error => VP8StatusCode::BitstreamError,
+        DecState::Done => VP8StatusCode::Ok,
+        _ => VP8StatusCode::Suspended,
+    }
+}
+
+/// `WebPIAppend`: copies and decodes the next available data. Returns `Ok` when the image is successfully decoded,
+/// `Suspended` when more data is expected, and an error in other cases.
+#[total]
+pub fn webp_i_append(idec: &mut WebPIDecoder, data: &[u8]) -> VP8StatusCode
+{
+    match i_dec_check_status(idec) {
+        VP8StatusCode::Suspended => {}
+        status => {
+            return status;
+        }
+    }
+    // Check mixed calls between RemapMemBuffer and AppendToMemBuffer.
+    match idec.mode {
+        MemBufferMode::Map => {
+            return VP8StatusCode::InvalidParam;
+        }
+        _ => {}
+    }
+    idec.mode = MemBufferMode::Append;
+    if data.len() > MAX_CHUNK_PAYLOAD as usize {
+        // security safeguard: trying to allocate more than what the format allows for a chunk should be
+        // considered a smoke smell.
+        return VP8StatusCode::OutOfMemory;
+    }
+    let mut buf = core::mem::replace(&mut idec.buf, Vec::new());
+    buf.extend_from_slice(data);
+    let status = i_decode(idec, &buf[..]);
+    idec.buf = buf;
+    status
+}
+
+/// `WebPIUpdate`: a variant of the above function to be used when data buffer contains partial data from the beginning.
+/// In this case data buffer is not copied to the internal memory.
+#[total]
+pub fn webp_i_update(idec: &mut WebPIDecoder, data: &[u8]) -> VP8StatusCode
+{
+    match i_dec_check_status(idec) {
+        VP8StatusCode::Suspended => {}
+        status => {
+            return status;
+        }
+    }
+    match idec.mode {
+        MemBufferMode::Append => {
+            return VP8StatusCode::InvalidParam;
+        }
+        _ => {}
+    }
+    idec.mode = MemBufferMode::Map;
+    if data.len() < idec.mapped {
+        return VP8StatusCode::InvalidParam; // can't remap to a shorter buffer!
+    }
+    idec.mapped = data.len();
+    i_decode(idec, data)
+}
+
+/// `WebPIDecGetRGB`: the picture decoded so far is `idec.params.output`, of which the first rows are done; this is
+/// their number. `None` if the output is not there yet.
+#[total]
+pub fn webp_i_dec_get_rgb(idec: &WebPIDecoder) -> Option<usize>
+{
+    match idec.state {
+        DecState::Vp8Data | DecState::Vp8lData | DecState::Done => Some(idec.params.last_y),
+        _ => None,
+    }
+}

@@ -29,7 +29,7 @@
 //!   `WebPSafeMalloc` are zero here.
 //! - Sizes, counts, rows and offsets are `usize`.
 //!
-//! Not ported: incremental decoding (`incremental`, `saved_br`, `saved_last_pixel`,
+//! Incremental decoding is in `vp8l_decode_image_part`, without the fields `incremental`, `saved_br`, `saved_last_pixel`,
 //! `SaveState`, `RestoreState`, `saved_color_cache`), rescaling (`AllocateAndInitRescaler`,
 //! `Export`, `EmitRescaledRowsRGBA`), YUVA output (`ConvertToYUVA`, `ExportYUVA`,
 //! `EmitRescaledRowsYUVA`, `EmitRowsYUVA`, `CheckNonOpaque`, `accumulated_rgb_pixels`).
@@ -50,6 +50,7 @@ use dsp_lossless::lossless::vp8l_inverse_transform;
 use dsp_lossless::lossless::vp8l_sub_sample_size;
 use dsp_lossless::lossless::VP8LImageTransformType;
 use dsp_lossless::lossless::VP8LTransform;
+use utils_vp8l::bit_reader_utils::vp8l_bit_reader_set_buffer;
 use utils_vp8l::bit_reader_utils::vp8l_fill_bit_window;
 use utils_vp8l::bit_reader_utils::vp8l_init_bit_reader;
 use utils_vp8l::bit_reader_utils::vp8l_is_end_of_stream;
@@ -2995,4 +2996,113 @@ pub fn vp8l_decode_image(dec: &mut VP8LDecoder<'_>, io: &mut VP8Io, output: &mut
     // Err:
     vp8l_clear(dec);
     false
+}
+
+//------------------------------------------------------------------------------
+// Incremental decoding (`dec->incremental`)
+
+/// The decoder `dec` with the bit reader `br`, whose buffer may have another lifetime. (libwebp changes the
+/// pointers of `dec->br` in place: `DoRemap` in `idec_dec.c`.)
+#[total]
+pub fn vp8l_with_reader<'a, 'b>(dec: VP8LDecoder<'a>, br: VP8LBitReader<'b>) -> VP8LDecoder<'b>
+{
+    VP8LDecoder {
+        status: dec.status,
+        state: dec.state,
+        pixels: dec.pixels,
+        pixels8: dec.pixels8,
+        argb_cache: dec.argb_cache,
+        br,
+        width: dec.width,
+        height: dec.height,
+        last_row: dec.last_row,
+        last_pixel: dec.last_pixel,
+        last_out_row: dec.last_out_row,
+        num_window_rows: dec.num_window_rows,
+        window_start_row: dec.window_start_row,
+        hdr: dec.hdr,
+        next_transform: dec.next_transform,
+        transforms: dec.transforms,
+        transforms_seen: dec.transforms_seen,
+    }
+}
+
+/// `dec` without its input, to be kept until there is more.
+#[total]
+pub fn vp8l_suspend<'a>(dec: VP8LDecoder<'a>) -> VP8LDecoder<'static>
+{
+    let br = VP8LBitReader { val: dec.br.val, buf: &[], pos: dec.br.pos, bit_pos: dec.br.bit_pos, eos: dec.br.eos };
+    vp8l_with_reader(dec, br)
+}
+
+/// `dec` over `buf`, which starts with the input that it had.
+#[total]
+pub fn vp8l_resume<'a, 'b>(dec: VP8LDecoder<'a>, buf: &'b [u8]) -> VP8LDecoder<'b>
+{
+    let br = vp8l_bit_reader_set_buffer(&dec.br, buf);
+    vp8l_with_reader(dec, br)
+}
+
+/// `VP8LDecodeImage` with `dec->incremental`: decodes the rows that the input is enough for. Returns false in
+/// case of error. When it returns true, `dec.status` is `Suspended` if the image is not complete, and the next
+/// call goes on from there. `more` is whether more input can come.
+///
+/// The C has the check-points in `DecodeImageData` (`SaveState`, `RestoreState`), every 8 rows and whenever rows
+/// were handed on. Here the rows are decoded in the batches in which `ProcessRows` hands them on, and
+/// the check-points are between two calls of `decode_image_data`. The same rows are output for the same input.
+#[total]
+pub fn vp8l_decode_image_part(dec: &mut VP8LDecoder<'_>, io: &mut VP8Io, output: &mut WebPDecBuffer, more: bool) -> bool
+{
+    let is_read_data = match dec.state {
+        VP8LDecodeState::ReadData => true,
+        _ => false,
+    };
+    if !is_read_data {
+        if !webp_io_init_from_options(io) {
+            return vp8l_set_error(dec, VP8StatusCode::InvalidParam);
+        }
+        if !allocate_internal_buffers_32b(dec, io.width) {
+            return false;
+        }
+        dec.state = VP8LDecodeState::ReadData;
+    }
+    dec.status = VP8StatusCode::Ok;
+
+    let width = dec.width;
+    let height = dec.height;
+    let crop_bottom = io.crop_bottom;
+    'batch: while dec.last_row < crop_bottom {
+        let first_row = dec.last_row;
+        let batch_end = (first_row / NUM_ARGB_CACHE_ROWS + 1) * NUM_ARGB_CACHE_ROWS;
+        let last_row = if batch_end < crop_bottom { batch_end } else { crop_bottom };
+        let mut data = core::mem::replace(&mut dec.pixels, Vec::new());
+        if dec.last_pixel < last_row * width {
+            // SaveState()
+            let saved_br = dec.br;
+            let saved_last_pixel = dec.last_pixel;
+            let saved_color_cache = if more { dec.hdr.color_cache.clone() } else { VP8LColorCache::new() };
+            let ok: bool;
+            {
+                let mut process_func = ProcessRowsFunc::ProcessRows(io, output);
+                ok = decode_image_data(dec, &mut data[..], width, height, last_row, &mut process_func);
+            }
+            dec.pixels = data;
+            if !ok {
+                if more && dec.br.eos {
+                    // RestoreState()
+                    dec.status = VP8StatusCode::Suspended;
+                    dec.br = saved_br;
+                    dec.last_pixel = saved_last_pixel;
+                    dec.hdr.color_cache = saved_color_cache;
+                    return true;
+                }
+                return false;
+            }
+        } else {
+            // A backward reference has gone past these rows already.
+            process_rows(dec, &mut data[..], io, output, last_row, false);
+            dec.pixels = data;
+        }
+    }
+    true
 }

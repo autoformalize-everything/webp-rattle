@@ -13,8 +13,10 @@ use crate::vp8i_dec::{
     VP8Proba, VP8ProbaArray, VP8QuantMatrix, VP8SegmentHeader, VP8ThreadContext,
 };
 use crate::AlphaState;
+use dec_vp8l::alpha_with_input;
 use dec_common::{VP8Io, VP8IoHooks, VP8StatusCode};
 use dsp_dec::vp8_transform_wht;
+use utils_vp8::bit_reader_utils::vp8_bit_reader_resume;
 use utils_vp8::{
     vp8_get, vp8_get_bit, vp8_get_signed, vp8_get_signed_value, vp8_get_value, vp8_init_bit_reader,
     VP8BitReader,
@@ -1049,4 +1051,165 @@ pub fn vp8_clear(dec: &mut VP8Decoder<'_>)
     dec.cache_v = Vec::new();
     dec.br = VP8BitReader::new();
     dec.ready = false;
+}
+
+//------------------------------------------------------------------------------
+// Incremental decoding (`src/dec/idec_dec.c`)
+
+/// The decoder `dec` with another input: its readers, the frame and the payload of the 'ALPH' chunk.
+#[total]
+fn vp8_with_input<'a, 'b>(
+    dec: VP8Decoder<'a>,
+    br: VP8BitReader<'b>,
+    parts: [VP8BitReader<'b>; MAX_NUM_PARTITIONS],
+    data: &'b [u8],
+    alpha_data: Option<&'b [u8]>,
+) -> VP8Decoder<'b>
+{
+    VP8Decoder {
+        status: dec.status,
+        ready: dec.ready,
+        error_msg: dec.error_msg,
+        br,
+        data,
+        frm_hdr: dec.frm_hdr,
+        pic_hdr: dec.pic_hdr,
+        filter_hdr: dec.filter_hdr,
+        segment_hdr: dec.segment_hdr,
+        cache_id: dec.cache_id,
+        num_caches: dec.num_caches,
+        thread_ctx: dec.thread_ctx,
+        mb_w: dec.mb_w,
+        mb_h: dec.mb_h,
+        tl_mb_x: dec.tl_mb_x,
+        tl_mb_y: dec.tl_mb_y,
+        br_mb_x: dec.br_mb_x,
+        br_mb_y: dec.br_mb_y,
+        num_parts_minus_one: dec.num_parts_minus_one,
+        parts,
+        dqm: dec.dqm,
+        proba: dec.proba,
+        use_skip_proba: dec.use_skip_proba,
+        skip_p: dec.skip_p,
+        intra_t: dec.intra_t,
+        intra_l: dec.intra_l,
+        yuv_t: dec.yuv_t,
+        mb_info: dec.mb_info,
+        f_info: dec.f_info,
+        yuv_b: dec.yuv_b,
+        cache_y: dec.cache_y,
+        cache_u: dec.cache_u,
+        cache_v: dec.cache_v,
+        cache_y_off: dec.cache_y_off,
+        cache_u_off: dec.cache_u_off,
+        cache_v_off: dec.cache_v_off,
+        cache_y_stride: dec.cache_y_stride,
+        cache_uv_stride: dec.cache_uv_stride,
+        mb_x: dec.mb_x,
+        mb_y: dec.mb_y,
+        mb_data: dec.mb_data,
+        filter_type: dec.filter_type,
+        fstrengths: dec.fstrengths,
+        alpha_data,
+        alpha: alpha_with_input(dec.alpha, alpha_data),
+    }
+}
+
+/// `dec` without its input, to be kept until there is more.
+#[total]
+pub fn vp8_suspend<'a>(dec: VP8Decoder<'a>) -> VP8Decoder<'static>
+{
+    let br = vp8_bit_reader_resume(&dec.br, &[]);
+    let mut parts = [VP8BitReader::new(); MAX_NUM_PARTITIONS];
+    'part: for p in 0..MAX_NUM_PARTITIONS {
+        parts[p] = vp8_bit_reader_resume(&dec.parts[p], &[]);
+    }
+    vp8_with_input(dec, br, parts, &[], None)
+}
+
+/// `dec`, whose headers are read, over the frame `data` and the payload `alpha_data`, which start with the
+/// input that it had. The partitions are where `parse_partitions` found them: only the last one can have grown.
+/// (libwebp keeps the positions: `SaveInputPositions`, `DoRemap`.)
+#[total]
+pub fn vp8_resume<'a, 'b>(dec: VP8Decoder<'a>, data: &'b [u8], alpha_data: Option<&'b [u8]>) -> VP8Decoder<'b>
+{
+    let mut sz = VP8_FRAME_HEADER_SIZE + dec.frm_hdr.partition_length as usize;
+    let last_part = dec.num_parts_minus_one as usize;
+    let br = vp8_bit_reader_resume(&dec.br, &data[VP8_FRAME_HEADER_SIZE..sz]);
+    let mut parts = [VP8BitReader::new(); MAX_NUM_PARTITIONS];
+    let mut part_start = sz + 3 * last_part;
+    'part: for p in 0..last_part {
+        let psize = data[sz] as usize | ((data[sz + 1] as usize) << 8) | ((data[sz + 2] as usize) << 16);
+        parts[p] = vp8_bit_reader_resume(&dec.parts[p], &data[part_start..part_start + psize]);
+        part_start += psize;
+        sz += 3;
+    }
+    parts[last_part] = vp8_bit_reader_resume(&dec.parts[last_part], &data[part_start..]);
+    vp8_with_input(dec, br, parts, data, alpha_data)
+}
+
+/// Whether the last partition is one byte long. RFC 6386 reads zeros from such a partition (see
+/// `vp8_load_final_bytes`), so as long as more input can come it is not known what is in it.
+#[total]
+pub fn vp8_last_partition_is_one_byte(dec: &VP8Decoder<'_>) -> bool
+{
+    dec.parts[dec.num_parts_minus_one as usize].buf.len() == 1
+}
+
+/// `MAX_MB_SIZE`
+const MAX_MB_SIZE: usize = 4096;
+
+/// `DecodeRemaining` without its first and last steps: decodes the macroblocks that the input is enough for.
+/// Returns `Ok` when the last row is out, `Suspended` if there has to be more input, and an error otherwise.
+/// `more` is whether more input can come, and `mode_rows` the number of rows whose intra modes are read (the
+/// C's `idec->last_mb_y + 1`).
+#[total]
+pub fn vp8_decode_part<H: VP8IoHooks>(
+    dec: &mut VP8Decoder<'_>,
+    io: &mut VP8Io,
+    hooks: &mut H,
+    more: bool,
+    mode_rows: &mut usize,
+) -> VP8StatusCode
+{
+    let last_part = dec.num_parts_minus_one as usize;
+    'row: while dec.mb_y < dec.br_mb_y {
+        let token_br = dec.mb_y & last_part;
+        if *mode_rows <= dec.mb_y {
+            if !vp8_parse_intra_mode_row(dec) {
+                // The whole partition #0 is there, so this is not for lack of input.
+                return VP8StatusCode::BitstreamError;
+            }
+            *mode_rows = dec.mb_y + 1;
+        }
+        'mb: while dec.mb_x < dec.mb_w {
+            // SaveContext()
+            let left = dec.mb_info[0];
+            let info = dec.mb_info[dec.mb_x + 1];
+            let saved_br = dec.parts[token_br];
+            if !vp8_decode_mb(dec, token_br) {
+                // An error (and not a reason to wait) when all bytes have been received, when a partition
+                // that is not the last one (it is whole) runs out, or when more than MAX_MB_SIZE bytes
+                // were there for one macroblock.
+                let used = if dec.mb_x == 0 && dec.mb_y == 0 { 0 } else { saved_br.pos };
+                if !more || token_br != last_part || (last_part == 0 && saved_br.buf.len() - used > MAX_MB_SIZE) {
+                    return VP8StatusCode::BitstreamError;
+                }
+                // RestoreContext()
+                dec.mb_info[0] = left;
+                dec.mb_info[dec.mb_x + 1] = info;
+                dec.parts[token_br] = saved_br;
+                return VP8StatusCode::Suspended;
+            }
+            dec.mb_x += 1;
+        }
+        vp8_init_scanline(dec); // Prepare for next scanline
+
+        // Reconstruct, filter and emit the row.
+        if !vp8_process_row(dec, io, hooks) {
+            return if status_is_ok(dec.status) { VP8StatusCode::UserAbort } else { dec.status };
+        }
+        dec.mb_y += 1;
+    }
+    VP8StatusCode::Ok
 }

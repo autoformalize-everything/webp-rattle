@@ -37,7 +37,7 @@ use dec_common::{VP8Io, VP8IoHooks, VP8StatusCode, WebPCspMode};
 use dec_webp::buffer_dec::webp_allocate_dec_buffer;
 use dec_webp::format_constants::{TAG_ANIM, TAG_EXIF, TAG_ICCP, TAG_XMP};
 use dec_webp::io_dec::OutputFunc;
-use dec_webp::{webp_decode_rgba, webp_get_features, WebPBitstreamFeatures, WebPDecParams};
+use dec_webp::{webp_decode_rgba, webp_get_features, webp_i_append, webp_i_dec_get_rgb, webp_i_new_decoder, webp_i_update, WebPBitstreamFeatures, WebPDecParams};
 use demux::demux::{
     webp_demux_get_chunk, webp_demux_next_chunk, webp_demux_prev_chunk, WebPChunkIterator,
 };
@@ -467,6 +467,59 @@ fn yuv2rgba(data: &[u8], out: &mut File, extra: usize, nofancy: bool) {
     }
 }
 
+/// The sizes of the pieces for a way of cutting a file (`Piece` of tools/inc_log.c).
+fn piece(way: usize, n: usize, rnd: &mut u32) -> usize {
+    let mut next = || { *rnd ^= *rnd << 13; *rnd ^= *rnd >> 17; *rnd ^= *rnd << 5; *rnd as usize };
+    match way {
+        0 | 1 => if n > 20000 { 1 + n / 2000 } else { 1 },
+        2 => 1 + next() % 7,
+        3 => 1 + next() % (n / 4 + 2),
+        _ => 4096,
+    }
+}
+
+/// For every file of a list, decodes it in pieces in five ways, and writes what tools/inc_log.c writes.
+fn incremental(list: &[u8], out: &mut File, max_pixels: usize) {
+    for name in std::str::from_utf8(list).unwrap().lines() {
+        let data = match std::fs::read(name) { Ok(d) => d, Err(_) => continue };
+        let mut f = WebPBitstreamFeatures::new();
+        let st = webp_get_features(&data, &mut f);
+        if st == VP8StatusCode::Ok && (f.has_animation || f.width * f.height > max_pixels) { continue; }
+        for way in 0..5usize {
+            let mut line = format!("{} way {}:", name, way);
+            let mut idec = webp_i_new_decoder();
+            let mut rnd = 12345u32 + way as u32;
+            let mut at = 0;
+            let mut last = (5u32, None);
+            let mut st = VP8StatusCode::Suspended;
+            while at < data.len() && st == VP8StatusCode::Suspended {
+                let k = std::cmp::min(piece(way, data.len(), &mut rnd), data.len() - at);
+                at += k;
+                st = if way & 1 == 1 {
+                    // A buffer of its own for every call.
+                    let copy = data[..at].to_vec();
+                    webp_i_update(&mut idec, &copy)
+                } else {
+                    webp_i_append(&mut idec, &data[at - k..at])
+                };
+                let now = (status_number(st), webp_i_dec_get_rgb(&idec));
+                if now != last {
+                    line.push_str(&match now.1 { Some(y) => format!(" {}:{}/{}", at, now.0, y), None => format!(" {}:{}/-", at, now.0) });
+                    last = now;
+                }
+            }
+            if let Some(y) = webp_i_dec_get_rgb(&idec) {
+                let o = &idec.params.output;
+                let mut h = 0xcbf29ce484222325u64;
+                for b in &o.rgba[..y * o.width * 4] { h = (h ^ *b as u64).wrapping_mul(0x100000001b3); }
+                line.push_str(&format!(" = {}x{} {:016x}", o.width, o.height, h));
+            }
+            line.push('\n');
+            out.write_all(line.as_bytes()).unwrap();
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 4 {
@@ -504,6 +557,8 @@ fn main() {
         judge(&data, &mut out, if args.len() > 4 { args[4].as_str() } else { "decode" });
     } else if mode == "demux" {
         demux_dump(&data, &mut out);
+    } else if mode == "inc" {
+        incremental(&data, &mut out, if args.len() > 4 { args[4].parse::<usize>().unwrap() } else { 1 << 20 });
     } else if mode == "yuv2rgba" {
         let extra = if args.len() > 4 { args[4].parse::<usize>().unwrap() } else { 0 };
         let nofancy = args.len() > 5 && args[5].as_str() == "nofancy";

@@ -29,6 +29,7 @@ use dec_common::VP8Io;
 use dec_common::VP8StatusCode;
 use dsp_lossless::filters::webp_unfilters;
 use dsp_lossless::filters::WebPFilterType;
+use crate::vp8l_dec::{vp8l_resume, vp8l_suspend};
 use utils_vp8l::format_constants::ALPHA_HEADER_LEN;
 use utils_vp8l::format_constants::ALPHA_LOSSLESS_COMPRESSION;
 use utils_vp8l::format_constants::ALPHA_NO_COMPRESSION;
@@ -101,6 +102,53 @@ pub struct AlphaState<'a> {
     is_allocated: bool,
     /// The status that the C gave to `VP8SetError`, or `Ok`.
     status: VP8StatusCode,
+}
+
+/// The alpha decoder `alph` with the compressed alpha data at `data` (the header left out), or without it.
+#[total]
+fn alph_with_input<'a, 'b>(alph: ALPHDecoder<'a>, data: Option<&'b [u8]>) -> ALPHDecoder<'b>
+{
+    ALPHDecoder {
+        width: alph.width,
+        height: alph.height,
+        method: alph.method,
+        filter: alph.filter,
+        pre_processing: alph.pre_processing,
+        vp8l_dec: match alph.vp8l_dec {
+            Some(dec) => match data {
+                Some(data) => Some(vp8l_resume(dec, data)),
+                None => Some(vp8l_suspend(dec)),
+            },
+            None => None,
+        },
+        io: alph.io,
+        use_8b_decode: alph.use_8b_decode,
+        output: alph.output,
+        prev_line: alph.prev_line,
+        num_output_rows: alph.num_output_rows,
+        output_start_row: alph.output_start_row,
+        min_needed_row: alph.min_needed_row,
+    }
+}
+
+/// The state `state` over the payload `alpha_data` of the 'ALPH' chunk, or without input, for incremental decoding.
+/// (libwebp: the part of `DoRemap` in `idec_dec.c` on alpha.)
+#[total]
+pub fn alpha_with_input<'a, 'b>(state: AlphaState<'a>, alpha_data: Option<&'b [u8]>) -> AlphaState<'b>
+{
+    AlphaState {
+        alph_dec: match state.alph_dec {
+            Some(alph) => match alpha_data {
+                Some(data) => Some(alph_with_input(alph, if data.len() >= ALPHA_HEADER_LEN { Some(&data[ALPHA_HEADER_LEN..]) } else { None })),
+                None => Some(alph_with_input(alph, None)),
+            },
+            None => None,
+        },
+        is_alpha_decoded: state.is_alpha_decoded,
+        alpha_plane: state.alpha_plane,
+        is_allocated: state.is_allocated,
+        status: state.status,
+    }
 }
 
 impl<'a> AlphaState<'a> {
