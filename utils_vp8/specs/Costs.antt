@@ -1,0 +1,116 @@
+-- How many bits of its partition a reader goes through, whatever the data is: at most 7 for a bit, 1 for a sign. It is
+-- counted on the reader alone (`8 * pos - bits`), so it needs no relation to the specification's decoder. This is what
+-- shows that libwebp's `MAX_MB_SIZE` bytes are enough for any macroblock.
+
+from Rattle.utils_vp8.types use bit_reader_utils-VP8BitReader as VP8BitReader
+from Rattle.utils_vp8.specs use CostsAtMost as Costs, Loads, gone
+from Rattle.utils_vp8.specs.NoPanic use Low
+from RattleTyping.Scalars use integers
+from std.Path use ap, subst, sym, ◌∙◌
+from RattleGenerated.Prelude use
+    Bool, false, inl, inr, length, pos, refl, true, ℕ, ℤ, ◌*◌, ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌⊎◌
+
+either : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+either true = inl refl
+either false = inr refl
+
+-- The sums, on numbers of any sign.
+le_same : (g : ℤ) → g ≤ℤ g +ℤ pos 0
+le_same g = grind integers
+
+le_wider : (g h : ℤ) (k m : ℕ) → k ≤ m → h ≤ℤ g +ℤ pos k → h ≤ℤ g +ℤ pos m
+le_wider g h k m le x = grind integers
+
+lt_wider : (g h : ℤ) (k m : ℕ) → k ≤ m → h <ℤ g +ℤ pos k → h <ℤ g +ℤ pos m
+lt_wider g h k m le x = grind integers
+
+le_then : (a b c : ℤ) (j k : ℕ) → b ≤ℤ a +ℤ pos j → c ≤ℤ b +ℤ pos k → c ≤ℤ a +ℤ pos (j + k)
+le_then a b c j k x y = grind integers
+
+lt_then : (a b c : ℤ) (j k : ℕ) → b ≤ℤ a +ℤ pos j → c <ℤ b +ℤ pos k → c <ℤ a +ℤ pos (j + k)
+lt_then a b c j k x y = grind integers
+
+pub no_cost : (br : VP8BitReader) → Costs 0 br br
+no_cost br = (refl_, (λ e. e), (λ _. le_same (gone br)), (λ open_ shut. absurd (grind (open_, shut))))
+  where
+    refl_ : length br.buf.now ≡ length br.buf.now
+    refl_ = omega
+
+pub costs_more : (k m : ℕ) (a b : VP8BitReader) → k ≤ m → Costs k a b → Costs m a b
+costs_more k m a b le c = (c.0, c.1, (λ e. le_wider (gone a) (gone b) k m le (c.2 e)), (λ e f. lt_wider (gone a) (pos (8 * length a.buf.now)) k m le (c.3 e f)))
+
+pub costs_then : (j k : ℕ) (a b c : VP8BitReader) → Costs j a b → Costs k b c → Costs (j + k) a c
+costs_then j k a b c x y =
+    ( y.0 ∙ x.0
+    , (λ e. y.1 (x.1 e))
+    , (λ open_. elim (either b.eof) [
+          inl shut ↦ absurd (grind (y.1 shut, open_))
+        | inr on ↦ le_then (gone a) (gone b) (gone c) j k (x.2 on) (y.2 open_)
+        ])
+    , (λ open_ shut. elim (either b.eof) [
+          inl early ↦ lt_wider (gone a) (pos (8 * length a.buf.now)) j (j + k) omega (x.3 open_ early)
+        | inr on ↦ lt_then (gone a) (gone b) (pos (8 * length a.buf.now)) j k (x.2 on)
+                      (subst (λ n. pos (8 * n) <ℤ gone b +ℤ pos k) x.0 (y.3 on shut))
+        ]) )
+
+-- ---- The loads
+
+final_at : (old_pos new_pos len : ℕ) (b b' : ℤ) → b' ≡ b +ℤ pos 8 → new_pos ≤ old_pos + 1
+    → pos (8 * new_pos) -ℤ b' ≤ℤ (pos (8 * old_pos) -ℤ b) +ℤ pos 0
+final_at old_pos new_pos len b b' is le = grind integers
+
+seven_at : (old_pos new_pos : ℕ) (b b' : ℤ) → b' ≡ b +ℤ pos 56 → new_pos ≡ old_pos + 7
+    → pos (8 * new_pos) -ℤ b' ≤ℤ (pos (8 * old_pos) -ℤ b) +ℤ pos 0
+seven_at old_pos new_pos b b' is le = grind integers
+
+past_end : (old_pos len : ℕ) (b : ℤ) → b <ℤ pos 0 → len ≤ old_pos → pos (8 * len) <ℤ (pos (8 * old_pos) -ℤ b) +ℤ pos 0
+past_end old_pos len b low le = grind integers
+
+pub load_costs : (old new : VP8BitReader) → Low old → Loads old new → Costs 0 old new
+load_costs old new low L =
+    let far : (old.pos < old.buf_max) ⊎ (old.buf_max ≤ old.pos) = omega in
+    let one : (length old.buf.now ≡ 1) ⊎ (length old.buf.now ≢ 1) = omega in
+    let room : (old.pos < length old.buf.now) ⊎ (length old.buf.now ≤ old.pos) = omega in
+    ( ap length L.0.0
+    , L.0.3
+    , (λ open_. elim far [
+          inl lt ↦ let g = L.1 lt in seven_at old.pos new.pos old.bits new.bits g.1 g.2
+        | inr ge ↦
+            let f = L.2 ge in
+            elim one [
+              inl is ↦ let g = f.4 is in final_at old.pos new.pos 0 old.bits new.bits g.1 (omega (g.2))
+            | inr many ↦
+                elim room [
+                  inl lt ↦ let g = f.1 many lt in final_at old.pos new.pos 0 old.bits new.bits g.1 (omega (g.2))
+                | inr out ↦ elim (either old.eof) [
+                      inl shut ↦ absurd (grind (L.0.3 shut, open_))
+                    | inr on ↦ absurd (grind ((f.2 many out on).3, open_))
+                    ]
+                ]
+            ]
+        ])
+    , (λ open_ shut. elim far [
+          inl lt ↦ absurd (grind ((L.1 lt).3, open_, shut))
+        | inr ge ↦
+            let f = L.2 ge in
+            elim one [
+              inl is ↦ absurd (grind ((f.4 is).3, open_, shut))
+            | inr many ↦
+                elim room [
+                  inl lt ↦ absurd (grind ((f.1 many lt).3, open_, shut))
+                | inr out ↦ past_end old.pos (length old.buf.now) old.bits low.1 out
+                ]
+            ]
+        ]) )
+
+-- A read, once the bits are there.
+taken_at : (p : ℕ) (b b' : ℤ) (k : ℕ) → b' ≡ b -ℤ pos k → pos (8 * p) -ℤ b' ≤ℤ (pos (8 * p) -ℤ b) +ℤ pos k
+taken_at p b b' k is = grind integers
+
+pub taken : (mid new : VP8BitReader) (k : ℕ) → new.buf.now ≡ mid.buf.now → new.eof ≡ mid.eof → new.pos ≡ mid.pos
+    → new.bits ≡ mid.bits -ℤ pos k → Costs k mid new
+taken mid new k buf_is eof_is pos_is bits_is =
+    ( ap length buf_is
+    , (λ e. eof_is ∙ e)
+    , (λ _. subst (λ p. pos (8 * p) -ℤ new.bits ≤ℤ gone mid +ℤ pos k) (sym pos_is) (taken_at mid.pos mid.bits new.bits k bits_is))
+    , (λ open_ shut. absurd (grind (eof_is, open_, shut))) )
