@@ -28,9 +28,9 @@ from Rattle.dec_webp.specs.Chunks use alpha_len, alpha_off
 from Rattle.dec_webp.specs.Decoded use frame_size
 from Rattle.dec_webp.specs.FrameData use LossyCall, frame_alpha
 from Rattle.dec_webp.specs.LossyJoin use StreamPasses, lossy_joined
-from Rattle.dec_webp.specs.Opening use FitsCanvas
+from Rattle.dec_webp.specs.Opening use FitsCanvas, payload_is
 from Rattle.dec_webp.specs.PartFile use StillPart
-from Rattle.dec_webp.specs.PiecesLossless use Blank, waiting
+from Rattle.dec_webp.specs.PiecesLossless use AsNew, Blank, Told, cut_all, joined, waiting
 from Rattle.dec_webp.specs.StillPixels use lossy_shown
 pub from Rattle.dsp_yuv.specs.Upsample use row_now
 from Rattle.webp_spec.specs.Bits use VP8
@@ -42,13 +42,16 @@ from Rattle.webp_spec_vp8.specs.Dixie use Headers, decode_headers
 from Rattle.webp_spec_vp8.specs.Header use parse_frame_header
 from Rattle.webp_spec_vp8.specs.Frame use Frame
 from Rattle.webp_spec_vp8.specs.Quirks use decode_quirks, libwebp_quirks
-from native.List use length-append
+from Rattle.dec_vp8l.specs.PieceDone use append_none
+from Rattle.dec_webp.specs.Headers use demux_facts
+from std.List use append_assoc
+from native.List use drop-take, length-append
 from native.Nat use mul-le-mul
 from std.Option use none-ne-some, some-injective
 from RattleOwnership.References use RefValue
 from std.Path use ap, subst, sym, ◌∙◌
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, drop, false, inl, inr, length, refl, take, true, ℕ, ◌*◌, ◌/◌, ◌^◌, ◌+◌, ◌++◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌, ◌∷◌
+    Bool, List, None, Option, Some, [], cond, drop, false, inl, inr, length, refl, take, true, ℕ, ◌*◌, ◌/◌, ◌^◌, ◌+◌, ◌-◌, ◌++◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌, ◌∷◌
 
 -- `W` is the payload of a 'VP8 ' chunk, and `alpha` that of the 'ALPH' chunk, if there is one: the specification decodes
 -- them (in libwebp's mode) to `f` and `plane`, and they are ones that libwebp and the RFC read alike.
@@ -279,3 +282,238 @@ row_inj None None e = refl
 row_inj None (Some b) e = absurd (none-ne-some b.now e)
 row_inj (Some a) None e = absurd (none-ne-some a.now (sym e))
 row_inj (Some a) (Some b) e = ap (λ l. Some (record { now = l })) (some-injective a.now b.now e)
+
+-- ---- Between two calls
+
+abbrev pub Sited : Option Chunk → Chunk → WebPIDecoder → Type 0
+Sited alph bits i =
+    (i.offset ≡ bits.off) × (i.chunk_size ≡ bits.size) × (i.alpha_start ≡ alpha_off alph) × (i.alpha_size ≡ alpha_len alph)
+
+-- What the decoder holds after the first `n` bytes of the file, once the chunk is found and until the picture is done.
+abbrev pub Inside : Chunk → List ℕ → Option (List ℕ) → ℕ → WebPIDecoder → Type 0
+Inside bits W alpha n i =
+    ((i.state ≡ DecState.Vp8Header) × Plain i)
+    ⊎ ((i.state ≡ DecState.Vp8Parts0) × Plain i × (i.part0_size ≤ length W))
+    ⊎ ((i.state ≡ DecState.Vp8Data) × (k : ℕ) × (k + bits.off ≤ n) × (k ≤ bits.size) × AtFrame i W alpha k)
+
+abbrev pub AtLoss : Option Chunk → Chunk → List ℕ → Option (List ℕ) → Frame → Option (List ℕ) → ℕ → WebPIDecoder → Type 0
+AtLoss alph bits W alpha f plane n i =
+    ((i.state ≡ DecState.WebpHeader) × Plain i)
+    ⊎ (Sited alph bits i × Inside bits W alpha n i)
+    ⊎ ((i.state ≡ DecState.Done) × (i.params.output ≡ loss_picture f plane))
+
+-- `DecodeWebPHeaders`.
+abbrev pub LossyFilePiece : WebPIDecoder → WebPIDecoder → List ℕ → VP8StatusCode → Type 0
+LossyFilePiece i i' t r =
+    (F : List ℕ) (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk) (f : Frame) (plane : Option (List ℕ))
+    → LossFile F vp8x alph bits f plane → Starts F t → Plain i
+    → ((i'.state ≡ DecState.WebpHeader) × (r ≡ waiting) × (length t < length F) × Plain i')
+      ⊎ ((i'.state ≡ DecState.Vp8Header) × Sited alph bits i' × Plain i' × (bits.off ≤ length t))
+
+-- `IDecode`.
+abbrev pub DecodesLossy : WebPIDecoder → WebPIDecoder → List ℕ → VP8StatusCode → Type 0
+DecodesLossy i i' t r =
+    (F : List ℕ) (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk) (f : Frame) (plane : Option (List ℕ)) (m : ℕ)
+    → LossFile F vp8x alph bits f plane → Starts F t → m ≤ length t
+    → AtLoss alph bits (payload F bits) (frame_alpha F alph) f plane m i → i.state ≢ DecState.Done
+    → AtLoss alph bits (payload F bits) (frame_alpha F alph) f plane (length t) i' × Told i' (length t) (length F) r
+
+-- A decoder that was given the first part `t` of the file with `WebPIAppend`.
+abbrev pub LossyFed : List ℕ → Option Chunk → Chunk → Frame → Option (List ℕ) → List ℕ → WebPIDecoder → Type 0
+LossyFed F alph bits f plane t i =
+    ((i.state ≡ DecState.Done) × (i.params.output ≡ loss_picture f plane))
+    ⊎ ((i.state ≢ DecState.Done) × (i.buf ≡ t) × (i.mode ≢ MemBufferMode.Map) × (length t < length F)
+         × AtLoss alph bits (payload F bits) (frame_alpha F alph) f plane (length t) i)
+
+abbrev pub Replies : WebPIDecoder → VP8StatusCode → Type 0
+Replies i r = ((i.state ≡ DecState.Done) × (r ≡ VP8StatusCode.Ok)) ⊎ ((i.state ≢ DecState.Done) × (r ≡ waiting))
+
+abbrev pub LossyAppends : WebPIDecoder → WebPIDecoder → List ℕ → VP8StatusCode → Type 0
+LossyAppends i i' «data» r =
+    (F : List ℕ) (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk) (f : Frame) (plane : Option (List ℕ)) (t : List ℕ)
+    → LossFile F vp8x alph bits f plane → LossyFed F alph bits f plane t i → Starts F (t ++ «data»)
+    → LossyFed F alph bits f plane (t ++ «data») i' × Replies i' r
+
+-- The same for `WebPIUpdate`, which is given all of the part each time; `n` is the length of the last one.
+abbrev pub LossyShown : List ℕ → Option Chunk → Chunk → Frame → Option (List ℕ) → ℕ → WebPIDecoder → Type 0
+LossyShown F alph bits f plane n i =
+    ((i.state ≡ DecState.Done) × (i.params.output ≡ loss_picture f plane))
+    ⊎ ((i.state ≢ DecState.Done) × (i.mode ≢ MemBufferMode.Append) × (i.mapped ≤ n) × (n < length F)
+         × AtLoss alph bits (payload F bits) (frame_alpha F alph) f plane n i)
+
+abbrev pub LossyUpdates : WebPIDecoder → WebPIDecoder → List ℕ → VP8StatusCode → Type 0
+LossyUpdates i i' «data» r =
+    (F : List ℕ) (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk) (f : Frame) (plane : Option (List ℕ)) (n : ℕ)
+    → LossFile F vp8x alph bits f plane → LossyShown F alph bits f plane n i → n ≤ length «data» → Starts F «data»
+    → LossyShown F alph bits f plane (length «data») i' × Replies i' r
+
+-- `WebPINewDecoder`: no row of a lossy picture is out either.
+abbrev pub AsNewLossy : WebPIDecoder → Type 0
+AsNewLossy i = AsNew i × (i.mode_rows ≡ 0)
+
+pub loss_still : (F : List ℕ) (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk) (f : Frame) (plane : Option (List ℕ))
+    → LossFile F vp8x alph bits f plane → StillPart F vp8x alph bits f.width f.height false
+loss_still F vp8x alph bits f plane L =
+    (L.0, inr (L.1, loss_head (payload F bits) (frame_alpha F alph) f plane L.3, refl), L.2)
+
+-- The decoders for the stages of `IDecode`: they wait, or the next stage can go on.
+abbrev pub Holding : WebPIDecoder → Bool → VP8StatusCode → Type 0
+Holding i more r = (r ≡ waiting) × (more ≡ true)
+
+abbrev pub Stage1 : Option Chunk → Chunk → List ℕ → Option (List ℕ) → List ℕ → Bool → WebPIDecoder → VP8StatusCode → Type 0
+Stage1 alph bits W alpha t more i r =
+    Sited alph bits i
+    × (((i.state ≡ DecState.Vp8Header) × Plain i × Holding i more r)
+       ⊎ ((i.state ≡ DecState.Vp8Parts0) × Plain i × (i.part0_size ≤ length W))
+       ⊎ ((i.state ≡ DecState.Vp8Data) × (k : ℕ) × (k ≤ length t) × AtFrame i W alpha k))
+
+abbrev pub Stage2 : Option Chunk → Chunk → List ℕ → Option (List ℕ) → List ℕ → Bool → WebPIDecoder → VP8StatusCode → Type 0
+Stage2 alph bits W alpha t more i r =
+    Sited alph bits i
+    × (((i.state ≡ DecState.Vp8Header) × Plain i × Holding i more r)
+       ⊎ ((i.state ≡ DecState.Vp8Parts0) × Plain i × (i.part0_size ≤ length W) × Holding i more r)
+       ⊎ ((i.state ≡ DecState.Vp8Data) × (k : ℕ) × (k ≤ length t) × AtFrame i W alpha k))
+
+abbrev pub Stage3 : Option Chunk → Chunk → List ℕ → Option (List ℕ) → Frame → Option (List ℕ) → List ℕ → Bool → WebPIDecoder → VP8StatusCode → Type 0
+Stage3 alph bits W alpha f plane t more i r =
+    (Sited alph bits i
+      × (((i.state ≡ DecState.Vp8Header) × Plain i)
+         ⊎ ((i.state ≡ DecState.Vp8Parts0) × Plain i × (i.part0_size ≤ length W))
+         ⊎ ((i.state ≡ DecState.Vp8Data) × AtFrame i W alpha (length t)))
+      × Holding i more r)
+    ⊎ ((i.state ≡ DecState.Done) × (r ≡ VP8StatusCode.Ok) × (i.params.output ≡ loss_picture f plane))
+
+pub stage3_not : (alph : Option Chunk) (bits : Chunk) (W : List ℕ) (alpha : Option (List ℕ)) (f : Frame) (plane : Option (List ℕ)) (t : List ℕ)
+    (more : Bool) (i : WebPIDecoder) (r : VP8StatusCode) → Stage3 alph bits W alpha f plane t more i r
+    → (i.state ≢ DecState.Vp8lHeader) × (i.state ≢ DecState.Vp8lData)
+stage3_not alph bits W alpha f plane t more i r X =
+    elim X [
+      inl w ↦
+        elim w.1 [
+          inl a ↦ ((λ e. absurd (cc (sym a.0 ∙ e))), (λ e. absurd (cc (sym a.0 ∙ e))))
+        | inr (inl a) ↦ ((λ e. absurd (cc (sym a.0 ∙ e))), (λ e. absurd (cc (sym a.0 ∙ e))))
+        | inr (inr a) ↦ ((λ e. absurd (cc (sym a.0 ∙ e))), (λ e. absurd (cc (sym a.0 ∙ e))))
+        ]
+    | inr d ↦ ((λ e. absurd (cc (sym d.0 ∙ e))), (λ e. absurd (cc (sym d.0 ∙ e))))
+    ]
+
+-- The alpha chunk that `IDecode` cuts out of a part of the file is the file's.
+pub alpha_cut : (buf F : List ℕ) (alph : Option Chunk) → Starts F buf
+    → ((a : Chunk) → alph ≡ Some a → a.off + a.size ≤ length buf)
+    → (x : Option (RefValue (List ℕ))) (start : Option ℕ) (size : ℕ) → start ≡ alpha_off alph → size ≡ alpha_len alph
+    → ((start ≡ None) × (x ≡ None))
+      ⊎ ((s : ℕ) × (start ≡ Some s) × (A : RefValue (List ℕ)) × (x ≡ Some A) × (A.now ≡ drop s (take (s + size) buf)))
+    → row_now x ≡ frame_alpha F alph
+alpha_cut buf F None S fits x start size at_ len ways =
+    elim ways [
+      inl none ↦ ap row_now none.1
+    | inr some ↦ absurd (none-ne-some some.0 (sym at_ ∙ some.1))
+    ]
+alpha_cut buf F (Some a) S fits x start size at_ len ways =
+    elim ways [
+      inl none ↦ absurd (none-ne-some a.off (sym none.0 ∙ at_))
+    | inr some ↦
+        let s_is : some.0 ≡ a.off = some-injective some.0 a.off (sym some.1 ∙ at_) in
+        let n : a.off + a.size - a.off ≡ a.size = omega in
+        let inside = fits a refl in
+        let cut : some.2.now ≡ payload F a =
+            some.4 ∙ ap (λ s. drop s (take (s + size) buf)) s_is ∙ ap (λ z. drop a.off (take (a.off + z) buf)) len
+            ∙ drop-take a.off (a.off + a.size) buf ∙ ap (λ j. take j (drop a.off buf)) n
+            ∙ cut_all buf F a.off a.size S (omega (inside)) (omega (inside)) ∙ sym (payload_is F a a.off refl) in
+        ap row_now some.3 ∙ ap (λ l. Some l) cut
+    ]
+
+-- How the input is held is all the same to it.
+abbrev pub fed_by : WebPIDecoder → MemBufferMode → List ℕ → ℕ → WebPIDecoder
+fed_by i m b k = record i { mode = m; buf = b; mapped = k }
+
+pub frame_fed : (i : WebPIDecoder) (m : MemBufferMode) (b : List ℕ) (k : ℕ) (W : List ℕ) (alpha : Option (List ℕ)) (n : ℕ)
+    → AtFrame i W alpha n → AtFrame (fed_by i m b k) W alpha n
+frame_fed i m b k W alpha n A =
+    record { d1 = A.d1; d1' = A.d1'; io1 = A.io1; io2 = A.io2; p1 = A.p1; h2 = A.h2; opened = A.opened; begins = A.begins; e = A.e; held = A.held;
+             dozes = A.dozes; }
+
+pub loss_fed : (i : WebPIDecoder) (m : MemBufferMode) (b : List ℕ) (k : ℕ) (alph : Option Chunk) (bits : Chunk) (W : List ℕ)
+    (alpha : Option (List ℕ)) (f : Frame) (plane : Option (List ℕ)) (n : ℕ) → AtLoss alph bits W alpha f plane n i
+    → AtLoss alph bits W alpha f plane n (fed_by i m b k)
+loss_fed i m b k alph bits W alpha f plane n X =
+    elim X [
+      inl a ↦ inl a
+    | inr (inl a) ↦
+        inr (inl (a.0, (elim a.1 [
+          inl x ↦ inl x
+        | inr (inl x) ↦ inr (inl x)
+        | inr (inr x) ↦ inr (inr (x.0, x.1, x.2, x.3, frame_fed i m b k W alpha x.1 x.4))
+        ])))
+    | inr (inr a) ↦ inr (inr a)
+    ]
+
+pub loss_done : (alph : Option Chunk) (bits : Chunk) (W : List ℕ) (alpha : Option (List ℕ)) (f : Frame) (plane : Option (List ℕ)) (n : ℕ)
+    (i : WebPIDecoder) → AtLoss alph bits W alpha f plane n i → i.state ≡ DecState.Done → i.params.output ≡ loss_picture f plane
+loss_done alph bits W alpha f plane n i X d =
+    elim X [
+      inl a ↦ absurd (cc (sym a.0 ∙ d))
+    | inr (inl a) ↦
+        elim a.1 [
+          inl x ↦ absurd (cc (sym x.0 ∙ d))
+        | inr (inl x) ↦ absurd (cc (sym x.0 ∙ d))
+        | inr (inr x) ↦ absurd (cc (sym x.0 ∙ d))
+        ]
+    | inr (inr a) ↦ a.1
+    ]
+
+-- ---- **The theorem**
+
+abbrev pub LossyPieces : WebPIDecoder → List (List ℕ) → WebPIDecoder → Type 0
+LossyPieces i [] i' = i ≡ i'
+LossyPieces i (p ∷ ps) i' = (j : WebPIDecoder) × (r : VP8StatusCode) × LossyAppends i j p r × LossyPieces j ps i'
+
+pub lossy_run_fed : (F : List ℕ) (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk) (f : Frame) (plane : Option (List ℕ))
+    → LossFile F vp8x alph bits f plane → (ps : List (List ℕ)) (t : List ℕ) (i i' : WebPIDecoder)
+    → LossyFed F alph bits f plane t i → LossyPieces i ps i' → t ++ joined ps ≡ F → LossyFed F alph bits f plane F i'
+lossy_run_fed F vp8x alph bits f plane L [] t i i' fed run all =
+    subst (λ s. LossyFed F alph bits f plane s i') (sym (append_none t) ∙ all) (subst (λ (x : WebPIDecoder). LossyFed F alph bits f plane t x) run fed)
+lossy_run_fed F vp8x alph bits f plane L (p ∷ ps) t i i' fed run all =
+    let whole : (t ++ p) ++ joined ps ≡ F = append_assoc t p (joined ps) ∙ all in
+    let next = run.2 F vp8x alph bits f plane t L fed (joined ps, sym whole) in
+    lossy_run_fed F vp8x alph bits f plane L ps (t ++ p) run.0 i' next.0 run.3 whole
+
+-- A new decoder that is given a lossy still image in any pieces is done after the last one, with the picture that the
+-- specification decodes.
+pub lossy_pieces : (F : List ℕ) (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk) (f : Frame) (plane : Option (List ℕ))
+    → LossFile F vp8x alph bits f plane → (ps : List (List ℕ)) (i i' : WebPIDecoder) → AsNewLossy i → LossyPieces i ps i' → joined ps ≡ F
+    → (i'.state ≡ DecState.Done) × (i'.params.output ≡ loss_picture f plane)
+lossy_pieces F vp8x alph bits f plane L ps i i' new run all =
+    let inside : 0 < length F = omega ((demux_facts L.0).0.4) in
+    let start : LossyFed F alph bits f plane [] i =
+        inr ( (λ e. cc (sym new.0.0 ∙ e)), new.0.2, (λ e. cc (sym new.0.3 ∙ e)), inside, inl (new.0.0, (new.0.1, new.1)) ) in
+    elim (lossy_run_fed F vp8x alph bits f plane L ps [] i i' start run all) [
+      inl d ↦ d
+    | inr w ↦ absurd (omega (w.3))
+    ]
+
+-- The same for `WebPIUpdate`: each call is given a longer first part of the file, and the last one all of it.
+abbrev pub LossyRunUp : List ℕ → WebPIDecoder → (n : ℕ) → List (List ℕ) → WebPIDecoder → (last : ℕ) → Type 0
+LossyRunUp F i n [] i' last = (i ≡ i') × (n ≡ last)
+LossyRunUp F i n (p ∷ ps) i' last =
+    (j : WebPIDecoder) × (r : VP8StatusCode) × LossyUpdates i j p r × (n ≤ length p) × Starts F p × LossyRunUp F j (length p) ps i' last
+
+pub lossy_run_shown : (F : List ℕ) (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk) (f : Frame) (plane : Option (List ℕ))
+    → LossFile F vp8x alph bits f plane → (ps : List (List ℕ)) (n last : ℕ) (i i' : WebPIDecoder)
+    → LossyShown F alph bits f plane n i → LossyRunUp F i n ps i' last → LossyShown F alph bits f plane last i'
+lossy_run_shown F vp8x alph bits f plane L [] n last i i' shown run =
+    subst (λ m. LossyShown F alph bits f plane m i') run.1 (subst (λ (x : WebPIDecoder). LossyShown F alph bits f plane n x) run.0 shown)
+lossy_run_shown F vp8x alph bits f plane L (p ∷ ps) n last i i' shown run =
+    lossy_run_shown F vp8x alph bits f plane L ps (length p) last run.0 i' (run.2 F vp8x alph bits f plane n L shown run.3 run.4).0 run.5
+
+pub lossy_updates : (F : List ℕ) (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk) (f : Frame) (plane : Option (List ℕ))
+    → LossFile F vp8x alph bits f plane → (ps : List (List ℕ)) (i i' : WebPIDecoder) → AsNewLossy i → LossyRunUp F i 0 ps i' (length F)
+    → (i'.state ≡ DecState.Done) × (i'.params.output ≡ loss_picture f plane)
+lossy_updates F vp8x alph bits f plane L ps i i' new run =
+    let inside : 0 < length F = omega ((demux_facts L.0).0.4) in
+    let start : LossyShown F alph bits f plane 0 i =
+        inr ((λ e. cc (sym new.0.0 ∙ e)), (λ e. cc (sym new.0.3 ∙ e)), omega (new.0.4), inside, inl (new.0.0, (new.0.1, new.1))) in
+    elim (lossy_run_shown F vp8x alph bits f plane L ps 0 (length F) i i' start run) [
+      inl d ↦ d
+    | inr w ↦ absurd (omega (w.3))
+    ]
