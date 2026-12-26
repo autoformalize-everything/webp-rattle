@@ -25,7 +25,6 @@ Each condition is on the bytes of the file:
 
 | Condition | Files that it leaves out | `../FINDINGS.md` |
 |---|---|---|
-| `Vp8xTen` | a 'VP8X' chunk longer than ten bytes | 11 |
 | `NoReservedFlags`, `AllPacked` (animations) | reserved 'VP8X' flags set; an unknown chunk in front of a frame's image | 17, 18 |
 | `HeadersPass` (lossy) | a partition that starts with 255, an empty last partition | VP8 table 3, 4 |
 | `StreamFits` (lossy) | segmentation without data, levels, quantizers and coefficients out of range | VP8 table 6 to 10 |
@@ -160,12 +159,12 @@ conditions stood in `panics_only_if` clauses, which no caller had to meet.) They
 | `dsp_lossless`: `map_argb_c`, `map_alpha_c`, `color_index_inverse_transform_c`, `vp8l_color_index_inverse_transform_alpha` (bits 0..3, the unrolled and tail loops, in place) | the same rows of `inverse_color_indexing` | `notes/P5.md` |
 | `dsp_lossless`: `vp8l_inverse_transform` (all four kinds on a band, with the predictor's carried row so that bands chain) | one step of `apply_inverse_transforms` (`transform_step`, `apply_step`) | `notes/P5.md` |
 | `dec_webp`: `get_le16/24/32`, `has_tag`, `parse_riff`, `parse_vp8x`, `parse_optional_chunks`, `parse_vp8_header` | the specification's `u16/u24/u32`, tags, `RiffFile` header, VP8X chunk, and the walk along `ChunkSeq` to the bitstream chunk with the last ALPH before it (`spec/specs/Container.antt`) | `notes/P9.md` |
-| `dec_webp`: `webp_get_features`, `get_features`, `webp_get_info` | under `Vp8xTen`, for every file that the specification decodes in libwebp mode: status OK, and width, height, `has_animation` and `has_alpha` are the output's (`FeaturesOf`). Against RFC 9649's own output the same, with `has_alpha` under `AlphaMatches` (`FeaturesOfExact`) | `notes/P16.md` |
+| `dec_webp`: `webp_get_features`, `get_features`, `webp_get_info` | for every file that the specification decodes in libwebp mode: status OK, and width, height, `has_animation` and `has_alpha` are the output's (`FeaturesOf`). Against RFC 9649's own output the same, with `has_alpha` under `AlphaMatches` (`FeaturesOfExact`) | `notes/P16.md` |
 | `dec_webp`: `parse_headers_internal`, `webp_parse_headers`, `mkfourcc`, `check_size_overflow` | the layout's bitstream, alpha chunk and canvas; a raw VP8/VP8L chunk; a still gives OK and its headers, an animation libwebp's error status | `notes/P9.md`, `notes/P16.md` |
 | `dec_vp8`: `get_large_value`, `get_coeffs_fast` / `get_coeffs` | `token_value`, `block_tokens` (`spec_vp8/specs/Tokens.antt`): the stored coefficients are the specification's block (dequantized, zigzag order, `to_short` on both sides), `min result 15` is its end position, the readers agree afterwards | `notes/P8.md` |
 | `dec_vp8`: `parse_residuals` | `decode_mb_tokens`: readers, left and above non-zero contexts and the 384 coefficients, with libwebp's WHT (and its DC-only shortcut) in place of the specification's; under `WalshFits` that is `fixup_dc_coeffs` | `notes/P8.md` |
 | `dec_webp`: `min_buffer_size`, `check_dec_buffer`, `allocate_buffer`, `webp_allocate_dec_buffer`, `webp_free_dec_buffer`, `custom_setup`, `emit_fancy_rgb`, `emit_sampled_rgb`, `get_alpha_source_row`, `emit_alpha_rgb`, `custom_put`, `custom_teardown` | `output_is_picture`: calls of `custom_put` that hand in a frame's rows from top to bottom, in any split that `Cut` allows, leave the specification's `frame_to_rgba` (with the alpha plane, if there is one) in the buffer and change no other byte. RGBA, without cropping, scaling or flipping | `notes/P19.md` |
-| `dec_webp`: `decode_into`, `webp_decode` | for a lossless still of the specification the status is OK (under `Vp8xTen`, `Provided`). For the data of an animation frame: a lossless one is painted at the canvas's stride and all other bytes are kept (`frame_lossless`); a lossy one goes to `vp8_decode` with exactly the chunk's payload and the ALPH chunk's (`frame_lossy`) | `notes/P19.md`, `notes/P21.md` |
+| `dec_webp`: `decode_into`, `webp_decode` | for a lossless still of the specification the status is OK (under `Provided`). For the data of an animation frame: a lossless one is painted at the canvas's stride and all other bytes are kept (`frame_lossless`); a lossy one goes to `vp8_decode` with exactly the chunk's payload and the ALPH chunk's (`frame_lossy`) | `notes/P19.md`, `notes/P21.md` |
 | `dec_common`: `VP8IoHooks` | the trait's ghost relations `Sets`, `Puts`, `Tears`, which `dec_webp`'s hooks satisfy: how the lossy decoder can speak of its calls | `notes/P20.md` |
 | `demux`: `blend_channel_non_premult`, `blend_pixel_non_premult`, `blend_pixel_row_non_premult`, `get_pixel`, `put_pixel`, `channel_shift` | `exact`: a pure model of libwebp's integer blend. Against `blend_alpha` / `blend_color` (`spec/specs/Anim.antt`): see "Animation" below | `notes/P12.md` |
 | `demux`: `is_full_frame`, `zero_fill_frame_rect`, `find_blend_range_at_row`, `zero_fill_canvas`, `copy_canvas` | `dispose_frame` on the rectangle; the blank canvas; exact descriptions | `notes/P12.md`, `notes/P16.md` |
@@ -218,13 +217,13 @@ files and the outputs are in `findings/container/`.
 
 | File | Specification | libwebp and the port | In the theorems |
 |---|---|---|---|
-| `vp8x-12-bytes.webp`: a VP8X chunk whose payload is longer than ten bytes (`../FINDINGS.md` 11) | a 16x16 still | status 3 | hypothesis `Vp8xTen` on every container theorem |
+| `vp8x-12-bytes.webp`: a VP8X chunk whose payload is longer than ten bytes (`../FINDINGS.md` 11) | a 16x16 still | libwebp: status 3; the port decodes it, by the user's choice | covered, no condition |
 | `alph-without-flag.webp`, `flag-without-hint.webp`, `hint-without-flag.webp`: the VP8X alpha flag disagrees with the ALPH chunk or the VP8L `alpha_is_used` bit (`../FINDINGS.md` 14) | `has_alpha` is the VP8X flag | `has_alpha` from the ALPH chunk or the VP8L bit | a quirk (`alpha_flag`): proved in libwebp mode without a hypothesis, in exact mode under `AlphaMatches` |
 | `../fuzz/repro/libwebp-demux-reserved-flags/`: a reserved VP8X flag bit in an animation (17) | decodes | the demuxer refuses | the theorems speak of a demuxer that was returned |
 | `../fuzz/repro/libwebp-demux-unknown-chunk/`: an unknown chunk before the bitstream in an ANMF (18; the file is malformed, the specification tolerates it) | decodes | the demuxer refuses | as above |
 
 The `has_alpha` case concerns only what `WebPGetFeatures` reports, not the decoded pixels. The first
-row stays an exclusion, as the user decided on 2026-12-19. All differences are listed in
+row was an exclusion until 2026-12-26 (`Vp8xTen`, which the older `notes/` still name). All differences are listed in
 `../FINDINGS.md`.
 
 ## Animation: libwebp does not compute the specification's canvas
@@ -255,7 +254,7 @@ rectangle that the previous frame's disposal cleared. It is not from RFC 9649 an
 
 **The theorem for lossless animations** (`lossless_file_plays`, `demux/specs/Played.antt`), from the bytes of the
 file to the canvases: if the specification accepts and decodes the file, all its frames are
-lossless, and `Vp8xTen`, `NoReservedFlags` and `AllPacked` hold (`../FINDINGS.md` 11, 17, 18), then
+lossless, and `NoReservedFlags` and `AllPacked` hold (`../FINDINGS.md` 17, 18), then
 `webp_anim_decoder_new` gives a decoder; any number of successful calls of `get_next` show the first
 canvases of the specification's output in libwebp mode; and a call gives `None` exactly when all
 have been shown. Nothing is assumed about a decoder. `demux/specs/FileWitness.antt` is a 132-byte file
@@ -265,7 +264,7 @@ With lossy frames too: `mixed_animation` (`demux/specs/Mixed.antt`), without hyp
 theorem" for what it leaves open.
 
 `webp_demux` and `webp_anim_decoder_new` do return one (`passes`, `notes/P19.md`) for every animation of
-the specification under `Vp8xTen`, without reserved VP8X flag bits and without an unknown chunk
+the specification without reserved VP8X flag bits and without an unknown chunk
 before a frame's bitstream. This also proves the deliberate deviation for an ALPH chunk before VP8L.
 After the last frame `get_next` gives `None` and changes nothing; an earlier `None` means that
 `webp_decode` refused the frame (`run_ends`), which `mixed_animation` rules out under the conditions of the main theorem. Of
@@ -362,7 +361,7 @@ For whole files, see the list under "The main theorem".
 
 ## Where the port follows the specification and not libwebp
 
-Decided by the user on 2026-12-19. Everywhere else the port follows libwebp.
+Decided by the user on 2026-12-19, the last one on 2026-12-26. What should go to libwebp is in `UPSTREAM.md`. Everywhere else the port follows libwebp.
 
 - **In the tree: a VP8 partition of one byte** (`../FINDINGS.md`, VP8 table, 12). The byte is ignored,
   zeros are read and the end of the partition is never reported, as in RFC 6386; libwebp reads the
@@ -373,6 +372,11 @@ Decided by the user on 2026-12-19. Everywhere else the port follows libwebp.
   (`../FINDINGS.md` 15). 44 files of the corpora differ from libwebp for this reason; on each the port's
   animation output equals libwebp's on the file without these chunks (`runs_tmp/check_alph.py`). That
   such animations are accepted is proved (`passes`, `notes/P19.md`).
+- **In the tree: a 'VP8X' chunk of more than ten bytes** is accepted, and the bytes after the ten are skipped
+  (`../FINDINGS.md` 11; RFC 9649 §2.7: "Unknown fields MUST be ignored"); libwebp's decoder refuses the file,
+  its demuxer does not. The rest of the header parser counts the chunk's real size where libwebp counts 18
+  bytes, so chunks past the end of the RIFF payload are refused as before. Proved: the container theorems
+  (`Finds`, `Opens`) and the main theorem hold for any size of the chunk.
 
 Until 2026-12-26 there were two more: the data of the VP8 and of the VP8L decoder ends where the chunk ends (`../FINDINGS.md` 9).
 libwebp does the same since `c3fe5bb6` (2026-11-10), so they are not deviations any more. The proofs did not change (`notes/P19.md`,
@@ -380,7 +384,7 @@ libwebp does the same since `c3fe5bb6` (2026-11-10), so they are not deviations 
 
 ## Do libwebp and the port accept the same files?
 
-Tested, not proved: libwebp's C has no formal model here. `tools/chosen.patch` makes the two choices above in libwebp's C and
+Tested, not proved: libwebp's C has no formal model here. `tools/chosen.patch` makes the three choices above in libwebp's C and
 changes nothing else; `tools/build_ref_chosen.sh` builds it. Against that build (libwebp `7dbad401`) the port gave the same output
 on every file, byte for byte with the error codes, in the modes `still`, `anim`, `info` and `demux` (`tools/cmp_many.c`,
 2026-12-26):
@@ -395,10 +399,15 @@ on every file, byte for byte with the error codes, in the modes `still`, `anim`,
 (1,406 files of over 2^24 pixels were compared in `info` and `demux` only.) The files of the last row may hold duplicates. The
 campaign's coverage is that of libwebp and the Lean decoder; the port itself is not instrumented.
 
-Against libwebp as it is, 278 of the 29,394 files of the first row differ:
+Those counts are from before the third choice. With it in both programs, 223,677 files (nearly all of the above) and 15,936 made
+for it (`tools/vp8x_files.py`: other sizes of the 'VP8X' chunk, with right and wrong RIFF sizes, cut off, doubled) gave no difference. (Five
+animations with canvases of 0.9 to 2.8 billion pixels ran out of time in `anim`; the smallest was then compared on its own and is the same, the other four are not compared there.)
+
+Against libwebp as it is, 711 of 29,080 files (those of the first row of at most 2^24 pixels) differ:
 
 | Choice | Files | Modes |
 |---|---|---|
+| a 'VP8X' chunk of more than ten bytes is accepted | 433 | `info`, `still`, `anim`; two files without a RIFF header in `demux` |
 | ALPH before VP8L is ignored; libwebp refuses the frame | 243 | `demux`, `anim` |
 | a partition of one byte reads as zeros | 35 | `still`, `anim` |
 
@@ -424,7 +433,7 @@ Not proved:
 * That an image without a warning is one that the specification decodes. The container is proved; of the image data, the code looks at the
   things that libwebp is known to let pass: uncompressed alpha data of the wrong size, the reserved bits of a lossy image, and a
   frame whose image has another size than its 'ANMF' header says. That there is nothing else is only tested.
-* That `Strict` accepts every file that the specification accepts. It does not: where libwebp refuses a valid file (a 'VP8X' chunk over ten bytes, reserved bits in
+* That `Strict` accepts every file that the specification accepts. It does not: where libwebp refuses a valid file (reserved bits in
   'ALPH', lossy data that end early, an empty last partition or one that starts with 255) both modes give `Error::Decode`. Nor is it proved that a
   warning about the image data is never wrong.
 

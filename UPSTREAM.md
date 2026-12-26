@@ -1,0 +1,36 @@
+# To be sent to libwebp
+
+Places where libwebp's `main` (`7dbad401`, 2026-12-23) breaks a specification and the port does not follow it. Nothing here has been
+sent yet. `tools/chosen.patch` has all of them as changes to libwebp's C; it is for testing, not in the form of a contribution.
+libwebp takes patches through Gerrit (chromium-review.googlesource.com, `webm/libwebp`), not GitHub.
+
+## 1. `ParseVP8X` refuses a 'VP8X' chunk of more than ten bytes
+
+* **Where:** `src/dec/webp_dec.c:127`, `chunk_size != VP8X_CHUNK_SIZE`.
+* **Why it is wrong:** RFC 9649 §2.7: "Future specifications may add more fields. Unknown fields MUST be ignored." libwebp's own demuxer
+  accepts such a chunk (`ParseVP8X` in `src/demux/demux.c`). `WebPAnimDecoderNew` calls `WebPGetFeatures` first, so it fails too.
+* **Effect:** if the header ever gets another field, the decoders of today refuse the new files.
+* **Sample:** `findings/container/vp8x-12-bytes.webp` (16x16, lossless, two more zero bytes). `WebPDecode` gives `VP8_STATUS_BITSTREAM_ERROR`.
+* **Fix:** accept sizes from ten up to `MAX_CHUNK_PAYLOAD` and skip the whole chunk with its padding. `ParseOptionalChunks` has to
+  count that size too: it starts `total_size` at 22, which would let chunks run past the RIFF payload.
+* **State:** in the patch and in the port. `../FINDINGS.md` 11. No public report was found on 2026-12-26.
+* **Still to do:** a test; the incremental decoder uses the same function and was not tested here.
+
+## 2. The demuxer refuses an 'ALPH' chunk before 'VP8L'
+
+* **Where:** `StoreFrame` in `src/demux/demux.c`, "VP8L has its own alpha".
+* **Why:** RFC 9649 §2.7.1.2 says such a frame SHOULD NOT have the chunk; `WebPDecode` ignores it, the demuxer refuses the file.
+* **Sample:** `../fuzz/repro/libwebp-alph-before-vp8l/`. `../FINDINGS.md` 15.
+* **State:** in the patch and in the port. Weaker than 1: a SHOULD, and an open change goes the other way for the muxer (9013943).
+
+## 3. A VP8 partition of one byte
+
+* **Where:** `src/utils/bit_reader_utils.c`.
+* **Why:** RFC 6386's reference decoder ignores the byte and reads zeros; libwebp reads it and then reports the end of the data.
+* **Sample:** `../fuzz/repro/libwebp-vp8-one-byte-partition/`. `../FINDINGS.md`, VP8 table, 12.
+* **State:** in the patch and in the port. Only of interest for files made by hand.
+
+## Not in the port
+
+`../FINDINGS.md` 17: `src/demux/demux.c` refuses animations with a reserved 'VP8X' flag set, which readers MUST ignore. The port does as
+libwebp does. Worth reporting with 1.

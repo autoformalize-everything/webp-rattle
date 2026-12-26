@@ -6,7 +6,7 @@ libwebp's decoder (`main` at `7dbad401`, 2026-12-23) ported to [Rattle](/var/dat
 Three things are here, and they are verified to different degrees. Read the tables below as the
 claim; nothing beyond them is claimed.
 
-## 1. The port (memory-safe, bit-exact against libwebp but for two choices)
+## 1. The port (memory-safe, bit-exact against libwebp but for three choices)
 
 A function-by-function port of libwebp's decoding side (plain-C paths, no SIMD, no threads, no
 incremental decoding, RGBA output only), in Rattle's Rust dialect. `bazel build` verifies every
@@ -35,14 +35,14 @@ byte for byte, corrupted files included (`tools/test_all.sh`):
 
 | Mode | Files | Identical | Different | Aborted | Skipped |
 |---|---|---|---|---|---|
-| still (RGBA or status) | 7,457 | 7,444 | 4 | 0 | 9 (over 2^24 pixels) |
-| anim (every composed frame) | 7,457 | 7,402 | 46 | 0 | 9 (same) |
-| info (`WebPGetFeatures`) | 7,457 | 7,457 | 0 | 0 | 0 |
+| still (RGBA or status) | 7,457 | 7,403 | 45 | 0 | 9 (over 2^24 pixels) |
+| anim (every composed frame) | 7,457 | 7,378 | 70 | 0 | 9 (same) |
+| info (`WebPGetFeatures`) | 7,457 | 7,405 | 52 | 0 | 0 |
 | demux (frames and chunks found) | 7,457 | 7,414 | 43 | 0 | 0 |
 
-Every difference comes from one of two choices of the user, where the port follows the specification
-instead: a one-byte VP8 partition, and an ALPH chunk before a VP8L chunk (`PROOFS-STATUS.md`, "Where
-the port follows the specification and not libwebp"). Against libwebp with these two choices patched in, 225,083 files,
+Every difference comes from one of three choices of the user, where the port follows the specification
+instead: a one-byte VP8 partition, an ALPH chunk before a VP8L chunk, and a 'VP8X' chunk of more than ten bytes (`PROOFS-STATUS.md`, "Where
+the port follows the specification and not libwebp"). Against libwebp with these choices patched in, 223,677 files,
 most of them made by fuzzing, gave no difference (same place).
 
 The files are `../corpus-src/libwebp-test-data`, `../fuzz/corpus/diff` and `../fuzz/repro`.
@@ -51,7 +51,7 @@ Per-stage tests (`tools/test_lossy.sh`, `test_lossy_crop.py`, `test_lossless.sh`
 reach the sliding windows) are described in `notes/V.md`, `notes/L.md`, `notes/W.md`, with what
 each leaves untested.
 
-Apart from these two, the port follows libwebp where libwebp and the specification differ
+Apart from these three, the port follows libwebp where libwebp and the specification differ
 (`../FINDINGS.md`). Where the C relies on wrapping or on a
 pointer that leaves its buffer without being read, the port says so explicitly; each such place is
 listed under "Deviations" in the notes.
