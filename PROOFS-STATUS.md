@@ -449,7 +449,7 @@ caller keeps between two calls is `IdecReady` (`dec_webp/specs/Incremental.antt`
 Behind it, a decoder that has given up its input (`Waiting` in `dec_vp8/specs/SafePart.antt`, `Waits` in `dec_vp8l/specs/SafeWait.antt`) can go
 on over any other input of a possible length.
 
-Not proved: that the pixels are those of `webp_decode`. That is tested only. `tools/inc_log.c` and `webp_cli inc` log the status, the rows and a hash of
+Proved too: a still image that decodes at once gives the same picture in pieces (below). Before that it was tested. `tools/inc_log.c` and `webp_cli inc` log the status, the rows and a hash of
 the finished rows after each call, for several ways to cut the file. Against libwebp with `tools/chosen.patch`, no line differs:
 
 | Files | Images of at most | Runs |
@@ -459,7 +459,7 @@ the finished rows after each call, for several ways to cut the file. Against lib
 | some larger ones | 4,000,000 pixels | 1,395 |
 
 `tools/inc_same.c` compares libwebp in pieces with libwebp at once. The pixels and rows are the same; the status can differ for a file that fails at once.
-So the theorem to prove would be: if `webp_decode` succeeds, then so does the incremental decoder on any pieces, with the same picture.
+So the theorem is: if `webp_decode` succeeds, then so does the incremental decoder on any pieces, with the same picture.
 
 That statement was tested with every cut in two pieces (`webp_cli inc` and `tools/inc_log.c` with a size as the last argument), on files of at most
 1,500 bytes: 3,866,070 runs, and the port and libwebp log the same in each. Counted by file, from libwebp's log and `WebPDecode`:
@@ -473,9 +473,23 @@ That statement was tested with every cut in two pieces (`webp_cli inc` and `tool
 
 The six are cut-off files, for which `WebPDecode` says `NOT_ENOUGH_DATA`. The theorem says nothing about files that fail at once.
 
-### The proof that pieces give the same picture: done for lossless stills
+### The proof that pieces give the same picture: done for stills
 
-The theorems are in `dec_webp/specs/PiecesLossless.antt`:
+The theorem is `still_pieces` in `dec_webp/specs/PiecesSame.antt`. Let `F` be a still image file under 2 GiB, lossless or lossy, that the
+specification decodes, with the conditions of the theorem for `webp_decode_rgba` (`rgba_shown`; `LossyPasses` for a lossy file). A new
+decoder that is given `F` with `webp_i_append`, in any pieces, is `Done` after the last one, and `webp_decode_rgba` returns for `F` the
+picture that it holds. `still_updates` is the same for `webp_i_update`. The calls are described by their contracts (`Appended`, `Updated`).
+
+The lossy half is `dec_webp/specs/PiecesLossy.antt` (`lossy_pieces`, `lossy_updates`):
+
+* A part of the data has the bits of the whole for the boolean decoder too, as long as it has not run out. When it does, the macroblock
+  is given up, and the decoder goes back to what it saved before it (`dec_vp8/specs/Pieces.antt`: `Dozes` between two calls, `Awake` in one).
+* A macroblock has at most 4,080 bytes, so the test against `MAX_MB_SIZE` (4,096) never refuses a frame that the specification decodes.
+* All the calls of `vp8_decode_part` together are the one call that `decode_into` makes (`all_done`), so the theorem about its picture
+  holds of them. The pixels are not proved a second time.
+* The driver does not decode while the last partition has one byte, because the port reads such a partition as zeros, which is a deviation from libwebp.
+
+The lossless half is `dec_webp/specs/PiecesLossless.antt`:
 
 * `pieces_picture`: let `F` be a still image file with a 'VP8L' chunk that the specification decodes (`LessFile`: the grammar `Demux`, a picture of
   the canvas's size, under 2 GiB). A new decoder that is given `F` with `webp_i_append`, in any pieces, is `Done` after the last one, and its output is
@@ -487,7 +501,7 @@ They are about sequences of calls (`Run`, `RunUp`) of which each is known by its
 `webp_i_update`. These also say what each call returns: `Ok` when the picture is done, and otherwise `Suspended`, which can only be while the file is not
 complete. `Fed` and `ShownPart` say what the decoder holds between two calls.
 
-Not covered: lossy stills (step 4 below), bitstreams without a RIFF header, files that fail when they are decoded at once, and the rows that can be
+Not covered: bitstreams without a RIFF header, files that fail when they are decoded at once, and the rows that can be
 shown before the end (`webp_i_dec_get_rgb`). `Between` has what the last one needs, but no clause says it.
 
 What it is made of:
@@ -526,14 +540,6 @@ What it is made of:
   gives the headers of the whole file. On all of the file it does not say that data are missing.
 * The states of `idec_dec.rt` (`PiecesLossless.antt`): each step waits, or goes on with what the next one needs.
 * The 8-bit loop (alpha) is only proved for the whole of its data.
-
-To do, in this order:
-
-1. Done: the invariant of the loop in `DecodeImageData`.
-2. Done: going back to the last checkpoint, in `vp8l_decode_image_part`.
-3. Done: the header.
-4. The boolean decoder, the macroblocks and the alpha rows.
-5. The states of `idec_dec.rt` over a sequence of calls, joined with the theorem for `webp_decode_rgba`. Done for lossless stills.
 
 ## The crate `webp`: strict and lenient
 

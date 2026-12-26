@@ -101,7 +101,8 @@ accepts, the port gives what the specification gives. Any further hypothesis is 
 statement.
 
 The main theorem, `port_decodes` in `demux/specs/Port.antt`, goes from the bytes of a file to its pixels, for stills and
-animations, lossless and lossy, with and without alpha. Every call is proved to end, on
+animations, lossless and lossy, with and without alpha. The incremental decoder is proved to
+end with the same picture for a still image, however the file is cut into pieces. Every call is proved to end, on
 any input, valid or corrupted, and never to panic, in all eleven library crates; what is left is a lack of memory or stack. Inputs have to be shorter than 2 GiB. `PROOFS-STATUS.md` has its conditions, what is proved function by
 function, and what is open.
 
