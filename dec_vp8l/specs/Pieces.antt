@@ -18,7 +18,8 @@ from Rattle.dec_vp8l.specs.Pixels use Behind, Pending, PixelsAt, PlaceTo, pixels
 from Rattle.dec_vp8l.specs.SafePixels use kind_rows
 from Rattle.dec_vp8l.specs.Shift use Free, Still, gap, gap_wide
 from Rattle.dec_vp8l.specs.Whole use BuffersMade
-from Rattle.utils_vp8l.specs.BitReader use Filled, Loaded, position
+from Rattle.utils_vp8l.specs.BitReader use Filled, Loaded, is_end_of_stream, position
+from Rattle.utils_vp8l.types use bit_reader_utils-VP8LBitReader as BitReader
 from Rattle.utils_vp8l.specs.ColorCache use Caches
 from Rattle.dec_vp8l.specs.Stopped use StoppedAt
 from Rattle.dec_vp8l.specs.Window use Below, RowsProcessed, max_distance_rows, rows_passed, window_rows
@@ -28,7 +29,7 @@ from Rattle.webp_lemmas.specs.BitLaws use Bytes
 from native.List use get_elem?, get_or, length-replicate, replicate
 from native.Nat use le-div_iff_mul-le, mod-lt, mul-le-mul_right, mul_comm
 from RattleGenerated.Prelude use
-    Bool, List, Some, false, inl, inr, length, min, refl, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌, ⊤
+    Bool, List, Some, false, inl, inr, length, min, refl, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌, ⊤, [], ltb, ◌||◌
 from std.Path use ap, subst, sym, ◌∙◌
 
 -- `S` is the entropy-coded image (its fields `e`, `last`, `buf0`, `cap`, `s` are about one call, and are not used), `ts` its
@@ -601,3 +602,35 @@ pub pieces_filled : (D0 dec dec' : Decoder) (io0 io : VP8Io) (outB out : WebPDec
 pieces_filled D0 dec dec' io0 io outB out before inside fill buf same S w0 ts out0 begun =
     let P = before S w0 ts out0 begun in
     (between_filled S w0 ts out0 dec dec' io out P.0 inside fill same, buf ∙ P.1)
+
+-- ---- `vp8l_suspend`, `vp8l_resume`
+
+-- `D` is the decoder that a call left, `dec` what was kept of it without its input, and `new` goes on over `buf`.
+abbrev pub PiecesResumed : Decoder → Decoder → List ℕ → Type 0
+PiecesResumed dec new buf =
+    (S : Task) (w0 : ℕ) (ts : List Transform) (out0 : WebPDecBuffer) (D : Decoder) (io : VP8Io) (out : WebPDecBuffer)
+    → Between S w0 ts out0 D io out → D.br.pos ≤ length D.br.buf.now → dec ≡ record D { br = over D.br [] }
+    → length D.br.buf.now ≤ length buf → Way buf S.d → Between S w0 ts out0 new io out × (new.br.buf.now ≡ buf)
+
+-- `r` is what `VP8LBitReaderSetBuffer` gives.
+pub pieces_resumed : (dec new : Decoder) (buf : List ℕ) (r : BitReader) → r ≡ record dec.br { buf = r.buf; eos = r.eos }
+    → r.buf.now ≡ buf → r.eos ≡ (ltb (length buf) dec.br.pos || is_end_of_stream (record dec.br { buf = r.buf }))
+    → (r.pos ≤ length buf → new ≡ record dec { br = r }) → PiecesResumed dec new buf
+pieces_resumed dec new buf r r_is buf_is eos_is made S w0 ts out0 D io out B inside dec_is longer way =
+    let L = B.on.7.0 in
+    let br_is : dec.br ≡ over D.br [] = ap (λ d. d.br) dec_is in
+    let pos_is : r.pos ≡ D.br.pos = ap (λ b. b.pos) r_is ∙ ap (λ b. b.pos) br_is in
+    let going : D.br.eos ≡ false = L.0.0 in
+    let on : r.eos ≡ false =
+        let p : dec.br.pos ≡ D.br.pos = ap (λ b. b.pos) br_is in
+        let b : dec.br.bit_pos ≡ D.br.bit_pos = ap (λ b. b.bit_pos) br_is in
+        let e : dec.br.eos ≡ false = ap (λ b. b.eos) br_is ∙ going in
+        grind (eos_is, p, b, e, L.1, inside, longer) in
+    let new_is : new ≡ record dec { br = r } = made (omega (pos_is, inside, longer)) in
+    let new_br : new.br ≡ r = ap (λ d. d.br) new_is in
+    let same : new ≡ record D { br = new.br } = cc (new_is, new_br, dec_is, ap (λ d. record d { br = r }) dec_is) in
+    let reader : over new.br S.d ≡ over D.br S.d =
+        ap (λ b. over b S.d) new_br ∙ ap (λ b. over b S.d) r_is
+        ∙ ap (λ b. record (over b S.d) { eos = r.eos }) br_is ∙ ap (λ e. record (over D.br S.d) { eos = e }) (on ∙ sym going) in
+    let now : new.br.buf.now ≡ buf = ap (λ b. b.buf.now) new_br ∙ buf_is in
+    ( between_more S w0 ts out0 D new io out B same reader (omega (longer, ap length now)) (subst (λ b. Way b S.d) (sym now) way), now )
