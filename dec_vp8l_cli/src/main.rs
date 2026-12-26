@@ -36,8 +36,8 @@
 //! decoder gets the bytes that libwebp gives it and corrupted files fail the same way:
 //! `ref_decode still` calls `WebPGetFeatures` (no `headers`), then `WebPDecode`, which calls
 //! `GetFeatures` again and `DecodeInto`, which parses with `have_all_data = 1` and gives the
-//! lossless decoder the bytes from the start of the VP8L payload to the end of the input
-//! (`io.data = headers.data + headers.offset`), not only the chunk.
+//! lossless decoder the payload of the VP8L chunk (`io.data_size = headers.compressed_size`), or
+//! what there is of it.
 
 use dec_common::{webp_io_init_from_options, VP8Io, VP8StatusCode, WebPCspMode, WebPDecBuffer};
 use dec_vp8l::{
@@ -75,6 +75,8 @@ struct Parsed {
     has_animation: bool,
     /// `headers->offset`, if the C fills `headers`.
     offset: Option<usize>,
+    /// `headers->compressed_size`.
+    compressed_size: usize,
     /// The parse reached a lossy bitstream ("VP8 " chunk or raw data that is not VP8L), which
     /// this program does not read: the start of that bitstream in the file. The fields above
     /// mean nothing then.
@@ -94,6 +96,7 @@ fn parse_headers_internal(file: &[u8], with_headers: bool) -> Parsed {
         height: 0,
         has_animation: false,
         offset: None,
+        compressed_size: 0,
         lossy: None,
         canvas: None,
         alpha: None,
@@ -330,6 +333,7 @@ fn parse_headers_internal(file: &[u8], with_headers: bool) -> Parsed {
         }
         if with_headers {
             out.offset = Some(pos);
+            out.compressed_size = compressed_size;
         }
         status = VP8StatusCode::Ok;
     }
@@ -378,8 +382,8 @@ fn decode_still(file: &[u8], colorspace: WebPCspMode) -> (&'static str, Vec<u8>)
     let offset = parsed.offset.unwrap();
 
     let mut io = VP8Io::new();
-    // io.data = headers.data + headers.offset; io.data_size = headers.data_size - headers.offset;
-    let data = &file[offset..];
+    // io.data = headers.data + headers.offset; io.data_size = headers.compressed_size;
+    let data = &file[offset..file.len().min(offset.saturating_add(parsed.compressed_size))];
     let mut dec = VP8LDecoder::new();
     if !vp8l_decode_header(&mut dec, data, &mut io) {
         return ("header", err(dec.status)); // An error occurred. Grab error status.

@@ -461,7 +461,8 @@ fn decode_yuv(
     let headers = parsed.headers.unwrap();
 
     let mut io = VP8Io::new();
-    let data = &file[headers.offset..];
+    // io.data_size = headers.compressed_size, which can be more than there is
+    let data = &file[headers.offset..file.len().min(headers.offset.saturating_add(headers.compressed_size))];
     let mut dec = VP8Decoder::new();
     dec.alpha_data = match headers.alpha {
         Some((start, size)) if with_alpha => Some(&file[start..start + size]),
