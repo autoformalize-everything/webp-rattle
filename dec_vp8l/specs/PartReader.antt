@@ -1,0 +1,158 @@
+-- The reads of the lossless decoder, with the end `e` (in bits) of the data that have come. For a reader over the whole
+-- file `e` is the file's end; for one over a part it is the part's, and the contract holds unless the read went past it.
+
+from Rattle.dec_vp8l.specs.Copy use PrefixRead, prefix_read
+from Rattle.dec_vp8l.specs.PartSymbol use LooksAt, SameWindow, looks_over, symbol_over
+from Rattle.dec_vp8l.specs.Symbol use Refers, SymbolReadAt, decode_span, symbol_fits
+from Rattle.utils_vp8l.specs.BitReader use Filled, Loaded, Room, position
+from Rattle.utils_vp8l.specs.Part use Begins, Spent, begins_length, over, over_loaded, part_bits
+from Rattle.utils_vp8l.types use bit_reader_utils-VP8LBitReader as BitReader
+from Rattle.utils_vp8l.types use huffman_utils-HTreeRef as HTreeRef, huffman_utils-HuffmanTables as HuffmanTables
+from Rattle.webp_lemmas.specs.BitLaws use Bytes
+from Rattle.webp_spec.specs.Bits use read_bits, read_bits_val
+from Rattle.webp_spec.specs.Lossless use prefix_value_minus_one, spec_prims
+from Rattle.webp_spec.specs.Prefix use Code, build
+from RattleGenerated.Prelude use
+    List, Some, false, inl, inr, length, refl, true, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- `Room`, where the data end at bit `e`.
+abbrev pub RoomTo : ℕ → BitReader → ℕ → Type 0
+RoomTo e br n = (br.bit_pos + n ≤ 64) ⊎ (e ≤ 8 * br.pos)
+
+pub to_less : (e : ℕ) (br : BitReader) (n m : ℕ) → RoomTo e br n → m ≤ n → RoomTo e br m
+to_less e br n m room le = elim room [ inl fits ↦ inl (omega (fits, le)) | inr at_end ↦ inr at_end ]
+
+pub room_to : (br : BitReader) (n : ℕ) → Room br n → RoomTo (8 * length br.buf.now) br n
+room_to br n room = elim room [ inl fits ↦ inl fits | inr at_end ↦ inr (omega (at_end)) ]
+
+pub to_room : (br : BitReader) (n : ℕ) → br.pos ≤ length br.buf.now → RoomTo (8 * length br.buf.now) br n → Room br n
+to_room br n inside room = elim room [ inl fits ↦ inl fits | inr at_end ↦ inr (omega (at_end, inside)) ]
+
+-- The reader has not gone past bit `e`.
+abbrev pub Fresh : ℕ → BitReader → Type 0
+Fresh e br = (br.eos ≡ false) × (8 * br.pos + br.bit_pos ≤ e + 64)
+
+-- ---- `ReadSymbol`
+
+abbrev pub SymbolTo : ℕ → HuffmanTables → HTreeRef → BitReader → BitReader → ℕ → Type 0
+SymbolTo e tables htree old new result =
+    Loaded old → (n : ℕ) → RoomTo e old n → 15 ≤ n → (lens : List ℕ) (code : Code) → Refers tables htree 8 lens
+    → build old.buf.now lens ≡ Some code → (s q : ℕ) → code.decode (position old) ≡ Some (s, q)
+    → (result ≡ s) × (position new ≡ q) × Loaded new × (new.buf.now ≡ old.buf.now) × RoomTo e new (n - 15)
+
+-- Once the codeword is in the window, the contract gives the rest.
+symbol_in : (e : ℕ) (tables : HuffmanTables) (htree : HTreeRef) (old new : BitReader) (result n : ℕ)
+    → SymbolReadAt tables htree old new result → SameWindow old new → Loaded old → RoomTo e old n → 15 ≤ n
+    → (lens : List ℕ) (code : Code) → Refers tables htree 8 lens → build old.buf.now lens ≡ Some code
+    → (s q : ℕ) → code.decode (position old) ≡ Some (s, q) → old.bit_pos + (q - position old) ≤ 64
+    → (result ≡ s) × (position new ≡ q) × Loaded new × (new.buf.now ≡ old.buf.now) × RoomTo e new (n - 15)
+symbol_in e tables htree old new result n read W L room wide lens code R built s q decoded fits =
+    let got = read L lens code R built s q decoded fits in
+    let span = decode_span old.buf.now lens code built (position old) s q decoded in
+    ( got.0, got.1, got.2.0, got.2.2
+    , elim room [
+        inl r ↦ inl (omega (r, wide, W.2, got.1, span.1, span.0))
+      | inr at_end ↦ inr (omega (at_end, W.2))
+      ] )
+
+pub symbol_whole : (tables : HuffmanTables) (htree : HTreeRef) (old new : BitReader) (result : ℕ)
+    → SymbolReadAt tables htree old new result → SameWindow old new
+    → SymbolTo (8 * length old.buf.now) tables htree old new result
+symbol_whole tables htree old new result read W L n room wide lens code R built s q decoded =
+    symbol_in (8 * length old.buf.now) tables htree old new result n read W L room wide lens code R built s q decoded
+      (symbol_fits old n L (to_room old n L.0.1 room) wide lens code built s q decoded)
+
+pub symbol_part : (e : ℕ) (tables : HuffmanTables) (htree : HTreeRef) (old new : BitReader) (result : ℕ) (d : List ℕ)
+    → LooksAt tables htree old new result → SameWindow old new → Bytes d → 8 ≤ length d → Fresh e new
+    → SymbolTo e tables htree (over old d) (over new d) result
+symbol_part e tables htree old new result d K W bytes long F L n room wide lens code R built s q decoded =
+    let o = over old d in
+    let cases : (o.bit_pos + (q - position o) ≤ 64) ⊎ (64 < o.bit_pos + (q - position o)) = omega in
+    let fits : o.bit_pos + (q - position o) ≤ 64 =
+        elim cases [
+          inl small ↦ small
+        | inr big ↦
+            let far = looks_over R.0.start htree.offset o (over new d) result (K R.0 R.1) bytes L long lens code R.2 built
+                s q decoded big in
+            let span = decode_span d lens code built (position o) s q decoded in
+            elim room [
+              inl r ↦ omega (r, wide, span.1, span.0)
+            | inr at_end ↦ absurd (omega (at_end, F.1, far, W.2))
+            ]
+        ] in
+    symbol_in e tables htree o (over new d) result n (symbol_over tables htree old new result d K W bytes)
+      (W.0, W.1, W.2, refl) L room wide lens code R built s q decoded fits
+
+-- ---- `VP8LFillBitWindow`
+
+abbrev pub FilledTo : ℕ → BitReader → BitReader → Type 0
+FilledTo e old new =
+    Loaded new × (position new ≡ position old) × (new.buf.now ≡ old.buf.now) × RoomTo e new 32
+
+pub filled_whole : (old new : BitReader) → Filled old new → FilledTo (8 * length old.buf.now) old new
+filled_whole old new F =
+    (F.0, F.1, F.2, subst (λ b. RoomTo (8 * length b) new 32) F.2 (room_to new 32 F.3))
+
+pub filled_part : (old new : BitReader) (d : List ℕ) → Begins old.buf.now d → 8 ≤ length old.buf.now → Filled old new
+    → FilledTo (8 * length old.buf.now) (over old d) (over new d)
+filled_part old new d B long F =
+    let whole = filled_whole old new F in
+    ( over_loaded new d (subst (λ b. Begins b d) (sym F.2) B) (omega (long, ap length F.2)) F.0
+    , F.1, refl, whole.3 )
+
+-- ---- `GetCopyDistance`, `GetCopyLength`
+
+abbrev pub PrefixTo : ℕ → ℕ → BitReader → BitReader → ℕ → Type 0
+PrefixTo e ps old new result =
+    Loaded old → (n : ℕ) → RoomTo e old n → (ps - 2) / 2 ≤ n → n ≤ 56 → ps ≤ 51
+    → (v q : ℕ) → prefix_value_minus_one spec_prims old.buf.now ps (position old) ≡ Some (v, q)
+    → (result ≡ v + 1) × (position new ≡ q) × Loaded new × (new.buf.now ≡ old.buf.now)
+      × RoomTo e new (n - (ps - 2) / 2)
+
+-- Going past the data is told.
+abbrev pub PrefixTells : ℕ → BitReader → BitReader → Type 0
+PrefixTells ps old new = 4 ≤ ps → Spent old ((ps - 2) / 2) → new.eos ≡ true
+
+pub prefix_whole : (ps : ℕ) (old new : BitReader) (result : ℕ) → PrefixRead ps old new result
+    → PrefixTo (8 * length old.buf.now) ps old new result
+prefix_whole ps old new result read L n room le n56 fits v q given =
+    let got = read L n (to_room old n L.0.1 room) le n56 fits v q given in
+    ( got.0, got.1, got.2, got.3
+    , subst (λ b. RoomTo (8 * length b) new (n - (ps - 2) / 2)) got.3 (room_to new (n - (ps - 2) / 2) got.4) )
+
+-- The specification reads the same from the part, where the part has the bits.
+prefix_same : (t d : List ℕ) → Begins t d → (ps at : ℕ) → (4 ≤ ps → at + (ps - 2) / 2 ≤ 8 * length t)
+    → prefix_value_minus_one spec_prims d ps at ≡ prefix_value_minus_one spec_prims t ps at
+unfolding prefix_value_minus_one
+prefix_same t d B ps at inside =
+    let more = begins_length t d B in
+    let cases : (ps < 4) ⊎ (4 ≤ ps) = omega in
+    elim cases [
+      inl small ↦ grind (small)
+    | inr large ↦
+        let k = (ps - 2) / 2 in
+        let here = inside large in
+        let bits : read_bits d at k ≡ read_bits t at k =
+            let v : read_bits_val t at k ≡ read_bits_val d at k = part_bits t d B k at here in
+            grind (v, here, more) in
+        grind (bits, large)
+    ]
+
+pub prefix_part : (ps : ℕ) (old new : BitReader) (result : ℕ) (d : List ℕ) → Begins old.buf.now d → 8 ≤ length old.buf.now
+    → Loaded old → PrefixRead ps old new result → PrefixTells ps old new → Fresh (8 * length old.buf.now) new
+    → PrefixTo (8 * length old.buf.now) ps (over old d) (over new d) result
+prefix_part ps old new result d B long Lt read tells F L n room le n56 fits v q given =
+    let t = old.buf.now in
+    let at = position old in
+    let inside : 4 ≤ ps → at + (ps - 2) / 2 ≤ 8 * length t = λ large.
+        let cases : (at + (ps - 2) / 2 ≤ 8 * length t) ⊎ (8 * length t < at + (ps - 2) / 2) = omega in
+        elim cases [
+          inl small ↦ small
+        | inr far ↦ absurd (cc (sym F.0 ∙ tells large (inr (omega (far, Lt.0.2 long)))))
+        ] in
+    let got = read Lt n (to_room old n Lt.0.1 room) le n56 fits v q (sym (prefix_same t d B ps at inside) ∙ given) in
+    ( got.0, got.1
+    , over_loaded new d (subst (λ b. Begins b d) (sym got.3) B) (omega (long, ap length got.3)) got.2
+    , refl
+    , subst (λ b. RoomTo (8 * length b) new (n - (ps - 2) / 2)) got.3 (room_to new (n - (ps - 2) / 2) got.4) )
