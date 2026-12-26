@@ -1,0 +1,85 @@
+-- `ParseHeadersInternal` and `WebPParseHeaders` on the first part `t` of a file `F` that is a lossless still image.
+
+from RattleOwnership.References use MutValue
+from Rattle.dec_common.types use VP8StatusCode
+from Rattle.dec_vp8l.specs.Header use InfoGot
+from Rattle.dec_webp.types use webp_dec-WebPBitstreamFeatures as Features, webp_dec-WebPHeaderStructure as Headers
+from Rattle.dec_webp.specs.Bitstream use LosslessHead, front_byte, front_length, read_header_same, same_bits
+from Rattle.dec_webp.specs.Headers use CanvasOf, HeadersOf, Returned, bool_clash, ok_not_short
+from Rattle.dec_webp.specs.Opening use FitsCanvas, payload_is
+from Rattle.dec_webp.specs.PartHeaders use Short
+from Rattle.utils_vp8l.specs.Part use Begins
+from Rattle.webp_spec.specs.Bits use VP8L, byte
+from Rattle.webp_spec.specs.Container use Chunk, Demux, Layout, VP8XInfo
+from Rattle.webp_spec.specs.Decode use payload
+from Rattle.webp_spec.specs.Lossless use read_header_only, run
+from native.List use elements, get_or, get_or-append, lengths
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, drop, false, inl, inr, length, refl, take, true, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- `F` is a still image with a 'VP8L' chunk, whose header the specification reads.
+abbrev pub LessStill : List ℕ → Option VP8XInfo → Option Chunk → Chunk → (w h : ℕ) → Bool → Type 0
+LessStill F vp8x alph bits w h a =
+    Demux F (Layout.still vp8x alph bits) × (bits.tag ≡ VP8L) × LosslessHead (payload F bits) w h a × FitsCanvas vp8x w h
+
+-- More data are needed; or the headers are read, and they are those of the whole file.
+abbrev pub HeadersPart : List ℕ → Headers → VP8StatusCode → Type 0
+HeadersPart t new r =
+    (F : List ℕ) → Begins t F → (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk) (w h : ℕ) (a : Bool)
+    → LessStill F vp8x alph bits w h a → Short r ⊎ ((r ≡ VP8StatusCode.Ok) × HeadersOf F alph bits new)
+
+abbrev pub PartFound : List ℕ → Option (MutValue Headers) → Features → Features → VP8StatusCode → Type 0
+PartFound t headers fo fn r =
+    (hh : MutValue Headers) → headers ≡ Some hh → hh.old.have_all_data ≡ false → fo.has_animation ≡ false
+    → (F : List ℕ) → Begins t F → (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk) (w h : ℕ) (a : Bool)
+    → LessStill F vp8x alph bits w h a
+    → (fn.has_animation ≡ false) × (Short r ⊎ ((r ≡ VP8StatusCode.Ok) × HeadersOf F alph bits hh.new))
+
+-- `ReturnWidthHeight` with a header structure given.
+pub waits : {found null alpha : Bool} {w h : ℕ} {old new : Features} {r : VP8StatusCode} {st : VP8StatusCode}
+    → Returned st found null alpha w h old new r → Short st → null ≡ false → Short r × (new ≡ old)
+waits {found} {null} {alpha} {w} {h} {old} {new} {r} {st} R s nn =
+    let R1 = R.1 (λ rep. elim rep [ inl e ↦ ok_not_short (sym s ∙ e) | inr x ↦ bool_clash null x.2 nn ]) in
+    (R1.0 ∙ s, R1.1)
+
+-- The five bytes of the header are there: `VP8LGetInfo` reads the header of the whole.
+header_first : (d e : List ℕ) (r : ℕ × ℕ × Bool) → 5 ≤ length d → 5 ≤ length e → ((i : ℕ) → i < 5 → byte d i ≡ byte e i)
+    → read_header_only d ≡ Some r → read_header_only e ≡ Some r
+unfolding read_header_only
+header_first d e r ld le same given =
+    let eq = read_header_same d e (omega (ld)) (omega (le)) (λ p n h. same_bits d e p n (λ i lt. same i (omega (lt, h)))) in
+    ap (λ o. run (λ _. o) 0) eq ∙ given
+
+drop_byte : (p : ℕ) (l : List ℕ) (i : ℕ) → byte (drop p l) i ≡ byte l (p + i)
+drop_byte p l i = grind (elements)
+
+pub part_info : (t F : List ℕ) → Begins t F → (bits : Chunk) (p w h : ℕ) (a : Bool) → p ≡ bits.off
+    → p + bits.size ≤ length F → 5 ≤ bits.size → 5 ≤ length t - p → LosslessHead (payload F bits) w h a
+    → (e : List ℕ) → e ≡ drop p t → (got : Option (ℕ × ℕ × Bool)) → InfoGot e got → got ≡ Some (w, h, a)
+part_info t F B bits p w h a at fits five here hd e ee got gi =
+    let pay = take bits.size (drop p F) in
+    let hd' : LosslessHead pay w h a = subst (λ l. LosslessHead l w h a) (payload_is F bits p at) hd in
+    let lp : length pay ≡ bits.size = front_length bits.size (drop p F) (let r : length (drop p F) ≡ length F - p = grind (lengths) in omega (r, fits)) in
+    let lt : length (drop p t) ≡ length t - p = grind (lengths) in
+    let same : (i : ℕ) → i < 5 → byte pay i ≡ byte (drop p t) i =
+        λ i l5.
+          front_byte bits.size (drop p F) i (omega (l5, five)) ∙ drop_byte p F i
+          ∙ ap (λ x. byte x (p + i)) B.1 ∙ get_or-append t B.0 0 (p + i) (omega (l5, here))
+          ∙ sym (drop_byte p t i) in
+    subst (λ x. InfoGot x got) ee gi (w, h, a)
+      (header_first pay (drop p t) (w, h, a) (omega (lp, five)) (omega (lt, here)) same hd')
+
+pub less_len : (F : List ℕ) (bits : Chunk) {p : ℕ} → p ≡ bits.off → p + bits.size ≤ length F
+    → length (payload F bits) ≡ bits.size
+less_len F bits {p} at fits =
+    let r : length (drop p F) ≡ length F - p = grind (lengths) in
+    ap length (payload_is F bits p at) ∙ front_length bits.size (drop p F) (omega (r, fits))
+
+pub canvas_is : (vp8x : Option VP8XInfo) {found : Bool} {cw ch w h : ℕ} → CanvasOf vp8x found cw ch → FitsCanvas vp8x w h
+    → (vp8x ≡ None → found ≡ false) → found ≡ true → (cw ≡ w) × (ch ≡ h)
+canvas_is None {found} c fits none ft = absurd (bool_clash found ft (none refl))
+canvas_is (Some x) c fits none ft =
+    let z = c x refl in
+    let f = fits x refl in
+    (z.1 ∙ sym f.0, z.2 ∙ sym f.1)

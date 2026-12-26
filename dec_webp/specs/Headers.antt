@@ -12,6 +12,7 @@ from Rattle.dec_common.types use VP8StatusCode
 from Rattle.dec_webp.specs.Bytes use le32_bytes
 from Rattle.dec_webp.specs.Chunks use
     Walk, alpha_len, alpha_off, chunk_at, next_at, or_before, scan, scan_still, seq_head, seq_le, walk_room
+from Rattle.utils_vp8l.specs.Part use Begins
 from Rattle.dec_webp.specs.Optional use NoBits, ParsesOptional, ParsesRawHeader, ParsesVp8Header, RunsOut
 from Rattle.dec_webp.specs.Riff use ParsesRiff, ParsesVp8x, RiffAt, SkipsRiff, SkipsVp8x, Vp8xAt
 from Rattle.dec_webp.types use
@@ -349,9 +350,16 @@ abbrev pub RawA : List ℕ → ℕ → ℕ → Bool → ℕ → Type 0
 RawA d p S found flags =
     (q : ℕ) (alph : Option Chunk) → RawAt d q alph → (p ≡ 0) × (S ≡ 0) × (found ≡ false) × (flags ≡ 0)
 
-abbrev pub AfterVp8x : List ℕ → ℕ → ℕ → Bool → ℕ → ℕ → ℕ → Option (MutValue Headers) → Type 0
-AfterVp8x d p S found cw ch flags headers =
+-- The same of the first part `t` of a file `F` that is a still image: the stage holds of `F`.
+abbrev pub PartA : List ℕ → Bool → ℕ → ℕ → Bool → ℕ → ℕ → ℕ → Type 0
+PartA t all p S found cw ch flags =
+    all ≡ false → (F : List ℕ) → Begins t F → (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk)
+    → Facts F (Layout.still vp8x alph bits) → StillA F vp8x alph bits p S found cw ch flags
+
+abbrev pub AfterVp8x : List ℕ → Bool → ℕ → ℕ → Bool → ℕ → ℕ → ℕ → Option (MutValue Headers) → Type 0
+AfterVp8x d all p S found cw ch flags headers =
     ((L : Layout) → Facts d L → StageA d L p S found cw ch flags headers) × RawA d p S found flags
+    × PartA d all p S found cw ch flags
 
 riff_of : {d : List ℕ} (L : Layout) → Facts d L → RiffAt d 0
 riff_of (Layout.still vp8x alph bits) fx = fx.0
@@ -521,9 +529,15 @@ RawB d p S found alpha asize anim al =
     → (p ≡ q) × (S ≡ 0) × (found ≡ false) × (alpha ≡ alpha_off alph) × (asize ≡ alpha_len alph) × (anim ≡ false)
       × (al ≡ false)
 
-abbrev pub AtBits : List ℕ → ℕ → ℕ → Bool → ℕ → ℕ → Option ℕ → ℕ → Features → Option (MutValue Headers) → Type 0
-AtBits d p S found cw ch alpha asize f headers =
+abbrev pub PartB : List ℕ → Bool → ℕ → ℕ → Bool → ℕ → ℕ → Option ℕ → ℕ → Features → Type 0
+PartB t all p S found cw ch alpha asize f =
+    all ≡ false → (F : List ℕ) → Begins t F → (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk)
+    → Facts F (Layout.still vp8x alph bits) → StillB F vp8x alph bits p S found cw ch alpha asize f
+
+abbrev pub AtBits : List ℕ → Bool → ℕ → ℕ → Bool → ℕ → ℕ → Option ℕ → ℕ → Features → Option (MutValue Headers) → Type 0
+AtBits d all p S found cw ch alpha asize f headers =
     ((L : Layout) → Facts d L → StageB d L p S found cw ch alpha asize f headers) × RawB d p S found alpha asize f.has_animation f.has_alpha
+    × PartB d all p S found cw ch alpha asize f
 
 -- For an animation the call of `ParseOptionalChunks` does not succeed.
 pub anim_runs_out : {d : List ℕ} {x : VP8XInfo} {p S cw ch flags : ℕ} {found : Bool} {r : VP8StatusCode}
@@ -546,6 +560,18 @@ still_simple : {d : List ℕ} {vp8x : Option VP8XInfo} {alph : Option Chunk} {bi
 still_simple {d} {vp8x} {alph} {bits} {p} {S} {cw} {ch} {flags} {found} a e =
     elim a.7 [ inl s ↦ s.2 | inr x ↦ absurd (none-ne-some _ (sym e ∙ x.0.3)) ]
 
+-- After `ParseOptionalChunks`, a still image.
+pub still_taken : {d : List ℕ} {vp8x : Option VP8XInfo} {alph : Option Chunk} {bits : Chunk}
+    {p S cw ch flags asize p' : ℕ} {found : Bool} {alpha : Option ℕ} {r : VP8StatusCode} (f : Features)
+    → StillA d vp8x alph bits p S found cw ch flags
+    → f.has_animation ≡ not (eqb (bit_and flags 2) 0) → f.has_alpha ≡ not (eqb (bit_and flags 16) 0)
+    → (found ≡ true) ⊎ (ltb 0 S ≡ false) → ParsesOptional d p S alpha asize p' r
+    → StillB d vp8x alph bits p' S found cw ch alpha asize f
+still_taken {d} {vp8x} {alph} {bits} {p} {S} {cw} {ch} {flags} {asize} {p'} {found} {alpha} {r} f a e1 e2 took po =
+    let o = po alph bits a.1 a.2 (still_walk a took) in
+    ( a.0, a.1, a.2, a.4, e1 ∙ zero_test (bit_and flags 2) a.5, e2 ∙ a.6, o.1, omega (o.4), o.6, o.5, o.2, o.3
+    , still_simple a )
+
 -- After `ParseOptionalChunks`.
 pub stage_b_taken : {d : List ℕ} {p S cw ch flags asize p' : ℕ} {found : Bool} {alpha : Option ℕ}
     {headers : Option (MutValue Headers)} {r : VP8StatusCode} (L : Layout) (f : Features)
@@ -554,10 +580,7 @@ pub stage_b_taken : {d : List ℕ} {p S cw ch flags asize p' : ℕ} {found : Boo
     → (found ≡ true) ⊎ (ltb 0 S ≡ false) → ParsesOptional d p S alpha asize p' r → RunsOut d p S r
     → r ≡ VP8StatusCode.Ok → StageB d L p' S found cw ch alpha asize f headers
 stage_b_taken {d} {p} {S} {cw} {ch} {flags} {asize} {p'} {found} {alpha} {headers} {r}
-    (Layout.still vp8x alph bits) f a e1 e2 took po out ok =
-    let o = po alph bits a.1 a.2 (still_walk a took) in
-    ( a.0, a.1, a.2, a.4, e1 ∙ zero_test (bit_and flags 2) a.5, e2 ∙ a.6, o.1, omega (o.4), o.6, o.5, o.2, o.3
-    , still_simple a )
+    (Layout.still vp8x alph bits) f a e1 e2 took po out ok = still_taken f a e1 e2 took po
 stage_b_taken {d} {p} {S} {cw} {ch} {flags} {asize} {p'} {found} {alpha} {headers} {r}
     (Layout.animated x bg loops frames) f a e1 e2 took po out ok = absurd (anim_fails a.1 out ok)
 
@@ -654,10 +677,16 @@ RawC d p found csize lossless alpha asize anim al =
     → (p ≡ q + 8) × (found ≡ false) × (csize ≡ u32 d (q + 4)) × (lossless ≡ eqb (u32 d q) VP8L)
       × (alpha ≡ alpha_off alph) × (asize ≡ alpha_len alph) × (anim ≡ false) × (al ≡ false)
 
-abbrev pub AtBitstream : List ℕ → ℕ → Bool → ℕ → ℕ → Headers → Features → Option (MutValue Headers) → Type 0
-AtBitstream d p found cw ch h f headers =
+abbrev pub PartC : List ℕ → Bool → ℕ → Bool → ℕ → ℕ → Headers → Features → Type 0
+PartC t all p found cw ch h f =
+    all ≡ false → (F : List ℕ) → Begins t F → (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk)
+    → Facts F (Layout.still vp8x alph bits) → StillC F vp8x alph bits p found cw ch h f
+
+abbrev pub AtBitstream : List ℕ → Bool → ℕ → Bool → ℕ → ℕ → Headers → Features → Option (MutValue Headers) → Type 0
+AtBitstream d all p found cw ch h f headers =
     ((L : Layout) → Facts d L → StageC d L p found cw ch h f headers) 
     × RawC d p found h.compressed_size h.is_lossless h.alpha_data h.alpha_data_size f.has_animation f.has_alpha
+    × PartC d all p found cw ch h f
 
 pub stage_c : {d : List ℕ} {p S cw ch asize p' csize : ℕ} {found lossless : Bool} {alpha : Option ℕ}
     {headers : Option (MutValue Headers)} {fb : Features} {r : VP8StatusCode} (L : Layout) (h : Headers)
