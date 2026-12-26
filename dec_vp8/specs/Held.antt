@@ -1,0 +1,187 @@
+-- What `vp8_decode_part` does to the frame that all its calls decode together (`Trail`): it goes on with it, it
+-- waits, or it stops where the decoder with the whole partitions stops too.
+
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_other, at_set_same, same_elements, same_or_not
+from Rattle.dec_common.types use VP8Io, VP8StatusCode
+from Rattle.utils_vp8.types use bit_reader_utils-VP8BitReader as VP8BitReader
+from Rattle.webp_lemmas.specs.BitLaws use Bytes
+from Rattle.dec_vp8.specs.FrameRows use FrameStops, ModesRead, RanRows, next_col, part_of
+from Rattle.dec_vp8.specs.LiftedMb use MbGave, Wholes, lift
+from Rattle.dec_vp8.specs.LoopRow use PutsRel
+from Rattle.dec_vp8.specs.Trail use
+    Stock, Trail, stock_goes, trail_end, trail_mb, trail_modes, trail_row, trail_waits
+from Rattle.dec_vp8.specs.MbInfo use scanline_begun
+from Rattle.dec_vp8.specs.NoPanic use SoundAt
+from Rattle.dec_vp8.specs.SafeFrame use row_only
+from Rattle.dec_vp8.specs.WorkBuffer use ProcessesRow, TypedRow
+from Rattle.dec_vp8.types use vp8i_dec-VP8Decoder as VP8Decoder, vp8i_dec-VP8MB as VP8MB
+from Prim.Native.Nat use suc
+from native.List use get_elem?, length-set, set
+from std.Path use ap, subst, sym, ◌∙◌
+from RattleGenerated.Prelude use
+    Bool, List, Some, false, inl, inr, length, refl, true, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+
+-- `d` is on its way through the frame that began with `d0`, `io0` and `h0`.
+pub record Held {S : Type 0} (Puts : PutsRel S) (Fs : Wholes) (whole : ℕ) (d0 : VP8Decoder) (io0 : VP8Io) (h0 : S)
+    (d : VP8Decoder) (io : VP8Io) (h : S) (modes : ℕ) : Type 0 where
+  pub trail : Trail Puts d0 io0 h0 (lift Fs d) io h modes
+  pub stock : Stock Fs whole d.num_parts_minus_one d.parts
+  pub within : modes ≤ d.br_mb_y
+  pub upto : d.mb_y ≤ d.br_mb_y
+  pub rows : d.br_mb_y ≡ d0.br_mb_y
+
+-- `MAX_MB_SIZE`: more than that was there for a macroblock, and it was not enough.
+pub record TooMuch {S : Type 0} (Puts : PutsRel S) (Fs : Wholes) (whole : ℕ) (d0 : VP8Decoder) (io0 : VP8Io) (h0 : S) : Type 0 where
+  pub d : VP8Decoder
+  pub m : VP8Decoder
+  pub io : VP8Io
+  pub h : S
+  pub held : Held Puts Fs whole d0 io0 h0 d io h (d.mb_y + 1)
+  pub only : d.num_parts_minus_one ≡ 0
+  pub gave : MbGave false 0 d m
+  pub br : VP8BitReader
+  pub reader : get_elem? d.parts 0 ≡ Some br
+  pub used : ℕ
+  pub used_is : ((d.mb_x ≡ 0) × (d.mb_y ≡ 0) × (used ≡ 0)) ⊎ (used ≡ br.pos)
+  pub much : 4096 < length br.buf.now - used
+
+pub record PartEnds {S : Type 0} (Puts : PutsRel S) (Fs : Wholes) (whole : ℕ) (d0 : VP8Decoder) (io0 : VP8Io) (h0 : S)
+    (d : VP8Decoder) (io : VP8Io) (h : S) (modes : ℕ) (more : Bool) (result : VP8StatusCode) : Type 0 where
+  pub done : result ≡ VP8StatusCode.Ok → RanRows Puts d0.br_mb_y d0 (lift Fs d) io0 io h0 h
+  pub waits : result ≡ VP8StatusCode.Suspended → Held Puts Fs whole d0 io0 h0 d io h modes
+  pub stops : result ≢ VP8StatusCode.Ok → result ≢ VP8StatusCode.Suspended
+      → FrameStops Puts d0 io0 h0 h ⊎ ((more ≡ true) × TooMuch Puts Fs whole d0 io0 h0)
+
+-- The first `whole` partitions are all there; without `more` all are.
+abbrev pub Supplied : (Fs : Wholes) (whole last : ℕ) (more : Bool) → Type 0
+Supplied Fs whole last more = ((i : ℕ) → Bytes (Fs i)) × (last ≤ whole) × (more ≡ false → last < whole)
+
+abbrev pub GoesOn : {S : Type 0} (Puts : PutsRel S) (d d' : VP8Decoder) (io io' : VP8Io) (h h' : S) (modes modes' : ℕ) (more : Bool)
+    (result : VP8StatusCode) → Type 0
+GoesOn {S} Puts d d' io io' h h' modes modes' more result =
+    (Fs : Wholes) (whole : ℕ) (d0 : VP8Decoder) (io0 : VP8Io) (h0 : S)
+    → Supplied Fs whole d.num_parts_minus_one more → Held Puts Fs whole d0 io0 h0 d io h modes
+    → PartEnds Puts Fs whole d0 io0 h0 d' io' h' modes' more result
+
+-- `RestoreContext`: with the reader and the two entries put back, the lists are the ones from before.
+pub put_back : {A : Type 0} (old mid : List A) (t : ℕ) (v : A) → length mid ≡ length old
+    → ((j : ℕ) → j ≢ t → get_elem? mid j ≡ get_elem? old j) → get_elem? old t ≡ Some v → set mid t v ≡ old
+put_back old mid t v long others at =
+    same_elements (set mid t v) old
+      (λ i. elim (same_or_not i t) [
+          inl e ↦ ap (λ k. get_elem? (set mid t v) k) e ∙ at_set_same mid t v (omega (long, at_bound old t at)) ∙ sym at ∙ ap (λ k. get_elem? old k) (sym e)
+        | inr other ↦ at_set_other mid t i v other ∙ others i other
+        ])
+
+pub put_back2 : {A : Type 0} (old mid : List A) (t : ℕ) (u v : A) → length mid ≡ length old
+    → ((j : ℕ) → j ≢ 0 → j ≢ suc t → get_elem? mid j ≡ get_elem? old j) → get_elem? old 0 ≡ Some u → get_elem? old (suc t) ≡ Some v
+    → set (set mid 0 u) (suc t) v ≡ old
+put_back2 old mid t u v long others at0 at1 =
+    put_back old (set mid 0 u) (suc t) v (length-set mid 0 u ∙ long)
+      (λ j other. elim (same_or_not j 0) [
+          inl e ↦ ap (λ k. get_elem? (set mid 0 u) k) e ∙ at_set_same mid 0 u (omega (long, at_bound old 0 at0)) ∙ sym at0
+                    ∙ ap (λ k. get_elem? old k) (sym e)
+        | inr far ↦ at_set_other mid 0 j u far ∙ others j far other
+        ])
+      at1
+
+-- ---- The steps
+
+pub held_at : {S : Type 0} (Puts : PutsRel S) (Fs : Wholes) (whole : ℕ) (d0 : VP8Decoder) (io0 : VP8Io) (h0 : S)
+    (d d' : VP8Decoder) (io io' : VP8Io) (h h' : S) (n n' : ℕ) → d' ≡ d → io' ≡ io → h' ≡ h → n' ≡ n
+    → Held Puts Fs whole d0 io0 h0 d io h n → Held Puts Fs whole d0 io0 h0 d' io' h' n'
+held_at Puts Fs whole d0 io0 h0 d d' io io' h h' n n' a b c e H =
+    subst (λ x. Held Puts Fs whole d0 io0 h0 x io' h' n') (sym a)
+      (subst (λ x. Held Puts Fs whole d0 io0 h0 d x h' n') (sym b)
+        (subst (λ x. Held Puts Fs whole d0 io0 h0 d io x n') (sym c)
+          (subst (λ x. Held Puts Fs whole d0 io0 h0 d io h x) (sym e) H)))
+
+mod _ {S : Type 0} (Puts : PutsRel S) (Fs : Wholes) (whole : ℕ) (d0 : VP8Decoder) (io0 : VP8Io) (h0 : S) where
+
+  abbrev On : VP8Decoder → VP8Io → S → ℕ → Type 0
+  On d io h n = Held Puts Fs whole d0 io0 h0 d io h n
+
+  stock_as : (d e : VP8Decoder) → e.parts ≡ d.parts → e.num_parts_minus_one ≡ d.num_parts_minus_one
+      → Stock Fs whole d.num_parts_minus_one d.parts → Stock Fs whole e.num_parts_minus_one e.parts
+  stock_as d e a b K = subst (λ n. Stock Fs whole n e.parts) (sym b) (subst (λ l. Stock Fs whole d.num_parts_minus_one l) (sym a) K)
+
+  pub held_modes : (d b : VP8Decoder) (io : VP8Io) (h : S) (n : ℕ) → On d io h n → n ≤ d.mb_y → d.mb_y < d.br_mb_y
+      → ModesRead d b true → On b io h (b.mb_y + 1)
+  held_modes d b io h n H due more R =
+      let y : b.mb_y ≡ d.mb_y = ap (λ (x : VP8Decoder). x.mb_y) R.1 in
+      let r : b.br_mb_y ≡ d.br_mb_y = ap (λ (x : VP8Decoder). x.br_mb_y) R.1 in
+      record {
+        trail = subst (λ k. Trail Puts d0 io0 h0 (lift Fs b) io h (k + 1)) (sym y) (trail_modes Puts Fs d0 io0 h0 d b io h n H.trail due R);
+        stock = stock_as d b (ap (λ (x : VP8Decoder). x.parts) R.1) (ap (λ (x : VP8Decoder). x.num_parts_minus_one) R.1) H.stock;
+        within = omega (y, r, more); upto = omega (y, r, more); rows = r ∙ H.rows;
+      }
+
+  pub held_mb : (d m : VP8Decoder) (io : VP8Io) (h : S) (t : ℕ) → ((i : ℕ) → Bytes (Fs i)) → On d io h (d.mb_y + 1) → t ≡ part_of d
+      → t ≤ d.num_parts_minus_one → d.mb_x < d.mb_w → SoundAt m.parts t → MbGave true t d m → On (next_col m) io h (m.mb_y + 1)
+  held_mb d m io h t small H t_is le more sound D =
+      let y : m.mb_y ≡ d.mb_y = ap (λ (x : VP8Decoder). x.mb_y) D.only in
+      let r : m.br_mb_y ≡ d.br_mb_y = ap (λ (x : VP8Decoder). x.br_mb_y) D.only in
+      let n : m.num_parts_minus_one ≡ d.num_parts_minus_one = ap (λ (x : VP8Decoder). x.num_parts_minus_one) D.only in
+      record {
+        trail = trail_mb Puts Fs d0 io0 h0 d m io h t H.trail t_is more (small t) (H.stock.seen t le) sound D;
+        stock = subst (λ k. Stock Fs whole k m.parts) (sym n) (stock_goes Fs whole d.num_parts_minus_one t d m H.stock le sound D);
+        within = omega (y, r, H.within); upto = omega (y, r, H.upto); rows = r ∙ H.rows;
+      }
+
+  pub held_waits : (d m e : VP8Decoder) (io : VP8Io) (h : S) (t : ℕ) → On d io h (d.mb_y + 1) → t ≡ d.num_parts_minus_one
+      → d.mb_x < d.mb_w → MbGave false t d m → e ≡ record d { mb_data = m.mb_data; f_info = m.f_info } → On e io h (d.mb_y + 1)
+  held_waits d m e io h t H t_is more D E =
+      let y : e.mb_y ≡ d.mb_y = ap (λ (x : VP8Decoder). x.mb_y) E in
+      let r : e.br_mb_y ≡ d.br_mb_y = ap (λ (x : VP8Decoder). x.br_mb_y) E in
+      record {
+        trail = trail_waits Puts Fs d0 io0 h0 d m e io h t H.trail more D E
+                  (λ br at. H.stock.open_ br (ap (λ k. get_elem? d.parts k) (sym t_is) ∙ at));
+        stock = stock_as d e (ap (λ (x : VP8Decoder). x.parts) E) (ap (λ (x : VP8Decoder). x.num_parts_minus_one) E) H.stock;
+        within = omega (r, H.within); upto = omega (y, r, H.upto); rows = r ∙ H.rows;
+      }
+
+  pub held_row : (d a e : VP8Decoder) (io iq : VP8Io) (h hq : S) → On d io h (d.mb_y + 1) → d.mb_y < d.br_mb_y → d.mb_w ≤ d.mb_x
+      → a ≡ scanline_begun d → TypedRow a → ProcessesRow Puts a e io iq h hq true
+      → On (record e { mb_y = e.mb_y + 1 }) iq hq (d.mb_y + 1)
+  held_row d a e io iq h hq H more full scan typed P =
+      let still = row_only Puts a e io iq h hq P in
+      let y : e.mb_y ≡ a.mb_y = ap (λ (x : VP8Decoder). x.mb_y) still in
+      let y' : a.mb_y ≡ d.mb_y = ap (λ (x : VP8Decoder). x.mb_y) scan in
+      let x_is : e.mb_x ≡ a.mb_x = ap (λ (x : VP8Decoder). x.mb_x) still in
+      let r : e.br_mb_y ≡ a.br_mb_y = ap (λ (x : VP8Decoder). x.br_mb_y) still in
+      let r' : a.br_mb_y ≡ d.br_mb_y = ap (λ (x : VP8Decoder). x.br_mb_y) scan in
+      record {
+        trail = trail_row Puts Fs d0 io0 h0 d a e io iq h hq H.trail full scan typed P y x_is r;
+        stock = stock_as d (record e { mb_y = e.mb_y + 1 })
+                  (ap (λ (x : VP8Decoder). x.parts) still ∙ ap (λ (x : VP8Decoder). x.parts) scan)
+                  (ap (λ (x : VP8Decoder). x.num_parts_minus_one) still ∙ ap (λ (x : VP8Decoder). x.num_parts_minus_one) scan) H.stock;
+        within = omega (r, r', more); upto = omega (y, y', r, r', more); rows = r ∙ r' ∙ H.rows;
+      }
+
+  pub held_end : (d : VP8Decoder) (io : VP8Io) (h : S) (n : ℕ) → On d io h n → d.br_mb_y ≤ d.mb_y → RanRows Puts d0.br_mb_y d0 (lift Fs d) io0 io h0 h
+  held_end d io h n H full =
+      trail_end Puts Fs d0 io0 h0 d io h n H.trail (omega (H.within, full)) full (omega (H.upto, H.rows)) H.rows
+
+  -- ---- The three answers
+
+  pub ends_ok : (d d' : VP8Decoder) (io io' : VP8Io) (h h' : S) (n n' : ℕ) (more : Bool) (r : VP8StatusCode) → r ≡ VP8StatusCode.Ok
+      → d' ≡ d → io' ≡ io → h' ≡ h → n' ≡ n → d.br_mb_y ≤ d.mb_y → On d io h n
+      → PartEnds Puts Fs whole d0 io0 h0 d' io' h' n' more r
+  ends_ok d d' io io' h h' n n' more r ok a b c e full H =
+      let H' = held_at Puts Fs whole d0 io0 h0 d d' io io' h h' n n' a b c e H in
+      let full' : d'.br_mb_y ≤ d'.mb_y = subst (λ (x : VP8Decoder). x.br_mb_y ≤ x.mb_y) (sym a) full in
+      record {
+        done = λ _. held_end d' io' h' n' H' full';
+        waits = λ s. absurd (grind (ok, s)); stops = λ other _. absurd (other ok);
+      }
+
+  pub ends_waiting : (d' : VP8Decoder) (io' : VP8Io) (h' : S) (n' : ℕ) (more : Bool) (r : VP8StatusCode) → r ≡ VP8StatusCode.Suspended
+      → On d' io' h' n' → PartEnds Puts Fs whole d0 io0 h0 d' io' h' n' more r
+  ends_waiting d' io' h' n' more r s H =
+      record { done = λ ok. absurd (grind (ok, s)); waits = λ _. H; stops = λ _ other. absurd (other s); }
+
+  pub ends_stopped : (d' : VP8Decoder) (io' : VP8Io) (h' : S) (n' : ℕ) (more : Bool) (r : VP8StatusCode) → r ≢ VP8StatusCode.Ok
+      → r ≢ VP8StatusCode.Suspended → FrameStops Puts d0 io0 h0 h' ⊎ ((more ≡ true) × TooMuch Puts Fs whole d0 io0 h0)
+      → PartEnds Puts Fs whole d0 io0 h0 d' io' h' n' more r
+  ends_stopped d' io' h' n' more r a b X =
+      record { done = λ ok. absurd (a ok); waits = λ s. absurd (b s); stops = λ _ _. X; }
