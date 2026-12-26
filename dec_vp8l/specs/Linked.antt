@@ -42,23 +42,43 @@ pub record Job : Type 0 where
   pub io : MutValue VP8Io
   pub out : MutValue WebPDecBuffer
 
--- NAMED HYPOTHESES on the call of `DecodeImageData`, for a decoded image of `w × h` pixels: the row function is
--- `ProcessRows`; the decoder's transforms stand for `ts`, with at most one predictor; the cache is above the `cap` pixels of the window,
--- with one row of the final width in between; no row was handed on yet; `io` has the final width and no cropping; the
--- output is RGBA, and its rows do not overlap.
-abbrev pub JobGiven : (w h cap : ℕ) → Job → Decoder → RowsFunc → Type 0
-JobGiven w h cap J dec0 pf0 =
-    (pf0 ≡ RowsFunc.ProcessRows J.io J.out)
-    × (dec0.next_transform ≡ length J.ts) × ListHeld dec0.transforms h 0 J.ts J.w0 w × (preds J.ts ≤ 1) × (1 ≤ J.w0)
-    × (cap + J.w0 ≤ dec0.argb_cache) × (dec0.last_row ≡ 0) × (dec0.last_out_row ≡ 0)
-    × Uncropped J.io.old h × (J.io.old.width ≡ J.w0) × (J.io.old.crop_right ≡ J.w0)
-    × (J.out.old.colorspace ≡ WebPCspMode.Rgba) × (J.w0 * 4 ≤ J.out.old.stride)
+-- What one call of `DecodeImageData` is about, for the rows: the decoded image, the buffer at the start, and the row up
+-- to which the call decodes, and how many pixels of the buffer are the window's.
+pub record Span : Type 0 where
+  pub px : List ℕ
+  pub buf0 : List ℕ
+  pub last : ℕ
+  pub cap : ℕ
 
 -- The first `n` rows of the image `img` (`w0` pixels wide) are in the output, as r, g, b, a bytes.
 abbrev pub OutRows : (img : List ℕ) → (w0 n stride : ℕ) → (rgba : List ℕ) → Type 0
 OutRows img w0 n stride rgba =
     (y x : ℕ) → y < n → x < w0 * 4
     → get_elem? rgba (y * stride + x) ≡ Some (rgba_of (get_or img (y * w0 + x / 4) 0) (x % 4))
+
+-- The rows that the calls before handed on: `dec0.last_row` of them are in the output, and the predictor finds the row above.
+abbrev pub RowsBefore : (w h : ℕ) → Span → Job → Decoder → Type 0
+RowsBefore w h K J dec0 =
+    (dec0.last_row ≤ h) × (dec0.last_row ≤ dec0.last_pixel / w) × (dec0.last_row ≤ K.last)
+    × (1 ≤ dec0.last_row → dec0.last_row < h → Carry h J.ts K.px K.buf0 dec0.argb_cache dec0.last_row)
+    × OutRows (apply_inverse_transforms h J.ts K.px) J.w0 dec0.last_row J.out.old.stride J.out.old.rgba
+
+pub before_none : (w h : ℕ) (K : Span) (J : Job) (dec0 : Decoder) → dec0.last_row ≡ 0 → RowsBefore w h K J dec0
+before_none w h K J dec0 first =
+    ( omega (first), omega (first), omega (first), (λ some. absurd (omega (some, first)))
+    , (λ y x lt. absurd (omega (lt, first))) )
+
+-- NAMED HYPOTHESES on the call of `DecodeImageData`, for a decoded image of `w × h` pixels: the row function is
+-- `ProcessRows`; the decoder's transforms stand for `ts`, with at most one predictor; the cache is above the `K.cap` pixels
+-- of the window, with one row of the final width in between; the rows handed on before are out; `io` has the final width
+-- and no cropping; the output is RGBA, and its rows do not overlap.
+abbrev pub JobGiven : (w h : ℕ) → Span → Job → Decoder → RowsFunc → Type 0
+JobGiven w h K J dec0 pf0 =
+    (pf0 ≡ RowsFunc.ProcessRows J.io J.out)
+    × (dec0.next_transform ≡ length J.ts) × ListHeld dec0.transforms h 0 J.ts J.w0 w × (preds J.ts ≤ 1) × (1 ≤ J.w0)
+    × (K.cap + J.w0 ≤ dec0.argb_cache) × RowsBefore w h K J dec0 × (dec0.last_out_row ≡ dec0.last_row)
+    × Uncropped J.io.old h × (J.io.old.width ≡ J.w0) × (J.io.old.crop_right ≡ J.w0)
+    × (J.out.old.colorspace ≡ WebPCspMode.Rgba) × (J.w0 * 4 ≤ J.out.old.stride)
 
 -- Between two calls, with `row` the current row: `last_row` rows were handed on (`px` is the decoded image, before the
 -- transforms), the output holds these, and the predictor finds the row above. The other bytes of the output are those
@@ -74,14 +94,6 @@ Linked w h px J argb last_row last_out_row pf buf row =
     × (1 ≤ last_row → last_row < h → Carry h J.ts px buf argb last_row)
     × OutRows (apply_inverse_transforms h J.ts px) J.w0 last_row J.out.old.stride out.old.rgba
     × RestKept J.out.old.rgba out.old.rgba J.out.old.stride J.w0 last_row
-
--- What one call of `DecodeImageData` is about, for the rows: the decoded image, the buffer at the start, and the row up
--- to which the call decodes, and how many pixels of the buffer are the window's.
-pub record Span : Type 0 where
-  pub px : List ℕ
-  pub buf0 : List ℕ
-  pub last : ℕ
-  pub cap : ℕ
 
 -- The same for `ExtractAlphaRows`: the final width, the transforms, and the ALPH decoder that the caller lent.
 pub record AlphaTask : Type 0 where
@@ -125,7 +137,7 @@ CalledAlpha dec dec' row wait dat dat' pf pf' =
 
 abbrev pub Link : (w h : ℕ) → Span → Decoder → RowsFunc → Decoder → RowsFunc → (buf : List ℕ) → (row : ℕ) → Type 0
 Link w h K dec0 pf0 dec pf buf row =
-    ((J : Job) → JobGiven w h K.cap J dec0 pf0
+    ((J : Job) → JobGiven w h K J dec0 pf0
      → Linked w h K.px J dec0.argb_cache dec.last_row dec.last_out_row pf buf row × (dec.last_row ≤ K.last))
     × ((J : AlphaTask) → AlphaGiven w h K J dec0 pf0 → AlphaLinked h K J dec0.argb_cache dec.last_row pf buf row)
 
@@ -133,9 +145,11 @@ pub link_start : (w h : ℕ) (K : Span) (dec0 : Decoder) (pf0 : RowsFunc) (buf :
     → K.buf0 ≡ buf → row ≡ dec0.last_pixel / w → Link w h K dec0 pf0 dec0 pf0 buf row
 link_start w h K dec0 pf0 buf row buf_is row_is =
     ( (λ J G.
-        ( ( J.io, J.out, G.0, refl, refl, G.8, G.9, G.10, refl, refl, G.7 ∙ sym G.6, omega (G.6), omega (G.6)
-          , (λ some. absurd (omega (some, G.6))), (λ y x lt. absurd (omega (lt, G.6))), (λ k off. refl) )
-        , omega (G.6) ))
+        let B = G.6 in
+        ( ( J.io, J.out, G.0, refl, refl, G.8, G.9, G.10, refl, refl, G.7, omega (B.1, row_is), B.0
+          , subst (λ b. 1 ≤ dec0.last_row → dec0.last_row < h → Carry h J.ts K.px b dec0.argb_cache dec0.last_row) buf_is B.3
+          , B.4, (λ k off. refl) )
+        , B.2 ))
     , (λ J G.
         ( J.alph, G.0, refl, refl, refl
         , subst (λ b. AlphaIs (alpha_job h K.px J) dec0.argb_cache J.alph.old b dec0.last_row J.alph.old.min_needed_row) buf_is G.3
@@ -269,7 +283,7 @@ Flow w h K dec0 pf0 dec pf buf row i =
 -- The state of the job after one more call.
 linked_call : (w h : ℕ) (K : Span) (J : Job) (dec0 : Decoder) (pf0 : RowsFunc) (dec dec' : Decoder)
     (pf pf' : RowsFunc) (buf buf' : List ℕ) (row0 row src : ℕ) (wait : Bool)
-    → JobGiven w h K.cap J dec0 pf0 → Flow w h K dec0 pf0 dec pf buf row0 src
+    → JobGiven w h K J dec0 pf0 → Flow w h K dec0 pf0 dec pf buf row0 src
     → Linked w h K.px J dec.argb_cache dec.last_row dec.last_out_row pf buf row0
     → row0 ≤ row → row ≤ h → row * w ≤ src → CalledRows dec dec' row wait buf buf' pf pf'
     → Linked w h K.px J dec.argb_cache dec'.last_row dec'.last_out_row pf' buf' row
@@ -435,10 +449,10 @@ pub flow_call : (w h : ℕ) (K : Span) (dec0 : Decoder) (pf0 : RowsFunc) (dec de
     → CalledAlpha dec dec' row wait buf buf' pf pf'
     → (pf ≢ RowsFunc.None → LastRow wait row dec.last_row dec'.last_row) → (wait ≡ false) ⊎ (row ≤ row0 + 1)
     → Flow w h K dec0 pf0 dec' pf' buf' row src
-      × (wait ≡ false → ((J : Job) → JobGiven w h K.cap J dec0 pf0 → dec'.last_row ≡ row)
+      × (wait ≡ false → ((J : Job) → JobGiven w h K J dec0 pf0 → dec'.last_row ≡ row)
                         × ((J : AlphaTask) → AlphaGiven w h K J dec0 pf0 → dec'.last_row ≡ row))
 flow_call w h K dec0 pf0 dec dec' pf pf' buf buf' row0 row src wait flow up inside asked there passed call none still called alpha rows one =
-    let step = λ (J : Job) (G : JobGiven w h K.cap J dec0 pf0).
+    let step = λ (J : Job) (G : JobGiven w h K J dec0 pf0).
         linked_call w h K J dec0 pf0 dec dec' pf pf' buf buf' row0 row src wait G flow
           (subst (λ x. Linked w h K.px J x dec.last_row dec.last_out_row pf buf row0) (sym flow.3) (flow.0.0 J G).0) up inside
           there called in
