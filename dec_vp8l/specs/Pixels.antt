@@ -5,7 +5,11 @@ from Rattle.dec_vp8l.specs.Shift use far_plane, far_value, near_value, reach
 from Rattle.dec_vp8l.specs.Block use
     Copied, copied_spec_at, copy_pixels_cache, copy_pixels_length, copy_pixels_other, inserted
 from Rattle.dec_vp8l.specs.Copy use PlaneDistance, PrefixRead, plane_large, prefix_read
-from Rattle.dec_vp8l.specs.PartReader use FilledOn, PrefixOn, RoomTo, SymbolOn, Whole, room_to, to_less, to_room
+from Rattle.dec_vp8l.specs.PartMode use Mode, Way, loaded_back
+from Rattle.dec_vp8l.specs.PartReader use
+    FilledOn, PrefixOn, PrefixTells, RoomTo, SymbolOn, Whole, prefix_same, room_to, to_less, to_room
+from Rattle.utils_vp8l.specs.Part use Begins, over
+from Rattle.webp_lemmas.specs.BitLaws use Bytes
 from Rattle.dec_vp8l.specs.Reader use read_at
 from Rattle.dec_vp8l.specs.Symbol use decode_span
 from Rattle.dec_vp8l.specs.Tables use GroupHeld, HeldAt, code_of, held_refers
@@ -492,6 +496,30 @@ prefix_room_on e d ps old new result whole read room buf L n at le n56 fits v q 
     subst (λ x. RoomTo x new 56) (ap (λ x. 8 * length x) kept ∙ e_is)
       (room_to new 56 (room L n at' le n56 fits v q given large))
 
+-- The same for a reader over a part of the data.
+pub prefix_room_mode : (t d : List ℕ) (e ps : ℕ) (old new : BitReader) (result : ℕ) → e ≡ 8 * length t → old.buf.now ≡ t
+    → Way t d → old.pos ≤ length old.buf.now → Mode t d new → PrefixRead ps old new result → PrefixTells ps old new
+    → PrefixRoom ps old new → PrefixRoomTo e d ps (over old d) (over new d)
+prefix_room_mode t d e ps old new result e_is buf way inside mode read tells room _ L n at le n56 fits v q given large =
+    let Lt = loaded_back t d old way buf inside L in
+    let len : e ≡ 8 * length old.buf.now = e_is ∙ ap (λ x. 8 * length x) (sym buf) in
+    let at' : Room old n = to_room old n inside (subst (λ x. RoomTo x old n) len at) in
+    let here : prefix_value_minus_one spec_prims old.buf.now ps (position old) ≡ Some (v, q) =
+        elim mode [
+          inl whole ↦ ap (λ x. prefix_value_minus_one spec_prims x ps (position old)) (buf ∙ whole) ∙ given
+        | inr part ↦
+            let long : 8 ≤ length old.buf.now = omega (part.1, ap length buf) in
+            let cases : (position old + (ps - 2) / 2 ≤ 8 * length old.buf.now)
+                        ⊎ (8 * length old.buf.now < position old + (ps - 2) / 2) = omega in
+            sym (prefix_same old.buf.now d (subst (λ b. Begins b d) (sym buf) part.0) ps (position old)
+                   (λ big. elim cases [
+                      inl small ↦ small
+                    | inr far ↦ absurd (cc (sym part.2.0 ∙ tells large (inr (omega (far, Lt.0.2 long)))))
+                    ])) ∙ given
+        ] in
+    let kept = (read Lt n at' le n56 fits v q here).3 in
+    subst (λ x. RoomTo x new 56) (ap (λ x. 8 * length x) kept ∙ sym len) (room_to new 56 (room Lt n at' le n56 fits v q here large))
+
 pub place_on : (e : ℕ) (d : List ℕ) (br : BitReader) → Whole e d → br.buf.now ≡ d → Loaded br × Room br 1 → PlaceTo e br
 place_on e d br whole buf place =
     (place.0, subst (λ x. RoomTo x br 1) (ap (λ x. 8 * length x) buf ∙ sym whole) (room_to br 1 place.1))
@@ -646,7 +674,7 @@ RunGiven e d w h cb groups mi R i px cache g tables hg code width mask src_last 
     × (width ≡ w) × (col ≡ i % w) × (i + (src_last - src) ≤ w * h) × (src < src_last)
     × (length px ≡ w * h)
     × (get_elem? groups (group_index mi (i % w) (i / w)) ≡ Some g)
-    × (code < 256) × LiteralStep d w h cb groups mi i px cache g code (position br) R × Whole e d
+    × (code < 256) × LiteralStep d w h cb groups mi i px cache g code (position br) R
 
 -- `fast_end`: the last pixel of the run at most, in the tile and the row of the first, and
 -- before `src_last`. `mc` is the port's `max_col`.
@@ -702,14 +730,16 @@ RunDone e d w h cb groups mi R i px cache src0 col0 mask data0 src col br buf1 =
     × Pending d w h cb groups mi (i + m + 1) px' cache' (position br) R
     × (i + m < w * h) × (col0 + m ≤ bit_or col0 mask)
 
--- `DecodeLiterals`, against the specification.
+-- `DecodeLiterals`, against the specification on `d`. The reader has the whole of `d` or a part, and did not go past it.
 abbrev pub LiteralsRun : HuffmanTables → HTreeGroup → (code width mask src_last : ℕ) → BitReader → List ℕ
     → (src0 col0 : ℕ) → BitReader → List ℕ → (src col : ℕ) → Type 0
 LiteralsRun tables hg code width mask src_last br0 data0 src0 col0 br buf1 src col =
     (e : ℕ) (d : List ℕ) (w h cb : ℕ) (groups : List Group) (mi : Option MetaInfo) (R : List ℕ × ℕ)
     (i : ℕ) (px cache : List ℕ) (g : Group)
-    → RunGiven e d w h cb groups mi R i px cache g tables hg code width mask src_last br0 src0 col0
-    → RunDone e d w h cb groups mi R i px cache src0 col0 mask data0 src col br buf1
+    → e ≡ 8 * length br0.buf.now → Bytes d → Way br0.buf.now d
+    → RunGiven e d w h cb groups mi R i px cache g tables hg code width mask src_last (over br0 d) src0 col0
+    → Mode br0.buf.now d br
+    → RunDone e d w h cb groups mi R i px cache src0 col0 mask data0 src col (over br d) buf1
 
 -- The invariant of the loop of `DecodeLiterals`.
 abbrev pub RunLoop : HuffmanTables → HTreeGroup → (code0 width mask src_last : ℕ) → BitReader → List ℕ
@@ -718,8 +748,10 @@ RunLoop tables hg code0 width mask src_last br0 data0 src0 col0 fast_end code sr
     FastEnd src0 col0 width mask src_last fast_end
     × ((e : ℕ) (d : List ℕ) (w h cb : ℕ) (groups : List Group) (mi : Option MetaInfo) (R : List ℕ × ℕ)
        (i : ℕ) (px cache : List ℕ) (g : Group)
-       → RunGiven e d w h cb groups mi R i px cache g tables hg code0 width mask src_last br0 src0 col0
-       → RunAt e d w h cb groups mi R i px cache g src0 data0 fast_end code src lbr buf1)
+       → e ≡ 8 * length br0.buf.now → Bytes d → Way br0.buf.now d
+       → RunGiven e d w h cb groups mi R i px cache g tables hg code0 width mask src_last (over br0 d) src0 col0
+       → Mode br0.buf.now d lbr
+       → RunAt e d w h cb groups mi R i px cache g src0 data0 fast_end code src (over lbr d) buf1)
 
 pub run_start : (e : ℕ) (d : List ℕ) (w h cb : ℕ) (groups : List Group) (mi : Option MetaInfo) (R : List ℕ × ℕ)
     (i : ℕ) (px cache : List ℕ) (g : Group) (tables : HuffmanTables) (hg : HTreeGroup)
@@ -828,13 +860,13 @@ pub run_peek : (e : ℕ) (d : List ℕ) (w h cb : ℕ) (groups : List Group) (mi
     → RunGiven e d w h cb groups mi R i px cache g tables hg code0 width mask src_last br0 src0 col0
     → RunRead e d w h cb groups mi R i px cache src0 data0 fast_end src b4 buf1
     → src < fast_end → FilledOn e d b4 b5
-    → get_elem? hg.htrees 0 ≡ Some r0 → SymbolOn e d tables r0 b5 b6 code → SameWindow b5 b6
-    → (code < 256 → RunAt e d w h cb groups mi R i px cache g src0 data0 fast_end code (src + 1) b6 buf1)
+    → get_elem? hg.htrees 0 ≡ Some r0 → SameWindow b5 b6
+    → (code < 256 → SymbolOn e d tables r0 b5 b6 code → RunAt e d w h cb groups mi R i px cache g src0 data0 fast_end code (src + 1) b6 buf1)
       × (256 ≤ code → (b7 : BitReader) (col : ℕ) → b7.eos ≡ b6.eos → b7.val ≡ b6.val → b7.pos ≡ b6.pos
          → b7.buf.now ≡ b6.buf.now → b7.bit_pos ≡ b5.bit_pos → col ≡ col0 + (src - src0)
          → RunDone e d w h cb groups mi R i px cache src0 col0 mask data0 src col b7 buf1)
 run_peek e d w h cb groups mi R i px cache g tables hg code0 width mask src_last br0 data0 src0 col0 fast_end src
-    b4 b5 b6 buf1 r0 code fe given read below fill at0 read0 frame =
+    b4 b5 b6 buf1 r0 code fe given read below fill at0 frame =
     let m = read.0 in
     let px' = read.1 in
     let cache' = read.2 in
@@ -857,9 +889,9 @@ run_peek e d w h cb groups mi R i px cache g tables hg code0 width mask src_last
         ∙ ap (λ y. group_index mi (i % w + (m + 1)) y) row.1 ∙ tile in
     let same : step.0 ≡ g = cc (step.1, ap (λ x. get_elem? groups x) index, given.11) in
     let green : g.green.decode (position b5) ≡ Some (step.2, step.3) = ap (λ x. x.green.decode (position b5)) (sym same) ∙ step.4 in
-    let got = tree_read e d tables hg g 0 omega given.0 r0 at0 b5 b6 code read0 buf5 filled.0 32 filled.3 omega
-        step.2 step.3 green in
-    ( λ lit.
+    ( λ lit read0.
+        let got = tree_read e d tables hg g 0 omega given.0 r0 at0 b5 b6 code read0 buf5 filled.0 32 filled.3 omega
+            step.2 step.3 green in
         elim step.5 [
           inl way ↦
             ( m + 1, px', cache', omega (read.3), omega (below)

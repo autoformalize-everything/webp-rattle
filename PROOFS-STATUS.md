@@ -488,13 +488,17 @@ Proved, for the lossless side, and not yet used by any theorem about pictures:
 * `RoomTo e br n` (`PartReader.antt`): the window has `n` bits, or the reader is at the end `e` of the data that have come. `PartMode.antt` turns the
   contract of a read into one about the reader over the whole file, whether its buffer is the whole file or a part that it has not
   gone past (`Mode`).
-* The lemmas about one symbol in the pixel loops (`Pixels.antt`, `Main.antt`, `Bytes.antt`) take that end `e` as a parameter. The loops themselves use them only
-  with the whole file: `HeaderHeld` says so (`Whole S.e S.d`).
+* The pixel loop of `DecodeImageData` (the clause `part`, `ImagePart` in `Main.antt`): started where the specification is, on a part of at
+  least 8 bytes or on the whole file, a call that succeeds did what the specification does on the whole file, and so did one that fails without having
+  gone past its data (so such a call does not fail). There is no claim about a call that fails with `eos` set: that is the case where the
+  incremental decoder goes back. The clause for the whole file, `resumed`, now follows from this one (`advanced_of`).
+* What makes the end-of-stream test exact is that the window is full enough when it is made (`Full`, `utils_vp8l/specs/Part.antt`; the clauses `full`).
+  `DecodeLiterals` reads one symbol ahead without a test, so its contract is about the case where its last reader is not past the data (`Mode`).
+* The 8-bit loop (alpha) is only proved for the whole of its data.
 
 To do, in this order:
 
-1. The invariant of the loop in `DecodeImageData` for a part of the file: the reader went past the part, or the loop is where the specification
-   is, with the reader taken over the whole file. In place of `Whole` it gets `Mode`.
+1. Done: the invariant of the loop in `DecodeImageData`.
 2. Going back to the last checkpoint, in `vp8l_decode_image_part`.
 3. The header. With fewer than 8 bytes the reader does not notice that it is past the end until bit 64, so a header that is accepted has to be shown to
    need more than that. (libwebp's own check is the same.)

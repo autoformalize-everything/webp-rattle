@@ -4,17 +4,18 @@
 
 from Rattle.dec_vp8l.specs.Copy use PrefixRead
 from Rattle.dec_vp8l.specs.PartReader use
-    FilledTo, Fresh, PrefixTells, PrefixTo, SymbolTo, filled_part, filled_whole, prefix_part, prefix_whole, symbol_part,
+    FilledOn, FilledTo, Fresh, PrefixOn, PrefixTells, PrefixTo, SymbolOn, SymbolTo, filled_part, Stepped, fresh_back, fresh_checked, past_symbol, filled_whole, prefix_part, prefix_whole, symbol_part,
     symbol_whole
 from Rattle.dec_vp8l.specs.PartSymbol use LooksAt, SameWindow
 from Rattle.dec_vp8l.specs.Symbol use SymbolReadAt
-from Rattle.utils_vp8l.specs.BitReader use Filled, Loaded
-from Rattle.utils_vp8l.specs.Part use Begins, begins_length, over
+from Rattle.utils_vp8l.specs.BitReader use Filled, Loaded, is_end_of_stream
+from Rattle.utils_vp8l.specs.Part use Begins, Full, Past, begins_length, over, part_le
 from Rattle.utils_vp8l.types use
     bit_reader_utils-VP8LBitReader as BitReader, huffman_utils-HTreeRef as HTreeRef,
     huffman_utils-HuffmanTables as HuffmanTables
 from Rattle.webp_lemmas.specs.BitLaws use Bytes
-from RattleGenerated.Prelude use List, inl, inr, length, ℕ, ◌*◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from RattleGenerated.Prelude use
+    List, false, inl, inr, length, refl, true, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌≡◌, ◌≤◌, ◌⊎◌
 from std.Path use ap, subst, sym, ◌∙◌
 
 abbrev pub Mode : (t d : List ℕ) → BitReader → Type 0
@@ -72,3 +73,116 @@ prefix_to t d ps old new result buf kept loaded mode read tells =
            prefix_part ps old new result d (subst (λ b. Begins b d) (sym buf) part.0) (omega (part.1, ap length buf)) loaded
              read tells (subst (λ b. Fresh (8 * length b) new) (sym buf) part.2)
        ])
+
+-- ---- The contracts of the readers over `d`, in both modes
+
+-- What the caller knows of the data before anything is read.
+abbrev pub Way : (t d : List ℕ) → Type 0
+Way t d = (t ≡ d) ⊎ (Begins t d × (8 ≤ length t))
+
+pub mode_checked : (t d : List ℕ) (br : BitReader) → Way t d → br.buf.now ≡ t → Full 0 br → br.pos ≤ length br.buf.now
+    → is_end_of_stream br ≡ false → Mode t d br
+mode_checked t d br way buf full inside more =
+    elim way [
+      inl whole ↦ inl whole
+    | inr part ↦ inr (part.0, part.1, subst (λ b. Fresh (8 * length b) br) buf (fresh_checked br full inside more))
+    ]
+
+pub mode_back : (t d : List ℕ) (old new : BitReader) → old.buf.now ≡ t → new.buf.now ≡ old.buf.now → (Past old → Past new)
+    → Mode t d new → Mode t d old
+mode_back t d old new buf kept stays mode =
+    elim mode [
+      inl whole ↦ inl whole
+    | inr part ↦
+        inr ( part.0, part.1
+            , subst (λ b. Fresh (8 * length b) old) buf
+                (fresh_back old new stays kept (subst (λ b. Fresh (8 * length b) new) (sym buf) part.2)) )
+    ]
+
+-- Once the end is told, only the whole file is left.
+pub mode_told : (t d : List ℕ) (br : BitReader) → Mode t d br → br.eos ≡ true → t ≡ d
+mode_told t d br mode told =
+    elim mode [ inl whole ↦ whole | inr part ↦ absurd (cc (sym part.2.0 ∙ told)) ]
+
+pub not_ended_over : (br : BitReader) (d : List ℕ) → Loaded (over br d) → is_end_of_stream br ≡ false
+not_ended_over br d L = let going : br.eos ≡ false = L.0.0 in grind (going, L.1)
+
+-- A reader in place over the whole is in place over what has come.
+pub loaded_back : (t d : List ℕ) (br : BitReader) → Way t d → br.buf.now ≡ t → br.pos ≤ length br.buf.now
+    → Loaded (over br d) → Loaded br
+loaded_back t d br way buf inside L =
+    elim way [
+      inl whole ↦ subst (λ b. Loaded b) (over_same br d (buf ∙ whole)) L
+    | inr part ↦
+        let B = subst (λ b. Begins b d) (sym buf) part.0 in
+        let long : 8 ≤ length br.buf.now = omega (part.1, ap length buf) in
+        let far : 8 ≤ br.pos = L.0.2 (omega (long, begins_length br.buf.now d B)) in
+        ( ( L.0.0, inside, (λ _. far), (λ short. absurd (omega (short, long)))
+          , L.0.4 ∙ sym (part_le br.buf.now d B 8 (br.pos - 8) (omega (far, inside))) )
+        , L.1 )
+    ]
+
+pub symbol_mode : (t d : List ℕ) (e : ℕ) (tables : HuffmanTables) (htree : HTreeRef) (old new : BitReader) (result : ℕ)
+    → e ≡ 8 * length t → old.buf.now ≡ t → Mode t d new → Bytes d → SymbolReadAt tables htree old new result
+    → LooksAt tables htree old new result → SameWindow old new → SymbolOn e d tables htree (over old d) (over new d) result
+symbol_mode t d e tables htree old new result e_is buf mode bytes read looks same _ =
+    subst (λ x. SymbolTo x tables htree (over old d) (over new d) result) (sym e_is)
+      (symbol_to t d tables htree old new result buf mode bytes read looks same)
+
+pub filled_mode : (t d : List ℕ) (e : ℕ) (old new : BitReader) → e ≡ 8 * length t → old.buf.now ≡ t → Way t d
+    → old.pos ≤ length old.buf.now → Mode t d new → (Loaded old → Filled old new) → FilledOn e d (over old d) (over new d)
+filled_mode t d e old new e_is buf way inside mode fill _ L =
+    subst (λ x. FilledTo x (over old d) (over new d)) (sym e_is)
+      (filled_to t d old new new buf mode (fill (loaded_back t d old way buf inside L)))
+
+pub prefix_mode : (t d : List ℕ) (e ps : ℕ) (old new : BitReader) (result : ℕ) → e ≡ 8 * length t → old.buf.now ≡ t
+    → new.buf.now ≡ old.buf.now → Way t d → old.pos ≤ length old.buf.now → Mode t d new → PrefixRead ps old new result
+    → PrefixTells ps old new → PrefixOn e d ps (over old d) (over new d) result
+prefix_mode t d e ps old new result e_is buf kept way inside mode read tells _ L =
+    subst (λ x. PrefixTo x ps (over old d) (over new d) result) (sym e_is)
+      (prefix_to t d ps old new result buf kept (loaded_back t d old way buf inside L) mode read tells) L
+
+-- ---- From the last reader back to the first
+
+-- What a refill keeps.
+abbrev pub Refill : BitReader → BitReader → Type 0
+Refill old new = (new.buf.now ≡ old.buf.now) × (Past old → Past new)
+
+pub mode_step : (t d : List ℕ) (old new : BitReader) → old.buf.now ≡ t → Stepped old new → Mode t d new → Mode t d old
+mode_step t d old new buf s mode = mode_back t d old new buf s.0.3 (past_symbol old new s.0 s.2) mode
+
+-- Red, a refill, blue and alpha.
+pub pixel_modes : (t d : List ℕ) (a b c x y : BitReader) → a.buf.now ≡ t → a.pos ≤ length a.buf.now → Stepped a b → Refill b c
+    → Stepped c x → Stepped x y → Mode t d y
+    → (Mode t d a × Mode t d b × Mode t d c × Mode t d x)
+      × ((b.buf.now ≡ t) × (c.buf.now ≡ t) × (x.buf.now ≡ t) × (y.buf.now ≡ t)) × (b.pos ≤ length b.buf.now)
+pixel_modes t d a b c x y buf inside s1 fill s2 s3 mode =
+    let tb : b.buf.now ≡ t = s1.0.3 ∙ buf in
+    let tc : c.buf.now ≡ t = fill.0 ∙ tb in
+    let tx : x.buf.now ≡ t = s2.0.3 ∙ tc in
+    let mx = mode_step t d x y tx s3 mode in
+    let mc = mode_step t d c x tc s2 mx in
+    let mb = mode_back t d b c tb fill.0 fill.1 mc in
+    ( (mode_step t d a b buf s1 mb, mb, mc, mx), (tb, tc, tx, s3.0.3 ∙ tx)
+    , omega (inside, s1.0.2, ap length s1.0.3) )
+
+-- Where the whole is not at its end, a part is not either, as long as the reader did not go past it.
+pub mode_open : (t d : List ℕ) (br : BitReader) → br.buf.now ≡ t → Mode t d br → is_end_of_stream (over br d) ≡ false
+    → is_end_of_stream br ≡ false
+mode_open t d br buf mode more =
+    elim mode [
+      inl whole ↦ ap is_end_of_stream (sym (over_same br d (buf ∙ whole))) ∙ more
+    | inr part ↦
+        let far : 8 * br.pos + br.bit_pos ≤ 8 * length br.buf.now + 64 = omega (part.2.1, ap length buf) in
+        grind (part.2.0, far)
+    ]
+
+pub window_over : (d : List ℕ) (old new : BitReader) → SameWindow old new → SameWindow (over old d) (over new d)
+window_over d old new W = (W.0, W.1, W.2, refl)
+
+-- The symbol is put back: `new` is the reader after it (`peeked`) with the bit position of `old`.
+pub mode_same : (t d : List ℕ) (old peeked : BitReader) → old.buf.now ≡ t → SameWindow old peeked
+    → Mode t d (record peeked { bit_pos = old.bit_pos }) → Mode t d old
+mode_same t d old peeked buf W mode =
+    mode_back t d old (record peeked { bit_pos = old.bit_pos }) buf W.3
+      (λ P. elim P [ inl e ↦ inl (W.0 ∙ e) | inr far ↦ inr (omega (far, W.2, ap length W.3)) ]) mode
