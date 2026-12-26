@@ -2,6 +2,7 @@
 -- the specification's picture.
 
 from Rattle.dec_common.types use VP8Io, VP8StatusCode, WebPCspMode, WebPDecBuffer
+pub from Rattle.dec_common.specs use no_buffer
 from Rattle.dec_vp8l.types use vp8l_dec-VP8LDecoder as VP8LDecoder
 from Rattle.dec_vp8l.specs.Main use Task
 from Rattle.dec_vp8l.specs.Pieces use Begun, Between, Headed, HeadedResumed, PiecesResumed
@@ -12,21 +13,26 @@ from Rattle.dec_vp8l.types use vp8l_dec-VP8LDecodeState as DecodeState
 from Rattle.dec_webp.types use idec_dec-DecState as DecState, idec_dec-MemBufferMode as MemBufferMode, idec_dec-WebPIDecoder as WebPIDecoder
 from Rattle.dec_webp.specs.Buffer use Allocable, new_buffer
 from Rattle.dec_webp.specs.Decoded use lossless_head
-from Rattle.dec_webp.specs.Opening use FitsCanvas
-from Rattle.dec_webp.specs.StillPixels use less_sizes
+from Rattle.dec_webp.specs.Opening use FitsCanvas, payload_is
+from Rattle.dec_webp.specs.Chunks use chunk_at, scan, seq_le
+from Rattle.dec_webp.specs.Headers use bool_clash, demux_facts
+from Rattle.dec_webp.specs.PartFile use LessStill, less_len
+from Rattle.dec_webp.specs.StillFile use DecodesRgba
+from Rattle.dec_webp.specs.StillPixels use less_sizes, lossless_shown
 from Rattle.utils_vp8l.specs.Part use Begins, over
 from Rattle.webp_lemmas.specs.BitLaws use Bytes
-from Rattle.webp_spec.specs.Bits use VP8L
-from Rattle.webp_spec.specs.Container use Chunk, Demux, Layout, VP8XInfo
+from Rattle.webp_spec.specs.Bits use ALPH, VP8L, u32
+from Rattle.webp_spec.specs.Container use Chunk, ChunkSeq, Demux, Layout, VP8XInfo, is_bitstream
 from Rattle.webp_spec.specs.Decode use argb_to_rgba, payload
 use Rattle.webp_spec.specs.Lossless
 from Rattle.webp_spec.specs.Lossless use Image, Transform, apply_inverse_transforms
-from native.List use length-replicate
+from native.List use drop-append, drop-take, length-replicate, lengths, take-append, take-append_of_le, take_of_length-le
 from native.Nat use mul-le-mul, mul_comm
-from std.Option use some-injective
+from std.List use append_assoc
+from std.Option use none-ne-some, some-injective
 from std.Path use ap, subst, sym, ◌∙◌
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], false, inl, inr, length, refl, true, ℕ, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+    Bool, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false, inl, inr, length, refl, take, true, ℕ, ◌*◌, ◌+◌, ◌++◌, ◌∷◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 
 -- `P` is the payload of a 'VP8L' chunk that the specification decodes to `img`.
 abbrev pub LessPic : List ℕ → Image → Type 0
@@ -37,9 +43,6 @@ abbrev pub LessFile : List ℕ → Option VP8XInfo → Option Chunk → Chunk �
 LessFile F vp8x alph bits img =
     Demux F (Layout.still vp8x alph bits) × (bits.tag ≡ VP8L) × FitsCanvas vp8x img.width img.height
     × LessPic (payload F bits) img × (length F < 2147483648)
-
-abbrev pub no_buffer : WebPDecBuffer
-no_buffer = record { colorspace = WebPCspMode.Rgba; width = 0; height = 0; rgba = []; stride = 0 }
 
 abbrev pub picture_of : Image → WebPDecBuffer
 picture_of img =
@@ -129,3 +132,230 @@ rows_done S ts img dec io out B all tall px =
     let bytes : out.rgba ≡ argb_to_rgba img.pixels =
         piece_picture S w ts out0 dec io out B all (mul_comm 4 w) size ∙ ap argb_to_rgba (sym px) in
     B.only ∙ ap (λ l. record out0 { rgba = l }) bytes
+
+-- ---- Between two calls
+
+-- What the decoder holds after the first `n` bytes of the file.
+abbrev pub AtPart : Chunk → List ℕ → Image → ℕ → WebPIDecoder → Type 0
+AtPart bits P img n i =
+    ((i.state ≡ DecState.WebpHeader) × Blank i)
+    ⊎ ((i.state ≡ DecState.Vp8lHeader) × (i.offset ≡ bits.off) × (i.chunk_size ≡ bits.size) × Blank i)
+    ⊎ ((i.state ≡ DecState.Vp8lData) × (i.offset ≡ bits.off) × (i.chunk_size ≡ bits.size)
+         × (k : ℕ) × (k + bits.off ≤ n) × (k ≤ bits.size) × AtRows i P img k)
+    ⊎ ((i.state ≡ DecState.Done) × (i.params.output ≡ picture_of img))
+
+-- What a call returns: the picture is ready, or the file goes on.
+abbrev pub Told : WebPIDecoder → ℕ → ℕ → VP8StatusCode → Type 0
+Told i n whole r =
+    ((i.state ≡ DecState.Done) × (r ≡ VP8StatusCode.Ok)) ⊎ ((i.state ≢ DecState.Done) × (r ≡ waiting) × (n < whole))
+
+-- `DecodeWebPHeaders`.
+abbrev pub FilePiece : WebPIDecoder → WebPIDecoder → List ℕ → VP8StatusCode → Type 0
+FilePiece i i' t r =
+    (F : List ℕ) (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk) (img : Image)
+    → LessFile F vp8x alph bits img → Begins t F → Blank i
+    → ((i'.state ≡ DecState.WebpHeader) × (r ≡ waiting) × (length t < length F) × Blank i')
+      ⊎ ((i'.state ≡ DecState.Vp8lHeader) × (i'.offset ≡ bits.off) × (i'.chunk_size ≡ bits.size) × Blank i'
+           × (bits.off ≤ length t))
+
+-- `IDecode`.
+abbrev pub DecodesPart : WebPIDecoder → WebPIDecoder → List ℕ → VP8StatusCode → Type 0
+DecodesPart i i' t r =
+    (F : List ℕ) (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk) (img : Image) (m : ℕ)
+    → LessFile F vp8x alph bits img → Begins t F → m ≤ length t → AtPart bits (payload F bits) img m i
+    → i.state ≢ DecState.Done
+    → AtPart bits (payload F bits) img (length t) i' × Told i' (length t) (length F) r
+
+-- A decoder that was given the first part `t` of the file with `WebPIAppend`.
+abbrev pub Fed : List ℕ → Chunk → Image → List ℕ → WebPIDecoder → Type 0
+Fed F bits img t i =
+    ((i.state ≡ DecState.Done) × (i.params.output ≡ picture_of img))
+    ⊎ ((i.state ≢ DecState.Done) × (i.buf ≡ t) × (i.mode ≢ MemBufferMode.Map) × (length t < length F)
+         × AtPart bits (payload F bits) img (length t) i)
+
+abbrev pub Appends : WebPIDecoder → WebPIDecoder → List ℕ → VP8StatusCode → Type 0
+Appends i i' «data» r =
+    (F : List ℕ) (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk) (img : Image) (t : List ℕ)
+    → LessFile F vp8x alph bits img → Fed F bits img t i → Begins (t ++ «data») F
+    → Fed F bits img (t ++ «data») i'
+      × (((i'.state ≡ DecState.Done) × (r ≡ VP8StatusCode.Ok)) ⊎ ((i'.state ≢ DecState.Done) × (r ≡ waiting)))
+
+-- The same for `WebPIUpdate`, which is given all of the part each time; `n` is the length of the last one.
+abbrev pub ShownPart : List ℕ → Chunk → Image → ℕ → WebPIDecoder → Type 0
+ShownPart F bits img n i =
+    ((i.state ≡ DecState.Done) × (i.params.output ≡ picture_of img))
+    ⊎ ((i.state ≢ DecState.Done) × (i.mode ≢ MemBufferMode.Append) × (i.mapped ≤ n) × (n < length F)
+         × AtPart bits (payload F bits) img n i)
+
+abbrev pub Updates : WebPIDecoder → WebPIDecoder → List ℕ → VP8StatusCode → Type 0
+Updates i i' «data» r =
+    (F : List ℕ) (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk) (img : Image) (n : ℕ)
+    → LessFile F vp8x alph bits img → ShownPart F bits img n i → n ≤ length «data» → Begins «data» F
+    → ShownPart F bits img (length «data») i'
+      × (((i'.state ≡ DecState.Done) × (r ≡ VP8StatusCode.Ok)) ⊎ ((i'.state ≢ DecState.Done) × (r ≡ waiting)))
+
+-- `IDecCheckStatus`.
+abbrev pub Checked : DecState → VP8StatusCode → Type 0
+Checked s r =
+    (s ≡ DecState.Done → r ≡ VP8StatusCode.Ok) × (s ≢ DecState.Done → s ≢ DecState.Error → r ≡ waiting)
+
+-- `WebPINewDecoder`.
+abbrev pub AsNew : WebPIDecoder → Type 0
+AsNew i =
+    (i.state ≡ DecState.WebpHeader) × Blank i × (i.buf ≡ []) × (i.mode ≡ MemBufferMode.None) × (i.mapped ≡ 0)
+
+-- ---- The bytes of the chunk that are there
+
+pub cut_more : (t F : List ℕ) (off size : ℕ) → Begins t F → off ≤ length t → length t - off < size
+    → Begins (drop off t) (take size (drop off F))
+cut_more t F off size B le short =
+    let r = B.0 in
+    let d = drop off t in
+    let ld : length d ≡ length t - off = grind (lengths) in
+    let none : off - length t ≡ 0 = omega (le) in
+    ( take (size - length d) r
+    , ap (λ l. take size (drop off l)) B.1 ∙ ap (λ l. take size l) (drop-append off t r)
+      ∙ ap (λ j. take size (d ++ drop j r)) none ∙ take-append size d r
+      ∙ ap (λ l. l ++ take (size - length d) r) (take_of_length-le d (omega (ld, short))) )
+
+pub cut_all : (t F : List ℕ) (off size : ℕ) → Begins t F → off ≤ length t → size ≤ length t - off
+    → take size (drop off t) ≡ take size (drop off F)
+cut_all t F off size B le enough =
+    let r = B.0 in
+    let d = drop off t in
+    let ld : length d ≡ length t - off = grind (lengths) in
+    let none : off - length t ≡ 0 = omega (le) in
+    sym ( ap (λ l. take size (drop off l)) B.1 ∙ ap (λ l. take size l) (drop-append off t r)
+      ∙ ap (λ j. take size (d ++ drop j r)) none ∙ take-append_of_le size d r (omega (ld, enough)) )
+
+-- The bitstream chunk of a still image ends inside the file.
+scan_inside : {d : List ℕ} {q stop : ℕ} {cs : List Chunk} → ChunkSeq d q stop cs → (a alph : Option Chunk) (bits : Chunk)
+    → scan cs a ≡ Some (alph, bits) → bits.off + bits.size ≤ stop
+scan_inside (ChunkSeq.nil p) a alph bits h = absurd (none-ne-some (alph, bits) h)
+scan_inside {d} (ChunkSeq.cons p stop cs s) a alph bits h =
+    step (is_bitstream (u32 d p)) h (λ n. scan_inside s (cond (eqb (u32 d p) ALPH) (Some (chunk_at d p)) a) alph bits n)
+  where
+    step : (t : Bool)
+        → cond t (Some (a, chunk_at d p)) (scan cs (cond (eqb (u32 d p) ALPH) (Some (chunk_at d p)) a)) ≡ Some (alph, bits)
+        → (scan cs (cond (eqb (u32 d p) ALPH) (Some (chunk_at d p)) a) ≡ Some (alph, bits) → bits.off + bits.size ≤ stop)
+        → bits.off + bits.size ≤ stop
+    step true e next =
+        let same : chunk_at d p ≡ bits = ap (λ (x : Option Chunk × Chunk). x.1) (some-injective (a, chunk_at d p) (alph, bits) e) in
+        subst (λ (c : Chunk). c.off + c.size ≤ stop) same (omega (seq_le s))
+    step false e next = next e
+
+pub bits_inside : (F : List ℕ) (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk)
+    → Demux F (Layout.still vp8x alph bits) → bits.off + bits.size ≤ length F
+bits_inside F vp8x alph bits dm =
+    let fx = demux_facts dm in
+    elim fx.1 [
+      inl s ↦ subst (λ (c : Chunk). c.off + c.size ≤ length F) (sym s.2) (omega (s.4, fx.0.4))
+    | inr x ↦ omega (scan_inside x.0.2 x.0.1 alph bits x.0.3, fx.0.4)
+    ]
+
+pub less_still : (F : List ℕ) (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk) (img : Image)
+    → LessFile F vp8x alph bits img → LessStill F vp8x alph bits img.width img.height img.alpha_hint
+less_still F vp8x alph bits img L = (L.0, L.1, lossless_head (payload F bits) img L.3.1, L.2)
+
+-- The part `t` of the payload that `IDecode` cuts out of the first `n` bytes of the file.
+abbrev pub CutPart : List ℕ → List ℕ → Chunk → (n whole : ℕ) → Bool → Type 0
+CutPart t P bits n whole more =
+    Given t P more × (length t + bits.off ≤ n) × (length t ≤ bits.size) × (more ≡ true → n < whole) × (more ≡ true → length t + bits.off ≡ n)
+
+pub cut_begun : (buf F : List ℕ) (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk)
+    → Demux F (Layout.still vp8x alph bits) → Begins buf F → bits.off ≤ length buf → length buf - bits.off < bits.size
+    → (t : List ℕ) → t ≡ drop bits.off buf → (more : Bool) → more ≡ true
+    → CutPart t (payload F bits) bits (length buf) (length F) more
+cut_begun buf F vp8x alph bits dm B le short t is more go =
+    let ld : length (drop bits.off buf) ≡ length buf - bits.off = grind (lengths) in
+    let lt : length t ≡ length buf - bits.off = ap length is ∙ ld in
+    let inside = bits_inside F vp8x alph bits dm in
+    let begins : Begins t (payload F bits) =
+        subst (λ l. Begins l (payload F bits)) (sym is)
+          (subst (λ l. Begins (drop bits.off buf) l) (sym (payload_is F bits bits.off refl)) (cut_more buf F bits.off bits.size B le short)) in
+    (inl (go, begins), omega (lt, le), omega (lt, short), (λ e. omega (inside, short, le)), (λ e. omega (lt, le)))
+
+pub cut_whole : (buf F : List ℕ) (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk)
+    → Demux F (Layout.still vp8x alph bits) → Begins buf F → bits.off ≤ length buf → bits.size ≤ length buf - bits.off
+    → (t : List ℕ) → t ≡ drop bits.off (take (bits.off + bits.size) buf) → (more : Bool) → more ≡ false
+    → CutPart t (payload F bits) bits (length buf) (length F) more
+cut_whole buf F vp8x alph bits dm B le enough t is more end =
+    let n : bits.off + bits.size - bits.off ≡ bits.size = omega in
+    let same : t ≡ payload F bits =
+        is ∙ drop-take bits.off (bits.off + bits.size) buf ∙ ap (λ j. take j (drop bits.off buf)) n
+        ∙ cut_all buf F bits.off bits.size B le enough ∙ sym (payload_is F bits bits.off refl) in
+    let lt : length t ≡ bits.size = ap length same ∙ less_len F bits refl (bits_inside F vp8x alph bits dm) in
+    (inr (end, same), omega (lt, enough, le), omega (lt), (λ e. absurd (bool_clash more e end)), (λ e. absurd (bool_clash more e end)))
+
+-- What `IDecode` has when the chunk is found and the picture isn't done.
+abbrev pub Entered : Chunk → List ℕ → Image → ℕ → WebPIDecoder → Type 0
+Entered bits P img n i =
+    (i.offset ≡ bits.off) × (i.chunk_size ≡ bits.size)
+    × (((i.state ≡ DecState.Vp8lHeader) × Blank i)
+       ⊎ ((i.state ≡ DecState.Vp8lData) × (k : ℕ) × (k + bits.off ≤ n) × (k ≤ bits.size) × AtRows i P img k))
+
+-- It is not one of the lossy states.
+pub entered_not : (bits : Chunk) (P : List ℕ) (img : Image) (n : ℕ) (i : WebPIDecoder) → Entered bits P img n i
+    → (i.state ≢ DecState.Vp8Header) × (i.state ≢ DecState.Vp8Parts0) × (i.state ≢ DecState.Vp8Data)
+entered_not bits P img n i E =
+    elim E.2 [
+      inl h ↦ ((λ e. absurd (cc (sym h.0 ∙ e))), (λ e. absurd (cc (sym h.0 ∙ e))), (λ e. absurd (cc (sym h.0 ∙ e))))
+    | inr r ↦ ((λ e. absurd (cc (sym r.0 ∙ e))), (λ e. absurd (cc (sym r.0 ∙ e))), (λ e. absurd (cc (sym r.0 ∙ e))))
+    ]
+
+-- After `DecodeVP8LHeader`, or without it: where the rows start, or the wait for more.
+abbrev pub Rowing : Chunk → List ℕ → Image → (t : List ℕ) → Bool → WebPIDecoder → VP8StatusCode → Type 0
+Rowing bits P img t more i r =
+    (i.offset ≡ bits.off) × (i.chunk_size ≡ bits.size)
+    × (((i.state ≡ DecState.Vp8lHeader) × (r ≡ waiting) × (more ≡ true) × Blank i)
+       ⊎ ((i.state ≡ DecState.Vp8lData) × (k : ℕ) × (k ≤ length t) × AtRows i P img k))
+
+-- ---- The theorem
+
+-- The calls of `WebPIAppend` on one decoder, one for each piece, each known by its contract.
+abbrev pub Run : WebPIDecoder → List (List ℕ) → WebPIDecoder → Type 0
+Run i [] i' = i ≡ i'
+Run i (p ∷ ps) i' = (j : WebPIDecoder) × (r : VP8StatusCode) × Appends i j p r × Run j ps i'
+
+abbrev pub joined : List (List ℕ) → List ℕ
+joined [] = []
+joined (p ∷ ps) = p ++ joined ps
+
+pub run_fed : (F : List ℕ) (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk) (img : Image)
+    → LessFile F vp8x alph bits img → (ps : List (List ℕ)) (t : List ℕ) (i i' : WebPIDecoder)
+    → Fed F bits img t i → Run i ps i' → t ++ joined ps ≡ F → Fed F bits img F i'
+run_fed F vp8x alph bits img L [] t i i' fed run all =
+    subst (λ s. Fed F bits img s i') (sym (append_none t) ∙ all) (subst (λ (x : WebPIDecoder). Fed F bits img t x) run fed)
+run_fed F vp8x alph bits img L (p ∷ ps) t i i' fed run all =
+    let whole : (t ++ p) ++ joined ps ≡ F = append_assoc t p (joined ps) ∙ all in
+    let next = run.2 F vp8x alph bits img t L fed (joined ps, sym whole) in
+    run_fed F vp8x alph bits img L ps (t ++ p) run.0 i' next.0 run.3 whole
+
+-- A new decoder that is given a lossless still image in any pieces is done after the last one, with the picture that
+-- the specification decodes.
+pub pieces_picture : (F : List ℕ) (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk) (img : Image)
+    → LessFile F vp8x alph bits img → (ps : List (List ℕ)) (i i' : WebPIDecoder) → AsNew i → Run i ps i' → joined ps ≡ F
+    → (i'.state ≡ DecState.Done) × (i'.params.output ≡ picture_of img)
+pieces_picture F vp8x alph bits img L ps i i' new run all =
+    let inside : 0 < length F = omega ((demux_facts L.0).0.4) in
+    let start : Fed F bits img [] i =
+        inr ( (λ e. cc (sym new.0 ∙ e)), new.2, (λ e. cc (sym new.3 ∙ e)), inside, inl (new.0, new.1) ) in
+    elim (run_fed F vp8x alph bits img L ps [] i i' start run all) [
+      inl d ↦ d
+    | inr w ↦ absurd (omega (w.3))
+    ]
+
+-- It is the picture that `webp_decode_rgba` returns for the whole file.
+pub pieces_same : (F : List ℕ) (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk) (img : Image)
+    → LessFile F vp8x alph bits img → (ps : List (List ℕ)) (i i' : WebPIDecoder) → AsNew i → Run i ps i' → joined ps ≡ F
+    → (result : Result WebPDecBuffer VP8StatusCode) → DecodesRgba F result
+    → (i'.state ≡ DecState.Done) × (result ≡ Ok i'.params.output)
+pieces_same F vp8x alph bits img L ps i i' new run all result one =
+    let D = pieces_picture F vp8x alph bits img L ps i i' new run all in
+    let hd = lossless_head (payload F bits) img L.3.1 in
+    let c = one vp8x alph bits img.width img.height img.alpha_hint L.0 (inl (L.1, hd)) L.2 in
+    let k = c.lossless vp8x alph bits img L.0 L.1 L.3.1 L.2 (inl (refl, less_room (payload F bits) img L.3)) in
+    let shown = (lossless_shown k.1 c.mode).1 refl in
+    let same : c.b1 ≡ picture_of img =
+        shown ∙ ap (λ m. record { colorspace = m; width = img.width; height = img.height; rgba = argb_to_rgba img.pixels; stride = 4 * img.width }) c.mode in
+    (D.0, c.good k.0 ∙ ap (λ b. Ok b) (same ∙ sym D.1))
