@@ -2,40 +2,46 @@
 -- before it are whole. The readers of partitions that the frame doesn't have are not touched.
 
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set
-from Rattle.dec_vp8.specs.Partitions use between_is, size_at, slice, total
+from Rattle.dec_vp8.specs.Partitions use Bytes, at, size_at, slice, total
 from Rattle.dec_vp8.specs.Woken use piece, rest_of, total_suc
+from Rattle.dec_common.types use VP8StatusCode
+from Rattle.utils_vp8.specs use Inits, LongInits, init_refused
 from Rattle.utils_vp8.types use bit_reader_utils-VP8BitReader as VP8BitReader
 from RattleGenerated.Prelude use
-    List, Some, drop, inl, inr, length, refl, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
-from native.List use get_elem?, set
+    List, Some, drop, false, true, inl, inr, length, refl, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, get_or-drop, get_or-take, length-drop, length-take_of_le, set
 from std.Path use ap, subst, sym, ◌∙◌
 
 abbrev pub Untouched : (last : ℕ) (old new : List VP8BitReader) → Type 0
 Untouched last old new = (i : ℕ) → last < i → get_elem? new i ≡ get_elem? old i
 
 abbrev pub Pieces : (buf : List ℕ) (last n : ℕ) (parts : List VP8BitReader) → Type 0
-Pieces buf last n parts = (i : ℕ) (b : VP8BitReader) → i < n → get_elem? parts i ≡ Some b → b.buf.now ≡ piece buf last i
+Pieces buf last n parts = (i : ℕ) (b : VP8BitReader) → i < n → get_elem? parts i ≡ Some b
+    → (b.buf.now ≡ piece buf last i) × Inits (piece buf last i) b true
 
 abbrev pub Placed : (buf : List ℕ) (last : ℕ) (parts : List VP8BitReader) → Type 0
 Placed buf last parts =
     (3 * last + total buf last < length buf) × Pieces buf last last parts
-    × ((b : VP8BitReader) → get_elem? parts last ≡ Some b → b.buf.now ≡ rest_of buf last)
+    × ((b : VP8BitReader) → get_elem? parts last ≡ Some b
+        → (b.buf.now ≡ rest_of buf last) × Inits (rest_of buf last) b true × LongInits (rest_of buf last) b true)
 
 -- Before partition `p`: at its place, or the bytes have run out.
 abbrev pub Spread : (buf : List ℕ) (last p at_ left : ℕ) (parts : List VP8BitReader) → Type 0
 Spread buf last p at_ left parts = ((at_ ≡ 3 * last + total buf p) × Pieces buf last p parts) ⊎ (left ≡ 0)
 
 pub pieces_put : (buf : List ℕ) (last p : ℕ) (parts : List VP8BitReader) (r : VP8BitReader) → Pieces buf last p parts
-    → r.buf.now ≡ piece buf last p → Pieces buf last (p + 1) (set parts p r)
+    → Inits (piece buf last p) r true → Pieces buf last (p + 1) (set parts p r)
 pieces_put buf last p parts r all this i b lt is =
     elim (at_set parts p i r is) [
-      inl here ↦ ap (λ (x : VP8BitReader). x.buf.now) here.1 ∙ this ∙ ap (λ k. piece buf last k) (sym here.0)
+      inl here ↦
+        subst (λ k. (b.buf.now ≡ piece buf last k) × Inits (piece buf last k) b true) (sym here.0)
+          (subst (λ (x : VP8BitReader). (x.buf.now ≡ piece buf last p) × Inits (piece buf last p) x true) (sym here.1) (this.0, this))
     | inr there ↦ all i b (omega (lt, there.0)) there.1
     ]
 
 pub spread_next : (buf : List ℕ) (last p at_ left raw size : ℕ) (parts : List VP8BitReader) (r : VP8BitReader) (p' at' left' : ℕ)
     → Spread buf last p at_ left parts → raw ≡ size_at buf p → ((left < raw) × (size ≡ left)) ⊎ ((raw ≤ left) × (size ≡ raw))
-    → r.buf.now ≡ slice buf at_ size → p' ≡ p + 1 → at' ≡ at_ + size → left' ≡ left - size → Spread buf last p' at' left' (set parts p r)
+    → Inits (slice buf at_ size) r true → p' ≡ p + 1 → at' ≡ at_ + size → left' ≡ left - size → Spread buf last p' at' left' (set parts p r)
 spread_next buf last p at_ left raw size parts r p' at' left' S raw_is cut got p_is at_is left_is =
     elim S [
       inr z ↦ inr (omega (z, left_is))
@@ -43,8 +49,44 @@ spread_next buf last p at_ left raw size parts r p' at' left' S raw_is cut got p
         elim cut [
           inl c ↦ inr (omega (c.1, left_is))
         | inr c ↦
-            let this : r.buf.now ≡ piece buf last p = got ∙ (λ i. slice buf (s.0 i) ((c.1 ∙ raw_is) i)) in
+            let this : Inits (piece buf last p) r true = subst (λ l. Inits l r true) (λ i. slice buf (s.0 i) ((c.1 ∙ raw_is) i)) got in
             inl ( at_is ∙ omega (s.0, c.1, raw_is, total_suc buf p) ∙ ap (λ k. 3 * last + total buf k) (sym p_is)
                 , subst (λ k. Pieces buf last k (set parts p r)) (sym p_is) (pieces_put buf last p parts r s.1 this) )
         ]
+    ]
+
+-- ---- Where it fails
+
+-- A partition of which two bytes or more are there begins with 0xff.
+pub record StartsFF (buf : List ℕ) (last : ℕ) : Type 0 where
+  pub i : ℕ
+  pub n : ℕ
+  pub low : i ≤ last
+  pub table : 3 * last ≤ length buf
+  pub some : 2 ≤ n
+  pub fits : 3 * last + total buf i + n ≤ length buf
+  pub ff : at buf (3 * last + total buf i) ≡ 255
+  pub size : i < last → n ≤ size_at buf i
+
+abbrev pub PartsFail : (buf : List ℕ) (last : ℕ) (result : VP8StatusCode) → Type 0
+PartsFail buf last result = result ≢ VP8StatusCode.Ok → (result ≡ VP8StatusCode.NotEnoughData) ⊎ StartsFF buf last
+
+pub starts_ff : (buf : List ℕ) (last p at_ left n : ℕ) (parts : List VP8BitReader) (r : VP8BitReader) → Bytes buf
+    → Spread buf last p at_ left parts → p ≤ last → at_ + left ≡ length buf → n ≤ left → (p < last → n ≤ size_at buf p)
+    → Inits (slice buf at_ n) r false → StartsFF buf last
+starts_ff buf last p at_ left n parts r bytes S low whole fits size refused =
+    let ff = init_refused (slice buf at_ n) r refused in
+    let len : length (slice buf at_ n) ≡ n = length-take_of_le n (drop at_ buf) (omega (length-drop at_ buf, whole, fits)) in
+    elim S [
+      inr z ↦ absurd (omega (z, fits, ff.0, len))
+    | inl s ↦
+        let zero_ : at_ + 0 ≡ at_ = omega in
+        let here : at (slice buf at_ n) 0 ≡ at buf at_ =
+            get_or-take n (drop at_ buf) 0 0 (omega (ff.0, len)) ∙ get_or-drop at_ buf 0 0 ∙ ap (at buf) zero_ in
+        record {
+          i = p; n = n; low = low; table = omega (s.0, whole); some = omega (ff.0, len);
+          fits = omega (s.0, whole, fits);
+          ff = ap (at buf) (sym s.0) ∙ omega (ff.1, here, bytes at_ (omega (ff.0, len, whole, fits)));
+          size = size;
+        }
     ]
