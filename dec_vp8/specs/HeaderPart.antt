@@ -1,0 +1,189 @@
+-- `VP8GetHeaders` on the first bytes `dat` of a frame `W` whose headers the specification accepts: it asks for more
+-- data, or it holds the headers of `W`. The first partition is there in full where it is read at all; of the token
+-- partitions only the readers are left to say (Carried.antt).
+
+from Rattle.dec_vp8.specs.Headers use
+    Accepted, FirstPart, SameHeaders, accepted, at_start, built, d_filter, d_first, d_parts, d_quant, find_parts, goes_end, goes_filter,
+    goes_parts, goes_segment, head_facts, last_filter, last_parts, last_quant, reset_segment, reset_segments, to_end, to_filter
+from Rattle.dec_vp8.specs.Headers use HeadFacts
+from Rattle.dec_vp8.specs.Info use Bytes, InfoOk, height_of, tag_of, width_of
+from Rattle.dec_vp8.specs.Dry use Dry, Goes, not_both
+from Rattle.dec_vp8.specs.Filter use FilterVals, FreshDeltas, ParsesFilter
+from Rattle.dec_vp8.specs.Segment use ParsesSegment, SegVals
+from Rattle.dec_vp8.specs.Partitions use LastNotEmpty, Layout, NoFirstFF, ParsesPartitions, SameParts, at, layout, size_at, total
+from Rattle.dec_vp8.specs.Placed use StartsFF
+from Rattle.dec_vp8.specs.Front use at_front, size_front, total_front
+from Rattle.dec_vp8.specs.TokenLaws use bool_cases
+from Rattle.dec_vp8.types use
+    vp8i_dec-VP8Decoder as VP8Decoder, vp8i_dec-VP8FilterHeader as VP8FilterHeader, vp8i_dec-VP8SegmentHeader as VP8SegmentHeader
+from Rattle.utils_vp8.specs use GetsOne, Inits, Part, Rel, Starts
+from Rattle.utils_vp8.types use bit_reader_utils-VP8BitReader as VP8BitReader
+from Rattle.dec_common.types use VP8StatusCode
+from Rattle.webp_spec_vp8.specs.BoolDecoder use get_uint, spec_prims
+from Rattle.webp_spec_vp8.specs.BoolDecoder use byte_at as spec_byte
+from Rattle.webp_spec_vp8.specs.Dixie use Headers, decode_headers
+from Rattle.webp_spec_vp8.specs.Header use Partitions, token_partitions
+from Prim.Native.Nat use suc, zero
+from native.List use
+    drop-append_of_le, drop-drop, get_elem?, get_or, get_or-drop, get_or-take, length-append, length-drop, length-take_of_le
+from std.Path use ap, subst, sym, ◌∙◌
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, bit_or, drop, false, inl, inr, length, refl, take, true, ℕ,
+    ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+
+-- The decoder holds the headers `H` of `W`; its partitions' readers are left open.
+abbrev pub HeadsSame : (W : List ℕ) (H : Headers) (d : VP8Decoder) → Type 0
+HeadsSame W H d = (X : List VP8BitReader) → SameParts W H.parts X → SameHeaders W H (record d { parts = X })
+
+abbrev pub PartHeaders : (dec0 : VP8Decoder) (dat : List ℕ) (dec : VP8Decoder) (result : Bool) → Type 0
+PartHeaders dec0 dat dec result =
+    (W : List ℕ) (H : Headers) → Bytes W → Starts W dat → decode_headers spec_prims W ≡ Some H → FreshDeltas dec0.filter_hdr
+    → (2 ≤ H.hdr.part0_sz → spec_byte W 10 ≢ 255) → NoFirstFF W H.parts → LastNotEmpty H.parts → 1 ≤ H.hdr.part0_sz
+    → ((result ≡ false) × (dec.status ≡ VP8StatusCode.NotEnoughData)) ⊎ Dry H.bool ⊎ ((result ≡ true) × HeadsSame W H dec)
+
+-- ---- The ten bytes
+
+pub byte_on : (W dat : List ℕ) (i : ℕ) → Starts W dat → i < length dat → spec_byte W i ≡ spec_byte dat i
+byte_on W dat i s lt = ap (λ l. at l i) s.1 ∙ at_front dat s.0 i lt
+
+pub tag_on : (W dat : List ℕ) → Starts W dat → 3 ≤ length dat → tag_of (spec_byte dat) ≡ tag_of (spec_byte W)
+tag_on W dat s len =
+    let b0 = sym (byte_on W dat 0 s (omega (len))) in
+    let b1 = sym (byte_on W dat 1 s (omega (len))) in
+    let b2 = sym (byte_on W dat 2 s (omega (len))) in
+    (λ i. bit_or (bit_or (b0 i) (b1 i * 2 ^ 8 % 2 ^ 32)) (b2 i * 2 ^ 16 % 2 ^ 32))
+
+pub width_on : (W dat : List ℕ) → Starts W dat → 10 ≤ length dat → width_of (spec_byte dat) ≡ width_of (spec_byte W)
+width_on W dat s len =
+    let b6 = sym (byte_on W dat 6 s (omega (len))) in
+    let b7 = sym (byte_on W dat 7 s (omega (len))) in
+    (λ i. bit_and (bit_or (b7 i * 2 ^ 8 % 2 ^ 32) (b6 i)) 16383)
+
+pub height_on : (W dat : List ℕ) → Starts W dat → 10 ≤ length dat → height_of (spec_byte dat) ≡ height_of (spec_byte W)
+height_on W dat s len =
+    let b8 = sym (byte_on W dat 8 s (omega (len))) in
+    let b9 = sym (byte_on W dat 9 s (omega (len))) in
+    (λ i. bit_and (bit_or (b9 i * 2 ^ 8 % 2 ^ 32) (b8 i)) 16383)
+
+-- ---- The first partition
+
+pub first_on : (W dat part : List ℕ) (n : ℕ) → Starts W dat → part ≡ take n (drop 7 (drop 3 dat)) → 10 + n ≤ length dat → FirstPart W part n
+first_on W dat part n s cut fits =
+    let len : length part ≡ n =
+        ap length cut ∙ length-take_of_le n (drop 7 (drop 3 dat)) (omega (length-drop 7 (drop 3 dat), length-drop 3 dat, fits)) in
+    ( len
+    , λ i lt.
+        let a : 3 + (7 + i) ≡ 10 + i = omega in
+        byte_on W dat (10 + i) s (omega (lt, len, fits)) ∙ sym (ap (spec_byte dat) a)
+        ∙ sym (ap (λ l. get_or l i 0) cut ∙ get_or-take n (drop 7 (drop 3 dat)) i 0 (omega (lt, len))
+             ∙ get_or-drop 7 (drop 3 dat) i 0 ∙ get_or-drop 3 dat (7 + i) 0) )
+
+-- The run up to the segment header.
+pub record Began (dat : List ℕ) (n : ℕ) (b0 b3 : VP8BitReader) (sh : VP8SegmentHeader) (segs : List ℕ) (r3 : Bool) : Type 0 where
+  pub part : List ℕ
+  pub b1 : VP8BitReader
+  pub b2 : VP8BitReader
+  pub c1 : ℕ
+  pub c2 : ℕ
+  pub cut : part ≡ take n (drop 7 (drop 3 dat))
+  pub fits : 10 + n ≤ length dat
+  pub size : n ≡ tag_of (spec_byte dat) / 2 ^ 5
+  pub init : Inits part b0 true
+  pub one : GetsOne b0 b1 c1
+  pub two : GetsOne b1 b2 c2
+  pub seg : ParsesSegment b2 reset_segment reset_segments b3 sh segs r3
+
+pub size_same : (W dat : List ℕ) (H : Headers) (n : ℕ) → Bytes W → Starts W dat → (acc : Accepted W H) → 3 ≤ length dat
+    → n ≡ tag_of (spec_byte dat) / 2 ^ 5 → n ≡ acc.0.part0_sz
+size_same W dat H n small s acc len is =
+    is ∙ ap (λ t. t / 2 ^ 5) (tag_on W dat s len) ∙ sym (head_facts W H small acc).3 ∙ sym (ap (λ (x : Headers). x.hdr.part0_sz) acc.7)
+
+first_is : (W dat : List ℕ) (H : Headers) (n : ℕ) (b0 b3 : VP8BitReader) (sh : VP8SegmentHeader) (segs : List ℕ) (r3 : Bool)
+    → Bytes W → Starts W dat → (acc : Accepted W H) → (B : Began dat n b0 b3 sh segs r3) → FirstPart W B.part acc.0.part0_sz
+first_is W dat H n b0 b3 sh segs r3 small s acc B =
+    subst (λ m. FirstPart W B.part m) (size_same W dat H n small s acc (omega (B.fits)) B.size) (first_on W dat B.part n s B.cut B.fits)
+
+pub begun_goes : (W dat : List ℕ) (H : Headers) (n : ℕ) (b0 b3 : VP8BitReader) (sh : VP8SegmentHeader) (segs : List ℕ) (r3 : Bool)
+    → Bytes W → Starts W dat → (acc : Accepted W H) → 1 ≤ H.hdr.part0_sz → (B : Began dat n b0 b3 sh segs r3)
+    → ((b0.eof ≡ false) × Rel b0 (d_first W acc.0)) × Goes b0 b3 (d_first W acc.0) (d_filter W acc.0)
+begun_goes W dat H n b0 b3 sh segs r3 small s acc some B =
+    ( at_start W B.part acc.0 b0 (first_is W dat H n b0 b3 sh segs r3 small s acc B) B.init (omega (some, ap (λ (x : Headers). x.hdr.part0_sz) acc.7))
+    , goes_segment W B.part b0 B.b1 B.b2 b3 B.c1 B.c2 reset_segment sh reset_segments segs r3 acc.0 B.one B.two B.seg )
+
+-- The segment header is refused: at `eof`.
+pub seg_refused : (W dat : List ℕ) (H : Headers) (n : ℕ) (b0 b3 : VP8BitReader) (sh : VP8SegmentHeader) (segs : List ℕ) (r3 : Bool)
+    → Bytes W → Starts W dat → (acc : Accepted W H) → 1 ≤ H.hdr.part0_sz → Began dat n b0 b3 sh segs r3 → b3.eof ≡ true → Dry H.bool
+seg_refused W dat H n b0 b3 sh segs r3 small s acc some B shut =
+    let g = begun_goes W dat H n b0 b3 sh segs r3 small s acc some B in
+    last_filter W H acc ((g.1.1 g.0.1).1 g.0.0 shut)
+
+-- The run up to the filter header.
+pub record Filtered (dat : List ℕ) (n : ℕ) (b0 b4 : VP8BitReader) (sh : VP8SegmentHeader) (segs : List ℕ) (fh : VP8FilterHeader) (ft : ℕ) : Type 0 where
+  pub b3 : VP8BitReader
+  pub r3 : Bool
+  pub r4 : Bool
+  pub fh0 : VP8FilterHeader
+  pub fresh : FreshDeltas fh0
+  pub began : Began dat n b0 b3 sh segs r3
+  pub filter : ParsesFilter b3 fh0 b4 fh ft r4
+
+pub filtered_goes : (W dat : List ℕ) (H : Headers) (n : ℕ) (b0 b4 : VP8BitReader) (sh : VP8SegmentHeader) (segs : List ℕ) (fh : VP8FilterHeader) (ft : ℕ)
+    → Bytes W → Starts W dat → (acc : Accepted W H) → 1 ≤ H.hdr.part0_sz → (F : Filtered dat n b0 b4 sh segs fh ft)
+    → ((b0.eof ≡ false) × Rel b0 (d_first W acc.0)) × Goes b0 b4 (d_first W acc.0) (d_parts W acc.0)
+filtered_goes W dat H n b0 b4 sh segs fh ft small s acc some F =
+    let g = begun_goes W dat H n b0 F.b3 sh segs F.r3 small s acc some F.began in
+    (g.0, goes_filter W b0 F.b3 b4 F.fh0 fh ft F.r4 acc.0 g.1 F.filter F.fresh)
+
+pub filter_refused : (W dat : List ℕ) (H : Headers) (n : ℕ) (b0 b4 : VP8BitReader) (sh : VP8SegmentHeader) (segs : List ℕ) (fh : VP8FilterHeader) (ft : ℕ)
+    → Bytes W → Starts W dat → (acc : Accepted W H) → 1 ≤ H.hdr.part0_sz → Filtered dat n b0 b4 sh segs fh ft → b4.eof ≡ true → Dry H.bool
+filter_refused W dat H n b0 b4 sh segs fh ft small s acc some F shut =
+    let g = filtered_goes W dat H n b0 b4 sh segs fh ft small s acc some F in
+    last_parts W H acc ((g.1.1 g.0.1).1 g.0.0 shut)
+
+pub filtered : (W dat : List ℕ) (H : Headers) (n : ℕ) (b0 b4 : VP8BitReader) (sh : VP8SegmentHeader) (segs : List ℕ) (fh : VP8FilterHeader) (ft : ℕ)
+    → Bytes W → Starts W dat → (acc : Accepted W H) → Filtered dat n b0 b4 sh segs fh ft → b4.eof ≡ false
+    → Rel b4 (d_parts W acc.0) × SegVals (built W acc.0 acc.1).seg reset_segment reset_segments sh segs
+      × FilterVals (built W acc.0 acc.1).lf fh ft
+filtered W dat H n b0 b4 sh segs fh ft small s acc F open4 =
+    let B = F.began in
+    to_filter W B.part H b0 B.b1 B.b2 F.b3 b4 B.c1 B.c2 reset_segment sh reset_segments segs F.fh0 fh ft F.r3 F.r4 acc
+      (first_is W dat H n b0 F.b3 sh segs F.r3 small s acc B) B.init B.one B.two B.seg F.filter F.fresh open4
+
+-- ---- The token partitions
+
+-- The rest of `W` after its first partition begins with that of `dat`.
+pub rest_starts : (W dat : List ℕ) (n : ℕ) → Starts W dat → 10 + n ≤ length dat → Starts (drop (10 + n) W) (drop (10 + n) dat)
+rest_starts W dat n s fits = (s.0, ap (drop (10 + n)) s.1 ∙ drop-append_of_le (10 + n) dat s.0 fits)
+
+pub rest_layout : (W : List ℕ) (H : Headers) (n last : ℕ) → Bytes W → (acc : Accepted W H) → n ≡ acc.0.part0_sz
+    → last + 1 ≡ 1 * 2 ^ (get_uint spec_prims 2 (d_parts W acc.0)).0 → Layout (drop (10 + n) W) last (10 + n) acc.1
+rest_layout W H n last small acc n_is count =
+    let buf = drop (10 + n) W in
+    let k = 1 * 2 ^ (get_uint spec_prims 2 (d_parts W acc.0)).0 in
+    let len : length buf ≡ length W - 10 - acc.0.part0_sz = omega (length-drop (10 + n) W, n_is) in
+    let found : token_partitions W k (10 + n) (length buf) ≡ Some acc.1 =
+        ap (λ m. token_partitions W k (10 + m) (length buf)) n_is ∙ ap (token_partitions W k (10 + acc.0.part0_sz)) len ∙ acc.6 in
+    let at_ : (i : ℕ) → at buf i ≡ spec_byte W (10 + n + i) = λ i. get_or-drop (10 + n) W i 0 in
+    layout W buf k last (10 + n) acc.1 (λ i lt. omega (at_ i, small (10 + n + i) (omega (lt, length-drop (10 + n) W))))
+      (λ i lt. sym (at_ i)) (omega (count)) found
+
+-- No partition is refused.
+pub no_ff : (W a b : List ℕ) (last off : ℕ) (ps : Partitions) → Starts b a → Part W off b → Layout b last off ps → NoFirstFF W ps → StartsFF a last → ⊥
+no_ff W a b last off ps s part lay none f =
+    let r = s.0 in
+    let j = f.i in
+    let tot : total b j ≡ total a j = ap (λ l. total l j) s.1 ∙ total_front a r j (omega (f.low, f.table)) in
+    let len : length b ≡ length a + length r = ap length s.1 ∙ length-append a r in
+    let p = 3 * last + total a j in
+    let here : spec_byte W (off + (3 * last + total b j)) ≡ 255 =
+        ap (λ t. spec_byte W (off + (3 * last + t))) tot ∙ part p (omega (f.fits, f.some, len))
+        ∙ ap (λ l. at l p) s.1 ∙ at_front a r p (omega (f.fits, f.some)) ∙ f.ff in
+    let cases : (j < last) ⊎ (j ≡ last) = omega (f.low) in
+    elim cases [
+      inl lt ↦
+        none j (off + (3 * last + total b j)) (size_at b j) (lay.2 j lt)
+          (omega (f.size lt, f.some, ap (λ l. size_at l j) s.1, size_front a r j (omega (lt, f.table)))) here
+    | inr e ↦
+        none last (off + (3 * last + total b last)) (length b - (3 * last + total b last)) lay.3
+          (omega (f.fits, f.some, len, tot, ap (total b) e)) (ap (λ t. spec_byte W (off + (3 * last + total b t))) (sym e) ∙ here)
+    ]
