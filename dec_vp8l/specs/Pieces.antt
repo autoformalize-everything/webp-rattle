@@ -12,12 +12,13 @@ from Rattle.dec_vp8l.specs.Main use
     HeaderWith, LeftWith, Near, PartFrom, TallWindow, Task, WindowAt, flow_of, framed_refl, near_last, span, tall_less, window_fits, window_free,
     window_made, window_next
 from Rattle.dec_vp8l.specs.Output use CalledRows, Emitted, RestKept, Uncropped
-from Rattle.dec_vp8l.specs.PartMode use Way
-from Rattle.dec_vp8l.specs.Pixels use Behind, PixelsAt, PlaceTo, pixels_begin
+from Rattle.dec_vp8l.specs.PartMode use Mode, Way, filled_to, loaded_back
+from Rattle.dec_vp8l.specs.PartReader use to_less
+from Rattle.dec_vp8l.specs.Pixels use Behind, Pending, PixelsAt, PlaceTo, pixels_begin
 from Rattle.dec_vp8l.specs.SafePixels use kind_rows
 from Rattle.dec_vp8l.specs.Shift use Free, Still, gap, gap_wide
 from Rattle.dec_vp8l.specs.Whole use BuffersMade
-from Rattle.utils_vp8l.specs.BitReader use position
+from Rattle.utils_vp8l.specs.BitReader use Filled, Loaded, position
 from Rattle.utils_vp8l.specs.ColorCache use Caches
 from Rattle.dec_vp8l.specs.Stopped use StoppedAt
 from Rattle.dec_vp8l.specs.Window use Below, RowsProcessed, max_distance_rows, rows_passed, window_rows
@@ -43,7 +44,10 @@ pub record Between (S : Task) (w0 : ℕ) (ts : List Transform) (out0 : WebPDecBu
   pub header : HeaderWith ⊤ S dec.hdr
   pub px : List ℕ
   pub cache : List ℕ
-  pub on : PixelsAt (8 * length dec.br.buf.now) S.d S.w S.h S.cb S.groups S.mi S.R (dec.window_start_row * S.w) dec.last_pixel
+  -- where the data ended when the reader was put in place; more can have come since
+  pub e : ℕ
+  pub e_le : e ≤ 8 * length dec.br.buf.now
+  pub on : PixelsAt e S.d S.w S.h S.cb S.groups S.mi S.R (dec.window_start_row * S.w) dec.last_pixel
       px cache (over dec.br S.d) dec.hdr.color_cache dec.pixels (dec.last_pixel - dec.window_start_row * S.w)
       (dec.last_pixel - dec.window_start_row * S.w)
   pub count : dec.next_transform ≡ length ts
@@ -71,6 +75,11 @@ pub record Between (S : Task) (w0 : ℕ) (ts : List Transform) (out0 : WebPDecBu
   pub only : out ≡ record out0 { rgba = out.rgba }
   pub long : length out.rgba ≡ length out0.rgba
 
+-- And the reader is in place for the data that are there now.
+abbrev pub Now : (S : Task) (w0 : ℕ) (ts : List Transform) (out0 : WebPDecBuffer) (dec : Decoder) (io : VP8Io) (out : WebPDecBuffer)
+    → Type 0
+Now S w0 ts out0 dec io out = (B : Between S w0 ts out0 dec io out) × (B.e ≡ 8 * length dec.br.buf.now)
+
 -- The task of the next batch, up to row `last`.
 abbrev pub batch_of : Task → (e cap last : ℕ) → List ℕ → Task
 batch_of S e cap last buf = record S { e = e; last = last; buf0 = buf; cap = cap }
@@ -82,12 +91,15 @@ job_for w0 ts io out = record { w0 = w0; ts = ts; io = io; out = out }
 
 pub between_from : (S : Task) (w0 : ℕ) (ts : List Transform) (out0 : WebPDecBuffer) (dec : Decoder) (io : MutValue VP8Io)
     (out : MutValue WebPDecBuffer) (taken : List ℕ) (last : ℕ) (B : Between S w0 ts out0 dec io.old out.old)
-    → dec.last_row ≤ last → last ≤ S.h
+    → B.e ≡ 8 * length dec.br.buf.now → dec.last_row ≤ last → last ≤ S.h
     → PartFrom (batch_of S (8 * length dec.br.buf.now) B.cap last dec.pixels) B.px B.cache (record dec { pixels = taken })
         (RowsFunc.ProcessRows io out) dec.pixels dec.width dec.height last
       × JobGiven S.w S.h (span (batch_of S (8 * length dec.br.buf.now) B.cap last dec.pixels)) (job_for w0 ts io out)
           (record dec { pixels = taken }) (RowsFunc.ProcessRows io out)
-between_from S w0 ts out0 dec io out taken last B more low =
+between_from S w0 ts out0 dec io out taken last B e_is more low =
+    let at = subst (λ x. PixelsAt x S.d S.w S.h S.cb S.groups S.mi S.R (dec.window_start_row * S.w) dec.last_pixel B.px B.cache
+                       (over dec.br S.d) dec.hdr.color_cache dec.pixels (dec.last_pixel - dec.window_start_row * S.w)
+                       (dec.last_pixel - dec.window_start_row * S.w)) e_is B.on in
     let pf = RowsFunc.ProcessRows io out in
     let dec0 : Decoder = record dec { pixels = taken } in
     let st = dec.window_start_row * S.w in
@@ -102,7 +114,7 @@ between_from S w0 ts out0 dec io out taken last B more low =
                       ⊎ TallWindow S.w S.h B.cap dec.num_window_rows) (sym B.tall)
             (window_fits S.w S.h B.cap dec.num_window_rows dec.window_start_row dec.last_row pf B.window)
         , quiet_rows pf dec0 S.h w0 S.w B.cap ts B.listed B.count B.above
-        , B.header, refl, B.on
+        , B.header, refl, at
         , near_last (record S { last = dec.last_row; cap = B.cap; s = st }) (p - st) (p % S.w) last B.near more
         , B.fits ) )
     , ( refl, B.count, B.listed, B.one, B.final, B.above
@@ -130,7 +142,7 @@ between_close : (S : Task) (w0 : ℕ) (ts : List Transform) (out0 : WebPDecBuffe
     → (dec'.last_row % 16 ≡ 0) ⊎ (dec'.last_row ≡ S.h)
     → Linked S.w S.h S.R.0 (job_for w0 ts io out) dec.argb_cache dec'.last_row dec'.last_out_row pf' dec'.pixels row
     → ((i : MutValue VP8Io) (o : MutValue WebPDecBuffer) → pf' ≡ RowsFunc.ProcessRows i o → (i.new ≡ i.old) × (o.new ≡ o.old))
-    → io' ≡ io.new → out' ≡ out.new → Between S w0 ts out0 dec' io' out'
+    → io' ≡ io.new → out' ≡ out.new → Now S w0 ts out0 dec' io' out'
 between_close S w0 ts out0 dec dec' io out io' out' pf' px cache row B wide tall buf hdr on count listed argb window near fits up behind
       full L back io_is out_is =
     let bk = back L.0 L.1 L.2 in
@@ -139,11 +151,11 @@ between_close S w0 ts out0 dec dec' io out io' out' pf' px cache row B wide tall
     let rgba_is : out'.rgba ≡ L.1.old.rgba = ap (λ o. o.rgba) o_is in
     let stride_is : out.old.stride ≡ out0.stride = ap (λ o. o.stride) B.only in
     let img = apply_inverse_transforms S.h ts S.R.0 in
-    record {
+    ( record {
       wide = wide ∙ B.wide; tall = tall ∙ B.tall; some = B.some; small = B.small; bytes = B.bytes;
       way = subst (λ b. Way b S.d) (sym buf) B.way;
       header = subst (λ x. HeaderWith ⊤ S x) (sym hdr) B.header;
-      px = px; cache = cache;
+      px = px; cache = cache; e = 8 * length dec'.br.buf.now; e_le = omega;
       on = subst (λ b. PixelsAt (8 * length b) S.d S.w S.h S.cb S.groups S.mi S.R (dec'.window_start_row * S.w) dec'.last_pixel
                          px cache (over dec'.br S.d) dec'.hdr.color_cache dec'.pixels (dec'.last_pixel - dec'.window_start_row * S.w)
                          (dec'.last_pixel - dec'.window_start_row * S.w)) (sym buf) on;
@@ -162,25 +174,25 @@ between_close S w0 ts out0 dec dec' io out io' out' pf' px cache row B wide tall
       colors = B.colors; apart = B.apart;
       only = o_is ∙ L.8 ∙ ap (λ o. record o { rgba = L.1.old.rgba }) B.only ∙ ap (λ b. record out0 { rgba = b }) (sym rgba_is);
       long = ap length rgba_is ∙ L.9 ∙ B.long
-    }
+    }, refl )
 
 -- After a batch that was decoded: `dec1` and `buf1` are what `DecodeImageData` leaves.
 pub between_left : (S : Task) (w0 : ℕ) (ts : List Transform) (out0 : WebPDecBuffer) (dec dec1 dec' : Decoder) (io : MutValue VP8Io)
     (out : MutValue WebPDecBuffer) (taken buf1 : List ℕ) (last : ℕ) (io' : VP8Io) (out' : WebPDecBuffer) (pf' : RowsFunc)
     (result : Bool) (B : Between S w0 ts out0 dec io.old out.old)
-    → dec.last_row ≤ last → last ≤ S.h → (last % 16 ≡ 0) ⊎ (last ≡ S.h)
+    → B.e ≡ 8 * length dec.br.buf.now → dec.last_row ≤ last → last ≤ S.h → (last % 16 ≡ 0) ⊎ (last ≡ S.h)
     → LeftWith (over dec1.br S.d) (batch_of S (8 * length dec.br.buf.now) B.cap last dec.pixels) (record dec { pixels = taken })
         (RowsFunc.ProcessRows io out) dec1 pf' buf1 result
     → dec1.br.buf.now ≡ dec.br.buf.now → dec' ≡ record dec1 { pixels = buf1 }
     → ((i : MutValue VP8Io) (o : MutValue WebPDecBuffer) → pf' ≡ RowsFunc.ProcessRows i o → (i.new ≡ i.old) × (o.new ≡ o.old))
-    → io' ≡ io.new → out' ≡ out.new → Between S w0 ts out0 dec' io' out' × (dec'.last_row ≡ last)
-between_left S w0 ts out0 dec dec1 dec' io out taken buf1 last io' out' pf' result B more low full L buf same back io_is out_is =
-    let G = (between_from S w0 ts out0 dec io out taken last B more low).1 in
+    → io' ≡ io.new → out' ≡ out.new → Now S w0 ts out0 dec' io' out' × (dec'.last_row ≡ last)
+between_left S w0 ts out0 dec dec1 dec' io out taken buf1 last io' out' pf' result B e_is more low full L buf same back io_is out_is =
+    let G = (between_from S w0 ts out0 dec io out taken last B e_is more low).1 in
     let J = job_for w0 ts io out in
     let flow = L.3 in
     let last_is : dec1.last_row ≡ last = L.4 J G in
     let D : Decoder = record dec1 { pixels = buf1 } in
-    let there : Between S w0 ts out0 D io' out' =
+    let there : Now S w0 ts out0 D io' out' =
         between_close S w0 ts out0 dec D io out io' out' pf' L.1.0 L.1.1 last B
           (flow.4 ∙ sym B.wide) L.7 buf L.6 L.1.2 flow.2 flow.1 flow.3
           (subst (λ r. WindowAt S.w S.h B.cap dec1.num_window_rows dec1.window_start_row r) (sym last_is)
@@ -194,7 +206,7 @@ between_left S w0 ts out0 dec dec1 dec' io out taken buf1 last io' out' pf' resu
              (omega (ap (λ r. r * S.w) last_is, L.2, mul_comm last S.w)))
           (elim full [ inl m ↦ inl (ap (λ r. r % 16) last_is ∙ m) | inr e ↦ inr (last_is ∙ e) ])
           (flow.0.0 J G).0 back io_is out_is in
-    ( subst (λ d. Between S w0 ts out0 d io' out') (sym same) there, ap (λ d. d.last_row) same ∙ last_is )
+    ( subst (λ d. Now S w0 ts out0 d io' out') (sym same) there, ap (λ d. d.last_row) same ∙ last_is )
 
 -- ---- Back from a batch that ran out of data
 
@@ -218,7 +230,7 @@ same_row S w0 ts out0 dec dec1 io out taken buf1 last pf' B more batch X low =
 -- The reader, the pixel and the color cache are again those of `dec`; the window can have moved on.
 pub between_stopped : (S : Task) (w0 : ℕ) (ts : List Transform) (out0 : WebPDecBuffer) (dec dec1 dec' : Decoder) (io : MutValue VP8Io)
     (out : MutValue WebPDecBuffer) (taken buf1 : List ℕ) (last : ℕ) (io' : VP8Io) (out' : WebPDecBuffer) (pf' : RowsFunc)
-    (B : Between S w0 ts out0 dec io.old out.old) → dec.last_row ≤ last → last ≤ S.h
+    (B : Between S w0 ts out0 dec io.old out.old) → B.e ≡ 8 * length dec.br.buf.now → dec.last_row ≤ last → last ≤ S.h
     → StoppedAt (batch_of S (8 * length dec.br.buf.now) B.cap last dec.pixels) B.px (record dec { pixels = taken })
         (RowsFunc.ProcessRows io out) dec1 pf' buf1
     → dec1.last_row ≡ dec.last_row → length buf1 ≡ length dec.pixels
@@ -228,10 +240,10 @@ pub between_stopped : (S : Task) (w0 : ℕ) (ts : List Transform) (out0 : WebPDe
     → dec' ≡ record dec1 { status = dec'.status; pixels = buf1; br = dec.br; last_pixel = dec.last_pixel;
                            hdr = record (dec1.hdr) { color_cache = dec.hdr.color_cache } }
     → ((i : MutValue VP8Io) (o : MutValue WebPDecBuffer) → pf' ≡ RowsFunc.ProcessRows i o → (i.new ≡ i.old) × (o.new ≡ o.old))
-    → io' ≡ io.new → out' ≡ out.new → Between S w0 ts out0 dec' io' out'
-between_stopped S w0 ts out0 dec dec1 dec' io out taken buf1 last io' out' pf' B more low X same_lr len on held near all same back
+    → io' ≡ io.new → out' ≡ out.new → Now S w0 ts out0 dec' io' out'
+between_stopped S w0 ts out0 dec dec1 dec' io out taken buf1 last io' out' pf' B e_is more low X same_lr len on held near all same back
       io_is out_is =
-    let G = (between_from S w0 ts out0 dec io out taken last B more low).1 in
+    let G = (between_from S w0 ts out0 dec io out taken last B e_is more low).1 in
     let J = job_for w0 ts io out in
     let st = dec.window_start_row * S.w in
     let st' = dec1.window_start_row * S.w in
@@ -241,14 +253,16 @@ between_stopped S w0 ts out0 dec dec1 dec' io out taken buf1 last io' out' pf' B
     let up : st ≤ st' = mul-le-mul_right S.w on in
     let row_le : dec1.window_start_row ≤ p / S.w = omega (held, same_lr, B.behind) in
     let there : st' ≤ p = (le-div_iff_mul-le {x = dec1.window_start_row} {y = p} B.some).0 row_le in
-    let at = B.on in
+    let at = subst (λ x. PixelsAt x S.d S.w S.h S.cb S.groups S.mi S.R (dec.window_start_row * S.w) dec.last_pixel B.px B.cache
+                       (over dec.br S.d) dec.hdr.color_cache dec.pixels (dec.last_pixel - dec.window_start_row * S.w)
+                       (dec.last_pixel - dec.window_start_row * S.w)) e_is B.on in
     let now : PixelsAt (8 * length dec.br.buf.now) S.d S.w S.h S.cb S.groups S.mi S.R st' p B.px B.cache (over dec.br S.d)
                 dec.hdr.color_cache buf1 (p - st') (p - st') =
         ( omega (there), at.1, at.2, omega (at.3, len, up)
         , (λ k lt. X.0 k (omega (lt, there)))
         , subst (λ i. Behind S.cb dec.hdr.color_cache B.px i p B.cache) (let e : st + (p - st) ≡ st' + (p - st') = omega (at.0, there) in e) at.5
         , at.6, at.7, at.8 ) in
-    let there' : Between S w0 ts out0 D io' out' =
+    let there' : Now S w0 ts out0 D io' out' =
         between_close S w0 ts out0 dec D io out io' out' pf' B.px B.cache X.1 B
           X.9 X.10 refl (ap (λ h. record h { color_cache = dec.hdr.color_cache }) X.8) now X.13 X.14 X.12
           (elim B.window [
@@ -268,7 +282,7 @@ between_stopped S w0 ts out0 dec dec1 dec' io out taken buf1 last io' out' pf' B
           (omega (B.fits, len)) (omega (same_lr)) (omega (same_lr, B.behind))
           (elim B.full [ inl m ↦ inl (ap (λ r. r % 16) same_lr ∙ m) | inr e ↦ inr (same_lr ∙ e) ])
           (X.6.0 J G).0 back io_is out_is in
-    subst (λ d. Between S w0 ts out0 d io' out') (sym same) there'
+    subst (λ d. Now S w0 ts out0 d io' out') (sym same) there'
 
 -- ---- Rows that were decoded before go out
 
@@ -283,13 +297,13 @@ free_less pf w h cap last start lr row row' free up le =
 -- `dec1`, `io1`, `out1` and `buf1` are what `ProcessRows` leaves for the rows up to `last`.
 pub between_out : (S : Task) (w0 : ℕ) (ts : List Transform) (out0 : WebPDecBuffer) (dec dec1 dec' : Decoder) (io io1 : VP8Io)
     (out out1 : WebPDecBuffer) (taken buf1 : List ℕ) (last : ℕ) (B : Between S w0 ts out0 dec io out)
-    → dec.last_row < last → last ≤ S.h → (last % 16 ≡ 0) ⊎ (last ≡ S.h) → last * S.w ≤ dec.last_pixel
+    → B.e ≡ 8 * length dec.br.buf.now → dec.last_row < last → last ≤ S.h → (last % 16 ≡ 0) ⊎ (last ≡ S.h) → last * S.w ≤ dec.last_pixel
     → RowsProcessed dec.transforms dec.next_transform dec.width dec.window_start_row dec.argb_cache dec.last_row last false
         dec1.last_row dec.pixels buf1
     → Emitted (record dec { pixels = taken }) last false dec1.last_out_row buf1 io io1 out out1
     → CallFrame (record dec { pixels = taken }) dec1 → length buf1 ≡ length dec.pixels
-    → dec' ≡ record dec1 { pixels = buf1 } → Between S w0 ts out0 dec' io1 out1 × (dec'.last_row ≡ last)
-between_out S w0 ts out0 dec dec1 dec' io io1 out out1 taken buf1 last B more low full past rows emitted frame len same =
+    → dec' ≡ record dec1 { pixels = buf1 } → Now S w0 ts out0 dec' io1 out1 × (dec'.last_row ≡ last)
+between_out S w0 ts out0 dec dec1 dec' io io1 out out1 taken buf1 last B e_is more low full past rows emitted frame len same =
     let i : MutValue VP8Io = record { old = io; new = io1 } in
     let o : MutValue WebPDecBuffer = record { old = out; new = out1 } in
     let i' : MutValue VP8Io = record { old = io1; new = io1 } in
@@ -297,7 +311,10 @@ between_out S w0 ts out0 dec dec1 dec' io io1 out out1 taken buf1 last B more lo
     let pf = RowsFunc.ProcessRows i o in
     let pf' = RowsFunc.ProcessRows i' o' in
     let dec0 : Decoder = record dec { pixels = taken } in
-    let F = between_from S w0 ts out0 dec i o taken last B (omega (more)) low in
+    let at = subst (λ x. PixelsAt x S.d S.w S.h S.cb S.groups S.mi S.R (dec.window_start_row * S.w) dec.last_pixel B.px B.cache
+                       (over dec.br S.d) dec.hdr.color_cache dec.pixels (dec.last_pixel - dec.window_start_row * S.w)
+                       (dec.last_pixel - dec.window_start_row * S.w)) e_is B.on in
+    let F = between_from S w0 ts out0 dec i o taken last B e_is (omega (more)) low in
     let S1 = batch_of S (8 * length dec.br.buf.now) B.cap last dec.pixels in
     let G = F.1 in
     let J = job_for w0 ts i o in
@@ -314,7 +331,7 @@ between_out S w0 ts out0 dec dec1 dec' io io1 out out1 taken buf1 last B more lo
     let near_cap : p - st ≤ B.cap =
         elim B.near [ inl fit ↦ omega (fit.0, fit.1, B.on.1, B.on.0) | inr r ↦ omega (r.1, mod-lt p B.some) ] in
     let at1 = subst (λ n. PixelsAt (8 * length dec.br.buf.now) S.d S.w S.h S.cb S.groups S.mi S.R st n B.px B.cache (over dec.br S.d)
-                            dec.hdr.color_cache dec.pixels (p - st) (p - st)) B.on.0 B.on in
+                            dec.hdr.color_cache dec.pixels (p - st) (p - st)) at.0 at in
     let flow0 = flow_of S1 B.px B.cache dec0 pf dec.pixels dec.width dec.height last dec0 pf dec.pixels (p - st) (p - st) dec.last_row
         B.px B.cache (over dec.br S.d) dec.hdr.color_cache given at1 (framed_refl pf dec0) still link
         (free_less pf S.w S.h B.cap last dec.window_start_row dec.last_row row0 dec.last_row given.6 omega B.behind) near_cap in
@@ -339,7 +356,6 @@ between_out S w0 ts out0 dec dec1 dec' io io1 out out1 taken buf1 last B more lo
                  dec1.last_row dec.pixels buf1 rows)
         ] in
     let D : Decoder = record dec1 { pixels = buf1 } in
-    let at = B.on in
     let on' : PixelsAt (8 * length dec.br.buf.now) S.d S.w S.h S.cb S.groups S.mi S.R st p B.px B.cache (over dec.br S.d)
                 dec.hdr.color_cache buf1 (p - st) (p - st) =
         ( at.0, at.1, at.2, omega (at.3, len), (λ k lt. below k (omega (lt, near_cap)) ∙ at.4 k lt), at.5, at.6, at.7, at.8 ) in
@@ -357,7 +373,7 @@ between_out S w0 ts out0 dec dec1 dec' io io1 out out1 taken buf1 last B more lo
                            B.px B.cache (over b S.d) dec1.hdr.color_cache buf1 (p - st) (p - st)) (sym br_is)
               (subst (λ x. PixelsAt (8 * length dec.br.buf.now) S.d S.w S.h S.cb S.groups S.mi S.R st p
                              B.px B.cache (over dec.br S.d) x.color_cache buf1 (p - st) (p - st)) (sym hdr_is) on'))) in
-    let there : Between S w0 ts out0 D io1 out1 =
+    let there : Now S w0 ts out0 D io1 out1 =
         between_close S w0 ts out0 dec D i o io1 out1 pf' B.px B.cache last B
           frame.2 frame.3 (ap (λ b. b.buf.now) br_is) (cc (hdr_is, ap (λ x. x.color_cache) hdr_is)) on1 frame.8 frame.9 frame.7
           (subst (λ s. WindowAt S.w S.h B.cap dec1.num_window_rows s dec1.last_row) (sym start)
@@ -377,7 +393,7 @@ between_out S w0 ts out0 dec dec1 dec' io io1 out out1 taken buf1 last B more lo
           (elim full [ inl m ↦ inl (ap (λ r. r % 16) last_is ∙ m) | inr e ↦ inr (last_is ∙ e) ])
           (subst (λ a. Linked S.w S.h S.R.0 J a dec1.last_row dec1.last_out_row pf' buf1 last) refl got.0)
           (λ a b is. (cc (is), cc (is))) refl refl in
-    ( subst (λ d. Between S w0 ts out0 d io1 out1) (sym same) there, ap (λ d. d.last_row) same ∙ last_is )
+    ( subst (λ d. Now S w0 ts out0 d io1 out1) (sym same) there, ap (λ d. d.last_row) same ∙ last_is )
 
 -- ---- The first call
 
@@ -390,7 +406,8 @@ Headed S w0 ts dec =
     × (decode_pixels spec_prims S.d S.w S.h S.cb S.groups S.mi 0 (replicate (S.w * S.h) 0)
          (replicate (cache_size S.cb) 0) (position dec.br) ≡ Some S.R)
     × (dec.next_transform ≡ length ts) × ListHeld dec.transforms S.h 0 ts w0 S.w × (preds ts ≤ 1)
-    × Bytes S.d × Way dec.br.buf.now S.d × PlaceTo (8 * length dec.br.buf.now) (over dec.br S.d)
+    × Bytes S.d × Way dec.br.buf.now S.d
+    × (e : ℕ) × (e ≤ 8 * length dec.br.buf.now) × PlaceTo e (over dec.br S.d)
 
 pub between_start : (S : Task) (w0 : ℕ) (ts : List Transform) (D0 D1 : Decoder) (io : VP8Io) (out : WebPDecBuffer) (res : Bool)
     → Headed S w0 ts D0 → BuffersMade D0 D1 w0 res → Uncropped io S.h → io.width ≡ w0 → io.crop_right ≡ w0
@@ -427,21 +444,21 @@ between_start S w0 ts D0 D1 io out res H A crop wide right colors apart =
         ] in
     let px0 = replicate (S.w * S.h) 0 in
     let cache0 = replicate (cache_size S.cb) 0 in
-    let e = 8 * length D0.br.buf.now in
+    let e = H.17 in
     let begun0 = pixels_begin e S.d S.w S.h S.cb S.groups S.mi S.R px0 cache0 (over D0.br S.d) D0.hdr.color_cache D1.pixels H.11
-        (length-replicate (S.w * S.h) 0) H.10 refl H.17 in
+        (length-replicate (S.w * S.h) 0) H.10 refl H.19 in
     record {
       wide = ap (λ x. x.width) frame ∙ H.0; tall = ap (λ x. x.height) frame ∙ H.1; some = some; small = H.2; bytes = H.15;
       way = subst (λ b. Way b.buf.now S.d) (sym br_is) H.16;
       header = subst (λ x. HeaderWith ⊤ S x) (sym hdr_is) H.9;
-      px = px0; cache = cache0;
-      on = subst (λ i. PixelsAt (8 * length D1.br.buf.now) S.d S.w S.h S.cb S.groups S.mi S.R start p px0 cache0 (over D1.br S.d)
+      px = px0; cache = cache0; e = e; e_le = subst (λ b. e ≤ 8 * length b.buf.now) (sym br_is) H.18;
+      on = subst (λ i. PixelsAt e S.d S.w S.h S.cb S.groups S.mi S.R start p px0 cache0 (over D1.br S.d)
                          D1.hdr.color_cache D1.pixels i i) (sym src_is)
-             (subst (λ i. PixelsAt (8 * length D1.br.buf.now) S.d S.w S.h S.cb S.groups S.mi S.R i p px0 cache0 (over D1.br S.d)
+             (subst (λ i. PixelsAt e S.d S.w S.h S.cb S.groups S.mi S.R i p px0 cache0 (over D1.br S.d)
                             D1.hdr.color_cache D1.pixels 0 0) (sym start_is)
-               (subst (λ i. PixelsAt (8 * length D1.br.buf.now) S.d S.w S.h S.cb S.groups S.mi S.R 0 i px0 cache0 (over D1.br S.d)
+               (subst (λ i. PixelsAt e S.d S.w S.h S.cb S.groups S.mi S.R 0 i px0 cache0 (over D1.br S.d)
                               D1.hdr.color_cache D1.pixels 0 0) (sym p_is)
-                 (subst (λ b. PixelsAt (8 * length b.buf.now) S.d S.w S.h S.cb S.groups S.mi S.R 0 0 px0 cache0 (over b S.d)
+                 (subst (λ b. PixelsAt e S.d S.w S.h S.cb S.groups S.mi S.R 0 0 px0 cache0 (over b S.d)
                                 D1.hdr.color_cache D1.pixels 0 0) (sym br_is)
                    (subst (λ x. PixelsAt e S.d S.w S.h S.cb S.groups S.mi S.R 0 0 px0 cache0 (over D0.br S.d)
                                   x.color_cache D1.pixels 0 0) (sym hdr_is) begun0))));
@@ -469,6 +486,12 @@ Begun S w0 ts out0 dec io out =
 abbrev pub PiecesLoop : Decoder → VP8Io → WebPDecBuffer → Decoder → VP8Io → WebPDecBuffer → Type 0
 PiecesLoop dec0 io0 outB dec io out =
     (S : Task) (w0 : ℕ) (ts : List Transform) (out0 : WebPDecBuffer) → Begun S w0 ts out0 dec0 io0 outB
+    → Now S w0 ts out0 dec io out × (dec.br.buf.now ≡ dec0.br.buf.now)
+
+-- Before the window is filled again.
+abbrev pub PiecesOpen : Decoder → VP8Io → WebPDecBuffer → Decoder → VP8Io → WebPDecBuffer → Type 0
+PiecesOpen dec0 io0 outB dec io out =
+    (S : Task) (w0 : ℕ) (ts : List Transform) (out0 : WebPDecBuffer) → Begun S w0 ts out0 dec0 io0 outB
     → Between S w0 ts out0 dec io out × (dec.br.buf.now ≡ dec0.br.buf.now)
 
 -- Where the specification decodes the whole file, a call succeeds, as long as more data can come or all of them are there,
@@ -487,7 +510,7 @@ pub between_state : (S : Task) (w0 : ℕ) (ts : List Transform) (out0 : WebPDecB
 between_state S w0 ts out0 dec dec' io out B same =
     let there : Between S w0 ts out0 (record dec { status = dec'.status; state = dec'.state }) io out = record {
       wide = B.wide; tall = B.tall; some = B.some; small = B.small; bytes = B.bytes; way = B.way; header = B.header;
-      px = B.px; cache = B.cache; on = B.on; count = B.count; listed = B.listed; one = B.one; final = B.final; cap = B.cap;
+      px = B.px; cache = B.cache; e = B.e; e_le = B.e_le; on = B.on; count = B.count; listed = B.listed; one = B.one; final = B.final; cap = B.cap;
       window = B.window; near = B.near; fits = B.fits; above = B.above; inside = B.inside; behind = B.behind; full = B.full;
       counted = B.counted; carry = B.carry; shown = B.shown; rest = B.rest; crop = B.crop; io_wide = B.io_wide;
       io_right = B.io_right; colors = B.colors; apart = B.apart; only = B.only; long = B.long
@@ -498,7 +521,7 @@ between_state S w0 ts out0 dec dec' io out B same =
 pub pieces_first : (D0 D1 dec : Decoder) (io0 io : VP8Io) (outB : WebPDecBuffer) (res : Bool)
     → D0.state ≢ DecodeState.ReadData → BuffersMade D0 D1 io.width res → io.width ≡ io0.width → io.crop_bottom ≡ io0.height
     → io.crop_left ≡ 0 → io.crop_top ≡ 0 → io.crop_right ≡ io0.width
-    → dec ≡ record D1 { status = dec.status; state = dec.state } → PiecesLoop D0 io0 outB dec io outB
+    → dec ≡ record D1 { status = dec.status; state = dec.state } → PiecesOpen D0 io0 outB dec io outB
 pieces_first D0 D1 dec io0 io outB res new A wide bottom left top right same S w0 ts out0 begun =
     elim begun [
       inl b ↦
@@ -512,7 +535,7 @@ pieces_first D0 D1 dec io0 io outB res new A wide bottom left top right same S w
     ]
 
 pub pieces_again : (D0 dec : Decoder) (io : VP8Io) (outB : WebPDecBuffer) → D0.state ≡ DecodeState.ReadData
-    → dec ≡ record D0 { status = dec.status; state = dec.state } → PiecesLoop D0 io outB dec io outB
+    → dec ≡ record D0 { status = dec.status; state = dec.state } → PiecesOpen D0 io outB dec io outB
 pieces_again D0 dec io outB on same S w0 ts out0 begun =
     elim begun [
       inl b ↦ absurd (b.0 on)
@@ -523,3 +546,58 @@ pieces_again D0 dec io outB on same S w0 ts out0 begun =
 pub row_full : (first e bottom last h : ℕ) → e ≡ (first / 16 + 1) * 16 → (last ≡ e) ⊎ (last ≡ bottom) → bottom ≡ h
     → (last % 16 ≡ 0) ⊎ (last ≡ h)
 row_full first e bottom last h e_is way b_is = elim way [ inl x ↦ inl (omega (x, e_is)) | inr x ↦ inr (x ∙ b_is) ]
+
+-- ---- More data
+
+-- The same reader over more of the file: nothing else changes between two calls.
+pub between_more : (S : Task) (w0 : ℕ) (ts : List Transform) (out0 : WebPDecBuffer) (dec dec' : Decoder) (io : VP8Io)
+    (out : WebPDecBuffer) → Between S w0 ts out0 dec io out → dec' ≡ record dec { br = dec'.br }
+    → over dec'.br S.d ≡ over dec.br S.d → length dec.br.buf.now ≤ length dec'.br.buf.now → Way dec'.br.buf.now S.d
+    → Between S w0 ts out0 dec' io out
+between_more S w0 ts out0 dec dec' io out B same reader longer way =
+    let there : Between S w0 ts out0 (record dec { br = dec'.br }) io out = record {
+      wide = B.wide; tall = B.tall; some = B.some; small = B.small; bytes = B.bytes; way = way; header = B.header;
+      px = B.px; cache = B.cache; e = B.e; e_le = omega (B.e_le, longer);
+      on = subst (λ b. PixelsAt B.e S.d S.w S.h S.cb S.groups S.mi S.R (dec.window_start_row * S.w) dec.last_pixel B.px B.cache b
+                         dec.hdr.color_cache dec.pixels (dec.last_pixel - dec.window_start_row * S.w)
+                         (dec.last_pixel - dec.window_start_row * S.w)) (sym reader) B.on;
+      count = B.count; listed = B.listed; one = B.one; final = B.final; cap = B.cap;
+      window = B.window; near = B.near; fits = B.fits; above = B.above; inside = B.inside; behind = B.behind; full = B.full;
+      counted = B.counted; carry = B.carry; shown = B.shown; rest = B.rest; crop = B.crop; io_wide = B.io_wide;
+      io_right = B.io_right; colors = B.colors; apart = B.apart; only = B.only; long = B.long
+    } in
+    subst (λ d. Between S w0 ts out0 d io out) (sym same) there
+
+-- Filling the window puts the reader in place for the data that are there now. (Where the data before ended with a codeword,
+-- the window can be empty.)
+pub between_filled : (S : Task) (w0 : ℕ) (ts : List Transform) (out0 : WebPDecBuffer) (dec dec' : Decoder) (io : VP8Io)
+    (out : WebPDecBuffer) → Between S w0 ts out0 dec io out → dec.br.pos ≤ length dec.br.buf.now
+    → (Loaded dec.br → Filled dec.br dec'.br) → dec' ≡ record dec { br = dec'.br } → Now S w0 ts out0 dec' io out
+between_filled S w0 ts out0 dec dec' io out B inside fill same =
+    let t = dec.br.buf.now in
+    let L = B.on.7.0 in
+    let back : Loaded dec.br = loaded_back t S.d dec.br B.way refl inside L in
+    let F = fill back in
+    let mode : Mode t S.d dec.br =
+        elim B.way [ inl whole ↦ inl whole | inr part ↦ inr (part.0, part.1, (L.0.0, omega (inside, L.1))) ] in
+    let to = filled_to t S.d dec.br dec'.br dec.br refl mode F in
+    let at = B.on in
+    let e_is : 8 * length t ≡ 8 * length dec'.br.buf.now = ap (λ b. 8 * length b) (sym F.2) in
+    let there : Now S w0 ts out0 (record dec { br = dec'.br }) io out = ( record {
+      wide = B.wide; tall = B.tall; some = B.some; small = B.small; bytes = B.bytes; way = subst (λ b. Way b S.d) (sym F.2) B.way;
+      header = B.header; px = B.px; cache = B.cache; e = 8 * length t; e_le = omega (e_is);
+      on = ( at.0, at.1, at.2, at.3, at.4, at.5, refl, (to.0, to_less (8 * length t) (over dec'.br S.d) 32 1 to.3 omega)
+           , subst (λ q. Pending S.d S.w S.h S.cb S.groups S.mi dec.last_pixel B.px B.cache q S.R) (sym to.1) at.8 );
+      count = B.count; listed = B.listed; one = B.one; final = B.final; cap = B.cap;
+      window = B.window; near = B.near; fits = B.fits; above = B.above; inside = B.inside; behind = B.behind; full = B.full;
+      counted = B.counted; carry = B.carry; shown = B.shown; rest = B.rest; crop = B.crop; io_wide = B.io_wide;
+      io_right = B.io_right; colors = B.colors; apart = B.apart; only = B.only; long = B.long
+    }, e_is ) in
+    subst (λ d. Now S w0 ts out0 d io out) (sym same) there
+
+pub pieces_filled : (D0 dec dec' : Decoder) (io0 io : VP8Io) (outB out : WebPDecBuffer) → PiecesOpen D0 io0 outB dec io out
+    → dec.br.pos ≤ length dec.br.buf.now → (Loaded dec.br → Filled dec.br dec'.br) → dec'.br.buf.now ≡ dec.br.buf.now
+    → dec' ≡ record dec { br = dec'.br } → PiecesLoop D0 io0 outB dec' io out
+pieces_filled D0 dec dec' io0 io outB out before inside fill buf same S w0 ts out0 begun =
+    let P = before S w0 ts out0 begun in
+    (between_filled S w0 ts out0 dec dec' io out P.0 inside fill same, buf ∙ P.1)
