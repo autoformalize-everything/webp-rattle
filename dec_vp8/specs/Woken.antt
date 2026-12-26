@@ -1,0 +1,151 @@
+-- What `vp8_suspend` and `vp8_resume` do, exactly: the readers and the alpha decoder give up their input, and get the
+-- one that is cut from the new data.
+
+from RattleOwnership.References use RefValue
+from Rattle.dec_vp8.types use vp8i_dec-VP8Decoder as VP8Decoder
+from Rattle.dec_vp8.specs.Partitions use Bytes, at, size_at, size_port, slice, total
+from Rattle.dec_vp8.specs.SafeAlphaRows use AlphaFed, chunk_of
+from Rattle.dec_vp8l.types use alpha_dec-AlphaState as AlphaState
+from Rattle.dec_vp8l.specs.Payload use Fed, blind_state
+from Rattle.dec_vp8l.specs.SafeState use StateSafe
+from Rattle.utils_vp8.types use bit_reader_utils-VP8BitReader as VP8BitReader
+from RattleGenerated.Prelude use
+    List, Option, Some, [], bit_or, drop, inl, inr, length, refl, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other, at_set_same
+from Rattle.dec_vp8.specs.MbInfo use MbOthers
+from native.List use get_elem?, get_or-drop, length-drop, length-set, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub reseat : VP8BitReader → List ℕ → VP8BitReader
+reseat b l = record b { buf = record { now = l }; buf_max = length l - 7 }
+
+-- A reader that was never given anything.
+abbrev pub Unused : VP8BitReader → Type 0
+Unused b = (b.buf.now ≡ []) × (b.value ≡ 0) × (b.pos ≡ 0)
+
+-- What a call to the decoder of the rows leaves of its input.
+abbrev pub KeepsInput : VP8Decoder → VP8Decoder → Type 0
+KeepsInput d d' =
+    (d'.br.buf.now ≡ d.br.buf.now) × (AlphaFed d → AlphaFed d')
+    × ((i : ℕ) → d.num_parts_minus_one < i → get_elem? d'.parts i ≡ get_elem? d.parts i)
+    × (d'.num_parts_minus_one ≡ d.num_parts_minus_one) × (length d'.parts ≡ length d.parts)
+
+-- Where the token partitions of `buf` begin, and what each of them is.
+abbrev pub piece : (buf : List ℕ) (last i : ℕ) → List ℕ
+piece buf last i = slice buf (3 * last + total buf i) (size_at buf i)
+
+abbrev pub rest_of : (buf : List ℕ) (last : ℕ) → List ℕ
+rest_of buf last = drop (3 * last + total buf last) buf
+
+abbrev pub Slept : VP8Decoder → VP8Decoder → Type 0
+Slept d e =
+    (e.br ≡ reseat d.br [])
+    × ((i : ℕ) (b : VP8BitReader) → i < 8 → get_elem? d.parts i ≡ Some b → get_elem? e.parts i ≡ Some (reseat b []))
+    × (e.alpha ≡ blind_state d.alpha)
+
+abbrev pub Woke : (d e : VP8Decoder) (dat : List ℕ) (chunk : List ℕ) → Type 0
+Woke d e dat chunk =
+    let n : ℕ = d.frm_hdr.partition_length in
+    let last : ℕ = d.num_parts_minus_one in
+    let buf : List ℕ = drop (10 + n) dat in
+    (e.br ≡ reseat d.br (slice dat 10 n))
+    × ((i : ℕ) (b : VP8BitReader) → i < last → get_elem? d.parts i ≡ Some b → get_elem? e.parts i ≡ Some (reseat b (piece buf last i)))
+    × ((b : VP8BitReader) → get_elem? d.parts last ≡ Some b → get_elem? e.parts last ≡ Some (reseat b (rest_of buf last)))
+    × (length e.parts ≡ 8) × (e.«data».now ≡ dat)
+    × ((S : AlphaState) → Fed S chunk → StateSafe S → d.alpha ≡ blind_state S → e.alpha ≡ S)
+
+-- ---- What `KeepsInput` is made of
+
+pub keeps_refl : (d : VP8Decoder) → KeepsInput d d
+keeps_refl d = (refl, (λ F. F), (λ i lt. refl), refl, refl)
+
+pub keeps_trans : (a b c : VP8Decoder) → KeepsInput a b → KeepsInput b c → KeepsInput a c
+keeps_trans a b c K L =
+    ( L.0 ∙ K.0, (λ F. L.1 (K.1 F)), (λ i lt. L.2 i (omega (lt, K.3)) ∙ K.2 i lt), L.3 ∙ K.3, L.4 ∙ K.4 )
+
+pub fed_same : (d d' : VP8Decoder) → d'.alpha ≡ d.alpha → d'.alpha_data ≡ d.alpha_data → AlphaFed d → AlphaFed d'
+fed_same d d' A O F =
+    subst (λ a. Fed a (chunk_of d'.alpha_data)) (sym A) (subst (λ o. Fed d.alpha (chunk_of o)) (sym O) F)
+
+-- A macroblock, whether its tokens are there or not.
+pub keeps_mb : (c m : VP8Decoder) (t mb : ℕ) → m ≡ record c { parts = m.parts; mb_data = m.mb_data; mb_info = m.mb_info; f_info = m.f_info }
+    → MbOthers c.parts c.mb_info mb t m.parts m.mb_info → t ≤ c.num_parts_minus_one → KeepsInput c m
+keeps_mb c m t mb only others low =
+    ( ap (λ (x : VP8Decoder). x.br.buf.now) only
+    , fed_same c m (ap (λ (x : VP8Decoder). x.alpha) only) (ap (λ (x : VP8Decoder). x.alpha_data) only)
+    , (λ i lt. others.1 i (λ e. omega (e, lt, low)))
+    , ap (λ (x : VP8Decoder). x.num_parts_minus_one) only
+    , others.0 )
+
+-- ---- The readers, one by one
+
+pub reseat_is : (b r : VP8BitReader) (l : List ℕ) → r ≡ record b { buf = r.buf; buf_max = length l - 7 } → r.buf.now ≡ l → r ≡ reseat b l
+reseat_is b r l is over_ = is ∙ ap (λ x. record b { buf = record { now = x }; buf_max = length l - 7 }) over_
+
+abbrev pub CutTo : (F : ℕ → List ℕ) (n : ℕ) (old new : List VP8BitReader) → Type 0
+CutTo F n old new = (i : ℕ) (b : VP8BitReader) → i < n → get_elem? old i ≡ Some b → get_elem? new i ≡ Some (reseat b (F i))
+
+pub cut_put : (F : ℕ → List ℕ) (n : ℕ) (old new : List VP8BitReader) (b r : VP8BitReader) → CutTo F n old new → get_elem? old n ≡ Some b
+    → r ≡ reseat b (F n) → n < length new → CutTo F (n + 1) old (set new n r)
+cut_put F n old new b r all is R room = λ i c lt at_.
+    let which : (i ≡ n) ⊎ (i < n) = omega (lt) in
+    elim which [
+      inl e ↦
+        let same : b ≡ c = grind (is, at_, e) in
+        ap (λ k. get_elem? (set new n r) k) e ∙ at_set_same new n r room ∙ ap (λ x. Some x) R
+        ∙ ap (λ x. Some (reseat x (F n))) same ∙ ap (λ k. Some (reseat c (F k))) (sym e)
+    | inr below ↦ at_set_other new n i r (λ e. omega (e, below)) ∙ all i c below at_
+    ]
+
+-- ---- The table of sizes, in the frame's bytes
+
+drop_nil : (k : ℕ) → drop {A = ℕ} k [] ≡ []
+drop_nil zero = refl
+drop_nil (suc k) = refl
+
+pub drop_more : (a b : ℕ) (l : List ℕ) → drop a (drop b l) ≡ drop (b + a) l
+drop_more a zero l =
+    let e : a ≡ 0 + a = omega in
+    ap (λ k. drop k l) e
+drop_more a (suc b) [] = drop_nil a ∙ sym (drop_nil (suc b + a))
+drop_more a (suc b) (x ∷ l) =
+    let e : suc (b + a) ≡ suc b + a = omega in
+    drop_more a b l ∙ ap (λ k. drop k (x ∷ l)) e
+
+pub at_drop : (k i : ℕ) (l : List ℕ) → get_elem? (drop k l) i ≡ get_elem? l (k + i)
+at_drop zero i l =
+    let e : i ≡ 0 + i = omega in
+    ap (λ j. get_elem? l j) e
+at_drop (suc k) i [] = refl
+at_drop (suc k) i (x ∷ l) =
+    let e : suc (k + i) ≡ suc k + i = omega in
+    at_drop k i l ∙ ap (λ j. get_elem? (x ∷ l) j) e
+
+pub table_size : (m : ℕ) → m ≡ 2 ^ 64 → (dat : List ℕ) (z p sz b0 b1 b2 : ℕ) → Bytes dat → sz ≡ z + 3 * p
+    → get_elem? dat sz ≡ Some b0 → get_elem? dat (sz + 1) ≡ Some b1 → get_elem? dat (sz + 2) ≡ Some b2
+    → bit_or (bit_or b0 (b1 * 2 ^ 8 % m)) (b2 * 2 ^ 16 % m) ≡ size_at (drop z dat) p
+table_size m m_is dat z p sz b0 b1 b2 bytes is a0 a1 a2 =
+    let cut : Bytes (drop z dat) =
+        (λ i lt. subst (λ x. x < 256) (sym (get_or-drop z dat i 0)) (bytes (z + i) (omega (lt, length-drop z dat)))) in
+    let e0 : z + 3 * p ≡ sz = omega (is) in
+    let e1 : z + (3 * p + 1) ≡ sz + 1 = omega (is) in
+    let e2 : z + (3 * p + 2) ≡ sz + 2 = omega (is) in
+    ap (λ t. bit_or (bit_or b0 (b1 * 2 ^ 8 % t)) (b2 * 2 ^ 16 % t)) m_is
+    ∙ size_port (drop z dat) p b0 b1 b2 cut
+        (at_drop z (3 * p) dat ∙ ap (λ k. get_elem? dat k) e0 ∙ a0)
+        (at_drop z (3 * p + 1) dat ∙ ap (λ k. get_elem? dat k) e1 ∙ a1)
+        (at_drop z (3 * p + 2) dat ∙ ap (λ k. get_elem? dat k) e2 ∙ a2)
+
+-- The slice of the frame at `z + t` is that of what is after its first `z` bytes at `t`.
+pub cut_piece : (dat : List ℕ) (z t s n k : ℕ) → s ≡ z + t → n ≡ k → slice dat s n ≡ slice (drop z dat) t k
+cut_piece dat z t s n k is size = (λ i. slice dat (is i) (size i)) ∙ ap (λ l. slice l 0 k) (sym (drop_more t z dat))
+
+pub cut_rest : (dat : List ℕ) (z t s : ℕ) → s ≡ z + t → drop s dat ≡ drop t (drop z dat)
+cut_rest dat z t s is = ap (λ k. drop k dat) is ∙ sym (drop_more t z dat)
+
+pub total_suc : (buf : List ℕ) (p : ℕ) → total buf (p + 1) ≡ total buf p + size_at buf p
+unfolding total
+total_suc buf p =
+    let e : p + 1 ≡ suc p = omega in
+    ap (total buf) e
