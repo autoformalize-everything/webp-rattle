@@ -4,18 +4,19 @@
 
 from Rattle.dec_vp8l.specs.Copy use PrefixRead
 from Rattle.dec_vp8l.specs.PartReader use
-    FilledOn, FilledTo, Fresh, PrefixOn, PrefixTells, PrefixTo, SymbolOn, SymbolTo, filled_part, Stepped, fresh_back, fresh_checked, past_symbol, filled_whole, prefix_part, prefix_whole, symbol_part,
+    FilledOn, FilledTo, Fresh, RoomTo, PrefixOn, PrefixTells, PrefixTo, SymbolOn, SymbolTo, filled_part, Stepped, fresh_back, fresh_checked, past_symbol, filled_whole, to_less, prefix_part, prefix_whole, symbol_part,
     symbol_whole
 from Rattle.dec_vp8l.specs.PartSymbol use LooksAt, SameWindow
 from Rattle.dec_vp8l.specs.Symbol use SymbolReadAt
-from Rattle.utils_vp8l.specs.BitReader use Filled, Loaded, is_end_of_stream
-from Rattle.utils_vp8l.specs.Part use Begins, Full, Past, begins_length, over, part_le
+from Rattle.utils_vp8l.specs.BitReader use Filled, Loaded, Reads, is_end_of_stream, position
+from Rattle.utils_vp8l.specs.Part use Begins, Full, Past, Spent, begins_length, over, over_loaded, part_bits, part_le
 from Rattle.utils_vp8l.types use
     bit_reader_utils-VP8LBitReader as BitReader, huffman_utils-HTreeRef as HTreeRef,
     huffman_utils-HuffmanTables as HuffmanTables
 from Rattle.webp_lemmas.specs.BitLaws use Bytes
+from Rattle.webp_spec.specs.Bits use read_bits_val
 from RattleGenerated.Prelude use
-    List, false, inl, inr, length, refl, true, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌≡◌, ◌≤◌, ◌⊎◌
+    List, false, inl, inr, length, refl, true, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
 from std.Path use ap, subst, sym, ◌∙◌
 
 abbrev pub Mode : (t d : List ℕ) → BitReader → Type 0
@@ -186,3 +187,79 @@ pub mode_same : (t d : List ℕ) (old peeked : BitReader) → old.buf.now ≡ t 
 mode_same t d old peeked buf W mode =
     mode_back t d old (record peeked { bit_pos = old.bit_pos }) buf W.3
       (λ P. elim P [ inl e ↦ inl (W.0 ∙ e) | inr far ↦ inr (omega (far, W.2, ap length W.3)) ]) mode
+
+-- ---- `VP8LReadBits`
+
+-- One read where the specification's `ReadBits(n)` succeeds; `e` is the end of the data that have come.
+abbrev pub ReadsTo : ℕ → BitReader → ℕ → BitReader → ℕ → Type 0
+ReadsTo e old n new result =
+    Loaded old → RoomTo e old n → n ≤ 24 → position old + n ≤ 8 * length old.buf.now
+    → (result ≡ read_bits_val old.buf.now (position old) n) × Loaded new × RoomTo e new 56
+      × (position new ≡ position old + n) × (new.buf.now ≡ old.buf.now)
+
+-- Going past the data is told.
+abbrev pub ReadTells : BitReader → ℕ → BitReader → Type 0
+ReadTells old n new = Spent old n → new.eos ≡ true
+
+pub reads_to : (t d : List ℕ) (old new : BitReader) (n result : ℕ) → old.buf.now ≡ t → new.buf.now ≡ old.buf.now
+    → Way t d → old.pos ≤ length old.buf.now → Mode t d new → Reads old n new result → ReadTells old n new
+    → ReadsTo (8 * length t) (over old d) n (over new d) result
+reads_to t d old new n result buf kept way inside mode reads tells L room small within =
+    let len : length old.buf.now ≡ length t = ap length buf in
+    let Lt : Loaded old = loaded_back t d old way buf inside L in
+    let fits : old.bit_pos + n ≤ 64 =
+        elim room [
+          inl r ↦ r
+        | inr at_end ↦
+            elim mode [
+              inl whole ↦ omega (at_end, len, ap length whole, within, Lt.0.1, Lt.0.2, Lt.0.3, Lt.1)
+            | inr part ↦
+                let cases : (old.bit_pos + n ≤ 64) ⊎ (64 < old.bit_pos + n) = omega in
+                elim cases [
+                  inl ok ↦ ok
+                | inr far ↦ absurd (cc (sym part.2.0 ∙ tells (inr (omega (far, at_end, len)))))
+                ]
+            ]
+        ] in
+    let got = reads Lt small fits in
+    let value : read_bits_val old.buf.now (position old) n ≡ read_bits_val d (position old) n =
+        elim mode [
+          inl whole ↦ ap (λ b. read_bits_val b (position old) n) (buf ∙ whole)
+        | inr part ↦
+            let cases : (position old + n ≤ 8 * length t) ⊎ (8 * length t < position old + n) = omega in
+            elim cases [
+              inl ok ↦ ap (λ b. read_bits_val b (position old) n) buf ∙ part_bits t d part.0 n (position old) ok
+            | inr far ↦
+                absurd (cc (sym part.2.0 ∙ tells (inr (omega (far, len, Lt.0.2 (omega (part.1, len)))))))
+            ]
+        ] in
+    let place : Loaded new = (got.1.0, got.1.1) in
+    let over_new : Loaded (over new d) =
+        elim mode [
+          inl whole ↦ subst (λ b. Loaded b) (sym (over_same new d (kept ∙ buf ∙ whole))) place
+        | inr part ↦
+            over_loaded new d (subst (λ b. Begins b d) (sym (kept ∙ buf)) part.0) (omega (part.1, ap length (kept ∙ buf)))
+              place
+        ] in
+    let open_cases : (new.pos < length new.buf.now) ⊎ (length new.buf.now ≤ new.pos) = omega in
+    ( got.0 ∙ value, over_new
+    , elim open_cases [
+        inl more ↦ inl (omega (got.1.2 more))
+      | inr at_end ↦ inr (omega (at_end, ap length (kept ∙ buf)))
+      ]
+    , got.2, refl )
+
+-- The read in terms of the data `d` and the position `at`.
+pub read_to : (d : List ℕ) (e : ℕ) (old new : BitReader) (n m result at : ℕ) → ReadsTo e old n new result → Loaded old
+    → RoomTo e old m → n ≤ m → n ≤ 24 → old.buf.now ≡ d → position old ≡ at → at + n ≤ 8 * length d
+    → (result ≡ read_bits_val d at n) × (Loaded new × RoomTo e new 56) × (position new ≡ at + n) × (new.buf.now ≡ d)
+read_to d e old new n m result at reads loaded room le small buf here inside =
+    let len : length old.buf.now ≡ length d = ap length buf in
+    let got = reads loaded (to_less e old m n room le) small (omega (inside, here, len)) in
+    ( got.0 ∙ ap (λ b. read_bits_val b (position old) n) buf ∙ ap (λ p. read_bits_val d p n) here
+    , (got.1, got.2), omega (got.3, here), got.4 ∙ buf )
+
+pub mode_read : (t d : List ℕ) (old new : BitReader) (n : ℕ) → old.buf.now ≡ t → new.buf.now ≡ old.buf.now
+    → ReadTells old n new → Mode t d new → Mode t d old
+mode_read t d old new n buf kept tells mode =
+    mode_back t d old new buf kept (λ P. inl (tells (elim P [ inl e ↦ inl e | inr far ↦ inr (omega far) ]))) mode
