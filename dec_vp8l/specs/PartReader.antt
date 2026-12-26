@@ -4,7 +4,7 @@
 from Rattle.dec_vp8l.specs.Copy use PrefixRead, prefix_read
 from Rattle.dec_vp8l.specs.PartSymbol use LooksAt, SameWindow, looks_over, symbol_over
 from Rattle.dec_vp8l.specs.Symbol use Refers, SymbolReadAt, decode_span, symbol_fits
-from Rattle.utils_vp8l.specs.BitReader use Filled, Loaded, Room, position
+from Rattle.utils_vp8l.specs.BitReader use Filled, Loaded, Moved, Room, position
 from Rattle.utils_vp8l.specs.Part use Begins, Spent, begins_length, over, over_loaded, part_bits
 from Rattle.utils_vp8l.types use bit_reader_utils-VP8LBitReader as BitReader
 from Rattle.utils_vp8l.types use huffman_utils-HTreeRef as HTreeRef, huffman_utils-HuffmanTables as HuffmanTables
@@ -22,6 +22,11 @@ RoomTo e br n = (br.bit_pos + n ≤ 64) ⊎ (e ≤ 8 * br.pos)
 
 pub to_less : (e : ℕ) (br : BitReader) (n m : ℕ) → RoomTo e br n → m ≤ n → RoomTo e br m
 to_less e br n m room le = elim room [ inl fits ↦ inl (omega (fits, le)) | inr at_end ↦ inr at_end ]
+
+pub to_moved : (e : ℕ) (old new : BitReader) (n m : ℕ) → Moved old (old.bit_pos + m) new → RoomTo e old n → m ≤ n
+    → RoomTo e new (n - m)
+to_moved e old new n m moved room le =
+    elim room [ inl fits ↦ inl (omega (fits, moved.0, le)) | inr at_end ↦ inr (omega (at_end, moved.3)) ]
 
 pub room_to : (br : BitReader) (n : ℕ) → Room br n → RoomTo (8 * length br.buf.now) br n
 room_to br n room = elim room [ inl fits ↦ inl fits | inr at_end ↦ inr (omega (at_end)) ]
@@ -156,3 +161,39 @@ prefix_part ps old new result d B long Lt read tells F L n room le n56 fits v q 
     , over_loaded new d (subst (λ b. Begins b d) (sym got.3) B) (omega (long, ap length got.3)) got.2
     , refl
     , subst (λ b. RoomTo (8 * length b) new (n - (ps - 2) / 2)) got.3 (room_to new (n - (ps - 2) / 2) got.4) )
+
+-- ---- The contracts of readers over `d`
+
+abbrev pub SymbolOn : ℕ → List ℕ → HuffmanTables → HTreeRef → BitReader → BitReader → ℕ → Type 0
+SymbolOn e d tables htree old new result = old.buf.now ≡ d → SymbolTo e tables htree old new result
+
+abbrev pub FilledOn : ℕ → List ℕ → BitReader → BitReader → Type 0
+FilledOn e d old new = old.buf.now ≡ d → Loaded old → FilledTo e old new
+
+abbrev pub PrefixOn : ℕ → List ℕ → ℕ → BitReader → BitReader → ℕ → Type 0
+PrefixOn e d ps old new result = old.buf.now ≡ d → PrefixTo e ps old new result
+
+-- `d` is the whole file.
+abbrev pub Whole : ℕ → List ℕ → Type 0
+Whole e d = e ≡ 8 * length d
+
+pub symbol_on : (e : ℕ) (d : List ℕ) (tables : HuffmanTables) (htree : HTreeRef) (old new : BitReader) (result : ℕ)
+    → Whole e d → SymbolReadAt tables htree old new result → SymbolOn e d tables htree old new result
+symbol_on e d tables htree old new result whole read buf L n room wide lens code R built s q decoded =
+    let e_is : 8 * length old.buf.now ≡ e = ap (λ x. 8 * length x) buf ∙ sym whole in
+    let room' : Room old n = to_room old n L.0.1 (subst (λ x. RoomTo x old n) (sym e_is) room) in
+    let span = decode_span old.buf.now lens code built (position old) s q decoded in
+    let got = read L lens code R built s q decoded (symbol_fits old n L room' wide lens code built s q decoded) in
+    let after = room_to new (n - (q - position old)) (got.2.3 n room' (omega (span.1, wide))) in
+    ( got.0, got.1, got.2.0, got.2.2
+    , to_less e new (n - (q - position old)) (n - 15)
+        (subst (λ x. RoomTo x new (n - (q - position old))) (ap (λ x. 8 * length x) got.2.2 ∙ e_is) after) (omega (span.1)) )
+
+pub filled_on : (e : ℕ) (d : List ℕ) (old new : BitReader) → Whole e d → (Loaded old → Filled old new) → FilledOn e d old new
+filled_on e d old new whole fill buf L =
+    subst (λ x. FilledTo x old new) (ap (λ x. 8 * length x) buf ∙ sym whole) (filled_whole old new (fill L))
+
+pub prefix_on : (e : ℕ) (d : List ℕ) (ps : ℕ) (old new : BitReader) (result : ℕ) → Whole e d → PrefixRead ps old new result
+    → PrefixOn e d ps old new result
+prefix_on e d ps old new result whole read buf =
+    subst (λ x. PrefixTo x ps old new result) (ap (λ x. 8 * length x) buf ∙ sym whole) (prefix_whole ps old new result read)
