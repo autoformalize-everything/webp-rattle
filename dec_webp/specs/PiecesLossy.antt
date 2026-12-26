@@ -1,0 +1,249 @@
+-- **The incremental decoder on a lossy still image**: what it holds after a first part of the file, and that it ends with
+-- the specification's picture. (PiecesLossless.antt is the same for a lossless one.)
+
+from Rattle.dec_common.types use VP8Io, VP8StatusCode, WebPCspMode, WebPDecBuffer
+from Rattle.dec_common.specs use no_buffer
+from Rattle.dec_vp8.specs.Decode use DecodeRuns, headers_io
+from Rattle.dec_vp8.specs.Enough use AtItsStart
+from Rattle.dec_vp8.specs.Filter use FreshDeltas
+from Rattle.dec_vp8.specs.FirstState use Begins
+from Rattle.dec_vp8.specs.HeaderPart use HeadsRead, PartHeaders
+from Rattle.dec_vp8.specs.Headers use GetsHeaders, SizesRead, accepted, head_facts
+from Rattle.dec_vp8.specs.Info use Bytes
+from Rattle.dec_vp8.specs.LiftedMb use lift, over_all
+from Rattle.dec_vp8.specs.LoopRow use AlphaFresh
+from Rattle.dec_vp8.specs.NoPanic use Readable
+from Rattle.dec_vp8.specs.Passes use headers_open
+from Rattle.dec_vp8.specs.Pieces use
+    Awake, Dozes, Handed, at_its_start, first_awake, first_carried, fulls, gets_whole, sizes_whole, tail_of, Starts
+from Rattle.dec_vp8.specs.Placed use Placed, Untouched
+from Rattle.dec_vp8.specs.Woken use AllUnused, KeepsReaders
+from Rattle.dec_vp8.types use vp8i_dec-VP8Decoder as VP8Decoder
+from Rattle.dec_webp.types use idec_dec-DecState as DecState, idec_dec-MemBufferMode as MemBufferMode, idec_dec-WebPIDecoder as WebPIDecoder, webp_dec-WebPDecParams as Params
+from Rattle.dec_webp.specs.AlphaData use AlphaPlain, PlaneFrom, header_sizes
+from Rattle.dec_webp.specs.Bitstream use LossyHead
+from Rattle.dec_webp.specs.Buffer use Allocable, Allocates
+from Rattle.dec_webp.specs.Calls use HookPuts, HookSets, HookTears, picture
+from Rattle.dec_webp.specs.Chunks use alpha_len, alpha_off
+from Rattle.dec_webp.specs.Decoded use frame_size
+from Rattle.dec_webp.specs.FrameData use LossyCall, frame_alpha
+from Rattle.dec_webp.specs.LossyJoin use StreamPasses, lossy_joined
+from Rattle.dec_webp.specs.Opening use FitsCanvas
+from Rattle.dec_webp.specs.PartFile use StillPart
+from Rattle.dec_webp.specs.PiecesLossless use Blank, waiting
+from Rattle.dec_webp.specs.StillPixels use lossy_shown
+from Rattle.dsp_yuv.specs.Upsample use row_now
+from Rattle.webp_spec.specs.Bits use VP8
+from Rattle.webp_spec.specs.Container use Chunk, Demux, Layout, VP8XInfo
+from Rattle.webp_spec.specs.Decode use payload
+from Rattle.webp_spec_vp8.specs.BoolDecoder use spec_prims
+from Rattle.webp_spec_vp8.specs.Dixie use Headers, decode_headers
+from Rattle.webp_spec_vp8.specs.Frame use Frame
+from Rattle.webp_spec_vp8.specs.Quirks use decode_quirks, libwebp_quirks
+from native.List use length-append
+from native.Nat use mul-le-mul
+from std.Path use ap, subst, sym, ◌∙◌
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, false, inl, inr, length, refl, take, true, ℕ, ◌*◌, ◌+◌, ◌++◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌, ◌∷◌
+
+-- `W` is the payload of a 'VP8 ' chunk, and `alpha` that of the 'ALPH' chunk, if there is one: the specification decodes
+-- them (in libwebp's mode) to `f` and `plane`, and they are ones that libwebp and the RFC read alike.
+abbrev pub LossPic : List ℕ → Option (List ℕ) → Frame → Option (List ℕ) → Type 0
+LossPic W alpha f plane =
+    Bytes W × (decode_quirks libwebp_quirks W ≡ Some f) × PlaneFrom alpha f plane × StreamPasses W × AlphaPlain alpha
+
+-- `F` is a still image file with such chunks.
+abbrev pub LossFile : List ℕ → Option VP8XInfo → Option Chunk → Chunk → Frame → Option (List ℕ) → Type 0
+LossFile F vp8x alph bits f plane =
+    Demux F (Layout.still vp8x alph bits) × (bits.tag ≡ VP8) × FitsCanvas vp8x f.width f.height
+    × LossPic (payload F bits) (frame_alpha F alph) f plane × (length F < 2147483648)
+
+abbrev pub loss_picture : Frame → Option (List ℕ) → WebPDecBuffer
+loss_picture f plane = record no_buffer { width = f.width; height = f.height; stride = 4 * f.width; rgba = picture f plane }
+
+-- No row is out yet.
+abbrev pub Plain : WebPIDecoder → Type 0
+Plain i = Blank i × (i.mode_rows ≡ 0)
+
+-- The headers are read and the output is set up. `d1` is the decoder after `VP8GetHeaders`, `d1'` after `vp8_begin`.
+pub record FrameOpen (W : List ℕ) (alpha : Option (List ℕ)) (d1 d1' : VP8Decoder) (io1 io2 : VP8Io) (p1 h2 : Params) : Type 0 where
+  pub dec0 : VP8Decoder
+  pub io0 : VP8Io
+  pub new : (dec0.ready ≡ false) × FreshDeltas dec0.filter_hdr
+  pub fresh : AlphaFresh dec0.alpha
+  pub same_state : d1.alpha ≡ dec0.alpha
+  pub same_alpha : d1.alpha_data ≡ dec0.alpha_data
+  pub alpha_is : row_now dec0.alpha_data ≡ alpha
+  pub headers : GetsHeaders dec0 W (lift (fulls W d1) d1) true
+  pub given : io1 ≡ headers_io d1.pic_hdr.width d1.pic_hdr.height io0
+  pub sizes : SizesRead W d1
+  pub allocated : Allocates io1.width io1.height false no_buffer p1.output VP8StatusCode.Ok
+  pub ready : d1.ready ≡ true
+  pub start : AtItsStart (over_all (fulls W d1) d1.parts)
+  pub keeps : KeepsReaders d1 d1'
+  pub begins : Begins HookSets d1 d1' io1 io2 p1 h2
+
+-- The picture is begun: the decoder that sleeps has read a part of `W`, of at most `n` bytes.
+pub record AtFrame (i : WebPIDecoder) (W : List ℕ) (alpha : Option (List ℕ)) (n : ℕ) : Type 0 where
+  pub d1 : VP8Decoder
+  pub d1' : VP8Decoder
+  pub io1 : VP8Io
+  pub io2 : VP8Io
+  pub p1 : Params
+  pub h2 : Params
+  pub opened : FrameOpen W alpha d1 d1' io1 io2 p1 h2
+  pub e : VP8Decoder
+  pub held : i.vp8 ≡ Some e
+  pub dozes : Dozes HookPuts W d1 opened.begins.d3 io2 h2 e i.io i.params i.mode_rows n
+
+-- ---- The contracts of the steps
+
+-- SUSPENDED if there can be more input.
+abbrev pub Waits : WebPIDecoder → WebPIDecoder → Bool → VP8StatusCode → Type 0
+Waits i i' more r = more ≡ true → (i' ≡ i) × (r ≡ waiting)
+
+-- `DecodeVP8FrameHeader`.
+abbrev pub TenPiece : WebPIDecoder → WebPIDecoder → List ℕ → Bool → VP8StatusCode → Type 0
+TenPiece i i' t more r =
+    (W : List ℕ) (alpha : Option (List ℕ)) (f : Frame) (plane : Option (List ℕ)) → LossPic W alpha f plane → i.chunk_size ≡ length W
+    → Plain i → Handed t W more
+    → (i'.chunk_size ≡ i.chunk_size) × Plain i'
+      × (((i'.state ≡ DecState.Vp8Header) × (r ≡ waiting) × (more ≡ true))
+         ⊎ ((i'.state ≡ DecState.Vp8Parts0) × (i'.part0_size ≤ length W)))
+
+-- `DecodePartition0`.
+abbrev pub OpenPiece : WebPIDecoder → WebPIDecoder → List ℕ → Option (List ℕ) → Bool → VP8StatusCode → Type 0
+OpenPiece i i' t a more r =
+    (W : List ℕ) (alpha : Option (List ℕ)) (f : Frame) (plane : Option (List ℕ)) → LossPic W alpha f plane → a ≡ alpha
+    → Plain i → i.part0_size ≤ length W → Handed t W more
+    → (i'.chunk_size ≡ i.chunk_size)
+      × (((i'.state ≡ DecState.Vp8Parts0) × (r ≡ waiting) × (more ≡ true) × Plain i' × (i'.part0_size ≤ length W))
+         ⊎ ((i'.state ≡ DecState.Vp8Data) × (r ≡ VP8StatusCode.Ok) × AtFrame i' W alpha (length t)))
+
+-- `DecodeRemaining`.
+abbrev pub FramePiece : WebPIDecoder → WebPIDecoder → List ℕ → Option (List ℕ) → Bool → VP8StatusCode → Type 0
+FramePiece i i' t a more r =
+    (W : List ℕ) (alpha : Option (List ℕ)) (f : Frame) (plane : Option (List ℕ)) (n : ℕ) → LossPic W alpha f plane → a ≡ alpha
+    → AtFrame i W alpha n → n ≤ length t → Handed t W more
+    → (i'.chunk_size ≡ i.chunk_size)
+      × (((i'.state ≡ DecState.Vp8Data) × (r ≡ waiting) × (more ≡ true) × AtFrame i' W alpha (length t))
+         ⊎ ((i'.state ≡ DecState.Done) × (r ≡ VP8StatusCode.Ok) × (i'.params.output ≡ loss_picture f plane)))
+
+-- ---- The headers of the whole
+
+pub loss_size : (W : List ℕ) (alpha : Option (List ℕ)) (f : Frame) (plane : Option (List ℕ)) → LossPic W alpha f plane
+    → (H : Headers) × (decode_headers spec_prims W ≡ Some H) × (f.width ≡ H.hdr.w) × (f.height ≡ H.hdr.h)
+loss_size W alpha f plane L = frame_size libwebp_quirks W f L.1
+
+pub loss_head : (W : List ℕ) (alpha : Option (List ℕ)) (f : Frame) (plane : Option (List ℕ)) → LossPic W alpha f plane
+    → LossyHead W f.width f.height
+loss_head W alpha f plane L =
+    let s = loss_size W alpha f plane L in
+    let a = accepted W s.0 s.1 in
+    let h_is = ap (λ (x : Headers). x.hdr) a.7 in
+    (a.0, a.2, a.4, a.3, a.5, ap (λ h. h.w) h_is ∙ sym s.2, ap (λ h. h.h) h_is ∙ sym s.3)
+
+pub loss_room : (W : List ℕ) (alpha : Option (List ℕ)) (f : Frame) (plane : Option (List ℕ)) → LossPic W alpha f plane
+    → Allocable f.width f.height
+loss_room W alpha f plane L =
+    let s = loss_size W alpha f plane L in
+    let z = header_sizes W s.0 s.1 in
+    let wide : f.width ≤ 16384 = omega (s.2, z.1) in
+    let high : f.height ≤ 16384 = omega (s.3, z.3) in
+    let area : f.width * f.height ≤ 16384 * 16384 = mul-le-mul wide high in
+    (omega (s.2, z.0), omega (s.3, z.2), omega (wide), omega (area))
+
+-- ---- A frame ends
+
+abbrev ended : Bool → VP8StatusCode
+ended done = cond done VP8StatusCode.Ok VP8StatusCode.BitstreamError
+
+ended_ok : (done : Bool) → ended done ≡ VP8StatusCode.Ok → done ≡ true
+ended_ok true e = refl
+ended_ok false e = absurd (grind (e))
+
+-- **All the calls together are the one call of `decode_into`**, so its theorem holds of them: the decoder has not given
+-- up, and the buffer is the picture.
+pub frame_ends : (W : List ℕ) (alpha : Option (List ℕ)) (f : Frame) (plane : Option (List ℕ)) → LossPic W alpha f plane
+    → (d1 d1' : VP8Decoder) (io1 io2 : VP8Io) (p1 h2 h9 : Params) (done : Bool) (O : FrameOpen W alpha d1 d1' io1 io2 p1 h2)
+    → DecodeRuns HookSets HookPuts HookTears (lift (fulls W d1) d1) io1 p1 h9 done
+    → (done ≡ true) × (h9.output ≡ loss_picture f plane)
+frame_ends W alpha f plane L d1 d1' io1 io2 p1 h2 h9 done O runs =
+    let c : LossyCall W alpha false no_buffer h9.output (ended done) =
+        record {
+          dec0 = O.dec0; dec1 = lift (fulls W d1) d1; io = io1; got = true; new = O.new; alpha_is = O.alpha_is; fresh = O.fresh;
+          same_state = O.same_state; bytes = L.0; headers = O.headers; io0 = O.io0; given = λ _. O.given; same_alpha = O.same_alpha;
+          sizes = λ _. O.sizes; p0 = p1; room = VP8StatusCode.Ok; allocated = λ _. O.allocated; p1 = h9; done = done;
+          runs = λ _ _. runs; ends = λ _ _ all. (ap ended all, refl); sure = λ ok. (refl, refl, ended_ok done ok);
+        } in
+    let room = inl (refl, loss_room W alpha f plane L) in
+    let J = lossy_joined c f plane L.1 L.2 L.3 L.4 room in
+    ((J.3 refl).0, (lossy_shown f plane c J room).1.1 refl)
+
+-- ---- A frame begins
+
+pub first_part_some : (W : List ℕ) (alpha : Option (List ℕ)) (f : Frame) (plane : Option (List ℕ)) → LossPic W alpha f plane
+    → (H : Headers) → decode_headers spec_prims W ≡ Some H → H.hdr.part0_sz + 10 < length W
+first_part_some W alpha f plane L H is = (head_facts W H L.0 (accepted W H is)).4
+
+pub rest_of_all : (t W : List ℕ) (more : Bool) → Handed t W more → (S : Starts W t) × ((more ≡ true) ⊎ (S.0 ≡ []))
+rest_of_all t W more G = elim G [ inl g ↦ (g.1, inl g.0) | inr g ↦ (([], sym (nothing t ∙ g.1)), inr refl) ]
+  where
+    nothing : (l : List ℕ) → l ++ [] ≡ l
+    nothing [] = refl
+    nothing (x ∷ l) = ap (λ l. x ∷ l) (nothing l)
+
+-- The headers are not refused for more data when all is there.
+pub headers_wait : (W : List ℕ) (alpha : Option (List ℕ)) (f : Frame) (plane : Option (List ℕ)) → LossPic W alpha f plane
+    → (dec0 d : VP8Decoder) → FreshDeltas dec0.filter_hdr → GetsHeaders dec0 W d false → false ≡ true
+headers_wait W alpha f plane L dec0 d fresh gets =
+    let s = loss_size W alpha f plane L in
+    let P = L.3 s.0 s.1 in
+    let open_ = headers_open W s.0 dec0 d false s.1 P.0 P.2 fresh gets in
+    ((gets s.0 s.1 fresh).0 open_).0 P.0.0 P.0.1 P.0.2
+
+-- `VP8GetHeaders` on a first part: it asks for more, or holds the headers of the whole.
+pub headers_told : (W : List ℕ) (alpha : Option (List ℕ)) (f : Frame) (plane : Option (List ℕ)) → LossPic W alpha f plane
+    → (dec0 d : VP8Decoder) (t : List ℕ) (r : Bool) → Starts W t → FreshDeltas dec0.filter_hdr → PartHeaders dec0 t d r
+    → ((r ≡ false) × (d.status ≡ VP8StatusCode.NotEnoughData))
+      ⊎ ((r ≡ true) × ((H : Headers) × (decode_headers spec_prims W ≡ Some H) × HeadsRead W H t d))
+headers_told W alpha f plane L dec0 d t r S fresh part =
+    let s = loss_size W alpha f plane L in
+    let P = L.3 s.0 s.1 in
+    elim (part W s.0 L.0 S s.1 fresh P.0.0 P.0.1 P.0.2 P.2.first) [
+      inl w ↦ inl w
+    | inr (inl dry) ↦ elim P.2.head [ inl none ↦ absurd (dry.0 none) | inr some ↦ absurd (omega (dry.1, some)) ]
+    | inr (inr ok) ↦ inr (ok.0, (s.0, s.1, ok.1))
+    ]
+
+mod _ (dat q : List ℕ) (alpha : Option (List ℕ)) (f : Frame) (plane : Option (List ℕ)) (L : LossPic (dat ++ q) alpha f plane) (more : Bool)
+      (all : (more ≡ true) ⊎ (q ≡ [])) (dec0 d1 d1' : VP8Decoder) (io0 io1 io2 : VP8Io) (p1 h2 : Params)
+      (new : (dec0.ready ≡ false) × FreshDeltas dec0.filter_hdr) (part : PartHeaders dec0 dat d1 true)
+      (P : Placed (drop (10 + d1.frm_hdr.partition_length) dat) d1.num_parts_minus_one d1.parts) (ok : Readable d1)
+      (two : (q ≡ []) ⊎ (2 ≤ length (tail_of dat d1))) (B : Begins HookSets d1 d1' io1 io2 p1 h2) (K : KeepsReaders d1 d1') where
+
+  told : (H : Headers) × (decode_headers spec_prims (dat ++ q) ≡ Some H) × HeadsRead (dat ++ q) H dat d1
+  told =
+      elim (headers_told (dat ++ q) alpha f plane L dec0 d1 dat true (q, refl) new.1 part) [
+        inl w ↦ absurd (grind (w.0))
+      | inr h ↦ h.1
+      ]
+
+  pub frame_opens : AlphaFresh dec0.alpha → d1.alpha ≡ dec0.alpha → d1.alpha_data ≡ dec0.alpha_data → row_now dec0.alpha_data ≡ alpha
+      → io1 ≡ headers_io d1.pic_hdr.width d1.pic_hdr.height io0 → SizesRead dat d1 → 10 ≤ length dat → d1.ready ≡ true
+      → Allocates io1.width io1.height false no_buffer p1.output VP8StatusCode.Ok → FrameOpen (dat ++ q) alpha d1 d1' io1 io2 p1 h2
+  frame_opens fresh same_state same_alpha alpha_is given sizes long ready allocated =
+      record {
+        dec0 = dec0; io0 = io0; new = new; fresh = fresh; same_state = same_state; same_alpha = same_alpha; alpha_is = alpha_is;
+        headers = gets_whole dat q told.0 dec0 d1 L.0 told.1 told.2 P ok two;
+        given = given; sizes = sizes_whole dat q d1 long sizes; allocated = allocated; ready = ready;
+        start = at_its_start dat q d1 told.2.fits P ok; keeps = K; begins = B;
+      }
+
+  pub frame_awake : Untouched d1.num_parts_minus_one dec0.parts d1.parts
+      → d1.br.buf.now ≡ take d1.frm_hdr.partition_length (drop 10 dat) → AllUnused dec0.parts → length d1.parts ≡ 8 → d1.num_parts_minus_one ≤ 7
+      → dec0.alpha.alph_dec ≡ None → d1.alpha ≡ dec0.alpha
+      → Awake HookPuts (dat ++ q) dat more d1 B.d3 io2 h2 d1' io2 h2 0
+  frame_awake U br_is spare long few none same =
+      first_awake HookSets HookPuts dat q told.0 d1 d1' io1 io2 p1 h2 more L.0 told.2 P ok
+        (first_carried dat dec0 d1 told.2.fits P U br_is spare long few none same) all two B K
