@@ -7,9 +7,9 @@ from Rattle.dec_vp8.specs.Decode use DecodeRuns, headers_io
 from Rattle.dec_vp8.specs.Enough use AtItsStart
 from Rattle.dec_vp8.specs.Filter use FreshDeltas
 from Rattle.dec_vp8.specs.FirstState use Begins
-from Rattle.dec_vp8.specs.HeaderPart use HeadsRead, PartHeaders
+from Rattle.dec_vp8.specs.HeaderPart use HeadsRead, PartHeaders, byte_on, tag_on
 from Rattle.dec_vp8.specs.Headers use GetsHeaders, SizesRead, accepted, head_facts
-from Rattle.dec_vp8.specs.Info use Bytes
+from Rattle.dec_vp8.specs.Info use Bytes, GetsInfo, tag_of
 from Rattle.dec_vp8.specs.LiftedMb use lift, over_all
 from Rattle.dec_vp8.specs.LoopRow use AlphaFresh
 from Rattle.dec_vp8.specs.NoPanic use Readable
@@ -32,19 +32,23 @@ from Rattle.dec_webp.specs.Opening use FitsCanvas
 from Rattle.dec_webp.specs.PartFile use StillPart
 from Rattle.dec_webp.specs.PiecesLossless use Blank, waiting
 from Rattle.dec_webp.specs.StillPixels use lossy_shown
-from Rattle.dsp_yuv.specs.Upsample use row_now
+pub from Rattle.dsp_yuv.specs.Upsample use row_now
 from Rattle.webp_spec.specs.Bits use VP8
 from Rattle.webp_spec.specs.Container use Chunk, Demux, Layout, VP8XInfo
 from Rattle.webp_spec.specs.Decode use payload
 from Rattle.webp_spec_vp8.specs.BoolDecoder use spec_prims
+from Rattle.webp_spec_vp8.specs.BoolDecoder use byte_at
 from Rattle.webp_spec_vp8.specs.Dixie use Headers, decode_headers
+from Rattle.webp_spec_vp8.specs.Header use parse_frame_header
 from Rattle.webp_spec_vp8.specs.Frame use Frame
 from Rattle.webp_spec_vp8.specs.Quirks use decode_quirks, libwebp_quirks
 from native.List use length-append
 from native.Nat use mul-le-mul
+from std.Option use none-ne-some, some-injective
+from RattleOwnership.References use RefValue
 from std.Path use ap, subst, sym, ◌∙◌
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, drop, false, inl, inr, length, refl, take, true, ℕ, ◌*◌, ◌+◌, ◌++◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌, ◌∷◌
+    Bool, List, None, Option, Some, [], cond, drop, false, inl, inr, length, refl, take, true, ℕ, ◌*◌, ◌/◌, ◌^◌, ◌+◌, ◌++◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌, ◌∷◌
 
 -- `W` is the payload of a 'VP8 ' chunk, and `alpha` that of the 'ALPH' chunk, if there is one: the specification decodes
 -- them (in libwebp's mode) to `f` and `plane`, and they are ones that libwebp and the RFC read alike.
@@ -66,7 +70,7 @@ abbrev pub Plain : WebPIDecoder → Type 0
 Plain i = Blank i × (i.mode_rows ≡ 0)
 
 -- The headers are read and the output is set up. `d1` is the decoder after `VP8GetHeaders`, `d1'` after `vp8_begin`.
-pub record FrameOpen (W : List ℕ) (alpha : Option (List ℕ)) (d1 d1' : VP8Decoder) (io1 io2 : VP8Io) (p1 h2 : Params) : Type 0 where
+pub record FrameOpen (W : List ℕ) (alpha : Option (List ℕ)) (d1 d1' : VP8Decoder) (io1 : VP8Io) (p1 : Params) : Type 0 where
   pub dec0 : VP8Decoder
   pub io0 : VP8Io
   pub new : (dec0.ready ≡ false) × FreshDeltas dec0.filter_hdr
@@ -81,7 +85,6 @@ pub record FrameOpen (W : List ℕ) (alpha : Option (List ℕ)) (d1 d1' : VP8Dec
   pub ready : d1.ready ≡ true
   pub start : AtItsStart (over_all (fulls W d1) d1.parts)
   pub keeps : KeepsReaders d1 d1'
-  pub begins : Begins HookSets d1 d1' io1 io2 p1 h2
 
 -- The picture is begun: the decoder that sleeps has read a part of `W`, of at most `n` bytes.
 pub record AtFrame (i : WebPIDecoder) (W : List ℕ) (alpha : Option (List ℕ)) (n : ℕ) : Type 0 where
@@ -91,10 +94,11 @@ pub record AtFrame (i : WebPIDecoder) (W : List ℕ) (alpha : Option (List ℕ))
   pub io2 : VP8Io
   pub p1 : Params
   pub h2 : Params
-  pub opened : FrameOpen W alpha d1 d1' io1 io2 p1 h2
+  pub opened : FrameOpen W alpha d1 d1' io1 p1
+  pub begins : Begins HookSets d1 d1' io1 io2 p1 h2
   pub e : VP8Decoder
   pub held : i.vp8 ≡ Some e
-  pub dozes : Dozes HookPuts W d1 opened.begins.d3 io2 h2 e i.io i.params i.mode_rows n
+  pub dozes : Dozes HookPuts W d1 begins.d3 io2 h2 e i.io i.params i.mode_rows n
 
 -- ---- The contracts of the steps
 
@@ -165,10 +169,10 @@ ended_ok false e = absurd (grind (e))
 -- **All the calls together are the one call of `decode_into`**, so its theorem holds of them: the decoder has not given
 -- up, and the buffer is the picture.
 pub frame_ends : (W : List ℕ) (alpha : Option (List ℕ)) (f : Frame) (plane : Option (List ℕ)) → LossPic W alpha f plane
-    → (d1 d1' : VP8Decoder) (io1 io2 : VP8Io) (p1 h2 h9 : Params) (done : Bool) (O : FrameOpen W alpha d1 d1' io1 io2 p1 h2)
+    → (d1 d1' : VP8Decoder) (io1 : VP8Io) (p1 h9 : Params) (done : Bool) (O : FrameOpen W alpha d1 d1' io1 p1)
     → DecodeRuns HookSets HookPuts HookTears (lift (fulls W d1) d1) io1 p1 h9 done
     → (done ≡ true) × (h9.output ≡ loss_picture f plane)
-frame_ends W alpha f plane L d1 d1' io1 io2 p1 h2 h9 done O runs =
+frame_ends W alpha f plane L d1 d1' io1 p1 h9 done O runs =
     let c : LossyCall W alpha false no_buffer h9.output (ended done) =
         record {
           dec0 = O.dec0; dec1 = lift (fulls W d1) d1; io = io1; got = true; new = O.new; alpha_is = O.alpha_is; fresh = O.fresh;
@@ -231,13 +235,13 @@ mod _ (dat q : List ℕ) (alpha : Option (List ℕ)) (f : Frame) (plane : Option
 
   pub frame_opens : AlphaFresh dec0.alpha → d1.alpha ≡ dec0.alpha → d1.alpha_data ≡ dec0.alpha_data → row_now dec0.alpha_data ≡ alpha
       → io1 ≡ headers_io d1.pic_hdr.width d1.pic_hdr.height io0 → SizesRead dat d1 → 10 ≤ length dat → d1.ready ≡ true
-      → Allocates io1.width io1.height false no_buffer p1.output VP8StatusCode.Ok → FrameOpen (dat ++ q) alpha d1 d1' io1 io2 p1 h2
+      → Allocates io1.width io1.height false no_buffer p1.output VP8StatusCode.Ok → FrameOpen (dat ++ q) alpha d1 d1' io1 p1
   frame_opens fresh same_state same_alpha alpha_is given sizes long ready allocated =
       record {
         dec0 = dec0; io0 = io0; new = new; fresh = fresh; same_state = same_state; same_alpha = same_alpha; alpha_is = alpha_is;
         headers = gets_whole dat q told.0 dec0 d1 L.0 told.1 told.2 P ok two;
         given = given; sizes = sizes_whole dat q d1 long sizes; allocated = allocated; ready = ready;
-        start = at_its_start dat q d1 told.2.fits P ok; keeps = K; begins = B;
+        start = at_its_start dat q d1 told.2.fits P ok; keeps = K;
       }
 
   pub frame_awake : Untouched d1.num_parts_minus_one dec0.parts d1.parts
@@ -247,3 +251,31 @@ mod _ (dat q : List ℕ) (alpha : Option (List ℕ)) (f : Frame) (plane : Option
   frame_awake U br_is spare long few none same =
       first_awake HookSets HookPuts dat q told.0 d1 d1' io1 io2 p1 h2 more L.0 told.2 P ok
         (first_carried dat dec0 d1 told.2.fits P U br_is spare long few none same) all two B K
+
+-- ---- The ten bytes of the frame header
+
+pub ten_same : (W t : List ℕ) → Starts W t → 10 ≤ length t → (i : ℕ) → i < 10 → byte_at W i ≡ byte_at t i
+ten_same W t S long i lt = byte_on W t i S (omega (lt, long))
+
+-- The first partition is inside.
+pub ten_first : (W : List ℕ) (alpha : Option (List ℕ)) (f : Frame) (plane : Option (List ℕ)) → LossPic W alpha f plane
+    → (t : List ℕ) → Starts W t → 10 ≤ length t → tag_of (byte_at t) / 2 ^ 5 + 10 ≤ length W
+ten_first W alpha f plane L t S long =
+    let s = loss_size W alpha f plane L in
+    let F = head_facts W s.0 L.0 (accepted W s.0 s.1) in
+    let same : tag_of (byte_at t) / 2 ^ 5 ≡ s.0.hdr.part0_sz = ap (λ x. x / 2 ^ 5) (tag_on W t S (omega (long))) ∙ sym F.3 in
+    omega (same, F.4)
+
+-- `VP8GetInfo` accepts them.
+pub ten_info : (W : List ℕ) (alpha : Option (List ℕ)) (f : Frame) (plane : Option (List ℕ)) → LossPic W alpha f plane
+    → (t : List ℕ) (cs : ℕ) → Starts W t → 10 ≤ length t → cs ≡ length W → (got : Option (ℕ × ℕ)) → GetsInfo t cs got → got ≢ None
+ten_info W alpha f plane L t cs S long size got gi none =
+    let h = loss_head W alpha f plane L in
+    let is = gi W h.0 long (ten_same W t S long) (subst (λ m. parse_frame_header W m ≡ Some h.0) (sym size) h.1) h.2 h.3 h.4 in
+    absurd (none-ne-some (h.0.w, h.0.h) (sym none ∙ is))
+
+pub row_inj : (a b : Option (RefValue (List ℕ))) → row_now a ≡ row_now b → a ≡ b
+row_inj None None e = refl
+row_inj None (Some b) e = absurd (none-ne-some b.now e)
+row_inj (Some a) None e = absurd (none-ne-some a.now (sym e))
+row_inj (Some a) (Some b) e = ap (λ l. Some (record { now = l })) (some-injective a.now b.now e)
