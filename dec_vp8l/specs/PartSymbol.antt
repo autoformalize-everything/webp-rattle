@@ -1,0 +1,120 @@
+-- `ReadSymbol` for incremental decoding. It looks only at the window, not at the buffer, so what it does is told without
+-- the data (`Looks`). Where the window does not hold the whole codeword, it takes more bits than the window has.
+
+from Rattle.dec_vp8l.specs.SafeSymbols use second_at
+from Rattle.dec_vp8l.specs.Symbol use TableAt
+from Rattle.utils_vp8l.specs.BitReader use Loaded, loaded_prefetch, position
+from Rattle.utils_vp8l.specs.Huffman use bits_at, entry_of, value_at
+from Rattle.utils_vp8l.types use bit_reader_utils-VP8LBitReader as BitReader
+from Rattle.utils_vp8l.types use huffman_utils-HuffmanCode as HuffmanCode
+from Rattle.webp_lemmas.specs.BitLaws use Bytes
+from Rattle.webp_lemmas.specs.HuffmanCover use covered
+from Rattle.webp_lemmas.specs.HuffmanTable use lookup, lookup_long, lookup_short, second
+from Rattle.webp_lemmas.specs.PrefixBuild use build_cases, build_complete
+from Rattle.webp_lemmas.specs.PrefixKeys use msb_eq_iff_key, rev_bits
+from Rattle.webp_lemmas.specs.PrefixKraft use codeword_lt, kraft_complete
+from Rattle.webp_lemmas.specs.PrefixLaws use matches_iff
+from Rattle.webp_spec.specs.Bits use read_bits_val
+from Rattle.webp_spec.specs.Prefix use Code, bits_msb, build, codeword, matches_at
+from RattleGenerated.Prelude use
+    List, Some, bit_and, cond, false, inl, inr, length, ltb, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Bits use bit_and-two-pow-sub-one
+from native.List use get_elem?, get_or
+from std.Path use ap, sym, ◌∙◌
+
+-- `VP8LPrefetchBits`.
+abbrev pub fetched : BitReader → ℕ
+fetched br = br.val / 2 ^ bit_and br.bit_pos 63 % 2 ^ 32
+
+abbrev pub found_at : List HuffmanCode → ℕ → ℕ → ℕ × ℕ
+found_at table at w = lookup (λ i. bits_at table (at + i)) (λ i. value_at table (at + i)) 8 w
+
+-- What `ReadSymbol` does, on any data.
+abbrev pub Looks : List HuffmanCode → ℕ → BitReader → BitReader → ℕ → Type 0
+Looks table at old new result =
+    (l : ℕ) × (found_at table at (fetched old) ≡ (result, l)) × (new.bit_pos ≡ old.bit_pos + l)
+
+-- The specification's symbol does not end in the window: then the one that is found does not either.
+pub looks_over : (table : List HuffmanCode) (at : ℕ) (old new : BitReader) (result : ℕ) → Looks table at old new result
+    → Bytes old.buf.now → Loaded old → 8 ≤ length old.buf.now
+    → (lens : List ℕ) (code : Code) → TableAt table at 8 lens → build old.buf.now lens ≡ Some code
+    → (s q : ℕ) → code.decode (position old) ≡ Some (s, q) → 64 < old.bit_pos + (q - position old)
+    → 64 < new.bit_pos
+looks_over table at old new result K bytes L long lens code held built s q decoded over =
+    let d = old.buf.now in
+    let p = position old in
+    let w = fetched old in
+    let cases = build_cases d lens code built in
+    elim cases.1 [
+      inl one ↦
+        let same : Some (s, q) ≡ Some (one.0, p) = sym decoded ∙ one.2 p in
+        let end_is : q ≡ p = cc same in
+        absurd (omega (end_is, over, L.1))
+    | inr many ↦
+        let full = kraft_complete lens cases.0 many.1 in
+        let at_w = covered lens full.0 w in
+        let s1 = at_w.0 in
+        let l1 = get_or lens s1 0 in
+        let c = codeword lens s1 in
+        let short : l1 ≤ 15 = cases.0 s1 in
+        let entries = held.1 many.0 s1 at_w.1 in
+        let depth : (l1 ≤ 8) ⊎ (8 < l1) = omega in
+        let B : ℕ → ℕ = λ i. bits_at table (at + i) in
+        let V : ℕ → ℕ = λ i. value_at table (at + i) in
+        let found : found_at table at w ≡ (s1, l1) =
+            elim depth [
+              inl low ↦ lookup_short B V 8 l1 (rev_bits l1 c) s1 w low (entries.0 low) at_w.2
+            | inr high ↦ lookup_long B V 8 l1 (rev_bits l1 c) s1 w high (entries.1 high) at_w.2
+            ] in
+        let l_is : K.0 ≡ l1 = ap (λ p. p.1) (sym K.1 ∙ found) in
+        let fits : (old.bit_pos + l1 ≤ 64) ⊎ (64 < old.bit_pos + l1) = omega in
+        elim fits [
+          inr past ↦ omega (K.2, l_is, past)
+        | inl inside ↦
+            let key : read_bits_val d p l1 ≡ rev_bits l1 c =
+                sym (loaded_prefetch old bytes L l1 (omega (short)) inside) ∙ at_w.2 in
+            let small : c < 2 ^ l1 = codeword_lt lens full.1 s1 at_w.1 short in
+            let lead : bits_msb d p l1 ≡ c = (msb_eq_iff_key d p l1 c small).1 key in
+            let far = L.0.2 long in
+            let some : l1 ≢ 0 = (λ z. omega (z, at_w.1)) in
+            let hit : matches_at d lens p s1 ≡ true =
+                (matches_iff d lens p s1).1 (some, omega (inside, far, L.0.1), lead) in
+            let same : Some (s, q) ≡ Some (s1, p + l1) = sym decoded ∙ build_complete d lens code built many.0 p s1 hit in
+            let end_is : q ≡ p + l1 = cc same in
+            absurd (omega (end_is, over, inside))
+        ]
+    ]
+
+-- The two ways through `ReadSymbol`.
+pub looks_first : (table : List HuffmanCode) (at w : ℕ) (e0 : HuffmanCode) → get_elem? table (at + bit_and w 255) ≡ Some e0
+    → e0.bits ≤ 8 → found_at table at w ≡ (e0.value, e0.bits)
+looks_first table at w e0 at0 low =
+    let B : ℕ → ℕ = λ i. bits_at table (at + i) in
+    let V : ℕ → ℕ = λ i. value_at table (at + i) in
+    let i = w % 2 ^ 8 in
+    let idx : bit_and w 255 ≡ i = bit_and-two-pow-sub-one 8 w in
+    let entry0 = entry_of table (at + bit_and w 255) e0 at0 in
+    let b0 : B i ≡ e0.bits = ap (λ j. bits_at table (at + j)) (sym idx) ∙ entry0.0 in
+    let v0 : V i ≡ e0.value = ap (λ j. value_at table (at + j)) (sym idx) ∙ entry0.1 in
+    let test : ltb 8 (B i) ≡ false = grind (b0, low) in
+    ap (λ t. cond t (V (second B V 8 w), 8 + B (second B V 8 w)) (V i, B i)) test
+    ∙ ap (λ v. (v, B i)) v0 ∙ ap (λ b. (e0.value, b)) b0
+
+pub looks_second : (table : List HuffmanCode) (at w : ℕ) (e0 : HuffmanCode) → get_elem? table (at + bit_and w 255) ≡ Some e0
+    → 8 < e0.bits → (m : ℕ) → e0.bits - 8 < 32 → m ≡ 1 * 2 ^ (e0.bits - 8) % 2 ^ 32 - 1
+    → (e1 : HuffmanCode) → get_elem? table (at + bit_and w 255 + (e0.value + bit_and (w / 2 ^ 8) m)) ≡ Some e1
+    → found_at table at w ≡ (e1.value, 8 + e1.bits)
+looks_second table at w e0 at0 high m small m_is e1 at1 =
+    let B : ℕ → ℕ = λ i. bits_at table (at + i) in
+    let V : ℕ → ℕ = λ i. value_at table (at + i) in
+    let i = w % 2 ^ 8 in
+    let idx : bit_and w 255 ≡ i = bit_and-two-pow-sub-one 8 w in
+    let entry0 = entry_of table (at + bit_and w 255) e0 at0 in
+    let b0 : B i ≡ e0.bits = ap (λ j. bits_at table (at + j)) (sym idx) ∙ entry0.0 in
+    let here = second_at table at w e0 at0 m small m_is in
+    let entry1 = entry_of table (at + bit_and w 255 + (e0.value + bit_and (w / 2 ^ 8) m)) e1 at1 in
+    let b1 : B (second B V 8 w) ≡ e1.bits = ap (λ j. bits_at table j) here ∙ entry1.0 in
+    let v1 : V (second B V 8 w) ≡ e1.value = ap (λ j. value_at table j) here ∙ entry1.1 in
+    let test : ltb 8 (B i) ≡ true = grind (b0, high) in
+    ap (λ t. cond t (V (second B V 8 w), 8 + B (second B V 8 w)) (V i, B i)) test
+    ∙ ap (λ v. (v, 8 + B (second B V 8 w))) v1 ∙ ap (λ b. (e1.value, 8 + b)) b1
