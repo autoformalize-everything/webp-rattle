@@ -1,10 +1,10 @@
 // What libwebp's incremental decoder says after every piece of a still image: the reference for `webp_cli inc`.
 //
-//   inc_log LIST OUT [MAX_PIXELS]
+//   inc_log LIST OUT [MAX_PIXELS [MAX_BYTES]]
 //
 // Built by tools/build_ref_chosen.sh. For every file of the list, in five ways of cutting it (WebPIAppend for 0, 2, 4, WebPIUpdate for 1, 3),
 // one line: "FILE way N:", then "BYTES:STATUS/ROWS" for every call where one of the two is not what it was, then the size of the picture
-// and a hash of the rows that are done.
+// and a hash of the rows that are done. A file of at most MAX_BYTES is also cut in two at every place: way 4 + K has a first piece of K bytes.
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,6 +30,7 @@ int main(int argc, char** argv) {
   if (argc < 3) return 2;
   VP8GetCPUInfo = NULL;
   const int64_t max_pixels = argc > 3 ? atoll(argv[3]) : 1 << 20;
+  const size_t max_bytes = argc > 4 ? strtoull(argv[4], NULL, 10) : 0;
   FILE* list = fopen(argv[1], "rb"); FILE* out = fopen(argv[2], "wb");
   if (!list || !out) return 2;
   static char name[4096];
@@ -43,7 +44,8 @@ int main(int argc, char** argv) {
     fclose(f);
     WebPBitstreamFeatures ft;
     if (WebPGetFeatures(data, n, &ft) == VP8_STATUS_OK && (ft.has_animation || (int64_t)ft.width * ft.height > max_pixels)) { free(data); continue; }
-    for (int way = 0; way < 5; ++way) {
+    const int ways = n > 1 && n <= max_bytes ? (int)n + 4 : 5;
+    for (int way = 0; way < ways; ++way) {
       fprintf(out, "%s way %d:", name, way);
       WebPIDecoder* d = WebPINewRGB(MODE_RGBA, NULL, 0, 0);
       VP8StatusCode s = VP8_STATUS_SUSPENDED;
@@ -51,7 +53,7 @@ int main(int argc, char** argv) {
       rnd = 12345 + way;
       const uint8_t* p = NULL;
       for (size_t at = 0; at < n && s == VP8_STATUS_SUSPENDED;) {
-        size_t k = Piece(way, n);
+        size_t k = way < 5 ? Piece(way, n) : at == 0 ? (size_t)(way - 4) : n;
         if (k > n - at) k = n - at;
         at += k;
         s = (way & 1) ? WebPIUpdate(d, data, at) : WebPIAppend(d, data + at - k, k);

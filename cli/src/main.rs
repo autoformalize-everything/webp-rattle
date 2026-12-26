@@ -479,13 +479,15 @@ fn piece(way: usize, n: usize, rnd: &mut u32) -> usize {
 }
 
 /// For every file of a list, decodes it in pieces in five ways, and writes what tools/inc_log.c writes.
-fn incremental(list: &[u8], out: &mut File, max_pixels: usize) {
+/// A file of at most `max_bytes` is also cut in two at every place.
+fn incremental(list: &[u8], out: &mut File, max_pixels: usize, max_bytes: usize) {
     for name in std::str::from_utf8(list).unwrap().lines() {
         let data = match std::fs::read(name) { Ok(d) => d, Err(_) => continue };
         let mut f = WebPBitstreamFeatures::new();
         let st = webp_get_features(&data, &mut f);
         if st == VP8StatusCode::Ok && (f.has_animation || f.width * f.height > max_pixels) { continue; }
-        for way in 0..5usize {
+        let ways = if data.len() > 1 && data.len() <= max_bytes { data.len() + 4 } else { 5 };
+        for way in 0..ways {
             let mut line = format!("{} way {}:", name, way);
             let mut idec = webp_i_new_decoder();
             let mut rnd = 12345u32 + way as u32;
@@ -493,7 +495,8 @@ fn incremental(list: &[u8], out: &mut File, max_pixels: usize) {
             let mut last = (5u32, None);
             let mut st = VP8StatusCode::Suspended;
             while at < data.len() && st == VP8StatusCode::Suspended {
-                let k = std::cmp::min(piece(way, data.len(), &mut rnd), data.len() - at);
+                let k = if way < 5 { piece(way, data.len(), &mut rnd) } else if at == 0 { way - 4 } else { data.len() };
+                let k = std::cmp::min(k, data.len() - at);
                 at += k;
                 st = if way & 1 == 1 {
                     // A buffer of its own for every call.
@@ -558,7 +561,12 @@ fn main() {
     } else if mode == "demux" {
         demux_dump(&data, &mut out);
     } else if mode == "inc" {
-        incremental(&data, &mut out, if args.len() > 4 { args[4].parse::<usize>().unwrap() } else { 1 << 20 });
+        incremental(
+            &data,
+            &mut out,
+            if args.len() > 4 { args[4].parse::<usize>().unwrap() } else { 1 << 20 },
+            if args.len() > 5 { args[5].parse::<usize>().unwrap() } else { 0 },
+        );
     } else if mode == "yuv2rgba" {
         let extra = if args.len() > 4 { args[4].parse::<usize>().unwrap() } else { 0 };
         let nofancy = args.len() > 5 && args[5].as_str() == "nofancy";
