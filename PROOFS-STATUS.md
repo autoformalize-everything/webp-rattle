@@ -421,6 +421,23 @@ Against libwebp as it is, 1,400 of 29,080 files (those of the first row of at mo
 | the reserved bits of an 'ALPH' header are ignored | 69 | `still`, `anim` |
 | a partition of one byte reads as zeros | 35 | `still`, `anim` |
 
+## How much of libwebp's decoder is covered
+
+| | Public functions | In the port |
+|---|---|---|
+| `demux.h` | 20 | 14; the other 6 are clean-up, initialization and the version |
+| `decode.h` | 31 | 5: `WebPGetInfo`, `WebPGetFeatures`, `WebPDecode` (RGBA only, no options), `WebPDecodeRGBA`, `WebPFreeDecBuffer` |
+
+The paths that the port has run 5,841 of the 9,385 lines (62%) of the decoder's portable C (`llvm-cov`, with `tools/ref_decode.c` and `ref_demux.c`).
+Not ported: the incremental decoder (`idec_dec.c`), scaling, cropping, the output formats other than RGBA, flipping, dithering, threads, SIMD.
+
+`tools/api_fuzz.c` tests libwebp itself there: the whole public API with every option, buffers of the exact size, failing allocations, under ASan with
+UBSan and under MSan, with SIMD and in plain C (`tools/build_api_fuzz.sh`). It runs 94% of those lines. It is a test, not a proof. On `7dbad401`
+(2026-12-26) it found no access out of bounds, no use after free and no undefined behaviour; three planted bugs were found. One defect:
+
+* An incremental decoder that scales to YUV reports `last_y` rows, but U and V are up to a few rows behind until the picture is done. A caller
+  that draws them sees memory that was not written. Not out of bounds, and the finished picture is right. (`API_FUZZ_UV=1` shows it with MSan.)
+
 ## The crate `webp`: strict and lenient
 
 The crate `webp` is not a port. Its functions use the port's, and list the ways in which a file breaks the specification (`Warnings`); with
