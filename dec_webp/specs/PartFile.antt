@@ -1,39 +1,41 @@
--- `ParseHeadersInternal` and `WebPParseHeaders` on the first part `t` of a file `F` that is a lossless still image.
+-- `ParseHeadersInternal` and `WebPParseHeaders` on the first part `t` of a file `F` that is a still image.
 
 from RattleOwnership.References use MutValue
 from Rattle.dec_common.types use VP8StatusCode
+from Rattle.dec_vp8.specs.Info use GetsInfo
 from Rattle.dec_vp8l.specs.Header use InfoGot
 from Rattle.dec_webp.types use webp_dec-WebPBitstreamFeatures as Features, webp_dec-WebPHeaderStructure as Headers
-from Rattle.dec_webp.specs.Bitstream use LosslessHead, front_byte, front_length, read_header_same, same_bits
+from Rattle.dec_webp.specs.Bitstream use Head, LosslessHead, LossyHead, front_byte, front_length, lossy_long, read_header_same, same_bits
 from Rattle.dec_webp.specs.Headers use CanvasOf, HeadersOf, Returned, bool_clash, ok_not_short
 from Rattle.dec_webp.specs.Opening use FitsCanvas, payload_is
 from Rattle.dec_webp.specs.PartHeaders use Short
 from Rattle.utils_vp8l.specs.Part use Begins
-from Rattle.webp_spec.specs.Bits use VP8L, byte
+from Rattle.webp_spec.specs.Bits use VP8, VP8L, byte
 from Rattle.webp_spec.specs.Container use Chunk, Demux, Layout, VP8XInfo
 from Rattle.webp_spec.specs.Decode use payload
+from Rattle.webp_spec_vp8.specs.Header use parse_frame_header
 from Rattle.webp_spec.specs.Lossless use read_header_only, run
 from native.List use elements, get_or, get_or-append, lengths
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, drop, false, inl, inr, length, refl, take, true, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+    Bool, List, None, Option, Some, drop, eqb, false, inl, inr, length, refl, take, true, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
 from std.Path use ap, subst, sym, ◌∙◌
 
--- `F` is a still image with a 'VP8L' chunk, whose header the specification reads.
-abbrev pub LessStill : List ℕ → Option VP8XInfo → Option Chunk → Chunk → (w h : ℕ) → Bool → Type 0
-LessStill F vp8x alph bits w h a =
-    Demux F (Layout.still vp8x alph bits) × (bits.tag ≡ VP8L) × LosslessHead (payload F bits) w h a × FitsCanvas vp8x w h
+-- `F` is a still image, and the specification reads the header of its bitstream.
+abbrev pub StillPart : List ℕ → Option VP8XInfo → Option Chunk → Chunk → (w h : ℕ) → Bool → Type 0
+StillPart F vp8x alph bits w h a =
+    Demux F (Layout.still vp8x alph bits) × Head bits.tag (payload F bits) w h a × FitsCanvas vp8x w h
 
 -- More data are needed; or the headers are read, and they are those of the whole file.
 abbrev pub HeadersPart : List ℕ → Headers → VP8StatusCode → Type 0
 HeadersPart t new r =
     (F : List ℕ) → Begins t F → (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk) (w h : ℕ) (a : Bool)
-    → LessStill F vp8x alph bits w h a → Short r ⊎ ((r ≡ VP8StatusCode.Ok) × HeadersOf F alph bits new)
+    → StillPart F vp8x alph bits w h a → Short r ⊎ ((r ≡ VP8StatusCode.Ok) × HeadersOf F alph bits new)
 
 abbrev pub PartFound : List ℕ → Option (MutValue Headers) → Features → Features → VP8StatusCode → Type 0
 PartFound t headers fo fn r =
     (hh : MutValue Headers) → headers ≡ Some hh → hh.old.have_all_data ≡ false → fo.has_animation ≡ false
     → (F : List ℕ) → Begins t F → (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk) (w h : ℕ) (a : Bool)
-    → LessStill F vp8x alph bits w h a
+    → StillPart F vp8x alph bits w h a
     → (fn.has_animation ≡ false) × (Short r ⊎ ((r ≡ VP8StatusCode.Ok) × HeadersOf F alph bits hh.new))
 
 -- `ReturnWidthHeight` with a header structure given.
@@ -70,11 +72,38 @@ part_info t F B bits p w h a at fits five here hd e ee got gi =
     subst (λ x. InfoGot x got) ee gi (w, h, a)
       (header_first pay (drop p t) (w, h, a) (omega (lp, five)) (omega (lt, here)) same hd')
 
+-- The chunk's kind is the one that `is_lossless` says.
+pub part_less : {tag w h : ℕ} {pay : List ℕ} {a ll : Bool} → Head tag pay w h a → ll ≡ eqb tag VP8L → ll ≡ true → (tag ≡ VP8L) × LosslessHead pay w h a
+part_less {tag} {w} {h} {pay} {a} {ll} hd kind is =
+    elim hd [ inl l ↦ l | inr y ↦ absurd (bool_clash ll is (kind ∙ ap (λ t. eqb t VP8L) y.0)) ]
+
+pub part_loss : {tag w h : ℕ} {pay : List ℕ} {a ll : Bool} → Head tag pay w h a → ll ≡ eqb tag VP8L → ll ≡ false → (tag ≡ VP8) × LossyHead pay w h
+part_loss {tag} {w} {h} {pay} {a} {ll} hd kind is =
+    elim hd [ inl l ↦ absurd (bool_clash ll (kind ∙ ap (λ t. eqb t VP8L) l.0) is) | inr y ↦ (y.0, y.1) ]
+
 pub less_len : (F : List ℕ) (bits : Chunk) {p : ℕ} → p ≡ bits.off → p + bits.size ≤ length F
     → length (payload F bits) ≡ bits.size
 less_len F bits {p} at fits =
     let r : length (drop p F) ≡ length F - p = grind (lengths) in
     ap length (payload_is F bits p at) ∙ front_length bits.size (drop p F) (omega (r, fits))
+
+-- The ten bytes of the lossy header are there: `VP8GetInfo` gives the size of the whole.
+pub part_info_lossy : (t F : List ℕ) → Begins t F → (bits : Chunk) (p cs w h : ℕ) → p ≡ bits.off → cs ≡ bits.size
+    → p + bits.size ≤ length F → 10 ≤ length t - p → LossyHead (payload F bits) w h
+    → (e : List ℕ) → e ≡ drop p t → (got : Option (ℕ × ℕ)) → GetsInfo e cs got → got ≡ Some (w, h)
+part_info_lossy t F B bits p cs w h at size fits here hd e ee got gi =
+    let pay = payload F bits in
+    let lp : length pay ≡ bits.size = less_len F bits at fits in
+    let long : 10 ≤ bits.size = omega (lossy_long pay w h hd, lp) in
+    let lt : length (drop p t) ≡ length t - p = grind (lengths) in
+    let le : 10 ≤ length e = omega (ap length ee, lt, here) in
+    let same : (i : ℕ) → i < 10 → byte pay i ≡ byte e i =
+        λ i l.
+          ap (λ x. byte x i) (payload_is F bits p at) ∙ front_byte bits.size (drop p F) i (omega (l, long)) ∙ drop_byte p F i
+          ∙ ap (λ x. byte x (p + i)) B.1 ∙ get_or-append t B.0 0 (p + i) (omega (l, here))
+          ∙ sym (ap (λ x. byte x i) ee ∙ drop_byte p t i) in
+    let read = subst (λ m. parse_frame_header pay m ≡ Some hd.0) (lp ∙ sym size) hd.1 in
+    gi pay hd.0 le same read hd.2 hd.3 hd.4 ∙ (λ i. Some (hd.5 i, hd.6 i))
 
 pub canvas_is : (vp8x : Option VP8XInfo) {found : Bool} {cw ch w h : ℕ} → CanvasOf vp8x found cw ch → FitsCanvas vp8x w h
     → (vp8x ≡ None → found ≡ false) → found ≡ true → (cw ≡ w) × (ch ≡ h)
