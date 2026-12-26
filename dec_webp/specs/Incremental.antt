@@ -1,0 +1,163 @@
+-- The incremental decoder (`idec_dec.rt`) between two calls, on any data.
+
+from RattleOwnership.References use RefValue
+from Rattle.dec_common.types use VP8Io, WebPDecBuffer
+from Rattle.dec_vp8.types use vp8i_dec-VP8Decoder as VP8Decoder
+from Rattle.dec_vp8.specs.SafeFrame use AbleBy
+from Rattle.dec_vp8.specs.SafePart use Waiting
+from Rattle.dec_vp8l.types use vp8l_dec-VP8LDecoder as VP8LDecoder
+from Rattle.dec_vp8l.specs.SafePart use Started
+from Rattle.dec_vp8l.specs.SafeWait use Moved, Waits
+from Rattle.dec_webp.types use idec_dec-DecState as DecState, idec_dec-MemBufferMode as MemBufferMode, idec_dec-WebPIDecoder as WebPIDecoder
+from Rattle.dec_webp.specs.Payload use AlphaInside
+from Rattle.dec_webp.specs.SafeRows use HookAble
+from std.Path use ap, subst, sym, ◌∙◌
+from RattleGenerated.Prelude use List, None, Option, Some, inl, inr, length, ℕ, ⊤, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌+◌
+
+abbrev pub webp_header_state : DecState
+webp_header_state = DecState.WebpHeader
+abbrev pub error_state : DecState
+error_state = DecState.Error
+abbrev pub vp8_header_state : DecState
+vp8_header_state = DecState.Vp8Header
+abbrev pub vp8_parts0_state : DecState
+vp8_parts0_state = DecState.Vp8Parts0
+abbrev pub vp8_data_state : DecState
+vp8_data_state = DecState.Vp8Data
+abbrev pub vp8l_header_state : DecState
+vp8l_header_state = DecState.Vp8lHeader
+abbrev pub vp8l_data_state : DecState
+vp8l_data_state = DecState.Vp8lData
+
+-- The length of the 'ALPH' payload, if there is one.
+pub chunk_len : Option ℕ → ℕ → Option ℕ
+chunk_len None n = None
+chunk_len (Some s) n = Some n
+
+-- The payload that a call gets is the one that the header told of.
+abbrev pub PayloadIs : Option (RefValue (List ℕ)) → Option ℕ → ℕ → Type 0
+PayloadIs a start size =
+    ((a ≡ None) × (start ≡ None))
+    ⊎ ((A : RefValue (List ℕ)) × (s : ℕ) × (a ≡ Some A) × (start ≡ Some s) × (length A.now ≡ size))
+
+-- There is no output yet.
+abbrev pub Unstarted : WebPIDecoder → Type 0
+Unstarted i = (i.params.output.stride < 2 ^ 31) × (i.params.last_y ≡ 0)
+
+abbrev pub LossyAt : WebPIDecoder → Type 0
+LossyAt i =
+    (D : VP8Decoder) → i.vp8 ≡ Some D
+    → Waiting (chunk_len i.alpha_start i.alpha_size) D i.io × AbleBy HookAble i.params i.io.crop_right i.io.crop_bottom D.mb_y
+
+abbrev pub LosslessAt : WebPIDecoder → Type 0
+LosslessAt i = (D : VP8LDecoder) → i.vp8l ≡ Some D → Waits D × Started D i.io i.params.output
+
+unfoldable pub StateAt : DecState → WebPIDecoder → Type 0
+StateAt DecState.WebpHeader i = Unstarted i
+StateAt DecState.Vp8Header i = Unstarted i
+StateAt DecState.Vp8Parts0 i = Unstarted i
+StateAt DecState.Vp8Data i = LossyAt i
+StateAt DecState.Vp8lHeader i = Unstarted i
+StateAt DecState.Vp8lData i = LosslessAt i
+StateAt DecState.Done i = ⊤
+StateAt DecState.Error i = ⊤
+
+-- Where the frame and the alpha are, in an input of at least `n` bytes.
+abbrev pub IdecSafe : WebPIDecoder → ℕ → Type 0
+IdecSafe i n = (i.offset ≤ n) × AlphaInside n i.alpha_start i.alpha_size × StateAt i.state i
+
+abbrev pub ModeKept : WebPIDecoder → WebPIDecoder → Type 0
+ModeKept i i' = (i'.mode ≡ i.mode) × (i'.mapped ≡ i.mapped)
+
+abbrev pub PlacesKept : WebPIDecoder → WebPIDecoder → Type 0
+PlacesKept i i' =
+    (i'.offset ≡ i.offset) × (i'.alpha_start ≡ i.alpha_start) × (i'.alpha_size ≡ i.alpha_size) × ModeKept i i'
+
+pub idec_more : (i : WebPIDecoder) (n m : ℕ) → n ≤ m → IdecSafe i n → IdecSafe i m
+idec_more i n m le S = (omega (S.0, le), (λ p is. omega (S.1 p is, le)), S.2)
+
+pub idec_placed : (i i' : WebPIDecoder) (n : ℕ) → PlacesKept i i' → StateAt i'.state i' → IdecSafe i n → IdecSafe i' n
+idec_placed i i' n P at S =
+    ( omega (S.0, P.0)
+    , (λ p is. omega (S.1 p (grind (is, P.1)), P.2))
+    , at )
+
+-- From a decoder that is known to be in state `s`, and back.
+pub state_at : {i j : WebPIDecoder} {s : DecState} → j ≡ i → i.state ≡ s → StateAt s i → StateAt j.state j
+state_at {i} {j} {s} e is at =
+    subst (λ (k : WebPIDecoder). StateAt k.state k) (sym e) (subst (λ (t : DecState). StateAt t i) (sym is) at)
+
+pub state_of : (i : WebPIDecoder) (s : DecState) → i.state ≡ s → StateAt i.state i → StateAt s i
+state_of i s is at = subst (λ (t : DecState). StateAt t i) is at
+
+-- A step keeps the places, or is not made.
+pub places_step : (i j : WebPIDecoder) → PlacesKept i j × StateAt j.state j → (n : ℕ) → IdecSafe i n → IdecSafe j n
+places_step i j K n S = idec_placed i j n K.0 K.1 S
+
+pub payload_len : (a : Option (RefValue (List ℕ))) (start : Option ℕ) (size : ℕ) → PayloadIs a start size
+    → (n : ℕ) → chunk_len start size ≡ Some n → (A : RefValue (List ℕ)) × (a ≡ Some A) × (length A.now ≡ n)
+unfolding chunk_len
+payload_len a start size P n is =
+    elim P [
+      inl none ↦
+        let e : None ≡ Some n = sym (ap (λ s. chunk_len s size) none.1) ∙ is in
+        absurd (grind (e))
+    | inr some ↦
+        let e : Some size ≡ Some n = sym (ap (λ s. chunk_len s size) some.3) ∙ is in
+        (some.0, some.2, some.4 ∙ grind (e))
+    ]
+
+pub payload_chunk : (a : Option (RefValue (List ℕ))) (start : Option ℕ) (size : ℕ) → PayloadIs a start size
+    → (A : RefValue (List ℕ)) → a ≡ Some A → chunk_len start size ≡ Some (length A.now)
+unfolding chunk_len
+payload_chunk a start size P A is =
+    elim P [
+      inl none ↦ absurd (grind (sym none.0 ∙ is))
+    | inr some ↦
+        let same : some.0 ≡ A = grind (sym some.2 ∙ is) in
+        ap (λ s. chunk_len s size) some.3 ∙ ap (λ k. Some k) (sym some.4 ∙ ap (λ (x : RefValue (List ℕ)). length x.now) same)
+    ]
+
+-- What a caller keeps between calls.
+unfoldable pub ReadyIn : MemBufferMode → WebPIDecoder → Type 0
+ReadyIn MemBufferMode.None i = IdecSafe i 0
+ReadyIn MemBufferMode.Append i = IdecSafe i (length i.buf)
+ReadyIn MemBufferMode.Map i = IdecSafe i i.mapped
+
+abbrev pub IdecReady : WebPIDecoder → Type 0
+IdecReady i = ReadyIn i.mode i
+
+pub ready_in : {i j : WebPIDecoder} {m : MemBufferMode} → j ≡ i → i.mode ≡ m → ReadyIn m i → IdecReady j
+ready_in {i} {j} {m} e is at =
+    subst (λ (k : WebPIDecoder). ReadyIn k.mode k) (sym e) (subst (λ (t : MemBufferMode). ReadyIn t i) (sym is) at)
+
+pub ready_of : (i : WebPIDecoder) (m : MemBufferMode) → i.mode ≡ m → IdecReady i → ReadyIn m i
+ready_of i m is at = subst (λ (t : MemBufferMode). ReadyIn t i) is at
+
+-- Where the input is kept says nothing of the decoding.
+pub state_kept : (s : DecState) (i : WebPIDecoder) (m : MemBufferMode) (b : List ℕ) (k : ℕ)
+    → StateAt s i → StateAt s (record i { mode = m; buf = b; mapped = k })
+unfolding StateAt
+state_kept DecState.WebpHeader i m b k at = at
+state_kept DecState.Vp8Header i m b k at = at
+state_kept DecState.Vp8Parts0 i m b k at = at
+state_kept DecState.Vp8Data i m b k at = at
+state_kept DecState.Vp8lHeader i m b k at = at
+state_kept DecState.Vp8lData i m b k at = at
+state_kept DecState.Done i m b k at = at
+state_kept DecState.Error i m b k at = at
+
+pub safe_kept : (i : WebPIDecoder) (m : MemBufferMode) (b : List ℕ) (k n : ℕ)
+    → IdecSafe i n → IdecSafe (record i { mode = m; buf = b; mapped = k }) n
+safe_kept i m b k n S = (S.0, S.1, state_kept i.state i m b k S.2)
+
+-- A step that is made or not.
+pub at_step : (i j k : WebPIDecoder) → StateAt i.state i → ((k ≡ j) × StateAt j.state j) ⊎ (k ≡ i) → StateAt k.state k
+at_step i j k at way =
+    elim way [
+      inl made ↦ subst (λ (x : WebPIDecoder). StateAt x.state x) (sym made.0) made.1
+    | inr not_made ↦ subst (λ (x : WebPIDecoder). StateAt x.state x) (sym not_made) at
+    ]
+
+pub started_moved : (D D' : VP8LDecoder) (io : VP8Io) (out : WebPDecBuffer) → Moved D D' → Started D io out → Started D' io out
+started_moved D D' io out M S = subst (λ d. Started d io out) (sym M.0) S
