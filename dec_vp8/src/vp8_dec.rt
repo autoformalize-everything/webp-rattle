@@ -29,6 +29,7 @@ use utils_vp8::{
 #[total]
 fn set_ok(dec: &mut VP8Decoder<'_>)
     ensures { dec.new ≡ record dec.old { status = dec.new.status; error_msg = dec.new.error_msg } }
+    ensures cleared { dec.new.status ≡ specs.status_ok }
 {
     dec.status = VP8StatusCode::Ok;
     dec.error_msg = "OK";
@@ -418,6 +419,7 @@ pub fn vp8_get_headers<'a>(dec: &mut VP8Decoder<'a>, io: &mut VP8Io, data: &'a [
     ensures ready { result ≡ true → dec.new.ready ≡ true }
     ensures header { result ≡ true → specs.HeaderSmall dec.new }
     ensures long { result ≡ true → 10 ≤ length data.now }
+    ensures told { result ≡ true → dec.new.status ≢ specs.status_suspended }
 {
     set_ok(dec);
     dec.data = data;
@@ -1118,6 +1120,43 @@ fn vp8_with_input<'a, 'b>(
     }
 }
 
+/// What `vp8_decode` does between the headers and the first row (libwebp: the end of `DecodePartition0` in
+/// `idec_dec.c`). False in case of error, after `teardown`.
+#[total]
+pub fn vp8_begin<H: VP8IoHooks>(dec: &mut VP8Decoder<'_>, io: &mut VP8Io, hooks: &mut H) -> bool
+    requires header { specs.HeaderSmall dec.old }
+    requires readable { specs.Readable dec.old }
+    requires window { specs.StateSafe dec.old.alpha }
+    requires alpha { specs.AlphaReady H-VP8IoHooks.Sets dec.old io.old hooks.old }
+    requires opens { specs.Opens H-VP8IoHooks.Sets dec.old io.old hooks.old }
+    requires fits { H-VP8IoHooks.Fits hooks.old io.old }
+    requires told { dec.old.status ≢ specs.status_suspended }
+    ensures readable { result ≡ true → specs.Readable dec.new }
+    ensures window { result ≡ true → specs.StateSafe dec.new.alpha }
+    ensures rows { result ≡ true → specs.AlphaNow dec.new io.new 0 }
+    ensures laid { result ≡ true → specs.Laid dec.new }
+    ensures modes { result ≡ true → specs.Modal dec.new }
+    ensures tidy { result ≡ true → specs.Tidy dec.new }
+    ensures able { result ≡ true → specs.AbleBy H-VP8IoHooks.Able hooks.new io.new.crop_right io.new.crop_bottom 0 }
+    ensures shown { result ≡ true → specs.Shown dec.new io.new }
+    ensures first { result ≡ true → dec.new.mb_y ≡ 0 }
+    ensures told { result ≡ true → dec.new.status ≢ specs.status_suspended }
+    ensures payload { result ≡ true → dec.new.alpha_data ≡ dec.old.alpha_data }
+    ensures size { H-VP8IoHooks.Size hooks.new ≡ H-VP8IoHooks.Size hooks.old }
+{
+    // Finish setting up the decoding parameters. Will call io->setup().
+    if !status_is_ok(vp8_enter_critical(dec, io, hooks)) {
+        return false;
+    }
+    // Allocate memory and prepare everything.
+    if !vp8_init_frame(dec, io) {
+        vp8_exit_critical(dec, io, hooks);
+        return false;
+    }
+    dec.mb_y = 0;
+    true
+}
+
 /// `dec` without its input, to be kept until there is more.
 #[total]
 pub fn vp8_suspend<'a>(dec: VP8Decoder<'a>) -> VP8Decoder<'static>
@@ -1146,6 +1185,7 @@ pub fn vp8_resume<'a, 'b>(dec: VP8Decoder<'a>, data: &'b [u8], alpha_data: Optio
     requires few { dec.num_parts_minus_one ≤ 7 }
     requires short { (A : _) → alpha_data ≡ Some A → length A.now < 2 ^ 60 }
     ensures { (D : _) → result ≡ Some D → specs.Reseated dec D }
+    ensures payload { (D : _) → result ≡ Some D → D.alpha_data ≡ alpha_data }
     ensures wakes {
         (D : _) → result ≡ Some D → (io : _) → (chunk : _) → ((A : _) → alpha_data ≡ Some A → chunk ≡ Some (length A.now))
         → specs.Waiting chunk dec io → specs.Core D io
@@ -1204,6 +1244,7 @@ pub fn vp8_decode_part<H: VP8IoHooks>(
 ) -> VP8StatusCode
     requires going { specs.Going H-VP8IoHooks.Able dec.old io.old hooks.old }
     ensures going { result ≡ specs.status_suspended → specs.Going H-VP8IoHooks.Able dec.new io.new hooks.new }
+    ensures payload { result ≡ specs.status_suspended → dec.new.alpha_data ≡ dec.old.alpha_data }
     ensures size { H-VP8IoHooks.Size hooks.new ≡ H-VP8IoHooks.Size hooks.old }
 {
     let last_part = dec.num_parts_minus_one as usize;
