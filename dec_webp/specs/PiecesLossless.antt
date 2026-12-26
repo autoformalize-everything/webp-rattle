@@ -1,0 +1,131 @@
+-- **The incremental decoder on a lossless file**: what it holds after a first part of the file, and that it ends with
+-- the specification's picture.
+
+from Rattle.dec_common.types use VP8Io, VP8StatusCode, WebPCspMode, WebPDecBuffer
+from Rattle.dec_vp8l.types use vp8l_dec-VP8LDecoder as VP8LDecoder
+from Rattle.dec_vp8l.specs.Main use Task
+from Rattle.dec_vp8l.specs.Pieces use Begun, Between, Headed, HeadedResumed, PiecesResumed
+from Rattle.dec_vp8l.specs.PartMode use Way
+from Rattle.dec_vp8l.specs.SafeWait use Moved
+from Rattle.dec_vp8l.specs.PieceDone use append_none, piece_picture, way_more
+from Rattle.dec_vp8l.types use vp8l_dec-VP8LDecodeState as DecodeState
+from Rattle.dec_webp.types use idec_dec-DecState as DecState, idec_dec-MemBufferMode as MemBufferMode, idec_dec-WebPIDecoder as WebPIDecoder
+from Rattle.dec_webp.specs.Buffer use Allocable, new_buffer
+from Rattle.dec_webp.specs.Decoded use lossless_head
+from Rattle.dec_webp.specs.Opening use FitsCanvas
+from Rattle.dec_webp.specs.StillPixels use less_sizes
+from Rattle.utils_vp8l.specs.Part use Begins, over
+from Rattle.webp_lemmas.specs.BitLaws use Bytes
+from Rattle.webp_spec.specs.Bits use VP8L
+from Rattle.webp_spec.specs.Container use Chunk, Demux, Layout, VP8XInfo
+from Rattle.webp_spec.specs.Decode use argb_to_rgba, payload
+use Rattle.webp_spec.specs.Lossless
+from Rattle.webp_spec.specs.Lossless use Image, Transform, apply_inverse_transforms
+from native.List use length-replicate
+from native.Nat use mul-le-mul, mul_comm
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], false, inl, inr, length, refl, true, ℕ, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+
+-- `P` is the payload of a 'VP8L' chunk that the specification decodes to `img`.
+abbrev pub LessPic : List ℕ → Image → Type 0
+LessPic P img = Bytes P × (Lossless.decode P ≡ Some img)
+
+-- `F` is a still image file with such a chunk.
+abbrev pub LessFile : List ℕ → Option VP8XInfo → Option Chunk → Chunk → Image → Type 0
+LessFile F vp8x alph bits img =
+    Demux F (Layout.still vp8x alph bits) × (bits.tag ≡ VP8L) × FitsCanvas vp8x img.width img.height
+    × LessPic (payload F bits) img × (length F < 2147483648)
+
+abbrev pub no_buffer : WebPDecBuffer
+no_buffer = record { colorspace = WebPCspMode.Rgba; width = 0; height = 0; rgba = []; stride = 0 }
+
+abbrev pub picture_of : Image → WebPDecBuffer
+picture_of img =
+    record {
+      colorspace = WebPCspMode.Rgba; width = img.width; height = img.height; rgba = argb_to_rgba img.pixels;
+      stride = 4 * img.width }
+
+abbrev pub Blank : WebPIDecoder → Type 0
+Blank i = (i.params.output ≡ no_buffer) × (i.params.is_external_memory ≡ false)
+
+-- The picture is begun: the decoder that sleeps has read a part of `P`, of at most `n` bytes.
+abbrev pub AtRows : WebPIDecoder → List ℕ → Image → ℕ → Type 0
+AtRows i P img n =
+    (D : VP8LDecoder) × (S : Task) × (ts : List Transform)
+    × (i.vp8l ≡ Some (record D { br = over D.br [] })) × (D.br.pos ≤ length D.br.buf.now) × (length D.br.buf.now ≤ n)
+    × (S.d ≡ P) × (S.h ≡ img.height) × (img.pixels ≡ apply_inverse_transforms S.h ts S.R.0)
+    × Begun S img.width ts (new_buffer no_buffer img.width img.height) D i.io i.params.output
+
+abbrev pub Given : List ℕ → List ℕ → Bool → Type 0
+Given t P more = ((more ≡ true) × Begins t P) ⊎ ((more ≡ false) × (t ≡ P))
+
+abbrev pub waiting : VP8StatusCode
+waiting = VP8StatusCode.Suspended
+
+-- `DecodeVP8LHeader`.
+abbrev pub HeadPiece : WebPIDecoder → WebPIDecoder → List ℕ → Bool → VP8StatusCode → Type 0
+HeadPiece i i' t more r =
+    (P : List ℕ) (img : Image) → LessPic P img → i.chunk_size ≡ length P → Blank i → Given t P more
+    → (i'.chunk_size ≡ i.chunk_size)
+      × (((i'.state ≡ DecState.Vp8lHeader) × (r ≡ waiting) × (more ≡ true) × Blank i')
+         ⊎ ((i'.state ≡ DecState.Vp8lData) × (r ≡ VP8StatusCode.Ok) × AtRows i' P img (length t)))
+
+-- `DecodeVP8LData`.
+abbrev pub RowsPiece : WebPIDecoder → WebPIDecoder → List ℕ → Bool → VP8StatusCode → Type 0
+RowsPiece i i' t more r =
+    (P : List ℕ) (img : Image) (n : ℕ) → AtRows i P img n → n ≤ length t → Given t P more
+    → (i'.chunk_size ≡ i.chunk_size)
+      × (((i'.state ≡ DecState.Vp8lData) × (r ≡ waiting) × (more ≡ true) × AtRows i' P img (length t))
+         ⊎ ((i'.state ≡ DecState.Done) × (r ≡ VP8StatusCode.Ok) × (i'.params.output ≡ picture_of img)))
+
+-- ---- The proofs
+
+pub less_room : (P : List ℕ) (img : Image) → LessPic P img → Allocable img.width img.height
+less_room P img L =
+    let s = less_sizes P img.width img.height img.alpha_hint (lossless_head P img L.1) in
+    let area : img.width * img.height ≤ 16384 * 16384 = mul-le-mul s.1 s.3 in
+    (s.0, s.2, omega (s.1), omega (area))
+
+pub given_begins : (t P : List ℕ) (more : Bool) → Given t P more → Begins t P
+given_begins t P more G = elim G [ inl g ↦ g.1 | inr g ↦ ([], sym (append_none t ∙ g.1)) ]
+
+pub given_way : (s t P : List ℕ) (more : Bool) → Given t P more → Way s P → length s ≤ length t → Way t P
+given_way s t P more G W le = way_more s t P W le (given_begins t P more G)
+
+-- The sleeping decoder, awake over more input, is where it was.
+pub rows_wake : (i : WebPIDecoder) (P : List ℕ) (img : Image) (n : ℕ) (A : AtRows i P img n) (t : List ℕ) (more : Bool)
+    → n ≤ length t → Given t P more → (d new : VP8LDecoder) → i.vp8l ≡ Some d → Moved d new → PiecesResumed d new t → HeadedResumed d new t
+    → Begun A.1 img.width A.2 (new_buffer no_buffer img.width img.height) new i.io i.params.output × (new.br.buf.now ≡ t)
+rows_wake i P img n A t more le G d new is mv pr hr =
+    let D = A.0 in
+    let S = A.1 in
+    let ts = A.2 in
+    let d_is : d ≡ record D { br = over D.br [] } = some-injective d (record D { br = over D.br [] }) (sym is ∙ A.3) in
+    let long : length D.br.buf.now ≤ length t = omega (A.5, le) in
+    let out0 = new_buffer no_buffer img.width img.height in
+    elim A.9 [
+      inl H ↦
+        let way : Way t S.d = subst (λ q. Way t q) (sym A.6) (given_way D.br.buf.now t P more G (subst (λ q. Way D.br.buf.now q) A.6 (H.1.16)) long) in
+        let R = hr S img.width ts D H.1 A.4 d_is long way in
+        (inl ((λ e. H.0 (sym R.2 ∙ e)), R.0, H.2, H.3, H.4, H.5, H.6), R.1)
+    | inr B ↦
+        let way : Way t S.d = subst (λ q. Way t q) (sym A.6) (given_way D.br.buf.now t P more G (subst (λ q. Way D.br.buf.now q) A.6 B.1.way) long) in
+        let R = pr S img.width ts out0 D i.io i.params.output B.1 A.4 d_is long way in
+        (inr (ap (λ (x : VP8LDecoder). x.state) mv.0 ∙ ap (λ (x : VP8LDecoder). x.state) d_is ∙ B.0, R.0), R.1)
+    ]
+
+-- All rows are out.
+pub rows_done : (S : Task) (ts : List Transform) (img : Image) (dec : VP8LDecoder) (io : VP8Io) (out : WebPDecBuffer)
+    → Between S img.width ts (new_buffer no_buffer img.width img.height) dec io out → dec.last_row ≡ S.h → S.h ≡ img.height
+    → img.pixels ≡ apply_inverse_transforms S.h ts S.R.0 → out ≡ picture_of img
+rows_done S ts img dec io out B all tall px =
+    let w = img.width in
+    let h = img.height in
+    let out0 = new_buffer no_buffer w h in
+    let size : length out0.rgba ≡ S.h * out0.stride =
+        length-replicate {A = ℕ} (4 * w * h) 0 ∙ mul_comm (4 * w) h ∙ ap (λ y. y * (4 * w)) (sym tall) in
+    let bytes : out.rgba ≡ argb_to_rgba img.pixels =
+        piece_picture S w ts out0 dec io out B all (mul_comm 4 w) size ∙ ap argb_to_rgba (sym px) in
+    B.only ∙ ap (λ l. record out0 { rgba = l }) bytes
