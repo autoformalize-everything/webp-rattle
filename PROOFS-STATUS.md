@@ -483,11 +483,19 @@ Proved, for the lossless side, and not yet used by any theorem about pictures:
 * `dec_vp8l/specs/PartSymbol.antt`: what `ReadSymbol` does depends on the window only (`Looks`), so its contract holds of the reader over the whole
   file too (`symbol_over`). A symbol whose codeword does not end in the window takes more bits than the window has (`looks_over`).
 
+* All the other reads have the same two facts: the packed table (`PartPacked.antt`, `PartFetch.antt`), and `VP8LReadBits` with the prefix codes of
+  lengths and distances (`PartReader.antt`, the clauses `tells` and `past` of `get_copy_length` and `get_copy_distance`).
+* `RoomTo e br n` (`PartReader.antt`): the window has `n` bits, or the reader is at the end `e` of the data that have come. `PartMode.antt` turns the
+  contract of a read into one about the reader over the whole file, whether its buffer is the whole file or a part that it has not
+  gone past (`Mode`).
+* The lemmas about one symbol in the pixel loops (`Pixels.antt`, `Main.antt`, `Bytes.antt`) take that end `e` as a parameter. The loops themselves use them only
+  with the whole file: `HeaderHeld` says so (`Whole S.e S.d`).
+
 To do, in this order:
 
-1. The packed table, `VP8LReadBits` and the prefix codes of lengths and distances: the same two facts.
-2. The step lemmas of `DecodeImageData` (`Pixels.antt`, `Main.antt`) use `Room`: the window has room, or the *file* is at its end. For a part it is
-   the *part* that is at its end, so `Room` needs that end as a parameter. Then the loop's invariant, and going back to the last checkpoint.
+1. The invariant of the loop in `DecodeImageData` for a part of the file: the reader went past the part, or the loop is where the specification
+   is, with the reader taken over the whole file. In place of `Whole` it gets `Mode`.
+2. Going back to the last checkpoint, in `vp8l_decode_image_part`.
 3. The header. With fewer than 8 bytes the reader does not notice that it is past the end until bit 64, so a header that is accepted has to be shown to
    need more than that. (libwebp's own check is the same.)
 4. The boolean decoder, the macroblocks and the alpha rows.
