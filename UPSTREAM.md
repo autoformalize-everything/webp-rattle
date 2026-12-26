@@ -63,9 +63,10 @@ libwebp takes patches through Gerrit (chromium-review.googlesource.com, `webm/li
 * **How often:** `tools/uv_rows.c` counts only chroma rows whose luma rows are all below `last_y`. Of 99 lossy files that decode, scaled in height, 16 bytes at
   a time: 3 at 0.9x, 66 at 1.3x, 90 at 3x, 91 at 6x (up to 3 rows of chroma); none at 1/3, 2x or one row more or less.
 * **Sample:** `uv_rows ../corpus-src/libwebp-test-data/vp80-00-comprehensive-016.webp 176 187 16`.
-* **Fix (tried on a copy):** `tools/uv_rows_fix.patch` keeps `last_y` as the row to write to (`EmitRescaledAlphaYUV` needs it) and reports `last_y`
-  less the rows whose U and V are missing. No row is missing any more in 82 lossy files at 8 scales (205 of the 656 runs had some before). Not run
-  against libwebp's own tests.
+* **Fix (tried on a copy):** `tools/uv_rows_fix.patch`. `EmitRescaledYUV` returns the rows that Y, U and V all have, from the `dst_y` of the
+  scalers; `EmitRescaledAlphaYUV` takes the row to write to from the scaler of alpha instead of `last_y`. libwebp's still test images, YUV and YUVA,
+  8 scales (2,064 runs): MSan finds nothing in the reported rows (528,478 of 1,493,856 calls before), finished pictures are the same, ASan and UBSan
+  are clean. Not run against libwebp's own tests.
 * **2x too:** `uv_rows` leaves out a chroma row that is shared with a row not reported yet. Counting it, 2x is affected as well: `test.webp` to
   128x256 has 15 rows of chroma at `last_y` 31, and needs 16.
 * **State:** the port has neither scaling nor YUV output. Found by `tools/api_fuzz.c` with MSan (`API_FUZZ_UV=1`).

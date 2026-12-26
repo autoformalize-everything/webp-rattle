@@ -1,54 +1,54 @@
---- a/src/dec/idec_dec.c
-+++ b/src/dec/idec_dec.c
-@@ -1132,7 +1132,7 @@
-   if (top != NULL) *top = 0;
-   if (src != NULL) {
-     if (width != NULL) *width = src->width;
--    if (height != NULL) *height = idec->params.last_y;
-+    if (height != NULL) *height = idec->params.last_y - idec->params.uv_lag;
-   } else {
-     if (width != NULL) *width = 0;
-     if (height != NULL) *height = 0;
-@@ -1148,7 +1148,7 @@
-     return NULL;
-   }
- 
--  if (last_y != NULL) *last_y = idec->params.last_y;
-+  if (last_y != NULL) *last_y = idec->params.last_y - idec->params.uv_lag;
-   if (width != NULL) *width = src->width;
-   if (height != NULL) *height = src->height;
-   if (stride != NULL) *stride = src->u.RGBA.stride;
-@@ -1166,7 +1166,7 @@
-     return NULL;
-   }
- 
--  if (last_y != NULL) *last_y = idec->params.last_y;
-+  if (last_y != NULL) *last_y = idec->params.last_y - idec->params.uv_lag;
-   if (u != NULL) *u = src->u.YUVA.u;
-   if (v != NULL) *v = src->u.YUVA.v;
-   if (a != NULL) *a = src->u.YUVA.a;
 --- a/src/dec/io_dec.c
 +++ b/src/dec/io_dec.c
-@@ -692,6 +692,12 @@
-     p->emit_alpha(io, p, num_lines_out);
+@@ -268,8 +268,6 @@
+   const WebPYUVABuffer* const buf = &p->output->u.YUVA;
+   const int mb_h = io->mb_h;
+   const int uv_mb_h = (mb_h + 1) >> 1;
+-  WebPRescaler* const scaler = p->scaler_y;
+-  int num_lines_out = 0;
+   if (WebPIsAlphaMode(p->output->colorspace) && io->a != NULL) {
+     // Before rescaling, we premultiply the luma directly into the io->y
+     // internal buffer. This is OK since these samples are not used for
+@@ -278,28 +276,36 @@
+     WebPMultRows((uint8_t*)io->y, io->y_stride, io->a, io->width, io->mb_w,
+                  mb_h, 0);
    }
-   p->last_y += num_lines_out;
-+#if !defined(WEBP_REDUCE_SIZE)
-+  if (p->emit == EmitRescaledYUV) {
+-  num_lines_out =
+-      Rescale(io->y, io->y_stride, mb_h, scaler, buf->y, buf->y_stride);
++  Rescale(io->y, io->y_stride, mb_h, p->scaler_y, buf->y, buf->y_stride);
+   Rescale(io->u, io->uv_stride, uv_mb_h, p->scaler_u, buf->u, buf->u_stride);
+   Rescale(io->v, io->uv_stride, uv_mb_h, p->scaler_v, buf->v, buf->v_stride);
+-  return num_lines_out;
++  // U/V can be behind Y: only count the lines that have all their samples.
++  assert(p->scaler_u->dst_y == p->scaler_v->dst_y);
++  {
 +    const int uv_lines = 2 * p->scaler_u->dst_y;
-+    p->uv_lag = (p->last_y > uv_lines) ? p->last_y - uv_lines : 0;
++    const int y_lines = p->scaler_y->dst_y;
++    return ((y_lines < uv_lines) ? y_lines : uv_lines) - p->last_y;
 +  }
-+#endif
-   return 1;
  }
  
---- a/src/dec/webpi_dec.h
-+++ b/src/dec/webpi_dec.h
-@@ -43,6 +43,7 @@
-                                    // or used for tmp rescaling
- 
-   int last_y;  // coordinate of the line that was last output
-+  int uv_lag;  // number of those lines whose U/V samples are still missing
-   const WebPDecoderOptions* options;  // if not NULL, use alt decoding features
- 
-   // Precise reason for a setup() failure, VP8_STATUS_OK otherwise.
+ static int EmitRescaledAlphaYUV(const VP8Io* const io, WebPDecParams* const p,
+                                 int expected_num_lines_out) {
+   const WebPYUVABuffer* const buf = &p->output->u.YUVA;
+-  uint8_t* const dst_a = buf->a + (ptrdiff_t)p->last_y * buf->a_stride;
+   if (io->a != NULL) {
+-    uint8_t* const dst_y = buf->y + (ptrdiff_t)p->last_y * buf->y_stride;
++    // Y and A can be ahead of 'last_y', which also waits for U/V.
++    const int start_y = p->scaler_a->dst_y;
++    uint8_t* const dst_a = buf->a + (ptrdiff_t)start_y * buf->a_stride;
++    uint8_t* const dst_y = buf->y + (ptrdiff_t)start_y * buf->y_stride;
+     const int num_lines_out =
+         Rescale(io->a, io->width, io->mb_h, p->scaler_a, buf->a, buf->a_stride);
+-    assert(expected_num_lines_out == num_lines_out);
++    assert(p->scaler_a->dst_y == p->scaler_y->dst_y);
+     if (num_lines_out > 0) {  // unmultiply the Y
+       WebPMultRows(dst_y, buf->y_stride, dst_a, buf->a_stride,
+                    p->scaler_a->dst_width, num_lines_out, 1);
+     }
+   } else if (buf->a != NULL) {
+     // the user requested alpha, but there is none, set it to opaque.
++    uint8_t* const dst_a = buf->a + (ptrdiff_t)p->last_y * buf->a_stride;
+     assert(p->last_y + expected_num_lines_out <= io->scaled_height);
+     FillAlphaPlane(dst_a, io->scaled_width, expected_num_lines_out,
+                    buf->a_stride);
