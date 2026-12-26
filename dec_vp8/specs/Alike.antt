@@ -1,0 +1,359 @@
+-- The specification's programs on two decoders at once: for a relation `R` that `bool_get` keeps, with the same bool
+-- from both, every program that reads the modes or the tokens gives the same value from both and keeps `R`. Used to
+-- change what a decoder's `input` holds outside of what is read of it (`Shifted`), and to see that no program changes
+-- `input` (`SameInput`).
+
+from Rattle.dec_vp8.specs.Modes use kf_is, luma, mb_header, mb_turn, mbs_at, row_is, sub_turn
+from Rattle.dec_vp8.specs.TokenLaws use
+    bt_after, bt_sign, bt_sign_is, bt_top, bt_value, bt_zero, coeff, row, token_value_is, token_value_row, tv_cat, tv_cat12,
+    tv_cat34, tv_cat3456, tv_cat56, tv_high, tv_large, tv_low, tv_three
+from Rattle.dec_vp8.specs.TokenRow use RowSt, no_factors, tok_turn, toks_at, tokens_is
+from Rattle.webp_spec_vp8.specs.Basics use bool_to_nat, if◌then◌else◌, to_nat
+from Rattle.webp_spec_vp8.specs.BoolDecoder use
+    BoolDecoder, BoolM, bool_get, byte_at, for_count_m, for_each_m, get, get_bit, normalize, pure, read_tree, read_tree_go, shift_once, spec_prims, ◌>>=◌
+from Rattle.webp_spec_vp8.specs.Header use DequantFactors, EntropyHdr, SegmentHdr
+from Rattle.webp_spec_vp8.specs.ModeMV use
+    B_PRED, MbInfo, above_block_mode, decode_kf_mb_mode, left_block_mode, mb_info_zero, modemv_process_row, read_segment_id
+from Rattle.webp_spec_vp8.specs.Tables use
+    above_context_index, b_mode_tree, bands_x, extrabits_length, extrabits_min_val, extrabits_probs, kf_b_mode_probs, kf_uv_mode_probs, kf_y_mode_probs,
+    kf_y_mode_tree, left_context_index, uv_mode_tree, zigzag
+from Rattle.webp_spec_vp8.specs.Tokens use
+    ENTROPY_NODES, TokenCtx, block_tokens, blocks_no_y2, blocks_with_y2, decode_mb_tokens, extra_bits,
+    reset_mb_context, token_value, tokens_process_row
+from RattleIntegers.Integer use ltb_ℤ, neg_ℤ, positive_part
+from native.List use get_or, replicate, set
+from Prim.Native.Nat use suc, zero
+from std.Path use ap, subst, sym, ◌∙◌
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+abbrev pub Kept2 : (R : BoolDecoder → BoolDecoder → Type 0) → Type 0
+Kept2 R = (p : ℕ) (d e : BoolDecoder) → R d e → ((bool_get d p).0 ≡ (bool_get e p).0) × R (bool_get d p).1 (bool_get e p).1
+
+mod _ (R : BoolDecoder → BoolDecoder → Type 0) (step : Kept2 R) where
+
+  abbrev pub Alike : {A : Type 0} → BoolM A → Type 0
+  Alike m = (d e : BoolDecoder) → R d e → ((m d).0 ≡ (m e).0) × R (m d).1 (m e).1
+
+  al_get : (p : ℕ) → Alike (get spec_prims p)
+  unfolding spec_prims
+  al_get p = step p
+
+  al_pure : {A : Type 0} (x : A) → Alike (pure x)
+  al_pure x d e r = (refl, r)
+
+  al_bind : {A B : Type 0} (m : BoolM A) (f : A → BoolM B) → Alike m → ((x : A) → Alike (f x)) → Alike (m >>= f)
+  al_bind m f a b d e r =
+      let h = a d e r in
+      let k = b (m d).0 (m d).1 (m e).1 h.1 in
+      subst (λ x. ((f (m d).0 (m d).1).0 ≡ (f x (m e).1).0) × R (f (m d).0 (m d).1).1 (f x (m e).1).1) h.0 k
+
+  al_if : {A : Type 0} (b : Bool) (x y : BoolM A) → Alike x → Alike y → Alike (if b then x else y)
+  al_if true x y a b = a
+  al_if false x y a b = b
+
+  al_cond : {A : Type 0} (b : Bool) (x y : BoolM A) → Alike x → Alike y → Alike (cond b x y)
+  al_cond true x y a b = a
+  al_cond false x y a b = b
+
+  al_as : {A : Type 0} (m n : BoolM A) → ((d : BoolDecoder) → m d ≡ n d) → Alike n → Alike m
+  al_as m n same a d e r =
+      let h = a d e r in
+      (ap (λ t. t.0) (same d) ∙ h.0 ∙ sym (ap (λ t. t.0) (same e)),
+       subst (λ t. R t (m e).1) (sym (ap (λ t. t.1) (same d))) (subst (λ t. R (n d).1 t) (sym (ap (λ t. t.1) (same e))) h.1))
+
+  al_for : {S : Type 0} (f : ℕ → S → BoolM S) → ((i : ℕ) (s : S) → Alike (f i s)) → (n i : ℕ) (s : S) → Alike (for_count_m n i s f)
+  unfolding for_count_m
+  al_for f k zero i s = al_pure s
+  al_for f k (suc n) i s = al_bind (f i s) (λ t. for_count_m n (suc i) t f) (k i s) (al_for f k n (suc i))
+
+  al_each : {A S : Type 0} (f : A → S → BoolM S) → ((a : A) (s : S) → Alike (f a s)) → (xs : List A) (s : S) → Alike (for_each_m xs s f)
+  unfolding for_each_m
+  al_each f k [] s = al_pure s
+  al_each f k (a ∷ xs) s = al_bind (f a s) (λ t. for_each_m xs t f) (k a s) (al_each f k xs)
+
+  al_node : {A : Type 0} (q : ℕ) (x y : BoolM A) → Alike x → Alike y → Alike (get spec_prims q >>= λ b. if not b then x else y)
+  al_node q x y a b = al_bind (get spec_prims q) (λ b. if not b then x else y) (al_get q) (λ t. al_if (not t) x y a b)
+
+  -- ---- Tokens
+
+  al_extra : (t : ℕ) → Alike (extra_bits spec_prims t)
+  unfolding extra_bits
+  al_extra t =
+      al_for _
+        (λ k val.
+          al_bind (get spec_prims (get_or extrabits_probs (12 * t + (positive_part (get_or extrabits_length t (pos 0)) - k)) 0))
+            (λ bit. pure (val +ℤ pos (bool_to_nat bit * 2 ^ (positive_part (get_or extrabits_length t (pos 0)) - k)))) (al_get _)
+            (λ b. al_pure (val +ℤ pos (bool_to_nat b * 2 ^ (positive_part (get_or extrabits_length t (pos 0)) - k)))))
+        _ _ _
+
+  al_cat : (t : ℕ) → Alike (tv_cat t)
+  al_cat t = al_bind {B = ℤ × Bool} (extra_bits spec_prims t) (λ v. pure (v, false)) (al_extra t) (λ v. al_pure {A = ℤ × Bool} (v, false))
+
+  one : (v : ℤ) (b : Bool) → Alike {A = ℤ × Bool} (pure (v, b))
+  one v b = al_pure {A = ℤ × Bool} (v, b)
+
+  al_large : (p : List ℕ) → Alike (tv_large p)
+  al_large p =
+      al_node _ (tv_low p) (tv_high p)
+        (al_node _ (pure (pos 2, false)) (tv_three p) (one (pos 2) false)
+          (al_node _ (pure (pos 3, false)) (pure (pos 4, false)) (one (pos 3) false) (one (pos 4) false)))
+        (al_node _ (tv_cat12 p) (tv_cat3456 p) (al_node _ (tv_cat 5) (tv_cat 6) (al_cat 5) (al_cat 6))
+          (al_node _ (tv_cat34 p) (tv_cat56 p) (al_node _ (tv_cat 7) (tv_cat 8) (al_cat 7) (al_cat 8))
+            (al_node _ (tv_cat 9) (tv_cat 10) (al_cat 9) (al_cat 10))))
+
+  al_value : (probs : List ℕ) (at : ℕ) → Alike (token_value spec_prims probs at)
+  al_value probs at =
+      subst Alike (sym (token_value_row probs at ∙ token_value_is (row probs at)))
+        (al_node _ (pure (pos 1, true)) (tv_large (row probs at)) (one (pos 1) true) (al_large (row probs at)))
+
+  -- The decoders `d` and `(bool_get d p).1`, as the laws of TokenLaws.antt write them.
+  al_step : {A : Type 0} (p : ℕ) (f : Bool → BoolM A) → ((b : Bool) → Alike (f b)) → Alike (λ d. f (bool_get d p).0 (bool_get d p).1)
+  unfolding spec_prims
+  al_step p f a = al_bind (get spec_prims p) f (al_get p) a
+
+  abbrev Blocks : (probs : List ℕ) (tp : ℕ) (dqf : ℤ × ℤ) (base f : ℕ) → Type 0
+  Blocks probs tp dqf base f =
+      (c at : ℕ) (check : Bool) (tokens : List ℤ) → Alike (block_tokens spec_prims probs tp dqf base f c at check tokens)
+
+  al_after : (probs : List ℕ) (tp : ℕ) (dqf : ℤ × ℤ) (base f c : ℕ) (tokens : List ℤ) (sv : ℤ) (is_one : Bool)
+      → Blocks probs tp dqf base f → Alike (bt_after probs tp dqf base f c tokens sv is_one)
+  al_after probs tp dqf base f c tokens sv is_one ih =
+      al_if (ltb c 15)
+        (block_tokens spec_prims probs tp dqf base f (c + 1)
+          (tp + ENTROPY_NODES * (if is_one then 1 else 2) + get_or bands_x (c + 1) 0) false
+          (set tokens (base + get_or zigzag c 0) (coeff dqf c sv)))
+        (pure (c, set tokens (base + get_or zigzag 15 0) (coeff dqf c sv)))
+        (ih (c + 1) (tp + ENTROPY_NODES * (if is_one then 1 else 2) + get_or bands_x (c + 1) 0) false
+          (set tokens (base + get_or zigzag c 0) (coeff dqf c sv)))
+        (al_pure {A = ℕ × List ℤ} (c, set tokens (base + get_or zigzag 15 0) (coeff dqf c sv)))
+
+  al_sign : (probs : List ℕ) (tp : ℕ) (dqf : ℤ × ℤ) (base f c : ℕ) (tokens : List ℤ) (val : ℤ) (is_one : Bool)
+      → Blocks probs tp dqf base f → Alike (bt_sign probs tp dqf base f c tokens val is_one)
+  al_sign probs tp dqf base f c tokens val is_one ih =
+      let g : Bool → BoolM (ℕ × List ℤ) = λ b. bt_after probs tp dqf base f c tokens (cond b (neg_ℤ val) val) is_one in
+      al_as (bt_sign probs tp dqf base f c tokens val is_one) (λ d. g (bool_get d 128).0 (bool_get d 128).1)
+        (bt_sign_is probs tp dqf base f c tokens val is_one)
+        (al_step 128 g (λ b. al_after probs tp dqf base f c tokens (cond b (neg_ℤ val) val) is_one ih))
+
+  al_bt : (probs : List ℕ) (tp : ℕ) (dqf : ℤ × ℤ) (base f c at : ℕ) (tokens : List ℤ)
+      → Blocks probs tp dqf base f → Alike (bt_value probs tp dqf base f c at tokens)
+  al_bt probs tp dqf base f c at tokens ih =
+      al_bind (token_value spec_prims probs at) (λ r. bt_sign probs tp dqf base f c tokens r.0 r.1) (al_value probs at)
+        (λ r. al_sign probs tp dqf base f c tokens r.0 r.1 ih)
+
+  al_check : (probs : List ℕ) (tp : ℕ) (dqf : ℤ × ℤ) (base f : ℕ) → Blocks probs tp dqf base f → (c at : ℕ) (tokens : List ℤ)
+      → Alike (block_tokens spec_prims probs tp dqf base (suc f) c at true tokens)
+  al_check probs tp dqf base f ih c at tokens =
+      let more : BoolM (ℕ × List ℤ) = block_tokens spec_prims probs tp dqf base f (c + 1) (tp + get_or bands_x (c + 1) 0) true tokens in
+      let stop : BoolM (ℕ × List ℤ) = pure (c, tokens) in
+      let g : Bool → BoolM (ℕ × List ℤ) =
+          λ b. cond (eqb (bool_to_nat b) 0) (if ltb c 15 then more else stop) (bt_value probs tp dqf base f c at tokens) in
+      let q : ℕ = get_or probs (at + 1) 0 in
+      al_as (block_tokens spec_prims probs tp dqf base (suc f) c at true tokens) (λ d. g (bool_get d q).0 (bool_get d q).1)
+        (bt_zero probs tp dqf base f c at tokens)
+        (al_step q g
+          (λ b. al_cond (eqb (bool_to_nat b) 0) (if ltb c 15 then more else stop) (bt_value probs tp dqf base f c at tokens)
+                  (al_if (ltb c 15) more stop (ih (c + 1) (tp + get_or bands_x (c + 1) 0) true tokens) (al_pure {A = ℕ × List ℤ} (c, tokens)))
+                  (al_bt probs tp dqf base f c at tokens ih)))
+
+  al_block : (probs : List ℕ) (tp : ℕ) (dqf : ℤ × ℤ) (base f : ℕ) → Blocks probs tp dqf base f
+  unfolding block_tokens
+  al_block probs tp dqf base zero c at check tokens = al_pure {A = ℕ × List ℤ} (c, tokens)
+  al_block probs tp dqf base (suc f) c at true tokens = al_check probs tp dqf base f (al_block probs tp dqf base f) c at tokens
+  al_block probs tp dqf base (suc f) c at false tokens =
+      let q : ℕ = get_or probs (at + 0) 0 in
+      let g : Bool → BoolM (ℕ × List ℤ) =
+          λ b. cond (eqb (bool_to_nat b) 0) (pure (c, tokens)) (block_tokens spec_prims probs tp dqf base (suc f) c at true tokens) in
+      al_as (block_tokens spec_prims probs tp dqf base (suc f) c at false tokens) (λ d. g (bool_get d q).0 (bool_get d q).1)
+        (bt_top probs tp dqf base f c at tokens)
+        (al_step q g
+          (λ b. al_cond (eqb (bool_to_nat b) 0) (pure (c, tokens)) (block_tokens spec_prims probs tp dqf base (suc f) c at true tokens)
+                  (al_pure {A = ℕ × List ℤ} (c, tokens)) (al_check probs tp dqf base f (al_block probs tp dqf base f) c at tokens)))
+
+  abbrev Mb : Type 0
+  Mb = List ℤ × ℕ × TokenCtx × TokenCtx
+
+  pub al_tokens : (left above : TokenCtx) (a_off mode : ℕ) (probs : List ℕ) (factor : List ℤ)
+      → Alike (decode_mb_tokens spec_prims left above a_off mode probs factor)
+  unfolding decode_mb_tokens
+  al_tokens left above a_off mode probs factor =
+      al_each {S = Mb} _
+        (λ blk st.
+          (let i : ℕ = blk.0 in
+           let type : ℕ = blk.1 in
+           let ft : ℕ = if eqb type 1 then 2 else if eqb type 2 then 1 else 0 in
+           let dqf : ℤ × ℤ = (get_or factor (2 * ft) (pos 0), get_or factor (2 * ft + 1) (pos 0)) in
+           let tp : ℕ = type * (8 * 3 * ENTROPY_NODES) in
+           let li : ℕ = get_or left_context_index i 0 in
+           let ai : ℕ = a_off + get_or above_context_index i 0 in
+           let t : ℕ = get_or st.2 li 0 + get_or st.3 ai 0 in
+           let c0 : ℕ = if eqb type 0 then 1 else 0 in
+           let m : BoolM (ℕ × List ℤ) =
+               block_tokens spec_prims probs tp dqf (16 * i) 17 c0 (tp + t * ENTROPY_NODES + get_or bands_x c0 0) false st.0 in
+           let after : ℕ × List ℤ → Mb =
+               λ r.
+                 (let mask : ℕ = if ltb 1 r.0 then bit_or st.1 (1 * 2 ^ i) else st.1 in
+                  let nz : ℕ = if not (eqb r.0 c0) then 1 else 0 in
+                  (r.1, (if eqb nz 1 then bit_or mask (1 * 2 ^ 31) else mask), set st.2 li nz, set st.3 ai nz)) in
+           al_bind m (λ r. pure (after r)) (al_block probs tp dqf (16 * i) 17 c0 _ false st.0) (λ r. al_pure (after r))))
+        (if not (eqb mode B_PRED) then blocks_with_y2 else blocks_no_y2) (replicate (25 * 16) (pos 0), 0, left, above)
+
+  pub al_turn : (probs : List ℕ) (dqf : List DequantFactors) (mbi : List MbInfo) (col : ℕ) (st : RowSt) → Alike (tok_turn probs dqf mbi col st)
+  al_turn probs dqf mbi col st =
+      let m : MbInfo = get_or mbi col mb_info_zero in
+      let la : TokenCtx × TokenCtx = reset_mb_context st.0 st.1 (9 * col) m.y_mode in
+      let skipped : RowSt = (la.0, la.1, st.2 ++ [ replicate (25 * 16) (pos 0) ], st.3 ++ [ record m { eob_mask = 0 } ]) in
+      let toks : BoolM Mb = decode_mb_tokens spec_prims st.0 st.1 (9 * col) m.y_mode probs (get_or dqf m.segment_id no_factors).factor in
+      let after : Mb → RowSt = λ r. (r.2, r.3, st.2 ++ [ r.0 ], st.3 ++ [ record m { eob_mask = r.1 } ]) in
+      al_if m.skip_coeff (pure skipped) (toks >>= λ r. pure (after r)) (al_pure skipped)
+        (al_bind toks (λ r. pure (after r)) (al_tokens st.0 st.1 (9 * col) m.y_mode probs _) (λ r. al_pure (after r)))
+
+  pub al_toks_at : (probs : List ℕ) (dqf : List DequantFactors) (mbi : List MbInfo) (above : TokenCtx) (c : ℕ) → Alike (toks_at probs dqf mbi above c)
+  al_toks_at probs dqf mbi above c = al_for (tok_turn probs dqf mbi) (al_turn probs dqf mbi) c 0 (replicate 9 0, above, [], [])
+
+  pub al_token_row : (probs : List ℕ) (dqf : List DequantFactors) (mbi : List MbInfo) (above : TokenCtx)
+      → Alike (tokens_process_row spec_prims probs dqf mbi above)
+  al_token_row probs dqf mbi above =
+      let out : RowSt → List (List ℤ) × List MbInfo × TokenCtx = λ s. (s.2, s.3, s.1) in
+      al_as (tokens_process_row spec_prims probs dqf mbi above) (toks_at probs dqf mbi above (length mbi - 0) >>= λ s. pure (out s))
+        (tokens_is probs dqf mbi above)
+        (al_bind (toks_at probs dqf mbi above (length mbi - 0)) (λ s. pure (out s)) (al_toks_at probs dqf mbi above (length mbi - 0)) (λ s. al_pure (out s)))
+
+  -- ---- Modes
+
+  al_go : (t : List ℤ) (probs : List ℕ) (off f i : ℕ) → Alike (read_tree_go spec_prims t probs off f i)
+  unfolding read_tree_go
+  al_go t probs off zero i = al_pure {A = ℕ} 0
+  al_go t probs off (suc f) i =
+      let next : Bool → ℤ = λ b. get_or t (i + bool_to_nat b) (pos 0) in
+      al_bind (get spec_prims (get_or probs (off + i / 2 ^ 1) 0))
+        (λ b. if ltb_ℤ (pos 0) (next b) then read_tree_go spec_prims t probs off f (positive_part (next b))
+              else pure (positive_part (neg_ℤ (next b))))
+        (al_get (get_or probs (off + i / 2 ^ 1) 0))
+        (λ b. al_if (ltb_ℤ (pos 0) (next b)) (read_tree_go spec_prims t probs off f (positive_part (next b)))
+                (pure (positive_part (neg_ℤ (next b)))) (al_go t probs off f (positive_part (next b))) (al_pure (positive_part (neg_ℤ (next b)))))
+
+  al_tree : (t : List ℤ) (probs : List ℕ) (off : ℕ) → Alike (read_tree spec_prims t probs off)
+  unfolding read_tree
+  al_tree t probs off = al_go t probs off (length t) 0
+
+  al_segment : (seg : SegmentHdr) → Alike (read_segment_id spec_prims seg)
+  unfolding read_segment_id
+  al_segment seg =
+      let a : BoolM ℕ = get spec_prims (get_or seg.tree_probs 2 0) >>= λ c. pure (2 + bool_to_nat c) in
+      let z : BoolM ℕ = get spec_prims (get_or seg.tree_probs 1 0) >>= λ c. pure (bool_to_nat c) in
+      al_bind (get spec_prims (get_or seg.tree_probs 0 0)) (λ b. if b then a else z) (al_get _)
+        (λ b. al_if b a z (al_bind (get spec_prims (get_or seg.tree_probs 2 0)) (λ c. pure (2 + bool_to_nat c)) (al_get _) (λ c. al_pure (2 + bool_to_nat c)))
+                (al_bind (get spec_prims (get_or seg.tree_probs 1 0)) (λ c. pure (bool_to_nat c)) (al_get _) (λ c. al_pure (bool_to_nat c))))
+
+  al_sub : (above left : MbInfo) (i : ℕ) (modes : List ℕ) → Alike (sub_turn above left i modes)
+  al_sub above left i modes =
+      let off : ℕ = (above_block_mode modes above i * 10 + left_block_mode modes left i) * 9 in
+      al_bind (read_tree spec_prims b_mode_tree kf_b_mode_probs off) (λ b. pure (set modes i b)) (al_tree _ _ off) (λ b. al_pure (set modes i b))
+
+  al_luma : (above left : MbInfo) (m0 : List ℕ) → Alike (luma above left m0)
+  al_luma above left m0 =
+      let rest : ℕ → BoolM (List ℕ) = λ y. if eqb y 4 then for_count_m 16 0 m0 (sub_turn above left) else pure m0 in
+      al_bind (read_tree spec_prims kf_y_mode_tree kf_y_mode_probs 0) (λ y. rest y >>= λ ms. pure {A = ℕ × List ℕ} (y, ms)) (al_tree _ _ 0)
+        (λ y. al_bind (rest y) (λ ms. pure {A = ℕ × List ℕ} (y, ms))
+                (al_if (eqb y 4) (for_count_m 16 0 m0 (sub_turn above left)) (pure m0) (al_for (sub_turn above left) (al_sub above left) 16 0 m0) (al_pure m0))
+                (λ ms. al_pure {A = ℕ × List ℕ} (y, ms)))
+
+  al_kf : (prev left above : MbInfo) → Alike (decode_kf_mb_mode spec_prims prev left above)
+  al_kf prev left above =
+      let last : ℕ × List ℕ → ℕ → MbInfo = λ r uv. record prev { y_mode = r.0; uv_mode = uv; modes = r.1 } in
+      let uvs : BoolM ℕ = read_tree spec_prims uv_mode_tree kf_uv_mode_probs 0 in
+      al_as (decode_kf_mb_mode spec_prims prev left above) (luma above left prev.modes >>= λ r. uvs >>= λ uv. pure (last r uv))
+        (kf_is prev left above)
+        (al_bind (luma above left prev.modes) (λ r. uvs >>= λ uv. pure (last r uv)) (al_luma above left prev.modes)
+          (λ r. al_bind uvs (λ uv. pure (last r uv)) (al_tree _ _ 0) (λ uv. al_pure (last r uv))))
+
+  al_header : (seg : SegmentHdr) (ent : EntropyHdr) (left above : MbInfo) → Alike (mb_header seg ent left above)
+  al_header seg ent left above =
+      let ids : BoolM MbInfo = read_segment_id spec_prims seg >>= λ id. pure (record mb_info_zero { segment_id = id }) in
+      let skips : MbInfo → BoolM MbInfo = λ this. get spec_prims ent.coeff_skip_prob >>= λ skip. pure (record this { skip_coeff = skip }) in
+      let kf : MbInfo → BoolM MbInfo = λ this. decode_kf_mb_mode spec_prims (if not seg.update_map then record this { segment_id = 0 } else this) left above in
+      al_bind (if seg.update_map then ids else pure mb_info_zero) (λ this. (if ent.coeff_skip_enabled then skips this else pure this) >>= kf)
+        (al_if seg.update_map ids (pure mb_info_zero)
+          (al_bind (read_segment_id spec_prims seg) (λ id. pure (record mb_info_zero { segment_id = id })) (al_segment seg) (λ id. al_pure (record mb_info_zero { segment_id = id })))
+          (al_pure mb_info_zero))
+        (λ this.
+          al_bind (if ent.coeff_skip_enabled then skips this else pure this) kf
+            (al_if ent.coeff_skip_enabled (skips this) (pure this)
+              (al_bind (get spec_prims ent.coeff_skip_prob) (λ skip. pure (record this { skip_coeff = skip })) (al_get _) (λ skip. al_pure (record this { skip_coeff = skip })))
+              (al_pure this))
+            (λ this. al_kf (if not seg.update_map then record this { segment_id = 0 } else this) left above))
+
+  pub al_mode_row : (seg : SegmentHdr) (ent : EntropyHdr) (above : List MbInfo) (n : ℕ) → Alike (modemv_process_row spec_prims seg ent above n)
+  al_mode_row seg ent above n =
+      let S : Type 0 = List MbInfo × MbInfo in
+      al_as (modemv_process_row spec_prims seg ent above n) (mbs_at seg ent above (n - 0) >>= λ s. pure s.0) (row_is seg ent above n)
+        (al_bind {A = S} (mbs_at seg ent above (n - 0)) (λ s. pure s.0)
+          (al_for {S = S} (mb_turn seg ent above)
+            (λ col st. al_bind (mb_header seg ent st.1 (get_or above col mb_info_zero)) (λ this. pure {A = S} (st.0 ++ [ this ], this))
+                         (al_header seg ent st.1 (get_or above col mb_info_zero)) (λ this. al_pure {A = S} (st.0 ++ [ this ], this)))
+            (n - 0) 0 ([], mb_info_zero))
+          (λ s. al_pure s.0))
+
+-- ---- Two such relations
+
+
+-- No read changes the bytes.
+abbrev pub SameInput : (l : List ℕ) (d e : BoolDecoder) → Type 0
+SameInput l d e = (d ≡ e) × (d.input ≡ l)
+
+-- One byte more at the front of `input`, which is not read.
+abbrev pub ahead : ℕ → BoolDecoder → BoolDecoder
+ahead b d = record d { input = b ∷ d.input; pos = suc d.pos }
+
+abbrev pub Shifted : (b : ℕ) (d e : BoolDecoder) → Type 0
+Shifted b d e = e ≡ ahead b d
+
+shift_ahead : (b : ℕ) (d : BoolDecoder) → shift_once (ahead b d) ≡ ahead b (shift_once d)
+unfolding shift_once
+shift_ahead b d = go (eqb (d.bit_count + 1) 8) (eqb d.input_len 0)
+  where
+    base : BoolDecoder
+    base = record d { value = d.value * 2 ^ 1 % 2 ^ 32; range = d.range * 2 ^ 1 % 2 ^ 32; bit_count = d.bit_count + 1 }
+    taken : BoolDecoder → BoolDecoder
+    taken e = record e { bit_count = 0; value = bit_or e.value (byte_at e.input e.pos); pos = e.pos + 1; input_len = e.input_len - 1 }
+    next : (full none : Bool) → BoolDecoder → BoolDecoder
+    next full none e = if full then (if not none then taken e else record e { bit_count = 0 }) else e
+    go : (full none : Bool) → next full none (ahead b base) ≡ ahead b (next full none base)
+    go true true = refl
+    go true false =
+        (let e : suc d.pos + 1 ≡ suc (d.pos + 1) = omega in
+         ap (λ (n : ℕ). record (taken (ahead b base)) { pos = n }) e)
+    go false none = refl
+
+normal_ahead : (b n : ℕ) (d : BoolDecoder) → normalize n (ahead b d) ≡ ahead b (normalize n d)
+unfolding normalize
+normal_ahead b zero d = refl
+normal_ahead b (suc n) d = go (ltb d.range 128) (normal_ahead b n (shift_once d))
+  where
+    go : (t : Bool) → normalize n (ahead b (shift_once d)) ≡ ahead b (normalize n (shift_once d)) → (if t then normalize n (shift_once (ahead b d)) else ahead b d) ≡ ahead b (if t then normalize n (shift_once d) else d)
+    go true ih = ap (normalize n) (shift_ahead b d) ∙ ih
+    go false ih = refl
+
+abbrev which : Bool → BoolDecoder → BoolDecoder → Bool × BoolDecoder
+which b x y = if b then (true, x) else (false, y)
+
+get_ahead : (b p : ℕ) (d : BoolDecoder) → bool_get (ahead b d) p ≡ ((bool_get d p).0, ahead b (bool_get d p).1)
+unfolding bool_get
+get_ahead b p d = go _ _ _ _ _ (normal_ahead b 8 _) (normal_ahead b 8 _)
+  where
+    go : (t : Bool) (x y x' y' : BoolDecoder) → x' ≡ ahead b x → y' ≡ ahead b y
+        → which t x' y' ≡ ((which t x y).0, ahead b (which t x y).1)
+    go true x y x' y' p q = ap (λ z. (true, z)) p
+    go false x y x' y' p q = ap (λ z. (false, z)) q
+
+pub shifted_kept : (b : ℕ) → Kept2 (Shifted b)
+shifted_kept b p d e r =
+    let h : bool_get e p ≡ ((bool_get d p).0, ahead b (bool_get d p).1) = ap (λ x. bool_get x p) r ∙ get_ahead b p d in
+    (sym (ap (λ x. x.0) h), ap (λ x. x.1) h)
+
+pub input_kept : ((p : ℕ) (d : BoolDecoder) → (bool_get d p).1.input ≡ d.input) → (l : List ℕ) → Kept2 (SameInput l)
+input_kept keeps l p d e r = (ap (λ x. (bool_get x p).0) r.0, (ap (λ x. (bool_get x p).1) r.0, keeps p d ∙ r.1))
