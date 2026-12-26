@@ -490,16 +490,23 @@ Proved, for the lossless side, and not yet used by any theorem about pictures:
   gone past (`Mode`).
 * The pixel loop of `DecodeImageData` (the clause `part`, `ImagePart` in `Main.antt`): started where the specification is, on a part of at
   least 8 bytes or on the whole file, a call that succeeds did what the specification does on the whole file, and so did one that fails without having
-  gone past its data (so such a call does not fail). There is no claim about a call that fails with `eos` set: that is the case where the
-  incremental decoder goes back. The clause for the whole file, `resumed`, now follows from this one (`advanced_of`).
+  gone past its data (so such a call does not fail). A call that fails with `eos` set is the case where the incremental decoder goes back;
+  the clause `stopped` (`Stopped.antt`) says what it leaves: the pixels before its start are as they were, and no row went out. The clause for the whole file, `resumed`, now follows from this one (`advanced_of`).
 * What makes the end-of-stream test exact is that the window is full enough when it is made (`Full`, `utils_vp8l/specs/Part.antt`; the clauses `full`).
   `DecodeLiterals` reads one symbol ahead without a test, so its contract is about the case where its last reader is not past the data (`Mode`).
+* Going back to the checkpoint (`Pieces.antt`). `Between` says what is true between two calls of `vp8l_decode_image_part`: the rows that are out are
+  the specification's for the whole file, and the decoder can go on from where it is. The clause `pieces` of that function: if the specification
+  decodes the whole file, a call on a part of it (at least 8 bytes) succeeds and leaves `Between`, whether it went back or not; with all of the data, all
+  rows are out. `Between` is kept when more data come (`between_more`, and the clauses of `vp8l_suspend` and `vp8l_resume`).
+* For this the function fills the bit window once before its first batch, which the C does not do there. After data that end with a codeword
+  the window can be empty, and the reads need a bit in it as soon as more data follow. The C fills it before the next symbol, so no result changes.
+* What the first call needs (`Headed`) is a hypothesis: that the header was read from a part of the file. That is step 3 below.
 * The 8-bit loop (alpha) is only proved for the whole of its data.
 
 To do, in this order:
 
 1. Done: the invariant of the loop in `DecodeImageData`.
-2. Going back to the last checkpoint, in `vp8l_decode_image_part`.
+2. Done: going back to the last checkpoint, in `vp8l_decode_image_part`.
 3. The header. With fewer than 8 bytes the reader does not notice that it is past the end until bit 64, so a header that is accepted has to be shown to
    need more than that. (libwebp's own check is the same.)
 4. The boolean decoder, the macroblocks and the alpha rows.
