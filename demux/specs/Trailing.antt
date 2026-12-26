@@ -1,0 +1,73 @@
+-- `SkipAnmfTrailingChunks` (`src/demux.rt`): the chunks after a frame's image chunks, to the end of
+-- the 'ANMF' chunk.
+
+from Rattle.dec_webp.specs.Chunks use chunk_at, next_at, seq_le
+from Rattle.demux.specs.ChunkLists use dropped, none_kept, seq_first
+from Rattle.demux.specs.Passing use sub_cons
+from Rattle.demux.specs.Store use StoresImages, Unplaced
+from Rattle.demux.specs.Storing use Placed, Situation
+from Rattle.demux.types use demux-Frame as Frame, demux-MemBuffer as MemBuffer, demux-ParseStatus as ParseStatus
+from Rattle.webp_spec.specs.Bits use u32
+from Rattle.webp_spec.specs.Container use Chunk, ChunkSeq, frame_sub_ok, is_frame_data, is_known
+from Rattle.webp_spec.specs.Core use all, filter
+from RattleGenerated.Prelude use
+    Bool, List, Option, [], ◌&&◌, false, inl, inr, not, refl, true, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from std.Bool use false≢true
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- From `p` to `stop` there are only unknown chunks. A RIFF payload ends at 2^32 - 2 at the latest.
+abbrev pub Trail : List ℕ → (p stop : ℕ) → Type 0
+Trail d p stop =
+    (rest : List Chunk) × ChunkSeq d p stop rest × (all rest frame_sub_ok ≡ true) × (filter is_frame_data rest ≡ [])
+    × (stop ≤ 4294967294)
+
+-- **`SkipAnmfTrailingChunks` returns PARSE_OK** for them.
+abbrev pub TrailPasses : MemBuffer → ParseStatus → Type 0
+TrailPasses m r = Trail m.buf.now m.start m.riff_end → r ≡ ParseStatus.ParseOk
+
+-- The loop's invariant.
+abbrev pub TrailInv : MemBuffer → ℕ → Type 0
+TrailInv m p = Trail m.buf.now m.start m.riff_end → Trail m.buf.now p m.riff_end
+
+all_first : (c : Chunk) (cs : List Chunk) → all (c ∷ cs) frame_sub_ok ≡ true → frame_sub_ok c ≡ true
+all_first c cs h = first (frame_sub_ok c) h
+  where
+    first : {b : Bool} (a : Bool) → (a && b) ≡ true → a ≡ true
+    first true e = refl
+    first false e = absurd (false≢true e)
+
+-- The chunk at the cursor, and what is after it.
+pub trail_turn : {d : List ℕ} {p stop : ℕ} → Trail d p stop → p < stop
+    → (is_known (u32 d p) ≡ false) × (u32 d (p + 4) ≤ 4294967286)
+      × (p + 8 + (u32 d (p + 4) + u32 d (p + 4) % 2) ≤ stop) × Trail d (next_at d p) stop
+trail_turn {d} {p} {stop} t room =
+    let hd = seq_first t.1 room in
+    let c = chunk_at d p in
+    let le = seq_le hd.2 in
+    let ok : all (c ∷ hd.0) frame_sub_ok ≡ true = ap (λ l. all l frame_sub_ok) (sym hd.1) ∙ t.2 in
+    let none : filter is_frame_data (c ∷ hd.0) ≡ [] = ap (filter is_frame_data) (sym hd.1) ∙ t.3 in
+    let not_data = off (is_frame_data c) (λ e. none_kept is_frame_data c hd.0 e none) in
+    ( unknown (is_frame_data c) (is_known c.tag) not_data (all_first c hd.0 ok), omega (le, t.4), omega (le)
+    , (hd.0, hd.2, sub_cons {c = c} {cs = hd.0} refl ok, sym (dropped is_frame_data c hd.0 not_data) ∙ none, t.4) )
+  where
+    off : (b : Bool) → (b ≡ true → ⊥) → b ≡ false
+    off true h = absurd (h refl)
+    off false h = refl
+    unknown : (a b : Bool) → a ≡ false → (a || not b) ≡ true → b ≡ false
+    unknown true b e h = absurd (false≢true (sym e))
+    unknown false true e h = absurd (false≢true h)
+    unknown false false e h = refl
+
+-- ---- The chunks inside an 'ANMF' chunk
+
+-- The frame is that of the chunks from `start` to `stop`, the end of the 'ANMF' chunk.
+abbrev pub ImagesStored : List ℕ → (start stop n : ℕ) → (before fr : Frame) → Type 0
+ImagesStored d start stop n before fr = (p : ℕ) × StoresImages d start stop stop n before fr p ParseStatus.ParseOk
+
+-- `ParseAnimationFrame` accepts them, if they are the chunks of a frame of the specification with
+-- the image chunks first.
+abbrev pub AnmfGoes : List ℕ → (start stop size : ℕ) → (before fr : Frame) → ParseStatus → Type 0
+AnmfGoes d start stop size before fr r =
+    (cs : List Chunk) (alph : Option Chunk) (bits : Chunk)
+    → Situation d start (start + size) (start + size) before.has_alpha cs alph bits → Unplaced before
+    → all cs frame_sub_ok ≡ true → start + size ≤ stop → (r ≡ ParseStatus.ParseOk) × Placed fr

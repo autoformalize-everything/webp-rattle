@@ -656,16 +656,20 @@ pub fn new_frame(mem: &MemBuffer<'_>, min_size: u32, actual_size: u32) -> ParseS
 
 /// `IsKnownChunk`: the FourCCs that the container format defines.
 #[total]
-fn is_known_chunk(fourcc: u32) -> bool {
-    fourcc == mkfourcc(TAG_VP8X)
-        || fourcc == mkfourcc(TAG_ICCP)
-        || fourcc == mkfourcc(TAG_ANIM)
-        || fourcc == mkfourcc(TAG_ANMF)
-        || fourcc == mkfourcc(TAG_ALPH)
-        || fourcc == mkfourcc(TAG_VP8)
-        || fourcc == mkfourcc(TAG_VP8L)
-        || fourcc == mkfourcc(TAG_EXIF)
-        || fourcc == mkfourcc(TAG_XMP)
+fn is_known_chunk(fourcc: u32) -> bool
+    ensures known { result ≡ true → specs.is_known fourcc ≡ true }
+{
+    let mut known = false;
+    known |= fourcc == mkfourcc(TAG_VP8X);
+    known |= fourcc == mkfourcc(TAG_ICCP);
+    known |= fourcc == mkfourcc(TAG_ANIM);
+    known |= fourcc == mkfourcc(TAG_ANMF);
+    known |= fourcc == mkfourcc(TAG_ALPH);
+    known |= fourcc == mkfourcc(TAG_VP8);
+    known |= fourcc == mkfourcc(TAG_VP8L);
+    known |= fourcc == mkfourcc(TAG_EXIF);
+    known |= fourcc == mkfourcc(TAG_XMP);
+    known
 }
 
 /// `SkipAnmfTrailingChunks`: skips the chunks after a frame's image chunks, to the end of the
@@ -675,6 +679,8 @@ fn is_known_chunk(fourcc: u32) -> bool {
 fn skip_anmf_trailing_chunks(mem: &mut MemBuffer<'_>) -> ParseStatus
     requires held { specs.Held mem.old }
     requires whole { mem.old.end ≡ mem.old.riff_end }
+    ensures passes { specs.TrailPasses mem.old result }
+    ensures never_more { result ≢ specs.parse_need_more_data }
 {
     'chunks: while mem.start < mem.riff_end {
         if mem_data_size(mem) < CHUNK_HEADER_SIZE {
@@ -691,6 +697,65 @@ fn skip_anmf_trailing_chunks(mem: &mut MemBuffer<'_>) -> ParseStatus
         }
         skip(mem, payload_size_padded);
     }
+    ParseStatus::ParseOk
+}
+
+/// The part of `ParseAnimationFrame` that reads the chunks inside an 'ANMF' chunk (the C has it in
+/// the function itself): stores the frame's image chunks, and goes to the end of the 'ANMF' chunk,
+/// which has `anmf_payload_size` bytes from the cursor on.
+#[total]
+fn store_anmf_image(
+    frame_num: usize,
+    anmf_payload_size: u32,
+    mem: &mut MemBuffer<'_>,
+    frame: &mut Frame,
+) -> ParseStatus
+    requires undone { frame.old.complete ≡ false }
+    requires held { specs.Held mem.old }
+    requires empty { specs.EmptyFrame frame.old × specs.Sized frame.old }
+    ensures kept { specs.Kept frame.old frame.new }
+    ensures same_data { mem.new.buf ≡ mem.old.buf }
+    ensures same_ends { (mem.new.end ≡ mem.old.end) × (mem.new.riff_end ≡ mem.old.riff_end) }
+    ensures onward { mem.old.start ≤ mem.new.start }
+    ensures whole { result ≡ specs.parse_ok → mem.new.start ≡ mem.old.start + anmf_payload_size }
+    ensures images {
+        result ≡ specs.parse_ok
+        → specs.ImagesStored mem.old.buf.now mem.old.start (mem.old.start + anmf_payload_size) frame_num frame.old
+            frame.new
+    }
+    ensures goes {
+        specs.AnmfGoes mem.old.buf.now mem.old.start mem.old.end anmf_payload_size frame.old frame.new result
+    }
+    ensures held { specs.Held mem.new }
+    ensures placed { specs.Placed (length mem.old.buf.now) frame.new × specs.Sized frame.new }
+    ensures genuine {
+        result ≢ specs.parse_error → specs.Genuine mem.old.buf.now frame.new ⊎ (frame.new ≡ frame.old)
+    }
+{
+    if (anmf_payload_size as usize) < CHUNK_HEADER_SIZE {
+        return ParseStatus::ParseError;
+    }
+    if mem_data_size(mem) < (anmf_payload_size as usize) {
+        return ParseStatus::ParseNeedMoreData;
+    }
+    // The chunks of the frame are read from a copy of `mem` that ends where the 'ANMF' chunk ends.
+    let mut anmf_mem = *mem;
+    anmf_mem.end = mem.start + (anmf_payload_size as usize);
+    anmf_mem.riff_end = anmf_mem.end;
+    let status = store_frame(frame_num, anmf_payload_size, &mut anmf_mem, frame);
+    if parse_is_more(status) {
+        // The full ANMF payload is already available, so a truncated sub-chunk
+        // inside it is malformed rather than incomplete.
+        return ParseStatus::ParseError;
+    }
+    if !parse_is_ok(status) {
+        return status;
+    }
+    let trailing = skip_anmf_trailing_chunks(&mut anmf_mem);
+    if !parse_is_ok(trailing) {
+        return trailing;
+    }
+    skip(mem, anmf_payload_size as usize);
     ParseStatus::ParseOk
 }
 
@@ -730,29 +795,8 @@ pub fn parse_animation_frame(dmux: &mut WebPDemuxer<'_>, frame_chunk_size: u32) 
     // Store a frame only if the animation flag is set and there is some data for
     // this frame available.
     let anmf_payload_size = frame_chunk_size - (ANMF_CHUNK_SIZE as u32);
-    if (anmf_payload_size as usize) < CHUNK_HEADER_SIZE {
-        status = ParseStatus::ParseError;
-    } else if mem_data_size(&dmux.mem) < (anmf_payload_size as usize) {
-        status = ParseStatus::ParseNeedMoreData;
-    } else {
-        // The chunks of the frame are read from a copy of `mem` that ends where the 'ANMF' chunk
-        // ends.
-        let mut anmf_mem = dmux.mem;
-        anmf_mem.end = dmux.mem.start + (anmf_payload_size as usize);
-        anmf_mem.riff_end = anmf_mem.end;
-        let frame_num = dmux.num_frames + 1;
-        status = store_frame(frame_num, anmf_payload_size, &mut anmf_mem, &mut frame);
-        if parse_is_more(status) {
-            // The full ANMF payload is already available, so a truncated sub-chunk
-            // inside it is malformed rather than incomplete.
-            status = ParseStatus::ParseError;
-        } else if parse_is_ok(status) {
-            status = skip_anmf_trailing_chunks(&mut anmf_mem);
-        }
-        if parse_is_ok(status) {
-            skip(&mut dmux.mem, anmf_payload_size as usize);
-        }
-    }
+    let frame_num = dmux.num_frames + 1;
+    status = store_anmf_image(frame_num, anmf_payload_size, &mut dmux.mem, &mut frame);
     if !parse_is_error(status) && is_animation && frame.frame_num > 0 {
         added_frame = add_frame(dmux, frame);
         if added_frame {
@@ -982,6 +1026,7 @@ pub fn parse_vp8x_chunks(dmux: &mut WebPDemuxer<'_>) -> ParseStatus
         // For the proofs: what the loop holds after this turn.
         prove! { specs.AnimTurn args.dmux.old dmux.old anim_chunks status };
         prove! { specs.AnimPasses args.dmux.old dmux.old status };
+        prove! { specs.Parsing dmux.old };
 
         if dmux.mem.start == dmux.mem.riff_end {
             break;
