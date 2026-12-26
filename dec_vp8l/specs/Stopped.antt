@@ -1,0 +1,37 @@
+-- A call of `DecodeImageData` that ran out of data, and going back to where it started (`vp8l_decode_image_part`).
+
+from Rattle.dec_vp8l.types use vp8l_dec-ProcessRowsFunc as RowsFunc, vp8l_dec-VP8LDecoder as Decoder
+from Rattle.dec_vp8l.specs.Window use Aside, LastRow
+from RattleGenerated.Prelude use Bool, List, inl, inr, refl, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The loop is at pixel `p` of the image or further. (A shift of the window does not change the row and the column.)
+abbrev pub Onward : (p w row col : ℕ) → Type 0
+Onward p w row col = p ≤ row * w + col
+
+pub onward_to : (p w row col row' col' : ℕ) → Onward p w row col → row' ≡ row → col ≤ col' → Onward p w row' col'
+onward_to p w row col row' col' at same up = omega (at, up, ap (λ r. r * w) same)
+
+-- Inside the loop, rows go to the row function 16 at a time: `lr` rows now, `lr0` at the start.
+abbrev pub Batched : (lr0 lr : ℕ) → Type 0
+Batched lr0 lr = (lr ≡ lr0) ⊎ (lr % 16 ≡ 0)
+
+pub batched_same : (lr0 lr lr' : ℕ) → lr' ≡ lr → Batched lr0 lr → Batched lr0 lr'
+batched_same lr0 lr lr' same B = subst (λ r. Batched lr0 r) (sym same) B
+
+batched_step : (lr0 row lr lr' : ℕ) → LastRow true row lr lr' → Batched lr0 lr → Batched lr0 lr'
+batched_step lr0 row lr lr' step B =
+    let cases : (row % 16 ≢ 0) ⊎ (row % 16 ≡ 0) = omega in
+    elim cases [
+      inl early ↦ batched_same lr0 lr lr' (step.0 (refl, early)) B
+    | inr full ↦ inr (ap (λ r. r % 16) (step.1 (inr full)) ∙ full)
+    ]
+
+pub batched_call : (pf : RowsFunc) (dec dec' : Decoder) (lr0 row : ℕ) → (pf ≡ RowsFunc.None → dec' ≡ dec)
+    → (pf ≢ RowsFunc.None → LastRow true row dec.last_row dec'.last_row) → Batched lr0 dec.last_row → Batched lr0 dec'.last_row
+batched_call RowsFunc.None dec dec' lr0 row none some B =
+    batched_same lr0 dec.last_row dec'.last_row (ap (λ d. d.last_row) (none refl)) B
+batched_call (RowsFunc.ProcessRows io out) dec dec' lr0 row none some B =
+    batched_step lr0 row dec.last_row dec'.last_row (some (λ e. cc (e))) B
+batched_call (RowsFunc.ExtractAlphaRows A) dec dec' lr0 row none some B =
+    batched_step lr0 row dec.last_row dec'.last_row (some (λ e. cc (e))) B
