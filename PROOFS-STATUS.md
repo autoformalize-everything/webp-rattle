@@ -500,15 +500,20 @@ Proved, for the lossless side, and not yet used by any theorem about pictures:
   rows are out. `Between` is kept when more data come (`between_more`, and the clauses of `vp8l_suspend` and `vp8l_resume`).
 * For this the function fills the bit window once before its first batch, which the C does not do there. After data that end with a codeword
   the window can be empty, and the reads need a bit in it as soon as more data follow. The C fills it before the next symbol, so no result changes.
-* What the first call needs (`Headed`) is a hypothesis: that the header was read from a part of the file. That is step 3 below.
+* The header (`PartHeader.antt`, `PartStream.antt`, `PartHead.antt`). Every function that reads it, from `ReadHuffmanCodeLengths` to
+  `DecodeImageStream`, has a contract of the form `Part`: on the whole file, or on a part of at least 8 bytes where the call succeeds, it did
+  what the specification does on the whole file. The clause `part` of `vp8l_decode_header` gives `Headed`, which is what the first call of
+  `vp8l_decode_image_part` needs. So a header that was cut off is never taken for a whole one. `try_vp8l_header` (`dec_webp/src/idec_dec.rt`)
+  hands both clauses on; nothing above it uses them yet.
+* Parts of fewer than 8 bytes need no proof: there the reader does not notice the end of its data at once, and `try_vp8l_header` does not try
+  while more data can come. (The C tries and fails.)
 * The 8-bit loop (alpha) is only proved for the whole of its data.
 
 To do, in this order:
 
 1. Done: the invariant of the loop in `DecodeImageData`.
 2. Done: going back to the last checkpoint, in `vp8l_decode_image_part`.
-3. The header. With fewer than 8 bytes the reader does not notice that it is past the end until bit 64, so a header that is accepted has to be shown to
-   need more than that. (libwebp's own check is the same.)
+3. Done: the header.
 4. The boolean decoder, the macroblocks and the alpha rows.
 5. The states of `idec_dec.rt` over a sequence of calls, joined with the theorem for `webp_decode_rgba`.
 
