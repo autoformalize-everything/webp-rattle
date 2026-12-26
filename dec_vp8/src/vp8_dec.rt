@@ -147,6 +147,7 @@ pub fn vp8_set_error(dec: &mut VP8Decoder<'_>, error: VP8StatusCode, msg: &'stat
     requires given { error ≢ specs.status_suspended }
     ensures { result ≡ false }
     ensures failed { error ≢ specs.status_ok → dec.new.status ≢ specs.status_ok }
+    ensures told { dec.old.status ≢ specs.status_suspended → dec.new.status ≢ specs.status_suspended }
     ensures kept {
         dec.new ≡ record dec.old { status = dec.new.status; error_msg = dec.new.error_msg; ready = dec.new.ready }
     }
@@ -1064,7 +1065,9 @@ fn vp8_with_input<'a, 'b>(
     parts: [VP8BitReader<'b>; MAX_NUM_PARTITIONS],
     data: &'b [u8],
     alpha_data: Option<&'b [u8]>,
+    alpha: AlphaState<'b>,
 ) -> VP8Decoder<'b>
+    ensures { result ≡ record dec { br = br; parts = parts; «data» = «data»; alpha_data = alpha_data; alpha = alpha } }
 {
     VP8Decoder {
         status: dec.status,
@@ -1111,47 +1114,75 @@ fn vp8_with_input<'a, 'b>(
         filter_type: dec.filter_type,
         fstrengths: dec.fstrengths,
         alpha_data,
-        alpha: alpha_with_input(dec.alpha, alpha_data),
+        alpha,
     }
 }
 
 /// `dec` without its input, to be kept until there is more.
 #[total]
 pub fn vp8_suspend<'a>(dec: VP8Decoder<'a>) -> VP8Decoder<'static>
+    ensures { specs.Reseated dec result }
+    ensures waits {
+        (io : _) → (chunk : _) → ((n : _) → chunk ≡ Some n → (A : _) × (dec.alpha_data ≡ Some A) × (length A.now ≡ n))
+        → specs.Core dec io → specs.Waiting chunk result io
+    }
 {
+    let mut dec = dec;
+    let alpha = alpha_with_input(std::mem::replace(&mut dec.alpha, AlphaState::new()), None);
     let br = vp8_bit_reader_resume(&dec.br, &[]);
     let mut parts = [VP8BitReader::new(); MAX_NUM_PARTITIONS];
     'part: for p in 0..MAX_NUM_PARTITIONS {
         parts[p] = vp8_bit_reader_resume(&dec.parts[p], &[]);
     }
-    vp8_with_input(dec, br, parts, &[], None)
+    vp8_with_input(dec, br, parts, &[], None, alpha)
 }
 
 /// `dec`, whose headers are read, over the frame `data` and the payload `alpha_data`, which start with the
 /// input that it had. The partitions are where `parse_partitions` found them: only the last one can have grown.
-/// (libwebp keeps the positions: `SaveInputPositions`, `DoRemap`.)
+/// (libwebp keeps the positions: `SaveInputPositions`, `DoRemap`.) `None` if the partitions are not in `data`, so that
+/// it cannot be the same frame.
 #[total]
-pub fn vp8_resume<'a, 'b>(dec: VP8Decoder<'a>, data: &'b [u8], alpha_data: Option<&'b [u8]>) -> VP8Decoder<'b>
+pub fn vp8_resume<'a, 'b>(dec: VP8Decoder<'a>, data: &'b [u8], alpha_data: Option<&'b [u8]>) -> Option<VP8Decoder<'b>>
+    requires few { dec.num_parts_minus_one ≤ 7 }
+    requires short { (A : _) → alpha_data ≡ Some A → length A.now < 2 ^ 60 }
+    ensures { (D : _) → result ≡ Some D → specs.Reseated dec D }
+    ensures wakes {
+        (D : _) → result ≡ Some D → (io : _) → (chunk : _) → ((A : _) → alpha_data ≡ Some A → chunk ≡ Some (length A.now))
+        → specs.Waiting chunk dec io → specs.Core D io
+    }
 {
+    let mut dec = dec;
+    let payload: &'b [u8] = match alpha_data {
+        Some(payload) => payload,
+        None => &[],
+    };
+    let alpha = alpha_with_input(std::mem::replace(&mut dec.alpha, AlphaState::new()), Some(payload));
     let mut sz = VP8_FRAME_HEADER_SIZE + dec.frm_hdr.partition_length as usize;
     let last_part = dec.num_parts_minus_one as usize;
+    if data.len() < sz + 3 * last_part {
+        return None;
+    }
     let br = vp8_bit_reader_resume(&dec.br, &data[VP8_FRAME_HEADER_SIZE..sz]);
     let mut parts = [VP8BitReader::new(); MAX_NUM_PARTITIONS];
     let mut part_start = sz + 3 * last_part;
     'part: for p in 0..last_part {
         let psize = data[sz] as usize | ((data[sz + 1] as usize) << 8) | ((data[sz + 2] as usize) << 16);
+        if psize > data.len() - part_start {
+            return None;
+        }
         parts[p] = vp8_bit_reader_resume(&dec.parts[p], &data[part_start..part_start + psize]);
         part_start += psize;
         sz += 3;
     }
     parts[last_part] = vp8_bit_reader_resume(&dec.parts[last_part], &data[part_start..]);
-    vp8_with_input(dec, br, parts, data, alpha_data)
+    Some(vp8_with_input(dec, br, parts, data, alpha_data, alpha))
 }
 
 /// Whether the last partition is one byte long. RFC 6386 reads zeros from such a partition (see
 /// `vp8_load_final_bytes`), so as long as more input can come it is not known what is in it.
 #[total]
 pub fn vp8_last_partition_is_one_byte(dec: &VP8Decoder<'_>) -> bool
+    requires few { dec.now.num_parts_minus_one ≤ 7 }
 {
     dec.parts[dec.num_parts_minus_one as usize].buf.len() == 1
 }
@@ -1171,6 +1202,9 @@ pub fn vp8_decode_part<H: VP8IoHooks>(
     more: bool,
     mode_rows: &mut usize,
 ) -> VP8StatusCode
+    requires going { specs.Going H-VP8IoHooks.Able dec.old io.old hooks.old }
+    ensures going { result ≡ specs.status_suspended → specs.Going H-VP8IoHooks.Able dec.new io.new hooks.new }
+    ensures size { H-VP8IoHooks.Size hooks.new ≡ H-VP8IoHooks.Size hooks.old }
 {
     let last_part = dec.num_parts_minus_one as usize;
     'row: while dec.mb_y < dec.br_mb_y {
@@ -1192,7 +1226,7 @@ pub fn vp8_decode_part<H: VP8IoHooks>(
                 // that is not the last one (it is whole) runs out, or when more than MAX_MB_SIZE bytes
                 // were there for one macroblock.
                 let used = if dec.mb_x == 0 && dec.mb_y == 0 { 0 } else { saved_br.pos };
-                if !more || token_br != last_part || (last_part == 0 && saved_br.buf.len() - used > MAX_MB_SIZE) {
+                if !more || token_br != last_part || (last_part == 0 && saved_br.buf.len().saturating_sub(used) > MAX_MB_SIZE) {
                     return VP8StatusCode::BitstreamError;
                 }
                 // RestoreContext()

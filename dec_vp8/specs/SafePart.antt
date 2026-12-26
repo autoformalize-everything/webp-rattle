@@ -1,0 +1,146 @@
+-- Decoding a picture in parts (`vp8_decode_part`), on any data: what the decoder is between two macroblocks, and so between two calls.
+
+from RattleOwnership.References use RefValue
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set
+from Rattle.dec_common.types use VP8Io, VP8StatusCode
+from Rattle.dec_vp8.types use vp8i_dec-VP8Decoder as VP8Decoder
+from Rattle.dec_vp8.specs.LoopRow use extra_rows
+from Rattle.dec_vp8.specs.NoPanic use Readable, SoundAt, SoundTo
+from Rattle.dec_vp8.specs.SafeAlphaRows use AlphaNow, AlphaSized
+from Rattle.dec_vp8.specs.SafeDecoder use Tidy
+from Rattle.dec_vp8.specs.SafeFrame use AbleBy, Laid, Modal, Shown
+from Rattle.dec_vp8l.specs.SafeAlpha use StateHeld, WholeShown
+from Rattle.dec_vp8l.specs.SafeState use StateSafe
+from Rattle.dec_vp8l.specs.SafeWait use StateInInput, StateReread, StateWaits, state_held, state_waits, state_wakes
+from Rattle.utils_vp8.types use bit_reader_utils-VP8BitReader as VP8BitReader
+from Rattle.utils_vp8.specs.NoPanic use Sound
+from RattleGenerated.Prelude use List, Option, Some, inl, inr, length, refl, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌
+from native.List use get_elem?, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub Core : VP8Decoder → VP8Io → Type 0
+Core d io =
+    Readable d × StateSafe d.alpha × AlphaNow d io d.mb_y × Laid d × Modal d × Tidy d × Shown d io
+    × (d.status ≢ VP8StatusCode.Suspended)
+
+abbrev pub Going : {S : Type 0} → (S → (w h n : ℕ) → Type 0) → VP8Decoder → VP8Io → S → Type 0
+Going Able d io h = Core d io × AbleBy Able h io.crop_right io.crop_bottom d.mb_y
+
+-- The parser has moved, on the same row.
+abbrev pub Parsed : VP8Decoder → VP8Decoder → Type 0
+Parsed d d' =
+    d' ≡ record d { br = d'.br; intra_t = d'.intra_t; intra_l = d'.intra_l; mb_data = d'.mb_data; parts = d'.parts;
+                    mb_info = d'.mb_info; f_info = d'.f_info; mb_x = d'.mb_x }
+
+pub core_parsed : (d d' : VP8Decoder) (io : VP8Io) → Parsed d d' → Readable d' → Modal d' → Tidy d' → Core d io → Core d' io
+core_parsed d d' io P R M T C =
+    ( R
+    , subst (λ a. StateSafe a) (sym (ap (λ (x : VP8Decoder). x.alpha) P)) C.1
+    , subst (λ (x : VP8Decoder). AlphaNow x io x.mb_y) (sym P) C.2
+    , subst (λ x. Laid x) (sym P) C.3, M, T
+    , subst (λ x. Shown x io) (sym P) C.6
+    , subst (λ s. s ≢ VP8StatusCode.Suspended) (sym (ap (λ (x : VP8Decoder). x.status) P)) C.7 )
+
+pub sound_put : (parts : List VP8BitReader) (n t : ℕ) (b : VP8BitReader) → SoundTo parts n → Sound b → SoundTo (set parts t b) n
+sound_put parts n t b all this i lt br at =
+    elim (at_set parts t i b at) [
+      inl here ↦ subst (λ x. Sound x) (sym here.1) this
+    | inr there ↦ all i lt br there.1
+    ]
+
+-- ---- Without input (`vp8_suspend`), and over the next one (`vp8_resume`)
+
+-- The alpha rows before row `mb_y`, for a payload of the length `chunk`.
+abbrev pub AlphaWaits : Option ℕ → VP8Decoder → VP8Io → Type 0
+AlphaWaits chunk d io =
+    (n : ℕ) → chunk ≡ Some n → d.mb_y < d.br_mb_y → (dat : List ℕ) → length dat ≡ n
+    → AlphaSized io × WholeShown io × (d.br_mb_y * 16 ≤ io.height + 15) × (d.filter_type < 3)
+      × StateHeld d.alpha dat io (d.mb_y * 16 - extra_rows d.filter_type) × (n < 2 ^ 60)
+
+abbrev pub Waiting : Option ℕ → VP8Decoder → VP8Io → Type 0
+Waiting chunk d io =
+    Readable d × StateWaits d.alpha × AlphaWaits chunk d io × Laid d × Modal d × Tidy d × Shown d io
+    × (d.status ≢ VP8StatusCode.Suspended)
+
+-- A reader over another buffer, and the first `n` of them.
+abbrev pub Rebased : VP8BitReader → VP8BitReader → Type 0
+Rebased b b' = b' ≡ record b { buf = b'.buf; buf_max = length b'.buf.now - 7 }
+
+abbrev pub AllRebased : ℕ → List VP8BitReader → List VP8BitReader → Type 0
+AllRebased n old new =
+    (i : ℕ) → i < n → (b' : VP8BitReader) → get_elem? new i ≡ Some b' → (b : VP8BitReader) × (get_elem? old i ≡ Some b) × Rebased b b'
+
+pub sound_rebased : (b b' : VP8BitReader) → Rebased b b' → Sound b → Sound b'
+sound_rebased b b' R H =
+    let all : Sound (record b { buf = b'.buf; buf_max = length b'.buf.now - 7 }) = (H.0, H.1, H.2, H.3, refl) in
+    subst (λ x. Sound x) (sym R) all
+
+pub all_sound : (n : ℕ) (old new : List VP8BitReader) → AllRebased n old new → SoundTo old n → SoundTo new n
+all_sound n old new R H i lt b' at =
+    let r = R i lt b' at in
+    sound_rebased r.0 b' r.2 (H i lt r.0 r.1)
+
+pub rebased_put : (n : ℕ) (old new : List VP8BitReader) (b b' : VP8BitReader) → AllRebased n old new → get_elem? old n ≡ Some b → Rebased b b'
+    → AllRebased (n + 1) old (set new n b')
+rebased_put n old new b b' all is this i lt x at =
+    elim (at_set new n i b' at) [
+      inl here ↦ (b, ap (λ k. get_elem? old k) here.0 ∙ is, subst (λ y. Rebased b y) (sym here.1) this)
+    | inr there ↦ all i (omega (lt, there.0)) x there.1
+    ]
+
+-- The decoder with another input.
+abbrev pub Reseated : VP8Decoder → VP8Decoder → Type 0
+Reseated d d' =
+    (d' ≡ record d { br = d'.br; parts = d'.parts; «data» = d'.«data»; alpha_data = d'.alpha_data; alpha = d'.alpha })
+    × StateReread d.alpha d'.alpha
+
+abbrev pub ReadersKept : VP8Decoder → VP8Decoder → Type 0
+ReadersKept d d' = Rebased d.br d'.br × AllRebased (d.num_parts_minus_one + 1) d.parts d'.parts
+
+readable_kept : (d d' : VP8Decoder) → Reseated d d' → ReadersKept d d' → Readable d → Readable d'
+readable_kept d d' E K R =
+    let same = ap (λ (x : VP8Decoder). x.num_parts_minus_one) E.0 in
+    ( sound_rebased d.br d'.br K.0 R.0
+    , (λ i lt. all_sound (d.num_parts_minus_one + 1) d.parts d'.parts K.1 R.1 i (omega (lt, same))) )
+
+pub core_waits : (d d' : VP8Decoder) (io : VP8Io) (chunk : Option ℕ) → Reseated d d' → ReadersKept d d'
+    → ((n : ℕ) → chunk ≡ Some n → (A : RefValue (List ℕ)) × (d.alpha_data ≡ Some A) × (length A.now ≡ n))
+    → Core d io → Waiting chunk d' io
+core_waits d d' io chunk E K same C =
+    let W : VP8Decoder = record d { br = d'.br; parts = d'.parts; «data» = d'.«data»; alpha_data = d'.alpha_data; alpha = d'.alpha } in
+    let alpha : AlphaWaits chunk W io =
+        (λ n is lt dat long.
+          let a = same n is in
+          let x = C.2 a.0 a.1 lt in
+          ( x.0, x.1, x.2, x.3
+          , state_held d.alpha d'.alpha a.0.now dat io (d.mb_y * 16 - extra_rows d.filter_type) E.1 (long ∙ sym a.2) x.4
+          , omega (x.5, a.2) )) in
+    ( readable_kept d d' E K C.0
+    , state_waits d.alpha d'.alpha E.1 C.1
+    , subst (λ x. AlphaWaits chunk x io) (sym E.0) alpha
+    , subst (λ x. Laid x) (sym E.0) C.3
+    , subst (λ x. Modal x) (sym E.0) C.4
+    , subst (λ x. Tidy x) (sym E.0) C.5
+    , subst (λ x. Shown x io) (sym E.0) C.6
+    , subst (λ (x : VP8Decoder). x.status ≢ VP8StatusCode.Suspended) (sym E.0) C.7 )
+
+pub core_wakes : (d d' : VP8Decoder) (io : VP8Io) (chunk : Option ℕ) (n : ℕ) → Reseated d d' → ReadersKept d d'
+    → StateInInput d'.alpha n → n < 2 ^ 60
+    → ((A : RefValue (List ℕ)) → d'.alpha_data ≡ Some A → chunk ≡ Some (length A.now))
+    → Waiting chunk d io → Core d' io
+core_wakes d d' io chunk n E K placed small same C =
+    let W : VP8Decoder = record d { br = d'.br; parts = d'.parts; «data» = d'.«data»; alpha_data = d'.alpha_data; alpha = d'.alpha } in
+    let alpha : AlphaNow W io W.mb_y =
+        (λ A is lt.
+          let x = C.2 (length A.now) (same A is) lt A.now refl in
+          ( x.0, x.1, x.2, x.3
+          , state_held d.alpha d'.alpha A.now A.now io (d.mb_y * 16 - extra_rows d.filter_type) E.1 refl x.4
+          , x.5 )) in
+    ( readable_kept d d' E K C.0
+    , state_wakes d.alpha d'.alpha n E.1 placed small C.1
+    , subst (λ (x : VP8Decoder). AlphaNow x io x.mb_y) (sym E.0) alpha
+    , subst (λ x. Laid x) (sym E.0) C.3
+    , subst (λ x. Modal x) (sym E.0) C.4
+    , subst (λ x. Tidy x) (sym E.0) C.5
+    , subst (λ x. Shown x io) (sym E.0) C.6
+    , subst (λ (x : VP8Decoder). x.status ≢ VP8StatusCode.Suspended) (sym E.0) C.7 )

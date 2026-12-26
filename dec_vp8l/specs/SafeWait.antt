@@ -1,0 +1,120 @@
+-- Between two calls of an incremental decoder it has no input (`vp8l_suspend`, `vp8l_resume`, `alpha_with_input`): what stays true.
+
+from RattleOwnership.References use RefValue
+from Rattle.dec_common.types use VP8Io, VP8StatusCode
+from Rattle.dec_vp8l.types use alpha_dec-ALPHDecoder as Alph, alpha_dec-AlphaState as AlphaState, vp8l_dec-VP8LDecoder as Decoder
+from Rattle.dec_vp8l.specs.SafeAlpha use Decoding, RawSafe, StateHeld, StreamHeld
+from Rattle.dec_vp8l.specs.SafePixels use Paused
+from Rattle.dec_vp8l.specs.SafePlane use PlaneAt
+from Rattle.dec_vp8l.specs.SafeState use Covers, Slotted, StateSafe, Steadfast
+from Rattle.dec_vp8l.specs.SafeTables use Cached, SafeDec, SafeHdr
+from Rattle.dec_vp8l.specs.SafeTransforms use Paletted, Piped
+from RattleGenerated.Prelude use List, None, Option, Some, false, inl, inr, length, true, ℕ, ◌+◌, ◌*◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- All but where the reader is in its buffer.
+abbrev pub Waits : Decoder → Type 0
+Waits dec =
+    (Covers dec.hdr dec.width dec.height × (dec.next_transform ≤ 4) × Slotted dec)
+    × ((dec.br.bit_pos ≤ 96) × SafeHdr dec.hdr × Cached dec.hdr)
+
+-- The same decoder, over another input.
+abbrev pub Moved : Decoder → Decoder → Type 0
+Moved D D' = (D' ≡ record D { br = D'.br }) × (D'.br.bit_pos ≡ D.br.bit_pos)
+
+abbrev pub InInput : Decoder → ℕ → Type 0
+InInput D n = (D.br.pos ≤ length D.br.buf.now) × (length D.br.buf.now ≤ n)
+
+pub waits_moved : (D D' : Decoder) → Moved D D' → Steadfast D × SafeDec 96 D → Waits D'
+waits_moved D D' M S =
+    let bits : D'.br.bit_pos ≤ 96 = omega (M.1, S.1.0.1) in
+    let all : Waits (record D { br = D'.br }) = ((S.0.0, S.0.1.0, S.0.1.2), (bits, S.1.1, S.1.2)) in
+    subst (λ d. Waits d) (sym M.0) all
+
+pub wakes_moved : (D D' : Decoder) (n : ℕ) → Moved D D' → InInput D' n → n < 2 ^ 60 → Waits D → Steadfast D' × SafeDec 96 D'
+wakes_moved D D' n M I small W =
+    let bits : D'.br.bit_pos ≤ 96 = omega (M.1, W.1.0) in
+    let short : length D'.br.buf.now < 2 ^ 60 = omega (I.1, small) in
+    let all : Steadfast (record D { br = D'.br }) × SafeDec 96 (record D { br = D'.br }) =
+        ((W.0.0, (W.0.1, short, W.0.2)), ((I.0, bits), W.1.1, W.1.2)) in
+    subst (λ d. Steadfast d × SafeDec 96 d) (sym M.0) all
+
+-- ---- The alpha decoder
+
+abbrev pub Reread : Alph → Alph → Type 0
+Reread A A' =
+    (A' ≡ record A { vp8l_dec = A'.vp8l_dec })
+    × ((D' : Decoder) → A'.vp8l_dec ≡ Some D' → (D : Decoder) × (A.vp8l_dec ≡ Some D) × Moved D D')
+
+abbrev pub StateReread : AlphaState → AlphaState → Type 0
+StateReread S S' =
+    (S' ≡ record S { alph_dec = S'.alph_dec })
+    × (S.alph_dec ≡ None → S'.alph_dec ≡ None)
+    × ((A' : Alph) → S'.alph_dec ≡ Some A' → (A : Alph) × (S.alph_dec ≡ Some A) × Reread A A')
+    × ((A : Alph) → S.alph_dec ≡ Some A → (A' : Alph) × (S'.alph_dec ≡ Some A') × Reread A A')
+
+abbrev pub StateInInput : AlphaState → ℕ → Type 0
+StateInInput S n = (A : Alph) → S.alph_dec ≡ Some A → (D : Decoder) → A.vp8l_dec ≡ Some D → InInput D n
+
+abbrev pub StateWaits : AlphaState → Type 0
+StateWaits st =
+    ((A : Alph) → st.alph_dec ≡ Some A → (D : Decoder) → A.vp8l_dec ≡ Some D → Waits D) × (st.status ≢ VP8StatusCode.Suspended)
+
+pub state_waits : (S S' : AlphaState) → StateReread S S' → StateSafe S → StateWaits S'
+unfolding StateSafe
+state_waits S S' R H =
+    ( (λ A' is D' has.
+        let a = R.2 A' is in
+        let d = a.2.1 D' has in
+        let safe = H.0 a.0 a.1 d.0 d.1 in
+        waits_moved d.0 D' d.2 (safe.1, safe.0))
+    , subst (λ c. c ≢ VP8StatusCode.Suspended) (sym (ap (λ (s : AlphaState). s.status) R.0)) H.1 )
+
+pub state_wakes : (S S' : AlphaState) (n : ℕ) → StateReread S S' → StateInInput S' n → n < 2 ^ 60 → StateWaits S → StateSafe S'
+unfolding StateSafe
+state_wakes S S' n R I small H =
+    ( (λ A' is D' has.
+        let a = R.2 A' is in
+        let d = a.2.1 D' has in
+        let up = wakes_moved d.0 D' n d.2 (I A' is D' has) small (H.0 a.0 a.1 d.0 d.1) in
+        (up.1, up.0))
+    , subst (λ c. c ≢ VP8StatusCode.Suspended) (sym (ap (λ (s : AlphaState). s.status) R.0)) H.1 )
+
+-- What it holds of the stream says nothing of the reader, and of the payload only its length.
+decoding_reread : (A A' : Alph) (dat dat' : List ℕ) (h row : ℕ) → Reread A A' → length dat' ≡ length dat → Decoding A dat h row
+    → Decoding A' dat' h row
+decoding_reread A A' dat dat' h row R long H =
+    let W : Alph = record A { vp8l_dec = A'.vp8l_dec } in
+    let stream : A.method ≢ 0 → StreamHeld W h row =
+        (λ coded.
+          let X = H.5 coded in
+          ( X.0
+          , (λ D' has.
+              let d = R.1 D' has in
+              let old = X.1 d.0 d.1 in
+              let P = λ (x : Decoder).
+                  Paused x x.width h row
+                  × (A.use_8b_decode ≡ true → Paletted x A.io.width (length x.pixels8) × (x.last_out_row ≡ row))
+                  × (A.use_8b_decode ≡ false → Piped x A.io.width (length x.pixels)) in
+              let new : P (record (d.0) { br = D'.br }) = old in
+              subst (λ x. P x) (sym d.2.0) new) )) in
+    let raw : A.method ≡ 0 → RawSafe W dat' h row =
+        (λ z. let X = H.4 z in (X.0, X.1, X.2, omega (X.3, long))) in
+    let all : Decoding W dat' h row = (H.0, H.1, H.2, H.3, raw, stream) in
+    subst (λ x. Decoding x dat' h row) (sym R.0) all
+
+pub state_held : (S S' : AlphaState) (dat dat' : List ℕ) (io : VP8Io) (row : ℕ) → StateReread S S' → length dat' ≡ length dat
+    → StateHeld S dat io row → StateHeld S' dat' io row
+unfolding StateHeld
+state_held S S' dat dat' io row R long H =
+    let done = ap (λ (s : AlphaState). s.is_alpha_decoded) R.0 in
+    let made = ap (λ (s : AlphaState). s.is_allocated) R.0 in
+    ( (λ off.
+        elim (H.0 (sym done ∙ off)) [
+          inl a ↦ inl (R.1 a.0, made ∙ a.1, a.2)
+        | inr b ↦
+            let n = R.3 b.0 b.1 in
+            let wide = ap (λ (x : Alph). x.width) n.2.0 in
+            inr (n.0, n.1, decoding_reread b.0 n.0 dat dat' io.height row n.2 long b.2, wide ∙ b.3)
+        ])
+    , (λ on. H.1 (sym done ∙ on)) )
