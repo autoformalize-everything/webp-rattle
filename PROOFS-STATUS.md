@@ -473,9 +473,24 @@ That statement was tested with every cut in two pieces (`webp_cli inc` and `tool
 
 The six are cut-off files, for which `WebPDecode` says `NOT_ENOUGH_DATA`. The theorem says nothing about files that fail at once.
 
-### The proof that pieces give the same picture: begun
+### The proof that pieces give the same picture: done for lossless stills
 
-Proved, for the lossless side, and not yet used by any theorem about pictures:
+The theorems are in `dec_webp/specs/PiecesLossless.antt`:
+
+* `pieces_picture`: let `F` be a still image file with a 'VP8L' chunk that the specification decodes (`LessFile`: the grammar `Demux`, a picture of
+  the canvas's size, under 2 GiB). A new decoder that is given `F` with `webp_i_append`, in any pieces, is `Done` after the last one, and its output is
+  the specification's picture. Pieces can be empty.
+* `pieces_same`: it is the picture that `webp_decode_rgba` returns for `F`.
+* `updates_picture`: the same for `webp_i_update`, which is given a longer first part of `F` each time.
+
+They are about sequences of calls (`Run`, `RunUp`) of which each is known by its contract, the clauses `pieces` of `webp_i_append` and
+`webp_i_update`. These also say what each call returns: `Ok` when the picture is done, and otherwise `Suspended`, which can only be while the file is not
+complete. `Fed` and `ShownPart` say what the decoder holds between two calls.
+
+Not covered: lossy stills (step 4 below), bitstreams without a RIFF header, files that fail when they are decoded at once, and the rows that can be
+shown before the end (`webp_i_dec_get_rgb`). `Between` has what the last one needs, but no clause says it.
+
+What it is made of:
 
 * `utils_vp8l/specs/Part.antt`: a part of the data has the same bits as the whole (`part_bits`, `part_le`), and a reader in place over a part of at
   least 8 bytes is in place over the whole (`over_loaded`). A reader that went past its buffer stays past it, and the next refill or
@@ -504,9 +519,12 @@ Proved, for the lossless side, and not yet used by any theorem about pictures:
   `DecodeImageStream`, has a contract of the form `Part`: on the whole file, or on a part of at least 8 bytes where the call succeeds, it did
   what the specification does on the whole file. The clause `part` of `vp8l_decode_header` gives `Headed`, which is what the first call of
   `vp8l_decode_image_part` needs. So a header that was cut off is never taken for a whole one. `try_vp8l_header` (`dec_webp/src/idec_dec.rt`)
-  hands both clauses on; nothing above it uses them yet.
+  hands both clauses on.
 * Parts of fewer than 8 bytes need no proof: there the reader does not notice the end of its data at once, and `try_vp8l_header` does not try
   while more data can come. (The C tries and fails.)
+* The container (`PartHeaders.antt`, `PartFile.antt`): on a first part of a lossless still, `webp_parse_headers` says that data are missing, or
+  gives the headers of the whole file. On all of the file it does not say that data are missing.
+* The states of `idec_dec.rt` (`PiecesLossless.antt`): each step waits, or goes on with what the next one needs.
 * The 8-bit loop (alpha) is only proved for the whole of its data.
 
 To do, in this order:
@@ -515,7 +533,7 @@ To do, in this order:
 2. Done: going back to the last checkpoint, in `vp8l_decode_image_part`.
 3. Done: the header.
 4. The boolean decoder, the macroblocks and the alpha rows.
-5. The states of `idec_dec.rt` over a sequence of calls, joined with the theorem for `webp_decode_rgba`.
+5. The states of `idec_dec.rt` over a sequence of calls, joined with the theorem for `webp_decode_rgba`. Done for lossless stills.
 
 ## The crate `webp`: strict and lenient
 
