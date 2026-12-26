@@ -11,10 +11,10 @@ from Rattle.dec_vp8l.specs.SafeState use StateSafe
 from Rattle.utils_vp8.specs.NoPanic use unused
 from Rattle.utils_vp8.types use bit_reader_utils-VP8BitReader as VP8BitReader
 from RattleGenerated.Prelude use
-    List, Option, Some, [], bit_or, drop, inl, inr, length, refl, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+    Bool, List, Option, Some, [], bit_or, cond, drop, false, true, inl, inr, length, refl, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from Prim.Native.Nat use suc, zero
-from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other, at_set_same
-from Rattle.dec_vp8.specs.MbInfo use MbOthers
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other, at_set_same, same_or_not
+from Rattle.dec_vp8.specs.LiftedMb use MbGave
 from native.List use get_elem?, get_or-drop, length-drop, length-set, replicate, set
 from std.Path use ap, subst, sym, ◌∙◌
 
@@ -25,12 +25,20 @@ reseat b l = record b { buf = record { now = l }; buf_max = length l - 7 }
 abbrev pub Unused : VP8BitReader → Type 0
 Unused b = (b.buf.now ≡ []) × (b.value ≡ 0) × (b.pos ≡ 0)
 
+-- The readers `new` are over the bytes that those of `old` are over.
+abbrev pub SameBytes : List VP8BitReader → List VP8BitReader → Type 0
+SameBytes old new = (i : ℕ) (b' : VP8BitReader) → get_elem? new i ≡ Some b' → (b : VP8BitReader) × (get_elem? old i ≡ Some b) × (b'.buf.now ≡ b.buf.now)
+
+pub bytes_same : (old new : List VP8BitReader) → new ≡ old → SameBytes old new
+bytes_same old new e i b' at_ = (b', ap (λ l. get_elem? l i) (sym e) ∙ at_, refl)
+
 -- What a call to the decoder of the rows leaves of its input.
 abbrev pub KeepsInput : VP8Decoder → VP8Decoder → Type 0
 KeepsInput d d' =
     (d'.br.buf.now ≡ d.br.buf.now) × (AlphaFed d → AlphaFed d')
     × ((i : ℕ) → d.num_parts_minus_one < i → get_elem? d'.parts i ≡ get_elem? d.parts i)
     × (d'.num_parts_minus_one ≡ d.num_parts_minus_one) × (length d'.parts ≡ length d.parts)
+    × SameBytes d.parts d'.parts × (d'.frm_hdr ≡ d.frm_hdr)
 
 -- Where the token partitions of `buf` begin, and what each of them is.
 abbrev pub piece : (buf : List ℕ) (last i : ℕ) → List ℕ
@@ -60,25 +68,48 @@ Woke d e dat chunk =
 -- ---- What `KeepsInput` is made of
 
 pub keeps_refl : (d : VP8Decoder) → KeepsInput d d
-keeps_refl d = (refl, (λ F. F), (λ i lt. refl), refl, refl)
+keeps_refl d = (refl, (λ F. F), (λ i lt. refl), refl, refl, bytes_same d.parts d.parts refl, refl)
 
 pub keeps_trans : (a b c : VP8Decoder) → KeepsInput a b → KeepsInput b c → KeepsInput a c
 keeps_trans a b c K L =
-    ( L.0 ∙ K.0, (λ F. L.1 (K.1 F)), (λ i lt. L.2 i (omega (lt, K.3)) ∙ K.2 i lt), L.3 ∙ K.3, L.4 ∙ K.4 )
+    ( L.0 ∙ K.0, (λ F. L.1 (K.1 F)), (λ i lt. L.2 i (omega (lt, K.3)) ∙ K.2 i lt), L.3 ∙ K.3, L.4 ∙ K.4
+    , (λ i b' at_. let y = L.5 i b' at_ in let x = K.5 i y.0 y.1 in (x.0, x.1, y.2 ∙ x.2)), L.6 ∙ K.6 )
 
 pub fed_same : (d d' : VP8Decoder) → d'.alpha ≡ d.alpha → d'.alpha_data ≡ d.alpha_data → AlphaFed d → AlphaFed d'
 fed_same d d' A O F =
     subst (λ a. Fed a (chunk_of d'.alpha_data)) (sym A) (subst (λ o. Fed d.alpha (chunk_of o)) (sym O) F)
 
 -- A macroblock, whether its tokens are there or not.
-pub keeps_mb : (c m : VP8Decoder) (t mb : ℕ) → m ≡ record c { parts = m.parts; mb_data = m.mb_data; mb_info = m.mb_info; f_info = m.f_info }
-    → MbOthers c.parts c.mb_info mb t m.parts m.mb_info → t ≤ c.num_parts_minus_one → KeepsInput c m
-keeps_mb c m t mb only others low =
+pub same_mb : (r : Bool) (t : ℕ) (c m : VP8Decoder) → MbGave r t c m → SameBytes c.parts m.parts
+same_mb r t c m D i b' at_ =
+    elim (same_or_not i t) [
+      inr other ↦ (b', sym (D.others.1 i other) ∙ at_, refl)
+    | inl here ↦
+        let F = D.found in
+        let blk = F.1.0 in
+        let R = D.residuals blk F.1.1 in
+        elim (bool_is (cond c.use_skip_proba blk.skip false)) [
+          inl skips ↦ (b', ap (λ l. get_elem? l i) (sym (R.1 skips).0) ∙ at_, refl)
+        | inr reads ↦
+            let q = D.matrix blk F.1.1 reads in
+            let x = (R.0 reads).1 F.0.0 blk q.0 F.2.0 F.3.0 F.0.1 F.1.1 q.1 F.2.1 F.3.1 omega in
+            let one : x.0 ≡ b' = grind (x.4, at_, here) in
+            (F.0.0, ap (λ k. get_elem? c.parts k) here ∙ F.0.1, subst (λ (y : VP8BitReader). y.buf.now ≡ F.0.0.buf.now) one x.8.3)
+        ]
+    ]
+  where
+    bool_is : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+    bool_is true = inl refl
+    bool_is false = inr refl
+
+pub keeps_mb : (r : Bool) (c m : VP8Decoder) (t : ℕ) → MbGave r t c m → t ≤ c.num_parts_minus_one → KeepsInput c m
+keeps_mb r c m t D low =
+    let only = D.only in
     ( ap (λ (x : VP8Decoder). x.br.buf.now) only
     , fed_same c m (ap (λ (x : VP8Decoder). x.alpha) only) (ap (λ (x : VP8Decoder). x.alpha_data) only)
-    , (λ i lt. others.1 i (λ e. omega (e, lt, low)))
+    , (λ i lt. D.others.1 i (λ e. omega (e, lt, low)))
     , ap (λ (x : VP8Decoder). x.num_parts_minus_one) only
-    , others.0 )
+    , D.others.0, same_mb r t c m D, ap (λ (x : VP8Decoder). x.frm_hdr) only )
 
 -- ---- The readers, one by one
 

@@ -1,0 +1,386 @@
+-- From one call to the next: `vp8_suspend`, and `vp8_resume` over more of the frame. Seen from the decoder that has the
+-- whole frame from the start (`lift`) nothing happens.
+
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some, same_elements
+from Rattle.dec_common.types use VP8Io
+from Rattle.dec_vp8.specs.Held use Held
+from Rattle.dec_vp8.specs.Lifted use Partly, over
+from Rattle.dec_vp8.specs.LiftedMb use Seen, Wholes, all_at, here_is, lift, over_all, over_len
+from Rattle.dec_vp8.specs.LoopRow use PutsRel
+from Rattle.dec_vp8.specs.Partitions use Bytes, at, size_at, slice, total, total_mono
+from Rattle.dec_vp8.specs.SafeAlphaRows use AlphaFed, chunk_of
+from Rattle.dec_vp8.specs.SafePart use Reseated
+from Rattle.dec_vp8.specs.Trail use Stock, Trail
+from Rattle.dec_vp8.specs.Woken use KeepsInput, Slept, Woke, piece, reseat, rest_of, total_suc
+from Rattle.dec_vp8.types use vp8i_dec-VP8Decoder as VP8Decoder
+from Rattle.dec_vp8l.specs.Payload use Fed
+from Rattle.dec_vp8l.specs.SafeState use StateSafe
+from Rattle.utils_vp8.specs use Starts
+from Rattle.utils_vp8.specs.NoPanic use unused
+from Rattle.utils_vp8.types use bit_reader_utils-VP8BitReader as VP8BitReader
+from Prim.Native.Nat use suc, zero
+from native.List use
+    drop-append_of_le, get_elem?, get_elem?-eq-none, get_or, get_or-drop, get_or-take, length-append, length-drop, length-eq-zero_iff, length-take,
+    take-append_of_le
+from std.Path use ap, subst, sym, ◌∙◌
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], drop, eqb, false, inl, inr, length, ltb, refl, take, true, ℕ, ◌*◌, ◌++◌, ◌∷◌, ◌+◌, ◌-◌,
+    ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+
+-- ---- The first bytes of a buffer
+
+at_front : (a r : List ℕ) (i : ℕ) → i < length a → at (a ++ r) i ≡ at a i
+at_front [] r i lt = absurd (omega (lt))
+at_front (x ∷ a) r zero lt = refl
+at_front (x ∷ a) r (suc i) lt = at_front a r i (omega (lt))
+
+size_front : (a r : List ℕ) (j : ℕ) → 3 * j + 3 ≤ length a → size_at (a ++ r) j ≡ size_at a j
+size_front a r j lt =
+    omega ( at_front a r (3 * j) (omega (lt)), at_front a r (3 * j + 1) (omega (lt)), at_front a r (3 * j + 2) (omega (lt)) )
+
+total_front : (a r : List ℕ) (j : ℕ) → 3 * j ≤ length a → total (a ++ r) j ≡ total a j
+unfolding total
+total_front a r zero lt = refl
+total_front a r (suc j) lt = omega (total_front a r j (omega (lt)), size_front a r j (omega (lt)))
+
+slice_front : (a r : List ℕ) (s n : ℕ) → s + n ≤ length a → slice (a ++ r) s n ≡ slice a s n
+slice_front a r s n fits =
+    ap (take n) (drop-append_of_le s a r (omega (fits))) ∙ take-append_of_le n (drop s a) r (omega (length-drop s a, fits))
+
+-- `a` has the whole table of sizes and the last partition has begun in it.
+abbrev pub Begun : (a : List ℕ) (last : ℕ) → Type 0
+Begun a last = 3 * last + total a last < length a
+
+ends_before : (a : List ℕ) (last i : ℕ) → i < last → total a i + size_at a i ≤ total a last
+ends_before a last i lt =
+    let e : i + 1 + (last - (i + 1)) ≡ last = omega (lt) in
+    omega (total_mono a (i + 1) (last - (i + 1)), ap (total a) e, total_suc a i)
+
+pub piece_front : (a r : List ℕ) (last i : ℕ) → Begun a last → i < last → piece (a ++ r) last i ≡ piece a last i
+piece_front a r last i begun lt =
+    let t = total_front a r i (omega (begun, lt)) in
+    let s = size_front a r i (omega (begun, lt)) in
+    (λ k. slice (a ++ r) (3 * last + t k) (s k)) ∙ slice_front a r (3 * last + total a i) (size_at a i) (omega (begun, ends_before a last i lt))
+
+pub rest_front : (a r : List ℕ) (last : ℕ) → Begun a last → rest_of (a ++ r) last ≡ rest_of a last ++ r
+rest_front a r last begun =
+    ap (λ t. drop (3 * last + t) (a ++ r)) (total_front a r last (omega (begun))) ∙ drop-append_of_le (3 * last + total a last) a r (omega (begun))
+
+pub begun_front : (a r : List ℕ) (last : ℕ) → Begun a last → Begun (a ++ r) last
+begun_front a r last begun = omega (begun, total_front a r last (omega (begun)), length-append a r)
+
+-- ---- The partitions of the whole frame `W`, whose first one has `n` bytes
+
+pub pick : (c1 c2 c3 : Bool) (a b c : List ℕ) → List ℕ
+pick true c2 c3 a b c = a
+pick false true c3 a b c = b
+pick false false true a b c = c
+pick false false false a b c = []
+
+abbrev pub wholes : (W : List ℕ) (n last : ℕ) → Wholes
+wholes W n last i =
+    let buf : List ℕ = drop (10 + n) W in
+    pick (ltb i last) (eqb i last) (eqb i 8) (piece buf last i) (rest_of buf last) W
+
+pub wholes_piece : (W : List ℕ) (n last i : ℕ) → i < last → wholes W n last i ≡ piece (drop (10 + n) W) last i
+unfolding pick
+wholes_piece W n last i lt =
+    let e : ltb i last ≡ true = grind (lt) in
+    ap (λ c. pick c (eqb i last) (eqb i 8) (piece (drop (10 + n) W) last i) (rest_of (drop (10 + n) W) last) W) e
+
+pub wholes_last : (W : List ℕ) (n last i : ℕ) → i ≡ last → wholes W n last i ≡ rest_of (drop (10 + n) W) last
+unfolding pick
+wholes_last W n last i is =
+    let e : ltb i last ≡ false = grind (is) in
+    let f : eqb i last ≡ true = grind (is) in
+    (λ k. pick (e k) (f k) (eqb i 8) (piece (drop (10 + n) W) last i) (rest_of (drop (10 + n) W) last) W)
+
+pub wholes_none : (W : List ℕ) (n last i : ℕ) → last < i → i < 8 → wholes W n last i ≡ []
+unfolding pick
+wholes_none W n last i above lt =
+    let e : ltb i last ≡ false = grind (above) in
+    let f : eqb i last ≡ false = grind (above) in
+    let g : eqb i 8 ≡ false = grind (lt) in
+    (λ k. pick (e k) (f k) (g k) (piece (drop (10 + n) W) last i) (rest_of (drop (10 + n) W) last) W)
+
+pub wholes_all : (W : List ℕ) (n last : ℕ) → last ≤ 7 → wholes W n last 8 ≡ W
+unfolding pick
+wholes_all W n last few =
+    let e : ltb 8 last ≡ false = grind (few) in
+    let f : eqb 8 last ≡ false = grind (few) in
+    (λ k. pick (e k) (f k) true (piece (drop (10 + n) W) last 8) (rest_of (drop (10 + n) W) last) W)
+
+drop_small : (k : ℕ) (l : List ℕ) → Bytes l → Bytes (drop k l)
+drop_small k l all i lt = subst (λ x. x < 256) (sym (get_or-drop k l i 0)) (all (k + i) (omega (lt, length-drop k l)))
+
+take_small : (k : ℕ) (l : List ℕ) → Bytes l → Bytes (take k l)
+take_small k l all i lt =
+    let m = length-take k l in
+    subst (λ x. x < 256) (sym (get_or-take k l i 0 (omega (lt, m)))) (all i (omega (lt, m)))
+
+pub wholes_small : (W : List ℕ) (n last : ℕ) → Bytes W → (i : ℕ) → Bytes (wholes W n last i)
+unfolding pick
+wholes_small W n last all i =
+    let buf : List ℕ = drop (10 + n) W in
+    let b = drop_small (10 + n) W all in
+    which (ltb i last) (eqb i last) (eqb i 8) (piece buf last i) (rest_of buf last) W
+      (take_small (size_at buf i) (drop (3 * last + total buf i) buf) (drop_small (3 * last + total buf i) buf b))
+      (drop_small (3 * last + total buf last) buf b) all
+  where
+    which : (c1 c2 c3 : Bool) (a b c : List ℕ) → Bytes a → Bytes b → Bytes c → Bytes (pick c1 c2 c3 a b c)
+    which true c2 c3 a b c x y z = x
+    which false true c3 a b c x y z = y
+    which false false true a b c x y z = z
+    which false false false a b c x y z = λ i lt. absurd (omega (lt))
+
+-- ---- What the decoder knows of its input
+
+-- `d` reads the frame's first bytes `dat`.
+pub record Carried (dat : List ℕ) (d : VP8Decoder) : Type 0 where
+  pub head : 10 + d.frm_hdr.partition_length ≤ length dat
+  pub first : d.br.buf.now ≡ slice dat 10 d.frm_hdr.partition_length
+  pub begun : Begun (drop (10 + d.frm_hdr.partition_length) dat) d.num_parts_minus_one
+  pub last_ : (b : VP8BitReader) → get_elem? d.parts d.num_parts_minus_one ≡ Some b
+      → b.buf.now ≡ rest_of (drop (10 + d.frm_hdr.partition_length) dat) d.num_parts_minus_one
+  pub spare : (i : ℕ) → d.num_parts_minus_one < i → i < 8 → get_elem? d.parts i ≡ Some unused
+  pub long : length d.parts ≡ 8
+  pub few : d.num_parts_minus_one ≤ 7
+  pub fed : AlphaFed d
+
+-- A call to the decoder of the rows.
+pub carried_on : (dat : List ℕ) (d d' : VP8Decoder) → KeepsInput d d' → Carried dat d → Carried dat d'
+carried_on dat d d' K C =
+    let n : d.frm_hdr.partition_length ≡ d'.frm_hdr.partition_length = ap (λ h. h.partition_length) (sym K.6) in
+    let l : d.num_parts_minus_one ≡ d'.num_parts_minus_one = sym K.3 in
+    record {
+      head = subst (λ k. 10 + k ≤ length dat) n C.head;
+      first = K.0 ∙ C.first ∙ ap (λ k. slice dat 10 k) n;
+      begun = subst (λ k. Begun (drop (10 + k) dat) d'.num_parts_minus_one) n (subst (λ k. Begun (drop (10 + d.frm_hdr.partition_length) dat) k) l C.begun);
+      last_ = λ b' at_.
+        let x = K.5 d'.num_parts_minus_one b' at_ in
+        x.2 ∙ C.last_ x.0 (ap (λ k. get_elem? d.parts k) l ∙ x.1) ∙ (λ i. rest_of (drop (10 + n i) dat) (l i));
+      spare = λ i lt small. K.2 i (omega (lt, l)) ∙ C.spare i (omega (lt, l)) small;
+      long = K.4 ∙ C.long; few = omega (l, C.few); fed = K.1 C.fed;
+    }
+
+-- ---- Asleep and awake
+
+-- The decoder `e` that is kept between two calls: `d` is the one that was put to sleep.
+pub record Asleep {S : Type 0} (Puts : PutsRel S) (W : List ℕ) (dat : List ℕ) (whole : ℕ) (d0 : VP8Decoder) (io0 : VP8Io) (h0 : S)
+    (e : VP8Decoder) (io : VP8Io) (h : S) (modes : ℕ) : Type 0 where
+  pub d : VP8Decoder
+  pub slept : Slept d e
+  pub reseated : Reseated d e
+  pub safe : StateSafe d.alpha
+  pub max_ : d.br.buf_max ≡ length d.br.buf.now - 7
+  pub carried : Carried dat d
+  pub held : Held Puts (wholes W d.frm_hdr.partition_length d.num_parts_minus_one) whole d0 io0 h0 d io h modes
+
+-- `D` is `e` over `dat ++ r`, and `W` is `dat ++ r ++ q`.
+mod _ (dat r : List ℕ) (d e D : VP8Decoder) (chunk : List ℕ) (C : Carried dat d) (E : Slept d e) (R : Reseated d e)
+    (R' : Reseated e D) (K : Woke e D (dat ++ r) chunk) (safe : StateSafe d.alpha) (max_ : d.br.buf_max ≡ length d.br.buf.now - 7)
+    (same_ : D.alpha_data ≡ d.alpha_data) (chunk_is : chunk ≡ chunk_of d.alpha_data) where
+
+  hdr_e : e.frm_hdr.partition_length ≡ d.frm_hdr.partition_length
+  hdr_e = ap (λ (x : VP8Decoder). x.frm_hdr.partition_length) R.0
+
+  num_e : e.num_parts_minus_one ≡ d.num_parts_minus_one
+  num_e = ap (λ (x : VP8Decoder). x.num_parts_minus_one) R.0
+
+  hdr_D : D.frm_hdr ≡ d.frm_hdr
+  hdr_D = ap (λ (x : VP8Decoder). x.frm_hdr) R'.0 ∙ ap (λ (x : VP8Decoder). x.frm_hdr) R.0
+
+  num_D : D.num_parts_minus_one ≡ d.num_parts_minus_one
+  num_D = ap (λ (x : VP8Decoder). x.num_parts_minus_one) R'.0 ∙ num_e
+
+  buf_is : drop (10 + d.frm_hdr.partition_length) (dat ++ r) ≡ drop (10 + d.frm_hdr.partition_length) dat ++ r
+  buf_is = drop-append_of_le (10 + d.frm_hdr.partition_length) dat r C.head
+
+  first_is : slice (dat ++ r) 10 d.frm_hdr.partition_length ≡ d.br.buf.now
+  first_is = slice_front dat r 10 d.frm_hdr.partition_length C.head ∙ sym C.first
+
+  seat_same : (b : VP8BitReader) → b.buf_max ≡ length b.buf.now - 7 → reseat b b.buf.now ≡ b
+  seat_same b is = λ i. record b { buf_max = sym is i }
+
+  br_is : D.br ≡ d.br
+  br_is =
+      K.0 ∙ ap (λ k. reseat e.br (slice (dat ++ r) 10 k)) hdr_e ∙ ap (λ b. reseat b (slice (dat ++ r) 10 d.frm_hdr.partition_length)) E.0
+      ∙ ap (λ l. reseat d.br l) first_is ∙ seat_same d.br max_
+
+  -- The readers.
+  early : (i : ℕ) (b : VP8BitReader) → i < d.num_parts_minus_one → get_elem? d.parts i ≡ Some b
+      → get_elem? D.parts i ≡ Some (reseat b (piece (drop (10 + d.frm_hdr.partition_length) dat ++ r) d.num_parts_minus_one i))
+  early i b lt at_ =
+      K.1 i (reseat b []) (omega (lt, num_e)) (E.1 i b (omega (lt, C.few)) at_)
+      ∙ (λ k. Some (reseat b (piece (drop (10 + hdr_e k) (dat ++ r)) (num_e k) i)))
+      ∙ ap (λ l. Some (reseat b (piece l d.num_parts_minus_one i))) buf_is
+
+  late : (b : VP8BitReader) → get_elem? d.parts d.num_parts_minus_one ≡ Some b
+      → get_elem? D.parts d.num_parts_minus_one ≡ Some (reseat b (rest_of (drop (10 + d.frm_hdr.partition_length) dat ++ r) d.num_parts_minus_one))
+  late b at_ =
+      ap (λ k. get_elem? D.parts k) (sym num_e)
+      ∙ K.2 (reseat b []) (ap (λ k. get_elem? e.parts k) num_e ∙ E.1 d.num_parts_minus_one b (omega (C.few)) at_)
+      ∙ (λ k. Some (reseat b (rest_of (drop (10 + hdr_e k) (dat ++ r)) (num_e k))))
+      ∙ ap (λ l. Some (reseat b (rest_of l d.num_parts_minus_one))) buf_is
+
+  spare_D : (i : ℕ) → d.num_parts_minus_one < i → i < 8 → get_elem? D.parts i ≡ Some unused
+  spare_D i above lt = K.6 i (omega (above, num_e)) lt
+
+  alpha_is : D.alpha ≡ d.alpha
+  alpha_is = K.5 d.alpha (subst (λ l. Fed d.alpha l) (sym chunk_is) C.fed) safe E.2
+
+  parts_is : (Fs : Wholes) → over_all Fs D.parts ≡ over_all Fs d.parts
+  parts_is Fs = same_elements (over_all Fs D.parts) (over_all Fs d.parts) each
+    where
+      each : (i : ℕ) → get_elem? (over_all Fs D.parts) i ≡ get_elem? (over_all Fs d.parts) i
+      each i =
+          let ways : (i < d.num_parts_minus_one) ⊎ ((i ≡ d.num_parts_minus_one) ⊎ (((d.num_parts_minus_one < i) × (i < 8)) ⊎ (8 ≤ i))) = omega in
+          elim ways [
+            inl lt ↦
+              let b = has_some d.parts i (omega (lt, C.few, C.long)) in
+              all_at Fs D.parts i _ (early i b.0 lt b.1) ∙ sym (all_at Fs d.parts i b.0 b.1)
+          | inr (inl is) ↦
+              let b = has_some d.parts d.num_parts_minus_one (omega (C.few, C.long)) in
+              let l : get_elem? D.parts i ≡ Some (reseat b.0 (rest_of (drop (10 + d.frm_hdr.partition_length) dat ++ r) d.num_parts_minus_one)) =
+                  ap (λ k. get_elem? D.parts k) is ∙ late b.0 b.1 in
+              all_at Fs D.parts i _ l ∙ sym (all_at Fs d.parts i b.0 (ap (λ k. get_elem? d.parts k) is ∙ b.1))
+          | inr (inr (inl x)) ↦
+              all_at Fs D.parts i unused (spare_D i x.0 x.1) ∙ sym (all_at Fs d.parts i unused (C.spare i x.0 x.1))
+          | inr (inr (inr out)) ↦
+              get_elem?-eq-none (over_all Fs D.parts) (omega (out, over_len 0 Fs D.parts, K.3))
+              ∙ sym (get_elem?-eq-none (over_all Fs d.parts) (omega (out, over_len 0 Fs d.parts, C.long)))
+          ]
+
+  pub lift_woke : (Fs : Wholes) → lift Fs D ≡ lift Fs d
+  lift_woke Fs =
+      ap (lift Fs) R'.0
+      ∙ ap (λ (x : VP8Decoder). lift Fs (record x { br = D.br; parts = D.parts; alpha_data = D.alpha_data; alpha = D.alpha })) R.0
+      ∙ (λ i. record d { br = br_is i; parts = parts_is Fs i; «data» = record { now = Fs 8 }; alpha_data = same_ i; alpha = alpha_is i })
+
+  begun_D : Begun (drop (10 + d.frm_hdr.partition_length) dat ++ r) d.num_parts_minus_one
+  begun_D = begun_front (drop (10 + d.frm_hdr.partition_length) dat) r d.num_parts_minus_one C.begun
+
+  at_same : {A : Type 0} (P : A → Type 0) {x y : A} → y ≡ x → P x → P y
+  at_same P e p = subst P (sym e) p
+
+  pub carried_woke : Carried (dat ++ r) D
+  carried_woke =
+      let h : D.frm_hdr.partition_length ≡ d.frm_hdr.partition_length = ap (λ x. x.partition_length) hdr_D in
+      let whole_ : drop (10 + D.frm_hdr.partition_length) (dat ++ r) ≡ drop (10 + d.frm_hdr.partition_length) dat ++ r =
+          ap (λ k. drop (10 + k) (dat ++ r)) h ∙ buf_is in
+      record {
+        head = omega (h, C.head, length-append dat r);
+        first = ap (λ (b : VP8BitReader). b.buf.now) br_is ∙ sym first_is ∙ ap (λ k. slice (dat ++ r) 10 k) (sym h);
+        begun = at_same (λ l. Begun l D.num_parts_minus_one) whole_ (at_same (λ k. Begun (drop (10 + d.frm_hdr.partition_length) dat ++ r) k) num_D begun_D);
+        last_ = λ b at_.
+          let c = has_some d.parts d.num_parts_minus_one (omega (C.few, C.long)) in
+          let l = late c.0 c.1 in
+          let is : reseat c.0 (rest_of (drop (10 + d.frm_hdr.partition_length) dat ++ r) d.num_parts_minus_one) ≡ b = grind (l, at_, num_D) in
+          ap (λ (x : VP8BitReader). x.buf.now) (sym is) ∙ (λ i. rest_of (sym whole_ i) (sym num_D i));
+        spare = λ i above lt. spare_D i (omega (above, num_D)) lt;
+        long = K.3; few = omega (num_D, C.few);
+        fed = subst (λ a. Fed a (chunk_of D.alpha_data)) (sym alpha_is) (subst (λ o. Fed d.alpha (chunk_of o)) (sym same_) C.fed);
+      }
+
+  -- The readers have what they had and more of it.
+  pub stock_woke : (q : List ℕ) (whole whole' : ℕ) → let Fs = wholes ((dat ++ r) ++ q) d.frm_hdr.partition_length d.num_parts_minus_one in
+      Stock Fs whole d.num_parts_minus_one d.parts → (whole' ≤ d.num_parts_minus_one) ⊎ (q ≡ [])
+      → (q ≡ []) ⊎ (2 ≤ length (rest_of (drop (10 + d.frm_hdr.partition_length) dat ++ r) d.num_parts_minus_one))
+      → Stock Fs whole' D.num_parts_minus_one D.parts
+  stock_woke q whole whole' H all two =
+      let Fs : Wholes = wholes ((dat ++ r) ++ q) d.frm_hdr.partition_length d.num_parts_minus_one in
+      let W_is : drop (10 + d.frm_hdr.partition_length) ((dat ++ r) ++ q) ≡ (drop (10 + d.frm_hdr.partition_length) dat ++ r) ++ q =
+          drop-append_of_le (10 + d.frm_hdr.partition_length) (dat ++ r) q (omega (C.head, length-append dat r)) ∙ ap (λ l. l ++ q) buf_is in
+      let L = rest_of (drop (10 + d.frm_hdr.partition_length) dat ++ r) d.num_parts_minus_one in
+      let full : Fs d.num_parts_minus_one ≡ L ++ q =
+          wholes_last ((dat ++ r) ++ q) d.frm_hdr.partition_length d.num_parts_minus_one d.num_parts_minus_one refl
+          ∙ ap (λ l. rest_of l d.num_parts_minus_one) W_is ∙ rest_front (drop (10 + d.frm_hdr.partition_length) dat ++ r) q d.num_parts_minus_one begun_D in
+      let early_here : (i : ℕ) → i < d.num_parts_minus_one → (b' : VP8BitReader) → get_elem? D.parts i ≡ Some b' → over (Fs i) b' ≡ b' =
+          (λ i lt b' at_.
+            let b = has_some d.parts i (omega (lt, C.few, C.long)) in
+            let P = piece (drop (10 + d.frm_hdr.partition_length) dat ++ r) d.num_parts_minus_one i in
+            let is : reseat b.0 P ≡ b' = grind (early i b.0 lt b.1, at_) in
+            let F : P ≡ Fs i =
+                sym (wholes_piece ((dat ++ r) ++ q) d.frm_hdr.partition_length d.num_parts_minus_one i lt
+                     ∙ ap (λ l. piece l d.num_parts_minus_one i) W_is
+                     ∙ piece_front (drop (10 + d.frm_hdr.partition_length) dat ++ r) q d.num_parts_minus_one i begun_D lt) in
+            subst (λ x. over (Fs i) x ≡ x) is (here_is (Fs i) (reseat b.0 P) F refl)) in
+      let late_here : q ≡ [] → (b' : VP8BitReader) → get_elem? D.parts d.num_parts_minus_one ≡ Some b' → over (Fs d.num_parts_minus_one) b' ≡ b' =
+          (λ none b' at_.
+            let b = has_some d.parts d.num_parts_minus_one (omega (C.few, C.long)) in
+            let is : reseat b.0 L ≡ b' = grind (late b.0 b.1, at_) in
+            let F : L ≡ Fs d.num_parts_minus_one = sym (full ∙ ap (λ l. L ++ l) none ∙ nothing L) in
+            subst (λ x. over (Fs d.num_parts_minus_one) x ≡ x) is (here_is (Fs d.num_parts_minus_one) (reseat b.0 L) F refl)) in
+      let late_seen : (b' : VP8BitReader) → get_elem? D.parts d.num_parts_minus_one ≡ Some b' → Seen (Fs d.num_parts_minus_one) b' =
+          (λ b' at_.
+            elim two [
+              inl none ↦ inl (late_here none b' at_)
+            | inr some_ ↦
+                let b = has_some d.parts d.num_parts_minus_one (omega (C.few, C.long)) in
+                let is : reseat b.0 L ≡ b' = grind (late b.0 b.1, at_) in
+                let grows : length b.0.buf.now ≤ length L =
+                    omega ( ap (λ (l : List ℕ). length l) (C.last_ b.0 b.1)
+                          , ap (λ (l : List ℕ). length l) (rest_front (drop (10 + d.frm_hdr.partition_length) dat) r d.num_parts_minus_one C.begun)
+                          , length-append (rest_of (drop (10 + d.frm_hdr.partition_length) dat) d.num_parts_minus_one) r ) in
+                let F : length b.0.buf.now ≤ length (Fs d.num_parts_minus_one) = omega (grows, ap (λ (l : List ℕ). length l) full, length-append L q) in
+                subst (λ x. Seen (Fs d.num_parts_minus_one) x) is
+                  (elim (H.seen d.num_parts_minus_one omega b.0 b.1) [
+                    inr p ↦
+                      inr ( record { starts = (q, full); some = some_; inside = omega (p.0.inside, grows); max_is = refl }
+                          , p.1 )
+                  | inl here ↦
+                      let none : length q ≡ 0 =
+                          omega ( ap (λ (x : VP8BitReader). length x.buf.now) here, grows
+                                , ap (λ (l : List ℕ). length l) full, length-append L q ) in
+                      let F : L ≡ Fs d.num_parts_minus_one =
+                          sym (full ∙ ap (λ l. L ++ l) ((length-eq-zero_iff q).0 none) ∙ nothing L) in
+                      inl (here_is (Fs d.num_parts_minus_one) (reseat b.0 L) F refl)
+                  ])
+            ]) in
+      record {
+        seen = λ i le b' at_.
+          let ways : (i < d.num_parts_minus_one) ⊎ (i ≡ d.num_parts_minus_one) = omega (le, num_D) in
+          elim ways [
+            inl lt ↦ inl (early_here i lt b' at_)
+          | inr is ↦ subst (λ k. Seen (Fs k) b') (sym is) (late_seen b' (ap (λ k. get_elem? D.parts k) (sym is) ∙ at_))
+          ];
+        here = λ i lt le b' at_.
+          let ways : (i < d.num_parts_minus_one) ⊎ (i ≡ d.num_parts_minus_one) = omega (le, num_D) in
+          elim ways [
+            inl early_ ↦ early_here i early_ b' at_
+          | inr is ↦
+              elim all [
+                inl less ↦ absurd (omega (less, lt, is))
+              | inr none ↦ subst (λ k. over (Fs k) b' ≡ b') (sym is) (late_here none b' (ap (λ k. get_elem? D.parts k) (sym is) ∙ at_))
+              ]
+          ];
+        open_ = λ b' at_.
+          let b = has_some d.parts d.num_parts_minus_one (omega (C.few, C.long)) in
+          let is : reseat b.0 L ≡ b' = grind (late b.0 b.1, at_, num_D) in
+          ap (λ (x : VP8BitReader). x.eof) (sym is) ∙ H.open_ b.0 b.1;
+      }
+    where
+      nothing : (l : List ℕ) → l ++ [] ≡ l
+      nothing [] = refl
+      nothing (x ∷ l) = ap (λ l. x ∷ l) (nothing l)
+
+  -- A frame that `d` was in is one that `D` is in, at the same place.
+  pub held_woke : {S : Type 0} (Puts : PutsRel S) (q : List ℕ) (whole whole' : ℕ) (d0 : VP8Decoder) (io0 : VP8Io) (h0 : S)
+      (io : VP8Io) (h : S) (modes : ℕ)
+      → let W = (dat ++ r) ++ q in
+      Held Puts (wholes W d.frm_hdr.partition_length d.num_parts_minus_one) whole d0 io0 h0 d io h modes
+      → (whole' ≤ d.num_parts_minus_one) ⊎ (q ≡ [])
+      → (q ≡ []) ⊎ (2 ≤ length (rest_of (drop (10 + d.frm_hdr.partition_length) dat ++ r) d.num_parts_minus_one))
+      → Held Puts (wholes W D.frm_hdr.partition_length D.num_parts_minus_one) whole' d0 io0 h0 D io h modes
+  held_woke Puts q whole whole' d0 io0 h0 io h modes H all two =
+      let W = (dat ++ r) ++ q in
+      let Fs : Wholes = wholes W d.frm_hdr.partition_length d.num_parts_minus_one in
+      let rows_ : D.br_mb_y ≡ d.br_mb_y = ap (λ (x : VP8Decoder). x.br_mb_y) R'.0 ∙ ap (λ (x : VP8Decoder). x.br_mb_y) R.0 in
+      let row : D.mb_y ≡ d.mb_y = ap (λ (x : VP8Decoder). x.mb_y) R'.0 ∙ ap (λ (x : VP8Decoder). x.mb_y) R.0 in
+      let F : wholes W D.frm_hdr.partition_length D.num_parts_minus_one ≡ Fs =
+          (λ i. wholes W ((hdr_D i).partition_length) (num_D i)) in
+      at_same (λ G. Held Puts G whole' d0 io0 h0 D io h modes) F (record {
+        trail = at_same (λ x. Trail Puts d0 io0 h0 x io h modes) (lift_woke Fs) H.trail;
+        stock = stock_woke q whole whole' H.stock all two;
+        within = omega (H.within, rows_); upto = omega (H.upto, rows_, row); rows = rows_ ∙ H.rows;
+      })
