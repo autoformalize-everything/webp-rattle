@@ -1,0 +1,61 @@
+-- A reader over a part of the data, for incremental decoding: as long as it has not gone past its buffer it reads what a
+-- reader over all of the data would, and once it has, `VP8LIsEndOfStream` says so for good.
+
+from Rattle.utils_vp8l.types use bit_reader_utils-VP8LBitReader as BitReader
+from Rattle.utils_vp8l.specs.BitReader use Loaded, is_end_of_stream, position
+from Rattle.webp_spec.specs.Bits use bit, byte, read_bits_val
+from Prim.Native.Nat use suc, zero
+from native.List use get_or-append, length-append
+from std.Path use ap, subst, sym, ◌∙◌
+from RattleGenerated.Prelude use
+    List, inl, inr, length, refl, true, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
+
+-- `t` is what has come of `d` so far.
+abbrev pub Begins : List ℕ → List ℕ → Type 0
+Begins t d = (r : List ℕ) × (d ≡ t ++ r)
+
+pub begins_length : (t d : List ℕ) → Begins t d → length t ≤ length d
+begins_length t d B = omega (length-append t B.0, ap length B.1)
+
+-- Reading `n` more bits goes past the buffer, or the reader has done so before.
+abbrev pub Spent : BitReader → ℕ → Type 0
+Spent br n = (br.eos ≡ true) ⊎ (8 * length br.buf.now + 64 < 8 * br.pos + br.bit_pos + n)
+
+abbrev pub Past : BitReader → Type 0
+Past br = Spent br 0
+
+-- The invariant of the loop of `ShiftBytes`.
+abbrev pub StaysPast : BitReader → BitReader → Type 0
+StaysPast old cur = Past old → Past cur
+
+pub spent_less : (br : BitReader) (n m : ℕ) → n ≤ m → Spent br n → Spent br m
+spent_less br n m le S = elim S [ inl e ↦ inl e | inr far ↦ inr (omega (far, le)) ]
+
+-- With the window refilled as far as it goes, the test is exact.
+pub past_told : (br : BitReader) → Past br → (br.bit_pos ≤ 64) ⊎ (br.pos ≡ length br.buf.now) → br.pos ≤ length br.buf.now
+    → is_end_of_stream br ≡ true
+past_told br P full inside =
+    elim P [
+      inl e ↦ grind (e)
+    | inr far ↦
+        elim full [
+          inl few ↦ absurd (omega (far, few, inside))
+        | inr at_end ↦ let more : 64 < br.bit_pos = omega (far, at_end) in grind (at_end, more)
+        ]
+    ]
+
+-- A reader in place is past its data when its position is.
+pub past_position : (br : BitReader) → Loaded br → (n : ℕ) → 8 * length br.buf.now < position br + n → 8 ≤ length br.buf.now
+    → Spent br n
+past_position br L n far long = inr (omega (far, L.0.2 long))
+
+-- The bits that are there are those of the whole.
+pub part_bits : (t d : List ℕ) → Begins t d → (n p : ℕ) → p + n ≤ 8 * length t → read_bits_val t p n ≡ read_bits_val d p n
+unfolding read_bits_val
+part_bits t d B zero p inside = refl
+part_bits t d B (suc n) p inside =
+    let same : byte d (p / 8) ≡ byte t (p / 8) =
+        ap (λ x. byte x (p / 8)) B.1 ∙ get_or-append t B.0 0 (p / 8) (omega (inside)) in
+    let one : bit t p ≡ bit d p = ap (λ b. b / 2 ^ (p % 8) % 2) (sym same) in
+    ap (λ b. b + 2 * read_bits_val t (suc p) n) one
+    ∙ ap (λ r. bit d p + 2 * r) (part_bits t d B n (suc p) (omega (inside)))
