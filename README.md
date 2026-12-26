@@ -56,7 +56,7 @@ Apart from these two, the port follows libwebp where libwebp and the specificati
 pointer that leaves its buffer without being read, the port says so explicitly; each such place is
 listed under "Deviations" in the notes.
 
-### `webp`: the entry point that is not a port
+### `webp`: the crate to use, which is not a port
 
 `webp::decode_webp(bytes, mode)` decodes a still image. The caller says what to do with a file that breaks the specification
 but that libwebp decodes: `Decoding::Lenient` decodes it, and lists what is wrong in `Decoded::warnings`; `Decoding::Strict` refuses it.
@@ -65,8 +65,17 @@ but that libwebp decodes: `Decoding::Lenient` decodes it, and lists what is wron
 let decoded = decode_webp(bytes, Decoding::Lenient)?;   // decoded.image.{width, height, rgba}, decoded.warnings
 ```
 
-`check_layout(bytes)` holds the chunks alone to the specification, without decoding. What is proved of the two, and what is only tested,
-is in `PROOFS-STATUS.md`, "`decode_webp`: strict and lenient". Animations are not decoded here: use `demux`.
+The same choice is there for animations and for the demuxer. Both take stills too, as one frame:
+
+```rust
+let mut dec = AnimationDecoder::new(bytes, Decoding::Strict)?;   // dec.info(), dec.warnings()
+while let Some(frame) = dec.next_frame() { let frame = frame?; } // frame.image is the whole canvas; frame.timestamp is when it ends, in ms
+
+let file = demux_webp(bytes, Decoding::Lenient)?;                // file.frames, .iccp, .exif, .xmp, .loop_count, .background, .warnings
+```
+
+`check_webp(bytes)` lists what is wrong with a file as far as can be seen without decoding it. What is proved of these, and what is only
+tested, is in `PROOFS-STATUS.md`, "The crate `webp`: strict and lenient". `dec_webp` and `demux` keep libwebp's own functions.
 
 ## 2. The specification (AnTT, pinned to the Lean)
 

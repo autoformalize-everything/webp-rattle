@@ -51,7 +51,7 @@ One crate per part of libwebp, one module per C file, with the C file's name.
 | `dsp_yuv` | `dsp/yuv.c`, `dsp/upsampling.c`, `dsp/alpha_processing.c` | |
 | `dec_webp` | `dec/webp_dec.c`, `dec/io_dec.c`, `dec/buffer_dec.c` | all of the above |
 | `demux` | `demux/demux.c`, `demux/anim_decode.c` | `dec_webp` |
-| `webp` | none: `decode_webp`, with the choice between strict and lenient | `dec_webp`; its proofs also `demux` |
+| `webp` | none: `decode_webp`, `AnimationDecoder`, `demux_webp` and `check_webp`, with the choice between strict and lenient | `dec_webp`, `demux` |
 | `cli` | none: a program for tests (`proved = False`) | `demux`, `webp` |
 
 A library crate's `BUILD.bazel`:

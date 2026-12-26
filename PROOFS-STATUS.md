@@ -402,33 +402,42 @@ Against libwebp as it is, 278 of the 29,394 files of the first row differ:
 | ALPH before VP8L is ignored; libwebp refuses the frame | 243 | `demux`, `anim` |
 | a partition of one byte reads as zeros | 35 | `still`, `anim` |
 
-## `decode_webp`: strict and lenient
+## The crate `webp`: strict and lenient
 
-The crate `webp` (`webp/src/lib.rt`) is not a port. `decode_webp(bytes, mode)` decodes still images with `webp_decode_rgba`; it returns
-the image with a set of warnings, one for each way in which the file breaks the specification, or with `Strict` refuses such a file.
+The crate `webp` is not a port. Its functions use the port's, and list the ways in which a file breaks the specification (`Warnings`); with
+`Strict` they refuse such a file (`NotConforming`). `decode_webp` (`src/lib.rt`) decodes stills, `AnimationDecoder`
+(`src/animation.rt`) stills and animations, `demux_webp` (`src/demuxing.rt`) lists frames and metadata, and `check_webp` only checks.
 
 Proved, for every input under 2 GiB (every function is `#[total]`):
 
-* `check_layout` is exact. It gives no warning, for a file that does not say it is an animation, exactly if the file is a still image of the container
-  grammar (`Demux`, spec/specs/Container.antt); and then it has found the grammar's alpha chunk and bitstream (`LayoutSound`,
-  `LayoutComplete`, webp/specs/Walk.antt).
-* `conforms`: an image without a warning is that of a file with that grammar. `strict`: `Strict` gives no image with a warning.
-  `refused`: only `Strict` refuses a file (`NotConforming`), and only with a warning.
-* `image`: the image is the one that `webp_decode_rgba` decoded. With the conditions of `port_decodes_exact` (demux/specs/Port.antt), if
+* `check_webp` is exact about the chunks. None of its six warnings about them is set exactly if the file is one of the container grammar
+  (`Demux`, spec/specs/Container.antt), still or animated. (`Contained`, webp/specs/Walk.antt; the grammars are in Frame.antt and Animated.antt.)
+* All three entry points: a result without a warning about the chunks is that of a file with that grammar; `Strict` gives no result with a warning;
+  only `Strict` refuses a file as `NotConforming`, and only with a warning.
+* `decode_webp`: the image is the one that `webp_decode_rgba` decoded. With the conditions of `port_decodes_exact` (demux/specs/Port.antt), if
   the specification decodes the file, the image is the specification's, in both modes: `image_is_right`, `image_is_given` (webp/specs/Shows.antt).
 
 Not proved:
 
-* That an image without a warning is one that the specification decodes. The container is proved; of the image data,
-  `check_image_data` looks at the two things that libwebp is known to let pass: uncompressed alpha data of the wrong size, and the reserved bits
-  of a lossy image. That there is nothing else is only tested.
+* That the frames of `AnimationDecoder` and the lists of `demux_webp` are the specification's. For animations the main theorem has this of the
+  functions below them (`webp_anim_decoder_get_next`), but there is no contract here that hands it on.
+* That an image without a warning is one that the specification decodes. The container is proved; of the image data, the code looks at the
+  things that libwebp is known to let pass: uncompressed alpha data of the wrong size, the reserved bits of a lossy image, and a
+  frame whose image has another size than its 'ANMF' header says. That there is nothing else is only tested.
 * That `Strict` accepts every file that the specification accepts. It does not: where libwebp refuses a valid file (a 'VP8X' chunk over ten bytes, reserved bits in
   'ALPH', lossy data that end early, an empty last partition or one that starts with 255) both modes give `Error::Decode`. Nor is it proved that a
   warning about the image data is never wrong.
 
-Tested with `tools/judge.py`, which compares with the Lean decoder: 223,677 files (the corpora, damaged files, systematic edge cases, and files of
-the fuzzer). 48,717 give an image, 23,756 of them without a warning. Lean judged all but the largest: it accepts every image without a
-warning (23,719; 37 were too large for it), and refuses every one with a warning.
+Unlike libwebp, `demux_webp` and `AnimationDecoder` use the 'ALPH' chunk of a still whose 'VP8X' flag for alpha is not set, as `decode_webp` does.
+
+Tested on 223,677 files (the corpora, damaged files, systematic edge cases, and files of the fuzzer):
+
+* `tools/judge.py`, against the Lean decoder. `decode_webp` gives 48,717 images; Lean judged all but the largest, and accepts every one without a
+  warning (23,719) and refuses every one with one. `AnimationDecoder` decodes 59,353 files; Lean accepts every one without a warning (32,379) and
+  refuses every one with one. `Strict` never calls a file that Lean accepts `NotConforming`. The frames and times of animations are those of
+  `webp_anim_decoder_get_next`.
+* `tools/judge_demux.py`, against the Lean demuxer: 48,663 files are listed without a warning, and all have the frames and fields that Lean gives; no file that
+  Lean accepts gets a warning about its chunks.
 
 ## Moving to a newer libwebp
 

@@ -4,11 +4,12 @@
 #
 # WEBP_DIFF_RUN is ../fuzz/target/release/webp-diff-run, whose oracle `lean` is the Lean decoder. Prints
 # a table of (what decode_webp said, what Lean said) with an example of each, and exits with 1 if one of
-# the four rules is broken:
+# the five rules is broken:
 #   1. an image without a warning, and every image of Strict, is one that the specification accepts;
 #   2. an image with a warning is one that the specification refuses;
 #   3. Strict gives an image exactly if Lenient gives one without a warning;
 #   4. Strict does not refuse (NotConforming) a file that the specification accepts.
+#   5. a frame is not that of `webp_anim_decoder_get_next`, or Strict and Lenient differ in a frame.
 # If the environment variable JUDGE_CACHE names a file, what the specification says is kept there: it does not depend on the port.
 # (Files over WEBP_DIFF_MAX_PIXELS are not judged, and animations only with `anim`: AnimationDecoder, all frames.)
 import collections, concurrent.futures, json, os, re, shutil, subprocess, sys, tempfile
@@ -65,6 +66,8 @@ for kind in kinds:
     judged = [(p, n) for (p, s), n in table.items() if p[0] == "OK" and not s.startswith("SKIP")]
     print("files", len(files), " images", sum(n for (p, _), n in table.items() if p[0] == "OK"), " judged", sum(n for _, n in judged),
           " of them without a warning", sum(n for p, n in judged if p[1] == "-"))
+    for (p, _), n in table.items():
+        if p[0] in ("PIXELS", "COUNT") or p[2] == "DIFFERS": bad["5: other pixels, times or number of frames than the port's animation decoder, or than Lenient", str(p)] += n
     for k, n in bad.items(): print("BROKEN", k, n)
     failed |= bool(bad)
 shutil.rmtree(tmp)

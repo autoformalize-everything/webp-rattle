@@ -116,14 +116,45 @@ fn judge_anim(data: &[u8], mode: Decoding) -> (String, Vec<Vec<u8>>) {
         match dec.next_frame() {
             None => break,
             Some(Err(e)) => return (verdict(e), Vec::new()),
-            Some(Ok(f)) => frames.push(digest(&f.image.rgba)),
+            Some(Ok(f)) => {
+                let mut d = digest(&f.image.rgba);
+                d.extend_from_slice(format!(" {}", f.timestamp).as_bytes());
+                frames.push(d);
+            }
         }
     }
     // (A number of frames other than the one in `info` is an error too.)
     if frames.len() != dec.info().frame_count {
         return (String::from("COUNT -"), frames);
     }
+    // An animation has to give the canvases and times of the port's own animation decoder.
+    if let Some(ported) = ported_frames(data) {
+        if ported != frames {
+            return (String::from("PIXELS -"), frames);
+        }
+    }
     (format!("OK {}", letters(&dec.warnings())), frames)
+}
+
+/// What `webp_anim_decoder_get_next` gives for an animation; `None` for a still image.
+fn ported_frames(data: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let mut features = WebPBitstreamFeatures::new();
+    webp_get_features(data, &mut features);
+    if !features.has_animation {
+        return None;
+    }
+    let mut frames = Vec::new();
+    let mut dec = webp_anim_decoder_new(data)?;
+    while webp_anim_decoder_has_more_frames(&dec) {
+        let time = match webp_anim_decoder_get_next(&mut dec) {
+            Some(time) => time,
+            None => break,
+        };
+        let mut d = digest(&dec.curr_frame);
+        d.extend_from_slice(format!(" {}", time).as_bytes());
+        frames.push(d);
+    }
+    Some(frames)
 }
 
 fn judge_demux(data: &[u8], mode: Decoding) -> (String, Vec<Vec<u8>>) {
