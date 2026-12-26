@@ -1,0 +1,134 @@
+-- A reader that has only the first bytes of its partition (`RelOn`): the loads and the end of a read, with the
+-- whole partition in the place of the reader's buffer. As in Lib.antt for the partition itself.
+
+from Rattle.utils_vp8.specs use GetsBit, Loads, RelOn, Starts, Started, avail, avail_is
+from Rattle.utils_vp8.types use bit_reader_utils-VP8BitReader as VP8BitReader
+from Rattle.utils_vp8.specs.OneByte use Zeros, zeros_get, zeros_init
+from Rattle.webp_lemmas.specs.BitLaws use Bytes, byte_lt
+from Rattle.webp_lemmas_vp8.specs.BoolLaws use norm_shift
+from Rattle.webp_lemmas_vp8.specs.CoreLaws use
+    Core, Decided, be_one, core_cong, core_init, core_load_byte, core_load_seven, core_load_zero
+from Rattle.webp_lemmas_vp8.specs.IntLaws use bits_add, bits_avail, bits_neg, bits_pos, bits_sub, init_bits
+from Rattle.webp_lemmas_vp8.specs.ReaderLaws use
+    be, be_split, load_byte_value, load_seven_value, seven, seven_start
+from native.List use get_or, get_or-eq_default
+from native.Nat use zero-div
+from native.Bits use bit_or-lt-two-pow, mul-two-pow-lt-two-pow, two-pow-le-two-pow, two-pow-pos, zero-bit_or
+from Rattle.webp_spec.specs.Bits use byte
+from Rattle.webp_spec_vp8.specs.Basics use bool_to_nat
+from Rattle.webp_spec_vp8.specs.BoolDecoder use
+    BoolDecoder, BoolM, bool_get, byte_at, for_count_m, get_bit, get_int, get_uint, init_bool_decoder, pure,
+    spec_prims, ◌>>=◌
+from RattleIntegers.Integer use modulo, neg_ℤ, positive_part
+from Prim.Native.Nat use suc, zero
+from std.Path use ap, subst, sym, ◌∙◌
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+
+from native.List use get_or-append, length-append
+from Rattle.webp_lemmas_vp8.specs.ReaderLaws use loads
+
+byte_on : (whole part : List ℕ) → Starts whole part → (i : ℕ) → i < length part → byte whole i ≡ byte part i
+byte_on whole part st i lt = ap (λ l. byte l i) st.1 ∙ get_or-append part st.0 0 i lt
+
+seven_on : (whole part : List ℕ) → Starts whole part → (p : ℕ) → p + 7 ≤ length part → seven whole p ≡ seven part p
+unfolding loads
+seven_on whole part st p le =
+    let b0 = byte_on whole part st p (omega (le)) in
+    let b1 = byte_on whole part st (suc p) (omega (le)) in
+    let b2 = byte_on whole part st (suc (suc p)) (omega (le)) in
+    let b3 = byte_on whole part st (suc (suc (suc p))) (omega (le)) in
+    let b4 = byte_on whole part st (suc (suc (suc (suc p)))) (omega (le)) in
+    let b5 = byte_on whole part st (suc (suc (suc (suc (suc p))))) (omega (le)) in
+    let b6 = byte_on whole part st (suc (suc (suc (suc (suc (suc p)))))) (omega (le)) in
+    omega (b0, b1, b2, b3, b4, b5, b6)
+
+starts_le : (whole part : List ℕ) → Starts whole part → length part ≤ length whole
+starts_le whole part st = omega (ap length st.1, length-append part st.0)
+
+-- `VP8GetBit` after its load, if it needs one.
+abbrev pub ReadyOn : (whole : List ℕ) (old mid : VP8BitReader) (d : BoolDecoder) (off e : ℕ) → Type 0
+ReadyOn whole old mid d off e =
+    RelOn whole off e mid d × (8 ≤ e) × (mid.buf.now ≡ old.buf.now) × (mid.range ≡ old.range)
+
+pub on_kept : (whole : List ℕ) (old : VP8BitReader) (d : BoolDecoder) (off : ℕ) → RelOn whole off (avail old) old d
+    → pos 0 ≤ℤ old.bits → ReadyOn whole old old d off (avail old)
+on_kept whole old d off rel some = (rel, (bits_pos old.bits (avail old) rel.0 some).0, refl, refl)
+
+pub on_loaded : (whole : List ℕ) (old mid : VP8BitReader) (d : BoolDecoder) (off : ℕ) → Bytes whole → Starts whole old.buf.now
+    → RelOn whole off (avail old) old d → old.bits <ℤ pos 0 → Loads old mid → mid.eof ≡ false
+    → (e : ℕ) × ReadyOn whole old mid d off e
+on_loaded whole old mid d off bytes st rel neg loads_ still =
+    let buf = old.buf.now in
+    let e = avail old in
+    let l = old.pos in
+    let few : e < 8 = bits_neg old.bits e rel.0 neg in
+    let core = rel.5 in
+    let kept = loads_.0 in
+    let lens : length mid.buf.now ≡ length buf = ap length kept.0 in
+    let more = starts_le whole buf st in
+    let ways : (l < old.buf_max) ⊎ (old.buf_max ≤ l) = omega in
+    elim ways [
+      inl many ↦
+        (let got = loads_.1 many in
+         let room : l + 7 ≤ length buf = omega (many, rel.4) in
+         let value_is : bit_or (seven whole l) (old.value * 2 ^ 56 % 2 ^ 64) ≡ mid.value =
+             ap (λ t. bit_or t (old.value * 2 ^ 56 % 2 ^ 64)) (seven_on whole buf st l room) ∙ sym got.0 in
+         let c = core_load_seven whole bytes old.value old.range e l d off core omega (omega (room, more)) in
+         ( e + 56
+         , ( ( got.1 ∙ bits_add old.bits e 56 rel.0
+             , omega
+             , omega (got.2, lens, room)
+             , still
+             , omega (kept.2, lens, rel.4)
+             , core_cong whole whole (bit_or (seven whole l) (old.value * 2 ^ 56 % 2 ^ 64)) mid.value old.range mid.range
+                 (e + 56) (e + 56) (l + 7) mid.pos d off refl value_is (sym kept.1) refl (sym got.2) c
+             , (λ one. rel.6 (sym lens ∙ one)) )
+           , omega, kept.0, kept.1 ) ))
+    | inr few_left ↦
+        (let fin = loads_.2 few_left in
+         let left : (l < length buf) ⊎ (length buf ≤ l) = omega in
+         elim left [
+           inl one ↦
+             (let got = fin.1 rel.6 one in
+              let value_is : bit_or (byte whole l) (old.value * 2 ^ 8 % 2 ^ 64) ≡ mid.value =
+                  ap (λ t. bit_or t (old.value * 2 ^ 8 % 2 ^ 64)) (byte_on whole buf st l one) ∙ sym got.0 in
+              let next : suc l ≡ mid.pos = omega (got.2) in
+              let c = core_load_byte whole bytes old.value old.range e l d off core omega (omega (one, more)) in
+              ( e + 8
+              , ( ( got.1 ∙ bits_add old.bits e 8 rel.0
+                  , omega
+                  , omega (got.2, lens, one)
+                  , still
+                  , omega (kept.2, lens, rel.4)
+                  , core_cong whole whole (bit_or (byte whole l) (old.value * 2 ^ 8 % 2 ^ 64)) mid.value old.range mid.range
+                      (e + 8) (e + 8) (suc l) mid.pos d off refl value_is (sym kept.1) refl next c
+                  , (λ one_. rel.6 (sym lens ∙ one_)) )
+                , omega, kept.0, kept.1 ) ))
+         | inr none ↦ absurd (grind only (still, (fin.2 rel.6 none rel.3).3))
+         ])
+    ]
+
+pub on_done : (whole : List ℕ) (old mid new : VP8BitReader) (d d' : BoolDecoder) (off e r : ℕ)
+    → ReadyOn whole old mid d off e → Decided whole new.value r e mid.pos d' off
+    → new.range ≡ r * 2 ^ norm_shift r - 1 → new.bits ≡ mid.bits -ℤ pos (norm_shift r)
+    → new.buf.now ≡ mid.buf.now → new.pos ≡ mid.pos → new.buf_max ≡ mid.buf_max → new.eof ≡ mid.eof
+    → RelOn whole off (avail new) new d' × Started d'
+on_done whole old mid new d d' off e r ready done range_is bits_is buf_is pos_is max_is eof_is =
+    let k = norm_shift r in
+    let rel = ready.0 in
+    let lens : length new.buf.now ≡ length mid.buf.now = ap length buf_is in
+    let shape : new.bits ≡ pos (e - k) -ℤ pos 8 = bits_is ∙ bits_sub mid.bits e k rel.0 (omega (done.2, ready.1)) in
+    ( subst (λ t. RelOn whole off t new d') (sym (avail_is new (e - k) shape))
+        ( shape
+        , omega (rel.1)
+        , omega (pos_is, lens, rel.2)
+        , eof_is ∙ rel.3
+        , omega (max_is, lens, rel.4)
+        , core_cong whole whole new.value new.value (r * 2 ^ k - 1) new.range (e - k) (e - k) mid.pos new.pos d' off refl refl
+            (sym range_is) refl (sym pos_is) done.6
+        , (λ one. rel.6 (sym lens ∙ one)) )
+    , done.5 )
