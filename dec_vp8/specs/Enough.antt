@@ -1,0 +1,87 @@
+-- `MAX_MB_SIZE` (4096 bytes) is enough for a macroblock, so `vp8_decode_part` never gives up on one while there is
+-- more to wait for: `TooMuch` can't be.
+
+from Rattle.core.specs.Lemmas.Unsafe.Elements use has_some
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.dec_common.types use VP8Io
+from Rattle.dec_vp8.specs.FrameRows use RanMbs, RanRows, part_of
+from Rattle.dec_vp8.specs.Held use Held, TooMuch
+from Rattle.dec_vp8.specs.LiftedMb use Wholes, all_at, lift, over_all
+from Rattle.dec_vp8.specs.Lifted use over
+from Rattle.dec_vp8.specs.LoopRow use PutsRel
+from Rattle.dec_vp8.specs.Trail use InRow
+from Rattle.dec_vp8.types use vp8i_dec-VP8Decoder as VP8Decoder
+from Rattle.utils_vp8.specs use Inits, Sound, gone, position
+from Rattle.utils_vp8.types use bit_reader_utils-VP8BitReader as VP8BitReader
+from RattleTyping.Scalars use integers
+from Prim.Native.Nat use suc, zero
+from native.List use get_elem?
+from std.Path use ap, subst, sym, ◌∙◌
+from RattleGenerated.Prelude use
+    Bool, List, Some, false, inl, inr, length, not, pos, refl, true, ℕ, ℤ, ◌*◌, ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌<◌, ◌<ℤ◌, ◌≡◌, ◌≤◌, ◌≤ℤ◌, ◌⊎◌
+
+-- Nothing of the first partition has left the window.
+abbrev pub AtItsStart : List VP8BitReader → Type 0
+AtItsStart parts = (br : VP8BitReader) → get_elem? parts 0 ≡ Some br → gone br ≤ℤ pos 8
+
+-- The first column of the first row: the partitions are as the frame began.
+same_parts : {S : Type 0} (Puts : PutsRel S) (Fs : Wholes) (whole : ℕ) (d0 : VP8Decoder) (io0 : VP8Io) (h0 : S) (d : VP8Decoder) (io : VP8Io)
+    (h : S) (modes : ℕ) → Held Puts Fs whole d0 io0 h0 d io h modes → d.mb_x ≡ 0 → d.mb_y ≡ 0 → over_all Fs d.parts ≡ d0.parts
+same_parts {S} Puts Fs whole d0 io0 h0 d io h modes H x0 y0 =
+    let T = H.trail in
+    let ran : RanRows Puts 0 d0 T.p io0 io h0 h = subst (λ k. RanRows Puts k d0 T.p io0 io h0 h) y0 T.ran in
+    let first : T.p.parts ≡ d0.parts = ap (λ (x : VP8Decoder). x.parts) ran.0 in
+    elim T.now [
+      inl w ↦ ap (λ (x : VP8Decoder). x.parts) w.1 ∙ first
+    | inr w ↦
+        let R = w.2 in
+        let b_is : R.b.parts ≡ T.p.parts = ap (λ (x : VP8Decoder). x.parts) R.modes.1 in
+        let on : (R.c.mb_x ≡ 0) → R.c.parts ≡ T.p.parts =
+            (λ c0. ap (λ (x : VP8Decoder). x.parts) (subst (λ k. RanMbs k (part_of T.p) R.b R.c) c0 (R.mbs T.first)) ∙ b_is) in
+        elim R.now [
+          inl is ↦ ap (λ (x : VP8Decoder). x.parts) is ∙ on (sym (ap (λ (x : VP8Decoder). x.mb_x) is) ∙ x0) ∙ first
+        | inr t ↦
+            ap (λ (x : VP8Decoder). x.parts) t.0.only ∙ on (sym (ap (λ (x : VP8Decoder). x.mb_x) t.0.only) ∙ x0) ∙ first
+        ]
+    ]
+
+at_most : (p len used : ℕ) (b : ℤ) → pos 0 ≤ℤ b +ℤ pos 8 → pos (8 * len) <ℤ (pos (8 * p) -ℤ b) +ℤ pos 32640
+    → ((used ≡ 0) × ((pos (8 * p) -ℤ b) ≤ℤ pos 8)) ⊎ (used ≡ p) → 4096 < len - used → ⊥
+at_most p len used b low met way much =
+    elim way [
+      inl z ↦ start len used (pos (8 * p) -ℤ b) z.0 z.1 met much
+    | inr is ↦ later p len used b is low met much
+    ]
+  where
+    start : (len used : ℕ) (g : ℤ) → used ≡ 0 → g ≤ℤ pos 8 → pos (8 * len) <ℤ g +ℤ pos 32640 → 4096 < len - used → ⊥
+    start len used g is le met much = grind integers
+    later : (p len used : ℕ) (b : ℤ) → used ≡ p → pos 0 ≤ℤ b +ℤ pos 8 → pos (8 * len) <ℤ (pos (8 * p) -ℤ b) +ℤ pos 32640
+        → 4096 < len - used → ⊥
+    later p len used b is low met much = grind integers
+
+pub not_too_much : {S : Type 0} (Puts : PutsRel S) (Fs : Wholes) (whole : ℕ) (d0 : VP8Decoder) (io0 : VP8Io) (h0 : S)
+    → AtItsStart d0.parts → TooMuch Puts Fs whole d0 io0 h0 → ⊥
+not_too_much Puts Fs whole d0 io0 h0 start T =
+    let br = T.br in
+    let after = has_some T.m.parts 0 (omega (at_bound T.d.parts 0 T.reader, T.gave.others.0)) in
+    let ended : after.0.eof ≡ true = turned after.0.eof (T.gave.open_ after.0 after.1) in
+    let open8 : br.eof ≡ false = T.held.stock.open_ br (ap (λ k. get_elem? T.d.parts k) T.only ∙ T.reader) in
+    let met = (T.costs br after.0 T.reader after.1).3 open8 ended in
+    let s = T.sound br T.reader in
+    at_most br.pos (length br.buf.now) T.used br.bits s.2 met
+      (elim T.used_is [
+        inl z ↦
+          inl ( z.2
+              , start (over (Fs 0) br)
+                  (ap (λ (l : List VP8BitReader). get_elem? l 0) (sym (same_parts Puts Fs whole d0 io0 h0 T.d T.io T.h (T.d.mb_y + 1) T.held z.0 z.1))
+                   ∙ all_at Fs T.d.parts 0 br T.reader) )
+      | inr is ↦ inr is
+      ])
+      T.much
+  where
+    turned : (b : Bool) → false ≡ not b → b ≡ true
+    turned b e = grind (e)
+
+-- A reader that was just started is there.
+pub just_started : (part : List ℕ) (br : VP8BitReader) → Inits part br true → 1 ≤ length part → Sound br → gone br ≤ℤ pos 8
+just_started part br I some s = grind (integers, I.4 some, I.2.1 some, s.2)
