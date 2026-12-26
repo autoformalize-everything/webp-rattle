@@ -654,6 +654,46 @@ pub fn new_frame(mem: &MemBuffer<'_>, min_size: u32, actual_size: u32) -> ParseS
     ParseStatus::ParseOk
 }
 
+/// `IsKnownChunk`: the FourCCs that the container format defines.
+#[total]
+fn is_known_chunk(fourcc: u32) -> bool {
+    fourcc == mkfourcc(TAG_VP8X)
+        || fourcc == mkfourcc(TAG_ICCP)
+        || fourcc == mkfourcc(TAG_ANIM)
+        || fourcc == mkfourcc(TAG_ANMF)
+        || fourcc == mkfourcc(TAG_ALPH)
+        || fourcc == mkfourcc(TAG_VP8)
+        || fourcc == mkfourcc(TAG_VP8L)
+        || fourcc == mkfourcc(TAG_EXIF)
+        || fourcc == mkfourcc(TAG_XMP)
+}
+
+/// `SkipAnmfTrailingChunks`: skips the chunks after a frame's image chunks, to the end of the
+/// 'ANMF' chunk (`mem.riff_end`), so that they are not taken for chunks of the top level. Only
+/// unknown chunks may be there.
+#[total]
+fn skip_anmf_trailing_chunks(mem: &mut MemBuffer<'_>) -> ParseStatus
+    requires held { specs.Held mem.old }
+    requires whole { mem.old.end ≡ mem.old.riff_end }
+{
+    'chunks: while mem.start < mem.riff_end {
+        if mem_data_size(mem) < CHUNK_HEADER_SIZE {
+            return ParseStatus::ParseError;
+        }
+        let fourcc = read_le32(mem);
+        let payload_size = read_le32(mem);
+        if payload_size > MAX_CHUNK_PAYLOAD || is_known_chunk(fourcc) {
+            return ParseStatus::ParseError;
+        }
+        let payload_size_padded = (payload_size + (payload_size & 1)) as usize;
+        if size_is_invalid(mem, payload_size_padded) {
+            return ParseStatus::ParseError;
+        }
+        skip(mem, payload_size_padded);
+    }
+    ParseStatus::ParseOk
+}
+
 /// `ParseAnimationFrame`: parse a 'ANMF' chunk and any image bearing chunks that immediately
 /// follow. `frame_chunk_size` is the previously validated, padded chunk size.
 #[total]
@@ -687,15 +727,30 @@ pub fn parse_animation_frame(dmux: &mut WebPDemuxer<'_>, frame_chunk_size: u32) 
         return ParseStatus::ParseError;
     }
 
-    // Store a frame only if the animation flag is set there is some data for
-    // this frame is available.
-    let start_offset = dmux.mem.start;
-    {
-        let anmf_payload_size = frame_chunk_size - (ANMF_CHUNK_SIZE as u32);
+    // Store a frame only if the animation flag is set and there is some data for
+    // this frame available.
+    let anmf_payload_size = frame_chunk_size - (ANMF_CHUNK_SIZE as u32);
+    if (anmf_payload_size as usize) < CHUNK_HEADER_SIZE {
+        status = ParseStatus::ParseError;
+    } else if mem_data_size(&dmux.mem) < (anmf_payload_size as usize) {
+        status = ParseStatus::ParseNeedMoreData;
+    } else {
+        // The chunks of the frame are read from a copy of `mem` that ends where the 'ANMF' chunk
+        // ends.
+        let mut anmf_mem = dmux.mem;
+        anmf_mem.end = dmux.mem.start + (anmf_payload_size as usize);
+        anmf_mem.riff_end = anmf_mem.end;
         let frame_num = dmux.num_frames + 1;
-        status = store_frame(frame_num, anmf_payload_size, &mut dmux.mem, &mut frame);
-        if !parse_is_error(status) && dmux.mem.start - start_offset > (anmf_payload_size as usize) {
+        status = store_frame(frame_num, anmf_payload_size, &mut anmf_mem, &mut frame);
+        if parse_is_more(status) {
+            // The full ANMF payload is already available, so a truncated sub-chunk
+            // inside it is malformed rather than incomplete.
             status = ParseStatus::ParseError;
+        } else if parse_is_ok(status) {
+            status = skip_anmf_trailing_chunks(&mut anmf_mem);
+        }
+        if parse_is_ok(status) {
+            skip(&mut dmux.mem, anmf_payload_size as usize);
         }
     }
     if !parse_is_error(status) && is_animation && frame.frame_num > 0 {
@@ -930,7 +985,7 @@ pub fn parse_vp8x_chunks(dmux: &mut WebPDemuxer<'_>) -> ParseStatus
 
         if dmux.mem.start == dmux.mem.riff_end {
             break;
-        } else if mem_data_size(&dmux.mem) < CHUNK_HEADER_SIZE {
+        } else if parse_is_ok(status) && mem_data_size(&dmux.mem) < CHUNK_HEADER_SIZE {
             status = ParseStatus::ParseNeedMoreData;
         }
         if !parse_is_ok(status) {

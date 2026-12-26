@@ -34,7 +34,7 @@
 
 use crate::buffer_dec::{webp_allocate_dec_buffer, webp_free_dec_buffer};
 use crate::format_constants::{
-    ALPHA_FLAG, ANIMATION_FLAG, CHUNK_HEADER_SIZE, MAX_CHUNK_PAYLOAD, MAX_IMAGE_AREA, RIFF_HEADER_SIZE, TAG_ALPH,
+    ALPHA_FLAG, ANIMATION_FLAG, CHUNK_HEADER_SIZE, CHUNK_SIZE_UNKNOWN, MAX_CHUNK_PAYLOAD, MAX_IMAGE_AREA, RIFF_HEADER_SIZE, TAG_ALPH,
     TAG_RIFF, TAG_SIZE, TAG_VP8, TAG_VP8L, TAG_VP8X, TAG_WEBP, VP8L_FRAME_HEADER_SIZE, VP8X_CHUNK_SIZE,
     VP8_FRAME_HEADER_SIZE,
 };
@@ -425,7 +425,7 @@ pub fn parse_vp8_header(
     } else {
         // Raw VP8/VP8L bitstream (no header).
         *is_lossless = dec_vp8l::vp8l_check_signature(&data[*pos..]);
-        *chunk_size = data_size;
+        *chunk_size = if have_all_data { data_size } else { CHUNK_SIZE_UNKNOWN };
     }
 
     VP8StatusCode::Ok
@@ -609,6 +609,8 @@ pub fn parse_headers_internal<'a>(
         let mut local_alpha_data: Option<usize> = None;
         status =
             parse_optional_chunks(data, &mut pos, hdrs.riff_size, &mut local_alpha_data, &mut local_alpha_data_size);
+        hdrs.alpha_data = local_alpha_data;
+        hdrs.alpha_data_size = local_alpha_data_size;
         if !status_is_ok(status) {
             // Invalid chunk size / insufficient data.
             return return_width_height(
@@ -621,8 +623,6 @@ pub fn parse_headers_internal<'a>(
                 features,
             );
         }
-        hdrs.alpha_data = local_alpha_data;
-        hdrs.alpha_data_size = local_alpha_data_size;
     }
 
     // For the proofs: the cursor is at the header of the specification's bitstream chunk.
@@ -646,7 +646,7 @@ pub fn parse_headers_internal<'a>(
             features,
         );
     }
-    if hdrs.compressed_size > (MAX_CHUNK_PAYLOAD as usize) {
+    if hdrs.compressed_size != CHUNK_SIZE_UNKNOWN && hdrs.compressed_size > (MAX_CHUNK_PAYLOAD as usize) {
         return VP8StatusCode::BitstreamError;
     }
 
@@ -773,8 +773,7 @@ pub fn webp_parse_headers<'a>(headers: &mut WebPHeaderStructure<'a>) -> VP8Statu
 
 /// `DecodeInto`: main flow.
 ///
-/// The C's `io.data` and `io.data_size` run to the end of the input. Here they are the slice
-/// `io_data`, which ends where the 'VP8 ' or 'VP8L' chunk ends (see DEVIATION below). It goes to
+/// The C's `io.data` and `io.data_size` are the slice `io_data` here. It goes to
 /// `vp8_get_headers` or to `vp8l_decode_header`.
 /// `WebPInitCustomIo(params, &io)` plugs in the hooks of `io_dec.c`; here
 /// `params` is the hooks (`impl VP8IoHooks for WebPDecParams`), and goes to `vp8_decode`. The
@@ -820,9 +819,8 @@ pub fn decode_into(data: &[u8], params: &mut WebPDecParams) -> VP8StatusCode
 
     let mut io = VP8Io::new();
 
-    // DEVIATION from libwebp, chosen by the user (../FINDINGS.md, 9): libwebp hands on all the
-    // bytes to the end of the input, so that the padding byte and later chunks count as image
-    // data. Here the data ends where the 'VP8 ' or 'VP8L' chunk ends, as in RFC 9649.
+    // The data ends where the 'VP8 ' or 'VP8L' chunk ends, as in RFC 9649. (libwebp handed on all
+    // the bytes to the end of the input before its commit c3fe5bb6: ../FINDINGS.md, 9.)
     prove! { headers.offset + headers.compressed_size ≤ length data.now };
     let io_data = &data[headers.offset..headers.offset + headers.compressed_size];
     prove! { specs.GivesPayload data.now io_data.now };
