@@ -1,0 +1,243 @@
+-- Decoding an image in parts (`vp8l_decode_image_part`), on any data: what the decoder is between two batches of rows, and so
+-- between two calls. Only positions, as in SafePixels.antt.
+
+from RattleOwnership.References use MutValue
+from Rattle.dec_common.types use VP8Io, VP8StatusCode, WebPDecBuffer
+from Rattle.utils_vp8l.types use color_cache_utils-VP8LColorCache as ColorCache
+from Rattle.dec_vp8l.types use vp8l_dec-ProcessRowsFunc as RowsFunc, vp8l_dec-VP8LDecoder as Decoder
+from Rattle.dec_vp8l.types use vp8l_dec-VP8LDecodeState as DecodeState
+from Rattle.dec_vp8l.specs.Main use TallWindow
+from Rattle.dec_vp8l.specs.SafePixels use Ordered, Paused, PausedWords, Resumable, Sited, Steady, StoppedWords, Unread, kind, kind_rows
+from Rattle.dec_vp8l.specs.SafePlane use Working
+from Rattle.dec_vp8l.specs.SafeState use Carried, Covers, Steadfast, covers_carried, seated_carried
+from Rattle.dec_vp8l.specs.SafeTables use Cached, SafeDec, SafeHdr
+from Rattle.dec_vp8l.specs.SafeTransforms use Batch, Piped, Shown
+from Rattle.dec_vp8l.specs.Shift use gap
+from Rattle.dec_vp8l.specs.Window use max_distance_rows
+from RattleGenerated.Prelude use
+    List, inl, inr, length, min, refl, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Nat use le-div_iff_mul-le, div-mul-le_self, mod-lt, mul-le-mul_left, mul-le-mul_right, mul_comm
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The rows up to `dec->last_row` are out, and maybe some pixels more are decoded.
+abbrev pub Midway : Decoder → VP8Io → WebPDecBuffer → Type 0
+Midway dec io out =
+    (dec.state ≡ DecodeState.ReadData) × Piped dec io.width (length dec.pixels)
+    × Shown io out dec.height dec.last_row dec.last_out_row × Paused dec dec.width dec.height dec.last_row
+    × (dec.last_row ≤ dec.height)
+
+abbrev pub MidwaySafe : Decoder → VP8Io → WebPDecBuffer → Type 0
+MidwaySafe dec io out = Steadfast dec × SafeDec 96 dec × Midway dec io out
+
+-- What a call needs: the header is read and nothing else, or a call before this one stopped for want of input.
+abbrev pub Started : Decoder → VP8Io → WebPDecBuffer → Type 0
+Started dec io out =
+    (Unread dec io.width × (io.height ≡ dec.height) × (4 * io.width ≤ out.stride)
+       × ((dec.height - 1) * out.stride + 4 * io.width ≤ length out.rgba))
+    ⊎ Midway dec io out
+
+-- `ProcessRows` is called at the end of a batch, so it is never 16 rows behind.
+pub sited_rows : (w h rows start lr p last : ℕ) → Sited 2 w h rows start lr p last → p < last * w → last ≤ (lr / 16 + 1) * 16
+    → Sited 1 w h rows start lr p last
+sited_rows w h rows start lr p last S before batch =
+    let O = S.3 (omega) in
+    let cases : (p / w < last) ⊎ (last ≤ p / w) = omega in
+    let row : p / w < last =
+        elim cases [
+          inl lt ↦ lt
+        | inr ge ↦ absurd (omega (before, (le-div_iff_mul-le {x = last} {y = p} S.0).0 ge))
+        ] in
+    ( S.0, S.1, S.2
+    , (λ z. (O.0, O.1, O.2, (λ e. omega (row, batch))))
+    , elim S.4 [
+        inl fit ↦ inl (fit.0, elim fit.1 [ inl z ↦ absurd (omega (z)) | inr f ↦ inr f ])
+      | inr t ↦ inr ((λ z. absurd (omega (z))), t.1, t.2, t.3, t.4)
+      ]
+    , S.5 )
+
+-- The next batch can be decoded.
+pub midway_resumable : (dec : Decoder) (io : MutValue VP8Io) (out : MutValue WebPDecBuffer) (last len : ℕ)
+    → Midway dec io.old out.old → dec.last_row ≤ last → last ≤ dec.height → dec.last_pixel < last * dec.width
+    → last ≤ (dec.last_row / 16 + 1) * 16 → len ≡ length dec.pixels
+    → Resumable (RowsFunc.ProcessRows io out) dec dec.width dec.height last len
+midway_resumable dec io out last len M up inside before batch len_is =
+    ( refl, (λ s. refl), (subst (λ n. Piped dec io.old.width n) (sym len_is) M.1, M.2)
+    , subst (λ k. Sited k dec.width dec.height dec.num_window_rows dec.window_start_row dec.last_row dec.last_pixel last)
+        (sym (kind_rows io out))
+        (sited_rows dec.width dec.height dec.num_window_rows dec.window_start_row dec.last_row dec.last_pixel last
+           (M.3.3 last up inside) before batch) )
+
+-- The input ended in a batch: the decoder goes back to the pixel `p`, but the window can have moved on, from `start` to `start'`.
+pub sited_back : (w h rows start start' lr p last : ℕ) → Sited 2 w h rows start lr p last → start ≤ start' → start' ≤ lr
+    → ((start' ≡ 0) ⊎ (start' + max_distance_rows w ≤ lr)) → (h ≤ rows → start' ≡ 0) → Sited 2 w h rows start' lr p last
+sited_back w h rows start start' lr p last S on held near all =
+    let O = S.3 (omega) in
+    let row : start' ≤ p / w = omega (held, O.1) in
+    let fits : start' * w ≤ p = (le-div_iff_mul-le {x = start'} {y = p} S.0).0 row in
+    let more : start * w ≤ start' * w = mul-le-mul_right w on in
+    ( S.0, S.1, fits, (λ z. (held, O.1, O.2, O.3))
+    , elim S.4 [
+        inl fit ↦ inl (elim fit.1 [ inl z ↦ absurd (omega (z)) | inr f ↦ (all f, inr f) ])
+      | inr t ↦ inr (t.0, t.1, near, omega (t.3, more), t.4)
+      ]
+    , S.5 )
+
+-- The rows up to `last` go out, where all their pixels are decoded already.
+pub sited_out : (w h rows start lr p last last' : ℕ) → Sited 2 w h rows start lr p last' → lr ≤ last → last ≤ last' → last * w ≤ p
+    → Sited 2 w h rows start last p last'
+sited_out w h rows start lr p last last' S up le past =
+    let O = S.3 (omega) in
+    let row : last ≤ p / w = (le-div_iff_mul-le {x = last} {y = p} S.0).1 past in
+    ( S.0, S.1, S.2, (λ z. (omega (O.0, up), omega (row, le), (λ t. omega (O.2 t, up)), (λ e. absurd (omega (e)))))
+    , elim S.4 [
+        inl fit ↦ inl fit
+      | inr t ↦ inr (t.0, t.1, elim t.2 [ inl z ↦ inl z | inr f ↦ inr (omega (f, up)) ], t.3, t.4)
+      ]
+    , S.5 )
+
+-- `ProcessRows` can be called for them.
+pub batch_past : (dec : Decoder) (last : ℕ) → Paused dec dec.width dec.height dec.last_row → dec.last_row ≤ last → last ≤ dec.height
+    → last ≤ dec.last_row + 16 → last * dec.width ≤ dec.last_pixel → Batch dec last
+batch_past dec last P up inside near past =
+    let S = P.3 last up inside in
+    let O = S.3 (omega) in
+    let w = dec.width in
+    let s = dec.window_start_row in
+    let split : (last - s) * w ≡ last * w - s * w = grind in
+    ( O.0, omega (up, inside), inside, near
+    , elim S.4 [
+        inl fit ↦
+          let all : dec.height ≤ dec.num_window_rows = elim fit.1 [ inl z ↦ absurd (omega (z)) | inr f ↦ f ] in
+          let m : (last - s) * w ≤ dec.num_window_rows * w = mul-le-mul_right w (omega (inside, all)) in
+          omega (m, mul_comm w dec.num_window_rows)
+      | inr t ↦
+          omega (split, t.3, past, mul_comm w dec.num_window_rows, mod-lt dec.last_pixel S.0)
+      ]
+    , up )
+
+-- After a batch: `dec1` is what `DecodeImageData` leaves, for the rows up to `last`, and its pixels are put back.
+pub midway_after : (dec0 dec1 dec' : Decoder) (io : MutValue VP8Io) (out : MutValue WebPDecBuffer) (pf : RowsFunc) (last len : ℕ)
+    (io' : VP8Io) (out' : WebPDecBuffer) → dec0.state ≡ DecodeState.ReadData → Steadfast dec0
+    → Carried dec0 dec1 → SafeDec 96 dec1
+    → PausedWords pf dec1 dec0.width dec0.height last len × Steady (RowsFunc.ProcessRows io out) pf
+    → ((i : MutValue VP8Io) (o : MutValue WebPDecBuffer) → pf ≡ RowsFunc.ProcessRows i o → (i.new ≡ i.old) × (o.new ≡ o.old))
+    → io.new ≡ io' → out.new ≡ out'
+    → dec' ≡ record dec1 { pixels = dec'.pixels } → length dec'.pixels ≡ len → last ≤ dec0.height
+    → MidwaySafe dec' io' out' × (dec'.last_row ≡ last) × (length out'.rgba ≡ length out.old.rgba)
+      × (out' ≡ record out.old { rgba = out'.rgba }) × (dec'.width ≡ dec0.width) × (dec'.height ≡ dec0.height)
+midway_after dec0 dec1 dec' io out pf last len io' out' read held K safe P back io_is out_is same long inside =
+    let Y = P.1.rows io out refl in
+    let i = Y.0 in
+    let o = Y.1 in
+    let B = back i o Y.2 in
+    let W : Working (RowsFunc.ProcessRows i o) dec1 len last = subst (λ x. Working x dec1 len last) Y.2 P.0.1 in
+    let i_is : i.old ≡ io' = sym B.0 ∙ Y.6 ∙ io_is in
+    let o_is : o.old ≡ out' = sym B.1 ∙ Y.4 ∙ out_is in
+    let Q = P.0.0 in
+    let w_is : dec1.width ≡ dec0.width = Q.0 in
+    let h_is : dec1.height ≡ dec0.height = Q.1 in
+    let steady : Steadfast dec1 =
+        ( subst (λ w. Covers dec1.hdr w dec1.height) (sym w_is) (subst (λ h. Covers dec1.hdr dec0.width h) (sym h_is)
+            (covers_carried dec0 dec1 dec0.width dec0.height K held.0))
+        , seated_carried dec0 dec1 K held.1 ) in
+    let paused : Paused dec1 dec1.width dec1.height dec1.last_row =
+        subst (λ w. Paused dec1 w dec1.height dec1.last_row) (sym w_is)
+          (subst (λ h. Paused dec1 dec0.width h dec1.last_row) (sym h_is)
+            (subst (λ r. Paused dec1 dec0.width dec0.height r) (sym Q.2) Q)) in
+    let there : MidwaySafe (record dec1 { pixels = dec'.pixels }) io' out' =
+        ( steady, safe
+        , ( K.10 ∙ read
+          , subst (λ x. Piped dec1 x.width (length dec'.pixels)) i_is (subst (λ n. Piped dec1 i.old.width n) (sym long) W.0)
+          , subst (λ x. Shown x out' dec1.height dec1.last_row dec1.last_out_row) i_is
+              (subst (λ x. Shown i.old x dec1.height dec1.last_row dec1.last_out_row) o_is W.1)
+          , paused, omega (Q.2, h_is, inside) ) ) in
+    ( subst (λ d. MidwaySafe d io' out') (sym same) there
+    , ap (λ d. d.last_row) same ∙ Q.2, ap (λ x. length x.rgba) (sym o_is) ∙ Y.3
+    , sym o_is ∙ Y.5 ∙ ap (λ x. record out.old { rgba = x.rgba }) o_is
+    , ap (λ d. d.width) same ∙ w_is, ap (λ d. d.height) same ∙ h_is )
+
+-- After a batch for which the input was not enough: the reader, the pixel and the color cache are again those of `dec0`.
+pub midway_stopped : (dec0 dec1 dec' : Decoder) (io : MutValue VP8Io) (out : MutValue WebPDecBuffer) (pf : RowsFunc) (last len : ℕ)
+    (io' : VP8Io) (out' : WebPDecBuffer) (st : VP8StatusCode) (px : List ℕ) (cache : ColorCache) → dec0.state ≡ DecodeState.ReadData → Steadfast dec0 → SafeDec 96 dec0
+    → Paused dec0 dec0.width dec0.height dec0.last_row
+    → Carried dec0 dec1 → SafeHdr dec1.hdr → Cached (record dec1.hdr { color_cache = cache })
+    → StoppedWords pf dec0 dec1 dec0.width dec0.height last len → Steady (RowsFunc.ProcessRows io out) pf
+    → ((i : MutValue VP8Io) (o : MutValue WebPDecBuffer) → pf ≡ RowsFunc.ProcessRows i o → (i.new ≡ i.old) × (o.new ≡ o.old))
+    → io.new ≡ io' → out.new ≡ out' → dec1.last_row ≡ dec0.last_row
+    → dec' ≡ record dec1 { status = st; pixels = px; br = dec0.br; last_pixel = dec0.last_pixel;
+                           hdr = record dec1.hdr { color_cache = cache } }
+    → length px ≡ len → dec0.last_row ≤ dec0.height → MidwaySafe dec' io' out'
+midway_stopped dec0 dec1 dec' io out pf last len io' out' st px cache read held safe0 P0 K trees cached T steady back io_is out_is none same long inside =
+    let Y = steady.rows io out refl in
+    let i = Y.0 in
+    let o = Y.1 in
+    let B = back i o Y.2 in
+    let W : Working (RowsFunc.ProcessRows i o) dec1 len last = subst (λ x. Working x dec1 len last) Y.2 T.2 in
+    let i_is : i.old ≡ io' = sym B.0 ∙ Y.6 ∙ io_is in
+    let o_is : o.old ≡ out' = sym B.1 ∙ Y.4 ∙ out_is in
+    let w_is : dec1.width ≡ dec0.width = T.0 in
+    let h_is : dec1.height ≡ dec0.height = T.1 in
+    let D : Decoder = record dec1 { status = st; pixels = px; br = dec0.br; last_pixel = dec0.last_pixel;
+                                    hdr = record dec1.hdr { color_cache = cache } } in
+    let KD : Carried dec0 D = (K.0, K.1, K.2, K.3, K.4, K.5, K.6, refl, K.8, K.9, K.10, K.11) in
+    let solid : Steadfast D =
+        ( subst (λ w. Covers D.hdr w D.height) (sym w_is) (subst (λ h. Covers D.hdr dec0.width h) (sym h_is)
+            (covers_carried dec0 D dec0.width dec0.height KD held.0))
+        , seated_carried dec0 D KD held.1 ) in
+    let paused : Paused D dec0.width dec0.height dec0.last_row =
+        ( w_is, h_is, none
+        , (λ last' up le.
+            subst (λ n. Sited 2 dec0.width dec0.height n dec1.window_start_row dec0.last_row dec0.last_pixel last') (sym K.9)
+              (sited_back dec0.width dec0.height dec0.num_window_rows dec0.window_start_row dec1.window_start_row dec0.last_row dec0.last_pixel last'
+                 (P0.3 last' up le) T.3 (omega (T.4, none))
+                 (elim T.5 [ inl z ↦ inl z | inr f ↦ inr (omega (f, none)) ]) (λ all. T.6 (omega (all, K.9)))))
+        , P0.4, P0.5 ) in
+    let paused' : Paused D D.width D.height D.last_row =
+        subst (λ w. Paused D w D.height D.last_row) (sym w_is)
+          (subst (λ h. Paused D dec0.width h D.last_row) (sym h_is)
+            (subst (λ r. Paused D dec0.width dec0.height r) (sym none) paused)) in
+    let there : MidwaySafe D io' out' =
+        ( solid, (safe0.0, trees, cached)
+        , ( K.10 ∙ read
+          , subst (λ x. Piped D x.width (length px)) i_is (subst (λ n. Piped D i.old.width n) (sym long) W.0)
+          , subst (λ x. Shown x out' D.height D.last_row D.last_out_row) i_is
+              (subst (λ x. Shown i.old x D.height D.last_row D.last_out_row) o_is W.1)
+          , paused', omega (none, h_is, inside) ) ) in
+    subst (λ d. MidwaySafe d io' out') (sym same) there
+
+-- After a batch whose pixels were decoded already: `dec1` is what `ProcessRows` leaves.
+pub midway_out : (dec0 dec1 dec' : Decoder) (io io' : VP8Io) (out out' : WebPDecBuffer) (last len : ℕ)
+    → Steadfast dec0 → SafeDec 96 dec0 → Midway dec0 io out → dec0.last_row ≤ last → last ≤ dec0.height → last * dec0.width ≤ dec0.last_pixel
+    → (dec1.hdr ≡ dec0.hdr) × (dec1.br ≡ dec0.br) × (dec1.width ≡ dec0.width) × (dec1.height ≡ dec0.height)
+      × (dec1.num_window_rows ≡ dec0.num_window_rows) × (dec1.window_start_row ≡ dec0.window_start_row)
+      × (dec1.last_pixel ≡ dec0.last_pixel) × (dec1.argb_cache ≡ dec0.argb_cache) × (dec1.next_transform ≡ dec0.next_transform)
+      × (dec1.transforms ≡ dec0.transforms) × (dec1.transforms_seen ≡ dec0.transforms_seen) × (dec1.state ≡ dec0.state)
+    → dec1.last_row ≡ last → Shown io' out' dec1.height dec1.last_row dec1.last_out_row → io'.width ≡ io.width
+    → dec' ≡ record dec1 { pixels = dec'.pixels } → length dec'.pixels ≡ length dec0.pixels
+    → MidwaySafe dec' io' out' × (dec'.last_row ≡ last) × (dec'.width ≡ dec0.width) × (dec'.height ≡ dec0.height)
+midway_out dec0 dec1 dec' io io' out out' last len held safe M up inside past F row shown wide same long =
+    let w = dec0.width in
+    let h = dec0.height in
+    let D : Decoder = record dec0 { status = dec'.status; pixels = dec'.pixels; pixels8 = dec'.pixels8; last_row = last; last_out_row = dec1.last_out_row } in
+    let is : dec' ≡ D = cc (same, F.0, F.1, F.2, F.3, F.4, F.5, F.6, F.7, F.8, F.9, F.10, F.11, row) in
+    let P = M.3 in
+    let there : MidwaySafe D io' out' =
+        ( held, safe
+        , ( M.0
+          , subst (λ x. Piped D x (length dec'.pixels)) (sym wide) (subst (λ n. Piped D io.width n) (sym long) M.1)
+          , subst (λ y. Shown io' out' y last dec1.last_out_row) F.3 (subst (λ r. Shown io' out' dec1.height r dec1.last_out_row) row shown)
+          , ( refl, refl, refl
+            , (λ last' more le. sited_out w h dec0.num_window_rows dec0.window_start_row dec0.last_row dec0.last_pixel last last'
+                 (P.3 last' (omega (up, more)) le) up more past)
+            , P.4, P.5 )
+          , inside ) ) in
+    ( subst (λ d. MidwaySafe d io' out') (sym is) there, ap (λ d. d.last_row) is, ap (λ d. d.width) is, ap (λ d. d.height) is )
+
+-- The rows of the next batch, up to `last`: `e` is the next multiple of 16, and `c` the end of the image.
+pub batch_rows : (lr e c h last : ℕ) → e ≡ (lr / 16 + 1) * 16 → ((e < c) × (last ≡ e)) ⊎ ((c ≤ e) × (last ≡ c)) → lr < c → h ≡ c
+    → (lr < last) × (last ≤ h) × (last ≤ (lr / 16 + 1) * 16) × (last ≤ lr + 16)
+batch_rows lr e c h last e_is cases more h_is =
+    elim cases [
+      inl x ↦ (omega (e_is, x.1), omega (x.0, x.1, h_is), omega (x.1, e_is), omega (x.1, e_is))
+    | inr x ↦ (omega (x.1, more), omega (x.1, h_is), omega (x.0, x.1, e_is), omega (x.0, x.1, e_is))
+    ]

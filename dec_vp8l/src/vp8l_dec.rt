@@ -1203,6 +1203,7 @@ fn call_process_func(
     ensures long { length data.new ≡ length data.old }
     ensures steady { specs.Steady process_func.old process_func.new }
     ensures seen { dec.new.transforms_seen ≡ dec.old.transforms_seen }
+    ensures state { dec.new.state ≡ dec.old.state }
 {
     match process_func {
         ProcessRowsFunc::None => {}
@@ -1306,6 +1307,7 @@ fn process_rows(
     ensures shown { specs.Shown io.new output.new dec.new.height dec.new.last_row dec.new.last_out_row }
     ensures long { length data.new ≡ length data.old }
     ensures seen { dec.new.transforms_seen ≡ dec.old.transforms_seen }
+    ensures state { dec.new.state ≡ dec.old.state }
 {
     let rows = get_window_row_offset(dec, dec.last_row);
 
@@ -1430,6 +1432,7 @@ fn extract_paletted_alpha_rows(
     ensures even { dec.new.last_out_row ≡ dec.new.last_row }
     ensures same { (alph_dec.new.min_needed_row ≡ alph_dec.old.min_needed_row) × (alph_dec.new.num_output_rows ≡ alph_dec.old.num_output_rows) × (alph_dec.new.io ≡ alph_dec.old.io) × (alph_dec.new.filter ≡ alph_dec.old.filter) }
     ensures seen { dec.new.transforms_seen ≡ dec.old.transforms_seen }
+    ensures state { dec.new.state ≡ dec.old.state }
 {
     // For horizontal, vertical and gradient filtering, we need to decode the part
     // above the crop_top row, in order to have the correct spatial predictors.
@@ -1711,6 +1714,7 @@ pub fn vp8l_shift_window_buffer(
         specs.BufferShifted width min_keep_row src_offset window_start_row.old window_start_row.new data.old data.new
           result
     }
+    ensures forward { window_start_row.old ≤ window_start_row.new }
 {
     let shift_rows: i32 = min_keep_row - (*window_start_row as i32);
     if shift_rows <= 0 {
@@ -1741,6 +1745,7 @@ pub fn vp8l_shift_window_buffer_32b(
         specs.BufferShifted width min_keep_row src_offset window_start_row.old window_start_row.new data.old data.new
           result
     }
+    ensures forward { window_start_row.old ≤ window_start_row.new }
 {
     let shift_rows: i32 = min_keep_row - (*window_start_row as i32);
     if shift_rows <= 0 {
@@ -1775,7 +1780,7 @@ fn shift_window_min_start_row(dec: &VP8LDecoder<'_>, src_offset: usize, window_l
         return None;
     }
     let min_row = dec.last_row;
-    // (dec->incremental is not ported)
+    // (The check-points of incremental decoding are at dec->last_row: see `vp8l_decode_image_part`.)
     let min_window_start_row: i32 = (min_row as i32) - (get_max_distance_rows(dec.width) as i32);
     Some(min_window_start_row)
 }
@@ -1799,6 +1804,7 @@ fn shift_window_8b(
     }
     ensures whole { dec.new ≡ record dec.old { window_start_row = dec.new.window_start_row } }
     ensures gap { src_last.new + src.old ≡ src_last.old + src.new }
+    ensures forward { dec.old.window_start_row ≤ dec.new.window_start_row }
     ensures end_gap { src_end.new + src.old ≡ src_end.old + src.new }
 {
     let shift_pixels = match shift_window_min_start_row(dec, *src, window_limit) {
@@ -1842,6 +1848,7 @@ fn shift_window_32b(
     }
     ensures whole { dec.new ≡ record dec.old { window_start_row = dec.new.window_start_row } }
     ensures gap { src_last.new + src.old ≡ src_last.old + src.new }
+    ensures forward { dec.old.window_start_row ≤ dec.new.window_start_row }
     ensures end_gap { src_end.new + src.old ≡ src_end.old + src.new }
 {
     let shift_pixels = match shift_window_min_start_row(dec, *src, window_limit) {
@@ -2092,7 +2099,8 @@ fn decode_image_data(
     ensures long { length data.new ≡ length data.old }
     ensures kept { dec.new.transforms ≡ dec.old.transforms }
     ensures rested { specs.kind process_func.old ≡ 0 → specs.Rested dec.new }
-    ensures paused { result ≡ true → specs.kind process_func.old ≡ 2 → specs.PausedWords process_func.new dec.new width height last_row (length data.new) × specs.Steady process_func.old process_func.new }
+    ensures paused { result ≡ true → specs.kind process_func.old ≢ 0 → specs.PausedWords process_func.new dec.new width height last_row (length data.new) × specs.Steady process_func.old process_func.new }
+    ensures failed { result ≡ false → specs.kind process_func.old ≢ 0 → specs.StoppedWords process_func.new dec.old dec.new width height last_row (length data.new) }
     ensures carried { specs.Carried dec.old dec.new }
     ensures steady { specs.Steady process_func.old process_func.new }
 {
@@ -2755,6 +2763,7 @@ fn extract_alpha_rows(
     ensures long { length data.new ≡ length data.old }
     ensures same { (alph_dec.new.min_needed_row ≡ alph_dec.old.min_needed_row) × (alph_dec.new.num_output_rows ≡ alph_dec.old.num_output_rows) × (alph_dec.new.io ≡ alph_dec.old.io) × (alph_dec.new.filter ≡ alph_dec.old.filter) }
     ensures seen { dec.new.transforms_seen ≡ dec.old.transforms_seen }
+    ensures state { dec.new.state ≡ dec.old.state }
 {
     let mut cur_row = dec.last_row;
     let mut in_ = get_window_row_offset(dec, cur_row);
@@ -3052,6 +3061,13 @@ pub fn vp8l_resume<'a, 'b>(dec: VP8LDecoder<'a>, buf: &'b [u8]) -> VP8LDecoder<'
 /// the check-points are between two calls of `decode_image_data`. The same rows are output for the same input.
 #[total]
 pub fn vp8l_decode_image_part(dec: &mut VP8LDecoder<'_>, io: &mut VP8Io, output: &mut WebPDecBuffer, more: bool) -> bool
+    requires steadfast { specs.Steadfast dec.old }
+    requires ready { specs.SafeDec 96 dec.old }
+    requires started { specs.Started dec.old io.old output.old }
+    ensures midway { result ≡ true → specs.MidwaySafe dec.new io.new output.new }
+    ensures done { result ≡ true → dec.new.status ≢ specs.status_suspended → dec.new.last_row ≡ dec.new.height }
+    ensures long { length output.new.rgba ≡ length output.old.rgba }
+    ensures same { output.new ≡ record output.old { rgba = output.new.rgba } }
 {
     let is_read_data = match dec.state {
         VP8LDecodeState::ReadData => true,
@@ -3088,7 +3104,8 @@ pub fn vp8l_decode_image_part(dec: &mut VP8LDecoder<'_>, io: &mut VP8Io, output:
             }
             dec.pixels = data;
             if !ok {
-                if more && dec.br.eos {
+                // (No row was handed on: a batch ends where its rows go out.)
+                if more && dec.br.eos && dec.last_row == first_row {
                     // RestoreState()
                     dec.status = VP8StatusCode::Suspended;
                     dec.br = saved_br;
