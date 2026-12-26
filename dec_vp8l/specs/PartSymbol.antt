@@ -2,11 +2,14 @@
 -- the data (`Looks`). Where the window does not hold the whole codeword, it takes more bits than the window has.
 
 from Rattle.dec_vp8l.specs.SafeSymbols use second_at
-from Rattle.dec_vp8l.specs.Symbol use TableAt
-from Rattle.utils_vp8l.specs.BitReader use Loaded, loaded_prefetch, position
+from Rattle.dec_vp8l.specs.Symbol use SymbolReadAt, TableAt, decode_span, moved_advanced, prefetch_lookup
+from Rattle.utils_vp8l.specs.BitReader use Loaded, Moved, loaded_prefetch, position
 from Rattle.utils_vp8l.specs.Huffman use bits_at, entry_of, value_at
+from Rattle.utils_vp8l.specs.Part use over
 from Rattle.utils_vp8l.types use bit_reader_utils-VP8LBitReader as BitReader
-from Rattle.utils_vp8l.types use huffman_utils-HuffmanCode as HuffmanCode
+from Rattle.utils_vp8l.types use
+    huffman_utils-HTreeRef as HTreeRef, huffman_utils-HuffmanCode as HuffmanCode,
+    huffman_utils-HuffmanTables as HuffmanTables, huffman_utils-HuffmanTablesSegment as HuffmanTablesSegment
 from Rattle.webp_lemmas.specs.BitLaws use Bytes
 from Rattle.webp_lemmas.specs.HuffmanCover use covered
 from Rattle.webp_lemmas.specs.HuffmanTable use lookup, lookup_long, lookup_short, second
@@ -17,10 +20,15 @@ from Rattle.webp_lemmas.specs.PrefixLaws use matches_iff
 from Rattle.webp_spec.specs.Bits use read_bits_val
 from Rattle.webp_spec.specs.Prefix use Code, bits_msb, build, codeword, matches_at
 from RattleGenerated.Prelude use
-    List, Some, bit_and, cond, false, inl, inr, length, ltb, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+    List, Some, bit_and, cond, false, inl, inr, length, ltb, refl, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from native.Bits use bit_and-two-pow-sub-one
 from native.List use get_elem?, get_or
 from std.Path use ap, sym, ◌∙◌
+
+-- `SameWindow` of Pixels.antt, which uses this file.
+abbrev pub SameWindow : BitReader → BitReader → Type 0
+SameWindow old new =
+    (new.eos ≡ old.eos) × (new.val ≡ old.val) × (new.pos ≡ old.pos) × (new.buf.now ≡ old.buf.now)
 
 -- `VP8LPrefetchBits`.
 abbrev pub fetched : BitReader → ℕ
@@ -118,3 +126,26 @@ looks_second table at w e0 at0 high m small m_is e1 at1 =
     let test : ltb 8 (B i) ≡ true = grind (b0, high) in
     ap (λ t. cond t (V (second B V 8 w), 8 + B (second B V 8 w)) (V i, B i)) test
     ∙ ap (λ v. (v, 8 + B (second B V 8 w))) v1 ∙ ap (λ b. (e1.value, 8 + b)) b1
+
+-- `ReadSymbol(htree, br)` for a table of `tables`.
+abbrev pub LooksAt : HuffmanTables → HTreeRef → BitReader → BitReader → ℕ → Type 0
+LooksAt tables htree old new result =
+    (seg : HuffmanTablesSegment) → get_elem? tables.segments htree.segment ≡ Some seg
+    → Looks seg.start htree.offset old new result
+
+-- So the contract of `ReadSymbol` holds of the reader over any data `d` that has the window's bytes.
+pub symbol_over : (tables : HuffmanTables) (htree : HTreeRef) (old new : BitReader) (result : ℕ) (d : List ℕ)
+    → LooksAt tables htree old new result → SameWindow old new → Bytes d
+    → SymbolReadAt tables htree (over old d) (over new d) result
+symbol_over tables htree old new result d K W bytes L lens code R built s q decoded fits =
+    let o = over old d in
+    let k = K R.0 R.1 in
+    let w = fetched old in
+    let found = prefetch_lookup R.0.start htree.offset 8 o bytes L lens code R.2 built s q decoded fits w refl in
+    let same = sym k.1 ∙ found in
+    let r_is : result ≡ s = ap (λ p. p.0) same in
+    let l_is : k.0 ≡ q - position o = ap (λ p. p.1) same in
+    let span = decode_span d lens code built (position o) s q decoded in
+    let moved : Moved o (o.bit_pos + (q - position o)) (over new d) = (omega (k.2, l_is), W.0, W.1, W.2, refl) in
+    let went = moved_advanced o (over new d) (q - position o) L moved fits in
+    (r_is, omega (went.1, span.0), went)
