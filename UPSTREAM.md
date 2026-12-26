@@ -16,14 +16,24 @@ libwebp takes patches through Gerrit (chromium-review.googlesource.com, `webm/li
 * **State:** in the patch and in the port. `../FINDINGS.md` 11. No public report was found on 2026-12-26.
 * **Still to do:** a test; the incremental decoder uses the same function and was not tested here.
 
-## 2. The demuxer refuses an 'ALPH' chunk before 'VP8L'
+## 2. `ALPHInit` refuses an image whose 'ALPH' header has a reserved bit set
+
+* **Where:** `src/dec/alpha_dec.c:85`, `rsrv != 0`.
+* **Why it is wrong:** RFC 9649 §2.7.1.2 on this field: "MUST be 0. Readers MUST ignore this field." image-webp ignores it (its #109).
+* **Sample:** `../fuzz/repro/alph-reserved-bits/clean-rsrv-only.webp`. `WebPDecode` gives `VP8_STATUS_BITSTREAM_ERROR`.
+* **Fix:** drop the test and the variable.
+* **State:** in the patch and in the port. `../FINDINGS.md` 10.
+* **Not part of it:** the same `if` refuses a preprocessing of 2 or 3. That breaks no rule: the values are undefined, and the RFC does not
+  say what a reader does with them. Do not mix the two in a report (image-webp's #207 did, and was closed for it).
+
+## 3. The demuxer refuses an 'ALPH' chunk before 'VP8L'
 
 * **Where:** `StoreFrame` in `src/demux/demux.c`, "VP8L has its own alpha".
 * **Why:** RFC 9649 §2.7.1.2 says such a frame SHOULD NOT have the chunk; `WebPDecode` ignores it, the demuxer refuses the file.
 * **Sample:** `../fuzz/repro/libwebp-alph-before-vp8l/`. `../FINDINGS.md` 15.
-* **State:** in the patch and in the port. Weaker than 1: a SHOULD, and an open change goes the other way for the muxer (9013943).
+* **State:** in the patch and in the port. Weaker than 1 and 2: a SHOULD, and an open change goes the other way for the muxer (9013943).
 
-## 3. A VP8 partition of one byte
+## 4. A VP8 partition of one byte
 
 * **Where:** `src/utils/bit_reader_utils.c`.
 * **Why:** RFC 6386's reference decoder ignores the byte and reads zeros; libwebp reads it and then reports the end of the data.

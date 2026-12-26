@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds libwebp with the three choices of the port and nothing else changed (tools/chosen.patch;
+# Builds libwebp with the four choices of the port and nothing else changed (tools/chosen.patch;
 # PROOFS-STATUS.md, "Where the port follows the specification and not libwebp"), in plain C:
 #   runs_tmp/chosen/ref_decode, runs_tmp/chosen/ref_demux
 # The port has to agree with these on every file, valid or not. The checkout is not touched.

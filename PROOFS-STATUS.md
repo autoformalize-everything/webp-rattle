@@ -29,7 +29,7 @@ Each condition is on the bytes of the file:
 | `HeadersPass` (lossy) | a partition that starts with 255, an empty last partition | VP8 table 3, 4 |
 | `StreamFits` (lossy) | segmentation without data, levels, quantizers and coefficients out of range | VP8 table 6 to 10 |
 | `StreamLasts` (lossy) | compressed data that run out too early | VP8 table 1, 2 |
-| `AlphaPlain` (lossy with alpha) | reserved bits or a preprocessing above 1 in the 'ALPH' header | 10 |
+| `AlphaPlain` (lossy with alpha) | a preprocessing of 2 or 3 (undefined values) in the 'ALPH' header | 10 |
 | `QuirkFree` (exact theorem only) | a macroblock where the inner-edge rules differ; frames that blend and are not opaque | VP8 table 11; 12, 16 |
 
 `demux/specs/PortWitness.antt` proves all conditions, and applies the theorems, on six small files: a lossless still, a
@@ -361,7 +361,7 @@ For whole files, see the list under "The main theorem".
 
 ## Where the port follows the specification and not libwebp
 
-Decided by the user on 2026-12-19, the last one on 2026-12-26. What should go to libwebp is in `UPSTREAM.md`. Everywhere else the port follows libwebp.
+Decided by the user on 2026-12-19, the last two on 2026-12-26. What should go to libwebp is in `UPSTREAM.md`. Everywhere else the port follows libwebp.
 
 - **In the tree: a VP8 partition of one byte** (`../FINDINGS.md`, VP8 table, 12). The byte is ignored,
   zeros are read and the end of the partition is never reported, as in RFC 6386; libwebp reads the
@@ -377,6 +377,10 @@ Decided by the user on 2026-12-19, the last one on 2026-12-26. What should go to
   its demuxer does not. The rest of the header parser counts the chunk's real size where libwebp counts 18
   bytes, so chunks past the end of the RIFF payload are refused as before. Proved: the container theorems
   (`Finds`, `Opens`) and the main theorem hold for any size of the chunk.
+- **In the tree: the two reserved bits of an 'ALPH' header** are ignored (`../FINDINGS.md` 10; RFC 9649 §2.7.1.2: "Readers MUST
+  ignore this field"), as image-webp does; libwebp refuses the image. The condition `AlphaPlain` no longer speaks of them. A
+  preprocessing of 2 or 3 is another matter: the RFC does not define these values and does not say what to do with them. libwebp and
+  image-webp refuse the image, and so does the port, by the user's decision; the specification here (and Lean) ignores the field.
 
 Until 2026-12-26 there were two more: the data of the VP8 and of the VP8L decoder ends where the chunk ends (`../FINDINGS.md` 9).
 libwebp does the same since `c3fe5bb6` (2026-11-10), so they are not deviations any more. The proofs did not change (`notes/P19.md`,
@@ -384,7 +388,7 @@ libwebp does the same since `c3fe5bb6` (2026-11-10), so they are not deviations 
 
 ## Do libwebp and the port accept the same files?
 
-Tested, not proved: libwebp's C has no formal model here. `tools/chosen.patch` makes the three choices above in libwebp's C and
+Tested, not proved: libwebp's C has no formal model here. `tools/chosen.patch` makes the four choices above in libwebp's C and
 changes nothing else; `tools/build_ref_chosen.sh` builds it. Against that build (libwebp `7dbad401`) the port gave the same output
 on every file, byte for byte with the error codes, in the modes `still`, `anim`, `info` and `demux` (`tools/cmp_many.c`,
 2026-12-26):
@@ -399,16 +403,18 @@ on every file, byte for byte with the error codes, in the modes `still`, `anim`,
 (1,406 files of over 2^24 pixels were compared in `info` and `demux` only.) The files of the last row may hold duplicates. The
 campaign's coverage is that of libwebp and the Lean decoder; the port itself is not instrumented.
 
-Those counts are from before the third choice. With it in both programs, 223,677 files (nearly all of the above) and 15,936 made
-for it (`tools/vp8x_files.py`: other sizes of the 'VP8X' chunk, with right and wrong RIFF sizes, cut off, doubled) gave no difference. (Five
-animations with canvases of 0.9 to 2.8 billion pixels ran out of time in `anim`; the smallest was then compared on its own and is the same, the other four are not compared there.)
+Those counts are from before the last two choices. With all four in both programs, 223,677 files (nearly all of the above) and 15,936 made
+for it (`tools/vp8x_files.py`: other sizes of the 'VP8X' chunk, with right and wrong RIFF sizes, cut off, doubled) and 15,360 with
+every value of the 'ALPH' header byte (`tools/alph_files.py`) gave no difference. (Seven
+animations with canvases of 0.5 to 2.8 billion pixels ran out of time in `anim`; run one at a time, they are the same too.)
 
-Against libwebp as it is, 711 of 29,080 files (those of the first row of at most 2^24 pixels) differ:
+Against libwebp as it is, 780 of 29,080 files (those of the first row of at most 2^24 pixels) differ:
 
 | Choice | Files | Modes |
 |---|---|---|
 | a 'VP8X' chunk of more than ten bytes is accepted | 433 | `info`, `still`, `anim`; two files without a RIFF header in `demux` |
 | ALPH before VP8L is ignored; libwebp refuses the frame | 243 | `demux`, `anim` |
+| the reserved bits of an 'ALPH' header are ignored | 69 | `still`, `anim` |
 | a partition of one byte reads as zeros | 35 | `still`, `anim` |
 
 ## The crate `webp`: strict and lenient
@@ -433,7 +439,7 @@ Not proved:
 * That an image without a warning is one that the specification decodes. The container is proved; of the image data, the code looks at the
   things that libwebp is known to let pass: uncompressed alpha data of the wrong size, the reserved bits of a lossy image, and a
   frame whose image has another size than its 'ANMF' header says. That there is nothing else is only tested.
-* That `Strict` accepts every file that the specification accepts. It does not: where libwebp refuses a valid file (reserved bits in
+* That `Strict` accepts every file that the specification accepts. It does not: where libwebp refuses a file that readers may or must accept (a preprocessing of 2 or 3 in
   'ALPH', lossy data that end early, an empty last partition or one that starts with 255) both modes give `Error::Decode`. Nor is it proved that a
   warning about the image data is never wrong.
 
