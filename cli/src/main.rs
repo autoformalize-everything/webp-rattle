@@ -15,6 +15,12 @@
 //   webp_cli demux IN.webp OUT    what tools/ref_demux.c writes: what WebPDemux and
 //                                 WebPDemuxPartial find, through the frame and chunk iterators
 //
+// for testing `webp::decode_webp`, many files in one run:
+//
+//   webp_cli judge LIST OUT       LIST names a file in each line. For each, a line
+//                                 "<lenient> <warnings> <strict> <file>": the results are "OK", "ERR<status>" or "REFUSED"
+//                                 (NotConforming), the warnings one letter each (`letters`) or "-". (tools/judge.py)
+//
 // and, for testing the output stage (io_dec, dsp_yuv) without the lossy decoder:
 //
 //   webp_cli yuv2rgba IN.yuv OUT [EXTRA]   IN.yuv is what `ref_decode yuv` wrote. Runs the planes
@@ -42,6 +48,8 @@ use demux::{
     WebPMuxAnimDispose,
 };
 
+use webp::{decode_webp, Decoding, Error, Warnings};
+
 fn status_number(status: VP8StatusCode) -> u32 {
     match status {
         VP8StatusCode::Ok => 0,
@@ -52,6 +60,45 @@ fn status_number(status: VP8StatusCode) -> u32 {
         VP8StatusCode::Suspended => 5,
         VP8StatusCode::UserAbort => 6,
         VP8StatusCode::NotEnoughData => 7,
+    }
+}
+
+/// One letter for each warning, "-" for none.
+fn letters(w: &Warnings) -> String {
+    let mut s = String::new();
+    if w.riff_header { s.push('r'); }
+    if w.vp8x_header { s.push('x'); }
+    if w.broken_chunk { s.push('b'); }
+    if w.misplaced_chunk { s.push('m'); }
+    if w.alpha_size { s.push('a'); }
+    if w.reserved_bits { s.push('c'); }
+    if s.is_empty() { s.push('-'); }
+    s
+}
+
+fn judge(list: &[u8], out: &mut File) {
+    for name in std::str::from_utf8(list).unwrap().lines() {
+        let data = match std::fs::read(name) {
+            Ok(d) => d,
+            Err(_) => { eprintln!("cannot read {}", name); std::process::exit(2); }
+        };
+        let mut line = String::new();
+        let mut rgba: Option<Vec<u8>> = None;
+        match decode_webp(&data, Decoding::Lenient) {
+            Ok(d) => {
+                line.push_str(format!("OK {}", letters(&d.warnings)).as_str());
+                rgba = Some(d.image.rgba);
+            }
+            Err(Error::Decode(st)) => line.push_str(format!("ERR{} -", status_number(st)).as_str()),
+            Err(Error::NotConforming(w)) => line.push_str(format!("REFUSED {}", letters(&w)).as_str()),
+        }
+        match decode_webp(&data, Decoding::Strict) {
+            Ok(d) => line.push_str(if rgba == Some(d.image.rgba) && d.warnings.is_empty() { " OK" } else { " DIFFERS" }),
+            Err(Error::Decode(st)) => line.push_str(format!(" ERR{}", status_number(st)).as_str()),
+            Err(Error::NotConforming(_)) => line.push_str(" REFUSED"),
+        }
+        line.push_str(format!(" {}\n", name).as_str());
+        out.write_all(line.as_bytes()).unwrap();
     }
 }
 
@@ -368,6 +415,8 @@ fn main() {
         still(&data, &mut out);
     } else if mode == "anim" {
         anim(&data, &mut out);
+    } else if mode == "judge" {
+        judge(&data, &mut out);
     } else if mode == "demux" {
         demux_dump(&data, &mut out);
     } else if mode == "yuv2rgba" {

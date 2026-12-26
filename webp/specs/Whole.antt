@@ -1,0 +1,216 @@
+-- The walk as a whole (`Walk.antt`): its start at the first chunk, and its end.
+from Rattle.webp.types use Kind, Span, Stage, State
+from Rattle.webp.specs.Walk use
+    Ahead, AheadAt, Complete, Sound, Still, Vp8xFits, WalkComplete, WalkSound, after, alpha_of, animation_at, chunk_of, image_tag
+from Rattle.webp.specs.Steps use image_is
+from Rattle.dec_webp.specs.Chunks use chunk_at, seq_cases, seq_head, seq_le
+from Rattle.webp_spec.specs.Bits use ALPH, RIFF, VP8, VP8L, VP8X, WEBP, u32
+from Rattle.webp_spec.specs.Container use
+    CanvasOk, Chunk, ChunkSeq, Demux, Layout, RiffFile, VP8XInfo, VP8XInfo-animation, vp8x_info, is_bitstream, is_recon, is_still_recon
+from Rattle.webp_spec.specs.Core use filter, to_list
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], eqb, false, inl, inr, length, not, refl, true, ℕ, ◌++◌, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌↔◌, ◌⊎◌
+from std.Bool use false≢true
+from std.List use cons-ne-nil
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The RIFF header.
+abbrev pub Headed : List ℕ → ℕ → Type 0
+Headed d stop = (u32 d 0 ≡ RIFF) × (u32 d 8 ≡ WEBP) × (stop ≡ u32 d 4 + 8) × (stop ≤ length d)
+
+abbrev pub first_span : List ℕ → Span
+first_span d = record { offset = 20; size = u32 d 16 }
+
+riff_file : (d : List ℕ) (stop : ℕ) (rest : List Chunk) → Headed d stop → length d < 2147483648 → ChunkSeq d (after d 12) stop rest
+    → RiffFile d (chunk_at d 12 ∷ rest)
+riff_file d stop rest h small seq =
+    let e : stop ≡ 8 + u32 d 4 = omega (h.2) in
+    record {
+      riff = h.0; webp = h.1; size_max = omega (h.2, h.3, small); fits = omega (h.2, h.3);
+      chunks = subst (λ q. ChunkSeq d 12 q (chunk_at d 12 ∷ rest)) e (ChunkSeq.cons 12 stop rest seq) }
+
+pub start_extended_sound : (d : List ℕ) (stop : ℕ) (s : State) → Headed d stop → length d < 2147483648 → u32 d 12 ≡ VP8X
+    → Vp8xFits d (first_span d) → animation_at d 20 ≡ false → s.extended ≡ true → s.stage ≡ Stage.Start
+    → (rest : List Chunk) (alph : Option Chunk) (bits : Chunk) → ChunkSeq d (after d 12) stop rest → Ahead s rest alph bits
+    → Still d s.extended alph bits
+start_extended_sound d stop s h small tag fits still on at rest alph bits seq ahead =
+    let a = subst (λ x. AheadAt true x s rest alph bits) at (subst (λ x. AheadAt x s.stage s rest alph bits) on ahead) in
+    subst (λ e. Still d e alph bits) (sym on)
+      (Demux.still (chunk_at d 12) rest a.0 alph bits (riff_file d stop rest h small seq) tag fits.0 fits.1 still a.1 a.2 (refl, a.3, a.4))
+
+pub start_simple_sound : (d : List ℕ) (stop : ℕ) (s : State) → Headed d stop → length d < 2147483648
+    → u32 d 12 ≡ image_tag s.lossy → is_bitstream (image_tag s.lossy) ≡ true → s.bitstream ≡ first_span d → s.alpha ≡ None
+    → s.extended ≡ false → s.stage ≡ Stage.Done
+    → (rest : List Chunk) (alph : Option Chunk) (bits : Chunk) → ChunkSeq d (after d 12) stop rest → Ahead s rest alph bits
+    → Still d s.extended alph bits
+start_simple_sound d stop s h small tag is span none off at rest alph bits seq ahead =
+    let a = subst (λ x. AheadAt false x s rest alph bits) at (subst (λ x. AheadAt x s.stage s rest alph bits) off ahead) in
+    let b : chunk_at d 12 ≡ bits = sym (a.1 ∙ ap (λ t. chunk_of (image_tag s.lossy) t) span ∙ ap (λ t. chunk_of t (first_span d)) (sym tag)) in
+    let r : Demux d (Layout.still None None (chunk_at d 12)) =
+        Demux.simple (chunk_at d 12) rest (riff_file d stop rest h small seq) (ap is_bitstream tag ∙ is) a.2 in
+    subst (λ e. Still d e alph bits) (sym off)
+      (subst (λ x. Demux d (Layout.still None x bits)) (sym (a.0 ∙ ap alpha_of none))
+        (subst (λ x. Demux d (Layout.still None None x)) b r))
+
+-- What the grammar says of the start of a still image.
+abbrev pub FirstExtended : List ℕ → List Chunk → Option Chunk → Chunk → Type 0
+FirstExtended d rest alph bits =
+    (u32 d 12 ≡ VP8X) × Vp8xFits d (first_span d) × (animation_at d 20 ≡ false)
+    × ((s : State) → AheadAt true Stage.Start s rest alph bits)
+
+abbrev pub FirstSimple : List ℕ → List Chunk → Option Chunk → Chunk → Type 0
+FirstSimple d rest alph bits =
+    (is_bitstream (u32 d 12) ≡ true) × (alph ≡ None) × (bits ≡ chunk_at d 12) × (filter is_recon rest ≡ [])
+
+abbrev pub Starts : List ℕ → Option Chunk → Chunk → Type 0
+Starts d alph bits =
+    (u32 d 0 ≡ RIFF) × (u32 d 8 ≡ WEBP) × (u32 d 4 + 8 ≤ length d)
+    × ((rest : List Chunk) × ChunkSeq d (after d 12) (u32 d 4 + 8) rest × (after d 12 ≤ u32 d 4 + 8)
+        × (FirstExtended d rest alph bits ⊎ FirstSimple d rest alph bits))
+
+pub starts : {d : List ℕ} {vp8x : Option VP8XInfo} {alph : Option Chunk} {bits : Chunk} → Demux d (Layout.still vp8x alph bits)
+    → Starts d alph bits
+starts {d} (Demux.simple c rest riff is none) =
+    let q = seq_head riff.chunks in
+    let e : 8 + u32 d 4 ≡ u32 d 4 + 8 = omega in
+    ( riff.riff, riff.webp, omega (riff.fits)
+    , (rest, subst (λ z. ChunkSeq d (after d 12) z rest) e q.1, omega (seq_le q.1)
+      , inr (ap (λ z. is_bitstream z.tag) (sym q.0) ∙ is, refl, q.0, none)) )
+starts {d} (Demux.still x rest iccps alph bits riff tag long canvas anim kept profiles fd) =
+    let q = seq_head riff.chunks in
+    let e : 8 + u32 d 4 ≡ u32 d 4 + 8 = omega in
+    ( riff.riff, riff.webp, omega (riff.fits)
+    , (rest, subst (λ z. ChunkSeq d (after d 12) z rest) e q.1, omega (seq_le q.1)
+      , inl
+          ( ap (λ z. z.tag) (sym q.0) ∙ tag
+          , (subst (λ z. 10 ≤ z.size) q.0 long, subst (λ z. CanvasOk (vp8x_info d z)) q.0 canvas)
+          , subst (λ z. VP8XInfo-animation (vp8x_info d z) ≡ false) q.0 anim
+          , λ s. (iccps, kept, profiles, fd.1, fd.2) )) )
+
+-- ---- The end of the walk
+
+pub end_sound : (s : State) → s.stage ≡ Stage.Done
+    → Ahead s [] (alpha_of s.alpha) (chunk_of (image_tag s.lossy) s.bitstream)
+end_sound s at = subst (λ x. At s.extended x) (sym at) (done s.extended)
+  where
+    At : Bool → Stage → Type 0
+    At e x = AheadAt e x s [] (alpha_of s.alpha) (chunk_of (image_tag s.lossy) s.bitstream)
+    done : (e : Bool) → At e Stage.Done
+    done true = (refl, refl, refl)
+    done false = (refl, refl, refl)
+
+pub end_complete : (s : State) (alph : Option Chunk) (bits : Chunk) → Ahead s [] alph bits
+    → (s.stage ≡ Stage.Done) × (alph ≡ alpha_of s.alpha) × (bits ≡ chunk_of (image_tag s.lossy) s.bitstream)
+end_complete s alph bits h = by s.extended s.stage refl h
+  where
+    snoc : (l : List Chunk) → [] ≡ l ++ (bits ∷ []) → ⊥
+    snoc [] e = cons-ne-nil bits [] (sym e)
+    snoc (x ∷ l) e = cons-ne-nil x (l ++ (bits ∷ [])) (sym e)
+    by : (e : Bool) (x : Stage) → s.stage ≡ x → AheadAt e x s [] alph bits
+        → (s.stage ≡ Stage.Done) × (alph ≡ alpha_of s.alpha) × (bits ≡ chunk_of (image_tag s.lossy) s.bitstream)
+    by true Stage.Start at (iccps, eq, f, g, b) = absurd (snoc (iccps ++ to_list alph) eq)
+    by true Stage.Alpha at (a, eq, b) = absurd (snoc [] eq)
+    by true Stage.Done at (a, b, eq) = (at, a, b)
+    by false Stage.Start at h = absurd h
+    by false Stage.Alpha at h = absurd h
+    by false Stage.Done at (a, b, eq) = (at, a, b)
+
+-- ---- The walk's start
+
+span_is : (p : Span) (a b : ℕ) → p.offset ≡ a → p.size ≡ b → p ≡ record { offset = a; size = b }
+span_is p a b o z = ap (λ x. record { offset = x; size = p.size }) o ∙ ap (λ x. record { offset = a; size = x }) z
+
+-- The state after a first chunk that is the image, and after 'VP8X'.
+abbrev pub simple_state : Bool → Span → State
+simple_state l p =
+    record { extended = false; stage = Stage.Done; alpha = None; bitstream = p; lossy = l; misplaced = false }
+
+abbrev pub extended_state : State
+extended_state =
+    record {
+      extended = true; stage = Stage.Start; alpha = None; bitstream = record { offset = 0; size = 0 }; lossy = false;
+      misplaced = false }
+
+image_not_vp8x : (l : Bool) → image_tag l ≡ VP8X → ⊥
+image_not_vp8x true h = false≢true (ap (λ t. eqb t VP8X) h)
+image_not_vp8x false h = false≢true (ap (λ t. eqb t VP8X) h)
+
+pub begins_simple : (d : List ℕ) (stop next : ℕ) (l : Bool) (p : Span) (bad anim : Bool) → Headed d stop → length d < 2147483648
+    → u32 d 12 ≡ image_tag l → p.offset ≡ 20 → p.size ≡ u32 d 16 → next ≡ after d 12 → bad ≡ false → anim ≡ false
+    → WalkSound d next stop bad anim (simple_state l p) × WalkComplete d next stop bad anim (simple_state l p)
+begins_simple d stop next l p bad anim h small tag o z n good still =
+    ( λ _ _ _ rest alph bits seq ahead.
+        start_simple_sound d stop (simple_state l p) h small tag (image_is l) (span_is p 20 (u32 d 16) o z) refl refl refl rest alph bits
+          (subst (λ q. ChunkSeq d q stop rest) n seq) ahead
+    , λ vp8x alph bits dm.
+        let s = starts dm in
+        ( good, still, refl
+        , ( s.3.0
+          , subst (λ q. ChunkSeq d q stop s.3.0) (sym n) (subst (λ q. ChunkSeq d (after d 12) q s.3.0) (sym h.2) s.3.1)
+          , elim s.3.3 [
+              inl e ↦ absurd (image_not_vp8x l (sym tag ∙ e.0))
+            | inr e ↦
+                ( e.1
+                , e.2 ∙ ap (λ t. chunk_of t (first_span d)) tag ∙ ap (λ x. chunk_of (image_tag l) x) (sym (span_is p 20 (u32 d 16) o z))
+                , e.3 )
+            ] ) ) )
+
+pub begins_extended : (d : List ℕ) (stop next : ℕ) (p : Span) (ok anim : Bool) → Headed d stop → length d < 2147483648
+    → u32 d 12 ≡ VP8X → p.offset ≡ 20 → p.size ≡ u32 d 16 → next ≡ after d 12 → (ok ≡ true) ↔ Vp8xFits d p
+    → anim ≡ animation_at d p.offset
+    → WalkSound d next stop (not ok) anim extended_state × WalkComplete d next stop (not ok) anim extended_state
+begins_extended d stop next p ok anim h small tag o z n fits is =
+    ( λ _ good still rest alph bits seq ahead.
+        start_extended_sound d stop extended_state h small tag (subst (Vp8xFits d) sp (fits.0 (set ok good)))
+          (sym (is ∙ ap (animation_at d) o) ∙ still) refl refl rest alph bits (subst (λ q. ChunkSeq d q stop rest) n seq) ahead
+    , λ vp8x alph bits dm.
+        let s = starts dm in
+        elim s.3.3 [
+          inl e ↦
+            ( ap not (fits.1 (subst (Vp8xFits d) (sym sp) e.1)), is ∙ ap (animation_at d) o ∙ e.2, refl
+            , ( s.3.0
+              , subst (λ q. ChunkSeq d q stop s.3.0) (sym n) (subst (λ q. ChunkSeq d (after d 12) q s.3.0) (sym h.2) s.3.1)
+              , e.3 extended_state ) )
+        | inr e ↦ absurd (false≢true (sym (ap is_bitstream tag) ∙ e.0))
+        ] )
+  where
+    sp : p ≡ first_span d
+    sp = span_is p 20 (u32 d 16) o z
+    set : (b : Bool) → not b ≡ false → b ≡ true
+    set true e = refl
+    set false e = sym e
+
+-- ---- One turn
+
+chunk_is : (d : List ℕ) (q t : ℕ) (p : Span) → t ≡ u32 d q → p.offset ≡ q + 8 → p.size ≡ u32 d (q + 4) → chunk_of t p ≡ chunk_at d q
+chunk_is d q t p e o z = ap (λ x. chunk_of x p) e ∙ ap (λ x. chunk_of (u32 d q) x) (span_is p (q + 8) (u32 d (q + 4)) o z)
+
+pub fits_whole : {d : List ℕ} {q stop : ℕ} {rest : List Chunk} → ChunkSeq d q stop rest → q < stop → after d q ≤ stop
+fits_whole seq lt = elim (seq_cases seq) [ inl e ↦ absurd (omega (e.1, lt)) | inr r ↦ omega (seq_le r.2) ]
+
+pub over : {d : List ℕ} {q stop : ℕ} {rest : List Chunk} → ChunkSeq d q stop rest → stop ≤ q → rest ≡ []
+over seq ge = elim (seq_cases seq) [ inl e ↦ e.0 | inr r ↦ absurd (omega (seq_le r.2, ge)) ]
+
+pub turns_sound : (d : List ℕ) (q stop next t : ℕ) (p : Span) (bad anim : Bool) (s s' : State) → t ≡ u32 d q → p.offset ≡ q + 8
+    → p.size ≡ u32 d (q + 4) → next ≡ after d q → Sound s t p s' → WalkSound d q stop bad anim s
+    → WalkSound d next stop bad anim s'
+turns_sound d q stop next t p bad anim s s' e o z n step w ok good still rest alph bits seq ahead =
+    let a = step ok in
+    let c = chunk_is d q t p e o z in
+    subst (λ x. Still d x alph bits) (sym a.1)
+      (w a.0 good still (chunk_at d q ∷ rest) alph bits
+        (ChunkSeq.cons q stop rest (subst (λ x. ChunkSeq d x stop rest) n seq))
+        (subst (λ x. Ahead s (x ∷ rest) alph bits) c (a.2 rest alph bits ahead)))
+
+pub turns_complete : (d : List ℕ) (q stop next t : ℕ) (p : Span) (bad anim : Bool) (s s' : State) → t ≡ u32 d q → p.offset ≡ q + 8
+    → p.size ≡ u32 d (q + 4) → next ≡ after d q → q < stop → Complete s t p s' → WalkComplete d q stop bad anim s
+    → WalkComplete d next stop bad anim s'
+turns_complete d q stop next t p bad anim s s' e o z n lt step w vp8x alph bits dm =
+    let i = w vp8x alph bits dm in
+    let c = chunk_is d q t p e o z in
+    elim (seq_cases i.3.1) [
+      inl x ↦ absurd (omega (x.1, lt))
+    | inr r ↦
+        let g = step r.0 alph bits (subst (λ l. Ahead s l alph bits) (r.1 ∙ ap (λ x. x ∷ r.0) (sym c)) i.3.2) in
+        (i.0, i.1, g.0 ∙ i.2, (r.0, subst (λ x. ChunkSeq d x stop r.0) (sym n) r.2, g.2))
+    ]

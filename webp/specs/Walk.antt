@@ -1,0 +1,126 @@
+-- `check_layout` walks over the chunks of a file with a small state machine. Here are what a state says of the chunks that are
+-- still to come (`Ahead`), the lemmas for one step, and what the end of the walk says of the file: no warning exactly if the file is a still
+-- image of the container grammar (`Demux`, spec/specs/Container.antt).
+from Rattle.webp.types use Chunk as Read, Kind, Layout as Found, Span, Stage, State, Warnings
+from Rattle.webp_spec.specs.Bits use ALPH, ANIM, ANMF, ICCP, VP8, VP8L, VP8X, byte, u24, u32
+from Rattle.webp_spec.specs.Container use
+    Chunk, ChunkSeq, Demux, Layout, VP8XInfo, VP8XInfo-animation, CanvasOk, is_bitstream, is_recon, is_still_recon, vp8x_info
+from Rattle.webp_spec.specs.Core use ForAll, filter, to_list
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, length, not, refl, true, ℕ, ⊤, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌,
+    ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Warnings
+
+abbrev pub Clean : Warnings → Type 0
+Clean w =
+    (w.riff_header ≡ false) × (w.vp8x_header ≡ false) × (w.broken_chunk ≡ false) × (w.misplaced_chunk ≡ false)
+    × (w.alpha_size ≡ false) × (w.reserved_bits ≡ false)
+
+-- ---- One chunk
+
+abbrev pub image_tag : Bool → ℕ
+image_tag lossy = cond lossy VP8 VP8L
+
+abbrev pub early_tag : Bool → ℕ
+early_tag is_alpha = cond is_alpha ALPH ICCP
+
+abbrev pub chunk_of : ℕ → Span → Chunk
+chunk_of tag s = record { tag = tag; off = s.offset; size = s.size }
+
+abbrev pub KindIs : Kind → ℕ → Type 0
+KindIs Kind.Vp8x t = t ≡ VP8X
+KindIs Kind.Iccp t = t ≡ ICCP
+KindIs Kind.Anim t = t ≡ ANIM
+KindIs Kind.Anmf t = t ≡ ANMF
+KindIs Kind.Alpha t = t ≡ ALPH
+KindIs Kind.Lossy t = t ≡ VP8
+KindIs Kind.Lossless t = t ≡ VP8L
+KindIs Kind.Other t =
+    (t ≢ VP8X) × (t ≢ ICCP) × (t ≢ ANIM) × (t ≢ ANMF) × (t ≢ ALPH) × (t ≢ VP8) × (t ≢ VP8L)
+
+abbrev pub after : List ℕ → ℕ → ℕ
+after d p = p + 8 + u32 d (p + 4) + u32 d (p + 4) % 2
+
+-- `read_chunk` gives the chunk at `p` if it ends at `stop` or before.
+abbrev pub ReadsChunk : List ℕ → (p stop : ℕ) → Option Read → Type 0
+ReadsChunk d p stop None = stop < after d p
+ReadsChunk d p stop (Some c) =
+    KindIs c.kind (u32 d p) × (c.payload.offset ≡ p + 8) × (c.payload.size ≡ u32 d (p + 4)) × (c.next ≡ after d p)
+    × (c.next ≤ stop)
+
+-- ---- What is still to come
+
+abbrev pub alpha_of : Option Span → Option Chunk
+alpha_of None = None
+alpha_of (Some s) = Some (chunk_of ALPH s)
+
+-- The chunks `rest` complete the image: with them its alpha chunk is `alph`, and its bitstream `bits`.
+abbrev pub AheadAt : (extended : Bool) → Stage → State → List Chunk → Option Chunk → Chunk → Type 0
+AheadAt true Stage.Start s rest alph bits =
+    (iccps : List Chunk) × (filter is_still_recon rest ≡ (iccps ++ to_list alph) ++ (bits ∷ [])) × ForAll (λ c. c.tag ≡ ICCP) iccps
+    × ((a : Chunk) → alph ≡ Some a → a.tag ≡ ALPH) × (is_bitstream bits.tag ≡ true)
+AheadAt true Stage.Alpha s rest alph bits =
+    (alph ≡ alpha_of s.alpha) × (filter is_still_recon rest ≡ bits ∷ []) × (is_bitstream bits.tag ≡ true)
+AheadAt true Stage.Done s rest alph bits =
+    (alph ≡ alpha_of s.alpha) × (bits ≡ chunk_of (image_tag s.lossy) s.bitstream) × (filter is_still_recon rest ≡ [])
+AheadAt false Stage.Done s rest alph bits =
+    (alph ≡ alpha_of s.alpha) × (bits ≡ chunk_of (image_tag s.lossy) s.bitstream) × (filter is_recon rest ≡ [])
+AheadAt false Stage.Start s rest alph bits = ⊥
+AheadAt false Stage.Alpha s rest alph bits = ⊥
+
+abbrev pub Ahead : State → List Chunk → Option Chunk → Chunk → Type 0
+Ahead s rest alph bits = AheadAt s.extended s.stage s rest alph bits
+
+-- A step of the machine over the chunk with the tag `t`.
+abbrev pub Sound : State → ℕ → Span → State → Type 0
+Sound s t p s' =
+    s'.misplaced ≡ false
+    → (s.misplaced ≡ false) × (s'.extended ≡ s.extended)
+      × ((rest : List Chunk) (alph : Option Chunk) (bits : Chunk) → Ahead s' rest alph bits → Ahead s (chunk_of t p ∷ rest) alph bits)
+
+abbrev pub Complete : State → ℕ → Span → State → Type 0
+Complete s t p s' =
+    (rest : List Chunk) (alph : Option Chunk) (bits : Chunk) → Ahead s (chunk_of t p ∷ rest) alph bits
+    → (s'.misplaced ≡ s.misplaced) × (s'.extended ≡ s.extended) × Ahead s' rest alph bits
+
+-- ---- The first chunk and the whole file
+
+abbrev pub Vp8xFits : List ℕ → Span → Type 0
+Vp8xFits d s = (10 ≤ s.size) × ((u24 d (s.offset + 4) + 1) * (u24 d (s.offset + 7) + 1) ≤ 2 ^ 32 - 1)
+
+abbrev pub animation_at : List ℕ → ℕ → Bool
+animation_at d off = eqb (byte d off / 2 % 2) 1
+
+-- The 'VP8X' chunk of an extended file.
+abbrev pub head_info : List ℕ → Bool → Option VP8XInfo
+head_info d true = Some (vp8x_info d (record { tag = u32 d 12; off = 20; size = u32 d 16 }))
+head_info d false = None
+
+abbrev pub Still : List ℕ → Bool → Option Chunk → Chunk → Type 0
+Still d extended alph bits = Demux d (Layout.still (head_info d extended) alph bits)
+
+abbrev pub LayoutSound : List ℕ → Found → Type 0
+LayoutSound d l =
+    Clean l.warnings → l.animation ≡ false
+    → (extended : Bool) × Still d extended (alpha_of l.alpha) (chunk_of (image_tag l.lossy) l.bitstream)
+
+abbrev pub LayoutComplete : List ℕ → Found → Type 0
+LayoutComplete d l =
+    (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk) → Demux d (Layout.still vp8x alph bits)
+    → Clean l.warnings × (l.animation ≡ false) × (alph ≡ alpha_of l.alpha) × (bits ≡ chunk_of (image_tag l.lossy) l.bitstream)
+
+-- ---- The walk, at the chunk at `p`
+
+abbrev pub WalkSound : List ℕ → (p stop : ℕ) (vp8x_bad animation : Bool) → State → Type 0
+WalkSound d p stop vp8x_bad animation s =
+    s.misplaced ≡ false → vp8x_bad ≡ false → animation ≡ false
+    → (rest : List Chunk) (alph : Option Chunk) (bits : Chunk) → ChunkSeq d p stop rest → Ahead s rest alph bits
+    → Still d s.extended alph bits
+
+abbrev pub WalkComplete : List ℕ → (p stop : ℕ) (vp8x_bad animation : Bool) → State → Type 0
+WalkComplete d p stop vp8x_bad animation s =
+    (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk) → Demux d (Layout.still vp8x alph bits)
+    → (vp8x_bad ≡ false) × (animation ≡ false) × (s.misplaced ≡ false)
+      × ((rest : List Chunk) × ChunkSeq d p stop rest × Ahead s rest alph bits)

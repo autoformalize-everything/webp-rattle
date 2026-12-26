@@ -1,0 +1,486 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+//! `decode_webp`: a still WebP file to RGBA, with the caller's choice of what to do with a file that
+//! breaks the specification (RFC 9649, and RFC 6386 for lossy images) but that libwebp decodes.
+//!
+//! This crate is not a port: libwebp has nothing like it. The decoding is `dec_webp`'s, unchanged.
+//! `check_layout` reads the chunk headers only and holds them to the container grammar of the
+//! specification (`Demux`, spec/specs/Container.antt); `check_image_data` holds the two things in the
+//! image data to it that libwebp is known to let pass.
+
+use dec_common::{VP8StatusCode, WebPDecBuffer};
+use dec_webp::format_constants::{
+    ANIMATION_FLAG, CHUNK_HEADER_SIZE, RIFF_HEADER_SIZE, TAG_ALPH, TAG_ANIM, TAG_ANMF, TAG_ICCP, TAG_RIFF, TAG_VP8,
+    TAG_VP8L, TAG_VP8X, TAG_WEBP, VP8X_CHUNK_SIZE,
+};
+use dec_webp::utils::{get_le24, get_le32, has_tag};
+use dec_webp::webp_decode_rgba;
+
+/// What to do with a file that breaks the specification.
+#[derive(Clone, Copy, Debug)]
+pub enum Decoding {
+    /// Decode whatever libwebp decodes, and say in `Decoded::warnings` what is wrong with it.
+    Lenient,
+    /// Refuse the file.
+    Strict,
+}
+
+/// An image: `height` rows of `width` pixels, four bytes (R, G, B, A) each, without gaps.
+#[derive(Clone, Debug)]
+pub struct Image {
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<u8>,
+}
+
+/// The ways in which a file breaks the specification.
+#[derive(Clone, Copy, Debug)]
+pub struct Warnings {
+    /// There is no RIFF header with the size of the file (a bare VP8 or VP8L stream).
+    pub riff_header: bool,
+    /// The 'VP8X' chunk is too short, or the canvas is too large.
+    pub vp8x_header: bool,
+    /// A chunk is cut short, or goes on past the end of the RIFF data.
+    pub broken_chunk: bool,
+    /// A chunk of the image or the color profile is missing, repeated or not where it has to be.
+    pub misplaced_chunk: bool,
+    /// Uncompressed alpha data that are not one byte for each pixel.
+    pub alpha_size: bool,
+    /// A lossy image with the color space or the clamping bit set, which are reserved.
+    pub reserved_bits: bool,
+}
+
+/// What `decode_webp` gives.
+#[derive(Clone, Debug)]
+pub struct Decoded {
+    pub image: Image,
+    /// Empty if no violation of the specification was found, and always empty for `Strict`.
+    pub warnings: Warnings,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Error {
+    /// libwebp does not decode the file either: its status.
+    Decode(VP8StatusCode),
+    /// `Decoding::Strict` only: the file breaks the specification.
+    NotConforming(Warnings),
+}
+
+/// A chunk: where its payload is, and the size in its header.
+#[derive(Clone, Copy, Debug)]
+pub struct Span {
+    pub offset: usize,
+    pub size: usize,
+}
+
+/// What `check_layout` finds.
+#[derive(Clone, Copy, Debug)]
+pub struct Layout {
+    pub warnings: Warnings,
+    /// The file says that it is an animation. The rest then means nothing.
+    pub animation: bool,
+    /// The 'ALPH' chunk, if there is one.
+    pub alpha: Option<Span>,
+    /// The 'VP8 ' or 'VP8L' chunk.
+    pub bitstream: Span,
+    pub lossy: bool,
+}
+
+impl Warnings {
+    #[total]
+    pub fn none() -> Warnings
+        ensures clean { specs.Clean result }
+    {
+        Warnings {
+            riff_header: false,
+            vp8x_header: false,
+            broken_chunk: false,
+            misplaced_chunk: false,
+            alpha_size: false,
+            reserved_bits: false,
+        }
+    }
+
+    #[total]
+    pub fn is_empty(&self) -> bool
+        ensures exact { (result ≡ true) ↔ specs.Clean self.now }
+    {
+        !self.riff_header
+            && !self.vp8x_header
+            && !self.broken_chunk
+            && !self.misplaced_chunk
+            && !self.alpha_size
+            && !self.reserved_bits
+    }
+}
+
+/// The chunks that the container grammar speaks of.
+#[derive(Clone, Copy, Debug)]
+pub enum Kind {
+    Vp8x,
+    Iccp,
+    Anim,
+    Anmf,
+    Alpha,
+    Lossy,
+    Lossless,
+    /// Metadata and unknown chunks, which may be anywhere after the first chunk.
+    Other,
+}
+
+/// A chunk that is whole.
+#[derive(Clone, Copy, Debug)]
+pub struct Chunk {
+    pub kind: Kind,
+    pub payload: Span,
+    /// Where the next chunk starts.
+    pub next: usize,
+}
+
+/// How far the chunks of the image have come: `ICCP* ALPH? bitstream`.
+#[derive(Clone, Copy, Debug)]
+pub enum Stage {
+    /// Nothing but color profiles yet.
+    Start,
+    /// After the 'ALPH' chunk.
+    Alpha,
+    /// After the bitstream: no chunk of the image may follow.
+    Done,
+}
+
+/// What was seen of the file after its first chunk.
+#[derive(Clone, Copy, Debug)]
+pub struct State {
+    /// The file starts with 'VP8X'.
+    pub extended: bool,
+    pub stage: Stage,
+    pub alpha: Option<Span>,
+    pub bitstream: Span,
+    pub lossy: bool,
+    /// A chunk was not where it has to be. It was passed over.
+    pub misplaced: bool,
+}
+
+/// The kind of the chunk whose header is at `pos`.
+#[total]
+fn kind_at(bytes: &[u8], pos: usize) -> Kind
+    requires room { pos + 8 ≤ length bytes.now }
+    ensures kind { specs.KindIs result (specs.u32 bytes.now pos) }
+{
+    if has_tag(bytes, pos, TAG_VP8) {
+        Kind::Lossy
+    } else if has_tag(bytes, pos, TAG_VP8L) {
+        Kind::Lossless
+    } else if has_tag(bytes, pos, TAG_VP8X) {
+        Kind::Vp8x
+    } else if has_tag(bytes, pos, TAG_ALPH) {
+        Kind::Alpha
+    } else if has_tag(bytes, pos, TAG_ICCP) {
+        Kind::Iccp
+    } else if has_tag(bytes, pos, TAG_ANIM) {
+        Kind::Anim
+    } else if has_tag(bytes, pos, TAG_ANMF) {
+        Kind::Anmf
+    } else {
+        Kind::Other
+    }
+}
+
+/// The chunk at `pos`, or `None` if it does not end at `stop` or before.
+#[total]
+fn read_chunk(bytes: &[u8], pos: usize, stop: usize) -> Option<Chunk>
+    requires room { (stop ≤ length bytes.now) × (length bytes.now < 2147483648) × (pos ≤ stop) }
+    ensures whole { specs.ReadsChunk bytes.now pos stop result }
+{
+    if stop - pos < CHUNK_HEADER_SIZE {
+        return None;
+    }
+    let size = get_le32(bytes, pos + 4) as usize;
+    let next = pos + CHUNK_HEADER_SIZE + size + size % 2;
+    if stop < next {
+        return None;
+    }
+    let payload = Span { offset: pos + CHUNK_HEADER_SIZE, size };
+    Some(Chunk { kind: kind_at(bytes, pos), payload, next })
+}
+
+#[total]
+fn stage_is_done(stage: Stage) -> bool
+    ensures yes { result ≡ true → stage ≡ types.Stage.Done }
+    ensures no_ { result ≡ false → stage ≢ types.Stage.Done }
+{
+    match stage {
+        Stage::Done => true,
+        _ => false,
+    }
+}
+
+/// `state` after a chunk that is not where it has to be.
+#[total]
+fn misplace(state: State) -> State
+    ensures marked { result.misplaced ≡ true }
+{
+    State {
+        extended: state.extended,
+        stage: state.stage,
+        alpha: state.alpha,
+        bitstream: state.bitstream,
+        lossy: state.lossy,
+        misplaced: true,
+    }
+}
+
+/// `state` once the image is known.
+#[total]
+fn with_image(state: State, alpha: Option<Span>, lossy: bool, payload: Span) -> State
+    ensures value { result ≡ specs.imaged state alpha lossy payload }
+{
+    State { extended: true, stage: Stage::Done, alpha, bitstream: payload, lossy, misplaced: state.misplaced }
+}
+
+/// `state` after the chunk of the image `payload`.
+#[total]
+fn image(state: State, lossy: bool, payload: Span) -> State
+    ensures sound { specs.Sound state (specs.image_tag lossy) payload result }
+    ensures complete { specs.Complete state (specs.image_tag lossy) payload result }
+{
+    if !state.extended {
+        return misplace(state);
+    }
+    match state.stage {
+        Stage::Start => with_image(state, None, lossy, payload),
+        Stage::Alpha => with_image(state, state.alpha, lossy, payload),
+        Stage::Done => misplace(state),
+    }
+}
+
+/// `state` after a chunk that may only come before the alpha and the image: 'ALPH' and 'ICCP'.
+#[total]
+fn early(state: State, is_alpha: bool, payload: Span) -> State
+    ensures sound { specs.Sound state (specs.early_tag is_alpha) payload result }
+    ensures complete { specs.Complete state (specs.early_tag is_alpha) payload result }
+{
+    if !state.extended {
+        return misplace(state);
+    }
+    match state.stage {
+        Stage::Start => {
+            if is_alpha {
+                State {
+                    extended: true,
+                    stage: Stage::Alpha,
+                    alpha: Some(payload),
+                    bitstream: state.bitstream,
+                    lossy: state.lossy,
+                    misplaced: state.misplaced,
+                }
+            } else {
+                state
+            }
+        }
+        _ => misplace(state),
+    }
+}
+
+/// `state` after a chunk of the kind `kind`, whose tag is `tag` (a ghost, in effect: only the contract uses it).
+#[total]
+fn advance(state: State, kind: Kind, tag: u32, payload: Span) -> State
+    requires kind { specs.KindIs kind tag }
+    ensures sound { specs.Sound state tag payload result }
+    ensures complete { specs.Complete state tag payload result }
+{
+    match kind {
+        Kind::Other => state,
+        // In an extended still image 'ANIM' is to be ignored, wherever it is.
+        Kind::Anim => {
+            if state.extended {
+                state
+            } else {
+                misplace(state)
+            }
+        }
+        Kind::Iccp => early(state, false, payload),
+        Kind::Alpha => early(state, true, payload),
+        Kind::Lossy => image(state, true, payload),
+        Kind::Lossless => image(state, false, payload),
+        Kind::Vp8x => misplace(state),
+        Kind::Anmf => misplace(state),
+    }
+}
+
+/// The 'VP8X' chunk is long enough, and the canvas has at most 2^32 - 1 pixels.
+#[total]
+fn vp8x_is_ok(bytes: &[u8], chunk: Span) -> bool
+    requires room { (chunk.offset + chunk.size ≤ length bytes.now) × (length bytes.now < 2147483648) }
+    ensures exact { (result ≡ true) ↔ specs.Vp8xFits bytes.now chunk }
+{
+    if chunk.size < VP8X_CHUNK_SIZE {
+        return false;
+    }
+    let width = 1 + get_le24(bytes, chunk.offset + 4) as u64;
+    let height = 1 + get_le24(bytes, chunk.offset + 7) as u64;
+    width * height <= 0xffff_ffff
+}
+
+/// Whether the 'VP8X' chunk says that the file is an animation.
+#[total]
+fn vp8x_is_animation(bytes: &[u8], chunk: Span) -> bool
+    ensures exact { result ≡ specs.animation_at bytes.now chunk.offset }
+{
+    (get_byte(bytes, chunk.offset) as u32) & ANIMATION_FLAG != 0
+}
+
+/// The byte at `at`, or 0 past the end.
+#[total]
+fn get_byte(bytes: &[u8], at: usize) -> u8
+    ensures exact { result ≡ specs.byte bytes.now at }
+{
+    if at < bytes.len() {
+        bytes[at]
+    } else {
+        0
+    }
+}
+
+/// A layout with nothing in it but what is wrong with the file.
+#[total]
+fn no_layout(warnings: Warnings) -> Layout
+    ensures same { result.warnings ≡ warnings }
+{
+    Layout { warnings, animation: false, alpha: None, bitstream: Span { offset: 0, size: 0 }, lossy: false }
+}
+
+/// Reads the chunk headers of a still image and holds them to the container grammar of the
+/// specification. There is no warning exactly if the file has the grammar's form, or says that it is an animation.
+#[total]
+pub fn check_layout(bytes: &[u8]) -> Layout
+    requires small { length bytes.now < 2147483648 }
+    ensures sound { specs.LayoutSound bytes.now result }
+    ensures complete { specs.LayoutComplete bytes.now result }
+{
+    let mut warnings = Warnings::none();
+    let len = bytes.len();
+    if len < RIFF_HEADER_SIZE || !has_tag(bytes, 0, TAG_RIFF) || !has_tag(bytes, 8, TAG_WEBP) {
+        warnings.riff_header = true;
+        return no_layout(warnings);
+    }
+    let riff_size = get_le32(bytes, 4) as usize;
+    if riff_size > len - 8 || riff_size < 4 {
+        warnings.riff_header = true;
+        return no_layout(warnings);
+    }
+    let stop = riff_size + 8;
+    let first = match read_chunk(bytes, RIFF_HEADER_SIZE, stop) {
+        None => {
+            warnings.broken_chunk = true;
+            return no_layout(warnings);
+        }
+        Some(chunk) => chunk,
+    };
+    let mut animation = false;
+    let nowhere = Span { offset: 0, size: 0 };
+    let mut state = match first.kind {
+        Kind::Vp8x => {
+            warnings.vp8x_header = !vp8x_is_ok(bytes, first.payload);
+            animation = vp8x_is_animation(bytes, first.payload);
+            State { extended: true, stage: Stage::Start, alpha: None, bitstream: nowhere, lossy: false, misplaced: false }
+        }
+        Kind::Lossy => {
+            State { extended: false, stage: Stage::Done, alpha: None, bitstream: first.payload, lossy: true, misplaced: false }
+        }
+        Kind::Lossless => {
+            State { extended: false, stage: Stage::Done, alpha: None, bitstream: first.payload, lossy: false, misplaced: false }
+        }
+        _ => {
+            // A file starts with 'VP8X' or with its image.
+            warnings.misplaced_chunk = true;
+            return no_layout(warnings);
+        }
+    };
+    let mut pos = first.next;
+    'chunks: while pos < stop {
+        match read_chunk(bytes, pos, stop) {
+            None => {
+                warnings.broken_chunk = true;
+                break;
+            }
+            Some(chunk) => {
+                state = advance(state, chunk.kind, get_le32(bytes, pos), chunk.payload);
+                pos = chunk.next;
+            }
+        }
+    }
+    warnings.misplaced_chunk = state.misplaced || !stage_is_done(state.stage);
+    Layout { warnings, animation, alpha: state.alpha, bitstream: state.bitstream, lossy: state.lossy }
+}
+
+/// Whether `size` is one byte and then one for each pixel. (A lossy image is at most 16383 pixels wide and high.)
+#[total]
+fn is_plane_size(size: usize, width: usize, height: usize) -> bool
+    ensures exact { result ≡ true → size ≡ 1 + width * height }
+{
+    width < 16384 && height < 16384 && size == 1 + width * height
+}
+
+/// Holds the image data to the two rules that libwebp does not: the size of uncompressed alpha data, and
+/// the reserved bits of a lossy image. `layout` has no warning, and the image was decoded: it has
+/// `width` times `height` pixels.
+#[total]
+fn check_image_data(bytes: &[u8], layout: &Layout, width: usize, height: usize) -> Warnings
+{
+    let mut warnings = layout.warnings;
+    if layout.lossy {
+        // The two bits are the first of the first partition, which starts after the ten bytes of the
+        // frame header. The boolean decoder gives a bit of probability 1/2 at its start as is.
+        if get_byte(bytes, layout.bitstream.offset.wrapping_add(10)) >= 64 {
+            warnings.reserved_bits = true;
+        }
+        // (An 'ALPH' chunk beside a lossless image is ignored.)
+        match layout.alpha {
+            None => {}
+            Some(alpha) => {
+                if get_byte(bytes, alpha.offset) % 4 == 0 && !is_plane_size(alpha.size, width, height) {
+                    warnings.alpha_size = true;
+                }
+            }
+        }
+    }
+    warnings
+}
+
+#[total]
+fn is_strict(mode: Decoding) -> bool {
+    match mode {
+        Decoding::Lenient => false,
+        Decoding::Strict => true,
+    }
+}
+
+/// Decodes a still WebP file. An animation gives `Error::Decode(UnsupportedFeature)`, or the error that
+/// libwebp has for it.
+#[total]
+pub fn decode_webp(bytes: &[u8], mode: Decoding) -> Result<Decoded, Error>
+    requires small { length bytes.now < 2147483648 }
+{
+    let layout = check_layout(bytes);
+    if is_strict(mode) && !layout.warnings.is_empty() && !layout.animation {
+        return Err(Error::NotConforming(layout.warnings));
+    }
+    let buffer = match webp_decode_rgba(bytes) {
+        Err(status) => {
+            return Err(Error::Decode(status));
+        }
+        Ok(buffer) => buffer,
+    };
+    if layout.animation {
+        // (Not reached: libwebp's status for an animation is an error.)
+        return Err(Error::Decode(VP8StatusCode::UnsupportedFeature));
+    }
+    let warnings = check_image_data(bytes, &layout, buffer.width, buffer.height);
+    if is_strict(mode) && !warnings.is_empty() {
+        return Err(Error::NotConforming(warnings));
+    }
+    let image = Image { width: buffer.width, height: buffer.height, rgba: buffer.rgba };
+    Ok(Decoded { image, warnings })
+}

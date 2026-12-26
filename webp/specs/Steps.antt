@@ -1,0 +1,303 @@
+-- One step of the walk (`Walk.antt`): what each kind of chunk does to what is still to come.
+from Rattle.webp.types use Kind, Span, Stage, State
+from Rattle.webp.specs.Walk use Ahead, AheadAt, Complete, KindIs, Sound, alpha_of, chunk_of, early_tag, image_tag
+from Rattle.webp_spec.specs.Bits use ALPH, ANIM, ANMF, ICCP, VP8, VP8L, VP8X
+from Rattle.webp_spec.specs.Container use Chunk, is_bitstream, is_recon, is_still_recon
+from Rattle.webp_spec.specs.Core use ForAll, filter, to_list
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, refl, true, ℕ, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from std.Bool use false≢true
+from std.List use cons-ne-nil, head-eq_of_cons-eq, tail-eq_of_cons-eq
+from std.Option use none-ne-some, some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- `filter`
+
+pub kept : (p : Chunk → Bool) (c : Chunk) (cs : List Chunk) → p c ≡ true → filter p (c ∷ cs) ≡ c ∷ filter p cs
+kept p c cs k = ap (λ t. cond t (c ∷ filter p cs) (filter p cs)) k
+
+pub dropped : (p : Chunk → Bool) (c : Chunk) (cs : List Chunk) → p c ≡ false → filter p (c ∷ cs) ≡ filter p cs
+dropped p c cs k = ap (λ t. cond t (c ∷ filter p cs) (filter p cs)) k
+
+first_kept : (p : Chunk → Bool) (c : Chunk) (cs : List Chunk) (x : Chunk) (xs : List Chunk) → p c ≡ true
+    → filter p (c ∷ cs) ≡ x ∷ xs → (c ≡ x) × (filter p cs ≡ xs)
+first_kept p c cs x xs k h =
+    let e : c ∷ filter p cs ≡ x ∷ xs = sym (kept p c cs k) ∙ h in
+    (head-eq_of_cons-eq e, tail-eq_of_cons-eq e)
+
+none_kept : (p : Chunk → Bool) (c : Chunk) (cs : List Chunk) → p c ≡ true → filter p (c ∷ cs) ≡ [] → ⊥
+none_kept p c cs k h = cons-ne-nil c (filter p cs) (sym (kept p c cs k) ∙ h)
+
+-- ---- Kinds of chunks
+
+pub image_kept : (l : Bool) (p : Span) → is_still_recon (chunk_of (image_tag l) p) ≡ true
+image_kept true p = refl
+image_kept false p = refl
+
+pub image_recon : (l : Bool) (p : Span) → is_recon (chunk_of (image_tag l) p) ≡ true
+image_recon true p = refl
+image_recon false p = refl
+
+pub image_is : (l : Bool) → is_bitstream (image_tag l) ≡ true
+image_is true = refl
+image_is false = refl
+
+early_kept : (a : Bool) (p : Span) → is_still_recon (chunk_of (early_tag a) p) ≡ true
+early_kept true p = refl
+early_kept false p = refl
+
+early_recon : (a : Bool) (p : Span) → is_recon (chunk_of (early_tag a) p) ≡ true
+early_recon true p = refl
+early_recon false p = refl
+
+early_not : (a : Bool) → is_bitstream (early_tag a) ≡ true → ⊥
+early_not true h = false≢true h
+early_not false h = false≢true h
+
+image_not_alph : (l : Bool) → image_tag l ≡ ALPH → ⊥
+image_not_alph true h = false≢true (ap (λ t. eqb t ALPH) h)
+image_not_alph false h = false≢true (ap (λ t. eqb t ALPH) h)
+
+image_not_iccp : (l : Bool) → image_tag l ≡ ICCP → ⊥
+image_not_iccp true h = false≢true (ap (λ t. eqb t ICCP) h)
+image_not_iccp false h = false≢true (ap (λ t. eqb t ICCP) h)
+
+-- ---- The first chunk that is kept before the alpha and the image
+
+abbrev pub FirstOf : Chunk → List Chunk → Option Chunk → Chunk → Type 0
+FirstOf c rest alph bits =
+    ((c.tag ≡ ICCP) × ((ys : List Chunk) × ForAll (λ c. c.tag ≡ ICCP) ys × (filter is_still_recon rest ≡ (ys ++ to_list alph) ++ (bits ∷ []))))
+    ⊎ (((c.tag ≡ ALPH) × (alph ≡ Some c) × (filter is_still_recon rest ≡ bits ∷ []))
+      ⊎ ((is_bitstream c.tag ≡ true) × (alph ≡ None) × (bits ≡ c) × (filter is_still_recon rest ≡ [])))
+
+first_of : (s : State) (c : Chunk) (rest : List Chunk) (alph : Option Chunk) (bits : Chunk) → is_still_recon c ≡ true
+    → AheadAt true Stage.Start s (c ∷ rest) alph bits → FirstOf c rest alph bits
+first_of s c rest alph bits k (iccps, eq, all, tag, bit) = go iccps alph eq all tag
+  where
+    go : (iccps : List Chunk) (alph : Option Chunk) → filter is_still_recon (c ∷ rest) ≡ (iccps ++ to_list alph) ++ (bits ∷ [])
+        → ForAll (λ c. c.tag ≡ ICCP) iccps → ((a : Chunk) → alph ≡ Some a → a.tag ≡ ALPH) → FirstOf c rest alph bits
+    go (y ∷ ys) a eq all tag =
+        let f = first_kept is_still_recon c rest y ((ys ++ to_list a) ++ (bits ∷ [])) k eq in
+        inl (ap (λ z. z.tag) f.0 ∙ all.0, (ys, all.1, f.1))
+    go [] (Some a) eq all tag =
+        let f = first_kept is_still_recon c rest a (bits ∷ []) k eq in
+        inr (inl (ap (λ z. z.tag) f.0 ∙ tag a refl, ap (λ z. Some z) (sym f.0), f.1))
+    go [] None eq all tag =
+        let f = first_kept is_still_recon c rest bits [] k eq in
+        inr (inr (ap (λ z. is_bitstream z.tag) f.0 ∙ bit, refl, sym f.0, f.1))
+
+-- ---- Chunks that are passed over
+
+abbrev pub Skips : Bool → Chunk → Type 0
+Skips e c = (e ≡ true → is_still_recon c ≡ false) × (e ≡ false → is_recon c ≡ false)
+
+pass_at : (e : Bool) (st : Stage) (s : State) (c : Chunk) (rest : List Chunk) (alph : Option Chunk) (bits : Chunk) → Skips e c
+    → AheadAt e st s rest alph bits → AheadAt e st s (c ∷ rest) alph bits
+pass_at true Stage.Start s c rest alph bits k (i, eq, f, g, b) = (i, dropped is_still_recon c rest (k.0 refl) ∙ eq, f, g, b)
+pass_at true Stage.Alpha s c rest alph bits k (a, eq, more) = (a, dropped is_still_recon c rest (k.0 refl) ∙ eq, more)
+pass_at true Stage.Done s c rest alph bits k (a, b, eq) = (a, b, dropped is_still_recon c rest (k.0 refl) ∙ eq)
+pass_at false Stage.Done s c rest alph bits k (a, b, eq) = (a, b, dropped is_recon c rest (k.1 refl) ∙ eq)
+pass_at false Stage.Start s c rest alph bits k h = h
+pass_at false Stage.Alpha s c rest alph bits k h = h
+
+back_at : (e : Bool) (st : Stage) (s : State) (c : Chunk) (rest : List Chunk) (alph : Option Chunk) (bits : Chunk) → Skips e c
+    → AheadAt e st s (c ∷ rest) alph bits → AheadAt e st s rest alph bits
+back_at true Stage.Start s c rest alph bits k (i, eq, f, g, b) = (i, sym (dropped is_still_recon c rest (k.0 refl)) ∙ eq, f, g, b)
+back_at true Stage.Alpha s c rest alph bits k (a, eq, more) = (a, sym (dropped is_still_recon c rest (k.0 refl)) ∙ eq, more)
+back_at true Stage.Done s c rest alph bits k (a, b, eq) = (a, b, sym (dropped is_still_recon c rest (k.0 refl)) ∙ eq)
+back_at false Stage.Done s c rest alph bits k (a, b, eq) = (a, b, sym (dropped is_recon c rest (k.1 refl)) ∙ eq)
+back_at false Stage.Start s c rest alph bits k h = h
+back_at false Stage.Alpha s c rest alph bits k h = h
+
+pub pass_sound : (s : State) (t : ℕ) (p : Span) → Skips s.extended (chunk_of t p) → Sound s t p s
+pass_sound s t p k ok =
+    (ok, refl, λ rest alph bits h. pass_at s.extended s.stage s (chunk_of t p) rest alph bits k h)
+
+pub pass_complete : (s : State) (t : ℕ) (p : Span) → Skips s.extended (chunk_of t p) → Complete s t p s
+pass_complete s t p k rest alph bits h =
+    (refl, refl, back_at s.extended s.stage s (chunk_of t p) rest alph bits k h)
+
+pub other_skips : (e : Bool) (t : ℕ) (p : Span) → KindIs Kind.Other t → Skips e (chunk_of t p)
+other_skips e t p k = (λ _. grind, λ _. grind)
+
+pub anim_skips : (e : Bool) (t : ℕ) (p : Span) → e ≡ true → t ≡ ANIM → Skips e (chunk_of t p)
+anim_skips e t p on k =
+    (λ _. ap (λ t. is_still_recon (chunk_of t p)) k, λ off. absurd (false≢true (sym off ∙ on)))
+
+-- ---- Chunks that are out of place
+
+at_of : (s : State) (e : Bool) (st : Stage) (l : List Chunk) (alph : Option Chunk) (bits : Chunk) → s.extended ≡ e → s.stage ≡ st
+    → Ahead s l alph bits → AheadAt e st s l alph bits
+at_of s e st l alph bits on at h =
+    subst (λ x. AheadAt e x s l alph bits) at (subst (λ x. AheadAt x s.stage s l alph bits) on h)
+
+of_at : (s : State) (e : Bool) (st : Stage) (l : List Chunk) (alph : Option Chunk) (bits : Chunk) → s.extended ≡ e → s.stage ≡ st
+    → AheadAt e st s l alph bits → Ahead s l alph bits
+of_at s e st l alph bits on at h =
+    subst (λ x. AheadAt x s.stage s l alph bits) (sym on) (subst (λ x. AheadAt e x s l alph bits) (sym at) h)
+
+pub wrong_sound : (s : State) (t : ℕ) (p : Span) (s' : State) → s'.misplaced ≡ true → Sound s t p s'
+wrong_sound s t p s' bad ok = absurd (false≢true (sym ok ∙ bad))
+
+abbrev pub Stuck : State → ℕ → Span → Type 0
+Stuck s t p = (rest : List Chunk) (alph : Option Chunk) (bits : Chunk) → Ahead s (chunk_of t p ∷ rest) alph bits → ⊥
+
+pub stuck_complete : (s : State) (t : ℕ) (p : Span) (s' : State) → Stuck s t p → Complete s t p s'
+stuck_complete s t p s' never rest alph bits h = absurd (never rest alph bits h)
+
+-- A chunk for reconstruction after the image of a simple file.
+pub stuck_simple : (s : State) (t : ℕ) (p : Span) → s.extended ≡ false → is_recon (chunk_of t p) ≡ true → Stuck s t p
+stuck_simple s t p off k rest alph bits h =
+    at s.stage (subst (λ e. AheadAt e s.stage s (chunk_of t p ∷ rest) alph bits) off h)
+  where
+    at : (st : Stage) → AheadAt false st s (chunk_of t p ∷ rest) alph bits → ⊥
+    at Stage.Start h = h
+    at Stage.Alpha h = h
+    at Stage.Done h = none_kept is_recon (chunk_of t p) rest k h.2
+
+-- One after the image of an extended file.
+stuck_done : (s : State) (t : ℕ) (p : Span) → s.extended ≡ true → s.stage ≡ Stage.Done → is_still_recon (chunk_of t p) ≡ true
+    → Stuck s t p
+stuck_done s t p on done k rest alph bits h =
+    let a = at_of s true _ (chunk_of t p ∷ rest) alph bits on done h in
+    none_kept is_still_recon (chunk_of t p) rest k a.2
+
+-- One after the alpha chunk that is not the image.
+stuck_alpha : (s : State) (t : ℕ) (p : Span) → s.extended ≡ true → s.stage ≡ Stage.Alpha → is_still_recon (chunk_of t p) ≡ true
+    → (is_bitstream t ≡ true → ⊥) → Stuck s t p
+stuck_alpha s t p on at k never rest alph bits h =
+    let a = at_of s true _ (chunk_of t p ∷ rest) alph bits on at h in
+    let f = first_kept is_still_recon (chunk_of t p) rest bits [] k a.1 in
+    never (ap (λ z. is_bitstream z.tag) f.0 ∙ a.2)
+
+-- 'VP8X' and 'ANMF' have no place in a still image.
+pub stuck_foreign : (s : State) (t : ℕ) (p : Span) → (t ≡ VP8X) ⊎ (t ≡ ANMF) → Stuck s t p
+stuck_foreign s t p k rest alph bits h = by_extended s.extended refl
+  where
+    c : Chunk
+    c = chunk_of t p
+    recon : is_recon c ≡ true
+    recon = elim k [ inl e ↦ ap (λ t. is_recon (chunk_of t p)) e | inr e ↦ ap (λ t. is_recon (chunk_of t p)) e ]
+    still : is_still_recon c ≡ true
+    still = elim k [ inl e ↦ ap (λ t. is_still_recon (chunk_of t p)) e | inr e ↦ ap (λ t. is_still_recon (chunk_of t p)) e ]
+    not_bits : is_bitstream t ≡ true → ⊥
+    not_bits b = elim k [ inl e ↦ false≢true (sym (ap is_bitstream e) ∙ b) | inr e ↦ false≢true (sym (ap is_bitstream e) ∙ b) ]
+    not_iccp : t ≡ ICCP → ⊥
+    not_iccp b = elim k [ inl e ↦ false≢true (ap (λ t. eqb t ICCP) (sym e ∙ b)) | inr e ↦ false≢true (ap (λ t. eqb t ICCP) (sym e ∙ b)) ]
+    not_alph : t ≡ ALPH → ⊥
+    not_alph b = elim k [ inl e ↦ false≢true (ap (λ t. eqb t ALPH) (sym e ∙ b)) | inr e ↦ false≢true (ap (λ t. eqb t ALPH) (sym e ∙ b)) ]
+    by_stage : (st : Stage) → s.stage ≡ st → s.extended ≡ true → ⊥
+    by_stage Stage.Start at on =
+        let a = at_of s true _ (c ∷ rest) alph bits on at h in
+        elim (first_of s c rest alph bits still a) [
+          inl w ↦ not_iccp w.0
+        | inr (inl w) ↦ not_alph w.0
+        | inr (inr w) ↦ not_bits w.0
+        ]
+    by_stage Stage.Alpha at on = stuck_alpha s t p on at still not_bits rest alph bits h
+    by_stage Stage.Done at on = stuck_done s t p on at still rest alph bits h
+    by_extended : (e : Bool) → s.extended ≡ e → ⊥
+    by_extended true on = by_stage s.stage refl on
+    by_extended false off = stuck_simple s t p off recon rest alph bits h
+
+-- ---- The image
+
+-- The state after the image `p`.
+abbrev pub imaged : State → Option Span → Bool → Span → State
+imaged s a l p =
+    record { extended = true; stage = Stage.Done; alpha = a; bitstream = p; lossy = l; misplaced = s.misplaced }
+
+pub image_start_sound : (s : State) (l : Bool) (p : Span) → s.extended ≡ true → s.stage ≡ Stage.Start
+    → Sound s (image_tag l) p (imaged s None l p)
+image_start_sound s l p on at ok = (ok, sym on, λ rest alph bits h.
+    let c = chunk_of (image_tag l) p in
+    of_at s true Stage.Start (c ∷ rest) alph bits on at
+      ( []
+      , kept is_still_recon c rest (image_kept l p) ∙ ap (λ r. c ∷ r) h.2
+        ∙ sym (ap (λ a. to_list a ++ (bits ∷ [])) h.0 ∙ ap (λ b. b ∷ []) h.1)
+      , tt
+      , λ a e. absurd (none-ne-some a (sym h.0 ∙ e))
+      , ap (λ b. is_bitstream b.tag) h.1 ∙ image_is l ))
+
+pub image_alpha_sound : (s : State) (l : Bool) (p : Span) → s.extended ≡ true → s.stage ≡ Stage.Alpha
+    → Sound s (image_tag l) p (imaged s s.alpha l p)
+image_alpha_sound s l p on at ok = (ok, sym on, λ rest alph bits h.
+    let c = chunk_of (image_tag l) p in
+    of_at s true Stage.Alpha (c ∷ rest) alph bits on at
+      ( h.0
+      , kept is_still_recon c rest (image_kept l p) ∙ ap (λ r. c ∷ r) h.2 ∙ sym (ap (λ b. b ∷ []) h.1)
+      , ap (λ b. is_bitstream b.tag) h.1 ∙ image_is l ))
+
+pub image_start_complete : (s : State) (l : Bool) (p : Span) → s.extended ≡ true → s.stage ≡ Stage.Start
+    → Complete s (image_tag l) p (imaged s None l p)
+image_start_complete s l p on at rest alph bits h =
+    (refl, sym on,
+      elim (first_of s (chunk_of (image_tag l) p) rest alph bits (image_kept l p) (at_of s true _ _ alph bits on at h)) [
+        inl w ↦ absurd (image_not_iccp l w.0)
+      | inr (inl w) ↦ absurd (image_not_alph l w.0)
+      | inr (inr w) ↦ (w.1, w.2, w.3)
+      ])
+
+pub image_alpha_complete : (s : State) (l : Bool) (p : Span) → s.extended ≡ true → s.stage ≡ Stage.Alpha
+    → Complete s (image_tag l) p (imaged s s.alpha l p)
+image_alpha_complete s l p on at rest alph bits h =
+    let a = at_of s true Stage.Alpha _ alph bits on at h in
+    let f = first_kept is_still_recon (chunk_of (image_tag l) p) rest bits [] (image_kept l p) a.1 in
+    (refl, sym on, (a.0, sym f.0, f.1))
+
+pub image_stuck : (s : State) (l : Bool) (p : Span) → s.extended ≡ true → s.stage ≡ Stage.Done → Stuck s (image_tag l) p
+image_stuck s l p on at = stuck_done s (image_tag l) p on at (image_kept l p)
+
+-- ---- The alpha chunk and color profiles
+
+pub early_stuck : (s : State) (a : Bool) (p : Span) → s.extended ≡ true → (s.stage ≡ Stage.Alpha) ⊎ (s.stage ≡ Stage.Done)
+    → Stuck s (early_tag a) p
+early_stuck s a p on late = elim late [
+      inl at ↦ stuck_alpha s (early_tag a) p on at (early_kept a p) (early_not a)
+    | inr at ↦ stuck_done s (early_tag a) p on at (early_kept a p)
+    ]
+
+pub early_simple : (s : State) (a : Bool) (p : Span) → s.extended ≡ false → Stuck s (early_tag a) p
+early_simple s a p off = stuck_simple s (early_tag a) p off (early_recon a p)
+
+-- The state after the alpha chunk `p`.
+abbrev pub alphaed : State → Span → State
+alphaed s p =
+    record { extended = true; stage = Stage.Alpha; alpha = Some p; bitstream = s.bitstream; lossy = s.lossy; misplaced = s.misplaced }
+
+pub alpha_sound : (s : State) (p : Span) → s.extended ≡ true → s.stage ≡ Stage.Start → Sound s ALPH p (alphaed s p)
+alpha_sound s p on at ok = (ok, sym on, λ rest alph bits h.
+    let c = chunk_of ALPH p in
+    of_at s true Stage.Start (c ∷ rest) alph bits on at
+      ( []
+      , kept is_still_recon c rest refl ∙ ap (λ r. c ∷ r) h.1 ∙ sym (ap (λ a. to_list a ++ (bits ∷ [])) h.0)
+      , tt
+      , λ a e. sym (ap (λ z. z.tag) (some-injective _ _ (sym h.0 ∙ e)))
+      , h.2 ))
+
+pub alpha_complete : (s : State) (p : Span) → s.extended ≡ true → s.stage ≡ Stage.Start → Complete s ALPH p (alphaed s p)
+alpha_complete s p on at rest alph bits h =
+    let a = at_of s true Stage.Start _ alph bits on at h in
+    (refl, sym on,
+      elim (first_of s (chunk_of ALPH p) rest alph bits refl a) [
+        inl w ↦ absurd (false≢true (ap (λ t. eqb t ICCP) w.0))
+      | inr (inl w) ↦ (w.1, w.2, a.4)
+      | inr (inr w) ↦ absurd (early_not true w.0)
+      ])
+
+pub iccp_sound : (s : State) (p : Span) → s.extended ≡ true → s.stage ≡ Stage.Start → Sound s ICCP p s
+iccp_sound s p on at ok = (ok, refl, λ rest alph bits h.
+    let c = chunk_of ICCP p in
+    let a = at_of s true Stage.Start rest alph bits on at h in
+    of_at s true Stage.Start (c ∷ rest) alph bits on at
+      (c ∷ a.0, kept is_still_recon c rest refl ∙ ap (λ r. c ∷ r) a.1, (refl, a.2), a.3, a.4))
+
+pub iccp_complete : (s : State) (p : Span) → s.extended ≡ true → s.stage ≡ Stage.Start → Complete s ICCP p s
+iccp_complete s p on at rest alph bits h =
+    let a = at_of s true Stage.Start _ alph bits on at h in
+    (refl, refl,
+      elim (first_of s (chunk_of ICCP p) rest alph bits refl a) [
+        inl w ↦ of_at s true Stage.Start rest alph bits on at (w.1.0, w.1.2, w.1.1, a.3, a.4)
+      | inr (inl w) ↦ absurd (false≢true (ap (λ t. eqb t ALPH) w.0))
+      | inr (inr w) ↦ absurd (early_not false w.0)
+      ])
