@@ -1,0 +1,139 @@
+-- **A still image given in pieces is the one decoded at once**: the incremental decoder on any still that the specification
+-- decodes and `webp_decode_rgba` decodes, lossless or lossy. PiecesLossless.antt and PiecesLossy.antt have the two halves.
+
+from Rattle.dec_common.types use VP8StatusCode, WebPDecBuffer
+from Rattle.dec_webp.types use idec_dec-DecState as DecState, idec_dec-WebPIDecoder as WebPIDecoder
+from Rattle.dec_webp.specs.Calls use picture
+from Rattle.dec_webp.specs.Features use still_bits
+from Rattle.dec_webp.specs.Image use lossless_image, lossy_image
+from Rattle.dec_webp.specs.Opening use FitsCanvas
+from Rattle.dec_webp.specs.PiecesLossless use Appends, AsNew, LessFile, Run, RunUp, Updates, joined, picture_of, pieces_picture, updates_picture
+from Rattle.dec_webp.specs.PiecesLossy use
+    AsNewLossy, LossFile, LossyAppends, LossyPieces, LossyRunUp, LossyUpdates, loss_picture, lossy_pieces, lossy_updates
+from Rattle.dec_webp.specs.StillFile use DecodesRgba
+from Rattle.dec_webp.specs.StillPixels use LossyPasses, plane_from, rgba_buffer, rgba_shown, still_is, tag_is, tag_less
+from Rattle.utils_vp8l.specs.Part use Begins
+from Rattle.webp_lemmas.specs.BitLaws use Bytes
+from Rattle.webp_spec.specs.AnimQuirks use Quirks as AnimQuirks
+from Rattle.webp_spec.specs.Bits use VP8L
+from Rattle.webp_spec.specs.Container use Chunk, Demux, Layout, VP8XInfo
+from Rattle.webp_spec.specs.Decode use Output, argb_to_rgba, payload
+from Rattle.webp_spec.specs.DecodeQuirks use decode_layout_with
+from Rattle.webp_spec_vp8.specs.Quirks use libwebp_quirks, lossy_with
+from RattleGenerated.Prelude use
+    Bool, List, Ok, Option, Result, Some, [], eqb, false, inl, inr, length, refl, true, ℕ, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.webp_spec_vp8.specs.BoolDecoder use byte_at
+from native.List use get_elem?-eq-get_or
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The calls of `webp_i_append`, each known by its two clauses.
+abbrev pub Appended : WebPIDecoder → List (List ℕ) → WebPIDecoder → Type 0
+Appended i [] i' = i ≡ i'
+Appended i (p ∷ ps) i' =
+    (j : WebPIDecoder) × (r : VP8StatusCode) × Appends i j p r × LossyAppends i j p r × Appended j ps i'
+
+appended_less : (ps : List (List ℕ)) (i i' : WebPIDecoder) → Appended i ps i' → Run i ps i'
+appended_less [] i i' run = run
+appended_less (p ∷ ps) i i' run = (run.0, run.1, run.2, appended_less ps run.0 i' run.4)
+
+appended_lossy : (ps : List (List ℕ)) (i i' : WebPIDecoder) → Appended i ps i' → LossyPieces i ps i'
+appended_lossy [] i i' run = run
+appended_lossy (p ∷ ps) i i' run = (run.0, run.1, run.3, appended_lossy ps run.0 i' run.4)
+
+-- The calls of `webp_i_update`, each with a longer first part of the file `F`; the last one has `last` bytes.
+abbrev pub Updated : List ℕ → WebPIDecoder → (n : ℕ) → List (List ℕ) → WebPIDecoder → (last : ℕ) → Type 0
+Updated F i n [] i' last = (i ≡ i') × (n ≡ last)
+Updated F i n (p ∷ ps) i' last =
+    (j : WebPIDecoder) × (r : VP8StatusCode) × Updates i j p r × LossyUpdates i j p r × (n ≤ length p) × Begins p F
+    × Updated F j (length p) ps i' last
+
+updated_less : (F : List ℕ) (ps : List (List ℕ)) (n last : ℕ) (i i' : WebPIDecoder) → Updated F i n ps i' last → RunUp F i n ps i' last
+updated_less F [] n last i i' run = run
+updated_less F (p ∷ ps) n last i i' run = (run.0, run.1, run.2, run.4, run.5, updated_less F ps (length p) last run.0 i' run.6)
+
+updated_lossy : (F : List ℕ) (ps : List (List ℕ)) (n last : ℕ) (i i' : WebPIDecoder) → Updated F i n ps i' last
+    → LossyRunUp F i n ps i' last
+updated_lossy F [] n last i i' run = run
+updated_lossy F (p ∷ ps) n last i i' run = (run.0, run.1, run.3, run.4, run.5, updated_lossy F ps (length p) last run.0 i' run.6)
+
+two : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+two true = inl refl
+two false = inr refl
+
+-- The same said of places, as the lossy decoder has it.
+all_bytes : (P : List ℕ) → Bytes P → (i : ℕ) → i < length P → byte_at P i < 256
+all_bytes P b i lt = b i (byte_at P i) (get_elem?-eq-get_or P 0 lt)
+
+-- What both ways of giving the file end with, from the two halves.
+ends_same : (F : List ℕ) (q : AnimQuirks) (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk) (out : Output)
+    → Demux F (Layout.still vp8x alph bits)
+    → decode_layout_with q (lossy_with libwebp_quirks) F (Layout.still vp8x alph bits) ≡ Some out → LossyPasses F alph bits
+    → Bytes (payload F bits) → length F < 2147483648
+    → (result : Result WebPDecBuffer VP8StatusCode) → DecodesRgba F result → (i' : WebPIDecoder)
+    → ((img : _) → LessFile F vp8x alph bits img → (i'.state ≡ DecState.Done) × (i'.params.output ≡ picture_of img))
+    → ((f : _) (plane : _) → LossFile F vp8x alph bits f plane → (i'.state ≡ DecState.Done) × (i'.params.output ≡ loss_picture f plane))
+    → (i'.state ≡ DecState.Done) × (result ≡ Ok i'.params.output)
+ends_same F q vp8x alph bits out dm h passes bytes small result one i' less lossy =
+    let tag = (still_bits dm).0 in
+    let s = still_is q libwebp_quirks F vp8x alph bits out tag h in
+    let img = s.0.0 in
+    let w_is = s.0.2 in
+    let h_is = s.0.3 in
+    let shown = rgba_shown F result one q vp8x alph bits out dm h passes in
+    let buffer : (w' h' : ℕ) (l : List ℕ) → out.width ≡ w' → out.height ≡ h' → shown.0 ≡ l
+            → rgba_buffer out.width out.height shown.0 ≡ rgba_buffer w' h' l =
+        λ w' h' l a b c. grind (a, b, c) in
+    let one_frame : (l : List ℕ) → out.frames ≡ [ (0, l) ] → shown.0 ≡ l =
+        λ l e. grind (sym shown.1 ∙ e) in
+    elim (two (eqb bits.tag VP8L)) [
+      inl yes_ ↦
+        (let i = lossless_image libwebp_quirks F alph bits img yes_ s.0.1 in
+         let wi = w_is ∙ i.2 in
+         let hi = h_is ∙ i.3 in
+         let fits : FitsCanvas vp8x i.0.width i.0.height =
+             subst (λ w. FitsCanvas vp8x w i.0.height) wi (subst (λ h. FitsCanvas vp8x out.width h) hi s.1) in
+         let D = less i.0 (dm, tag_less bits.tag yes_, fits, (bytes, i.1), small) in
+         let same = one_frame (argb_to_rgba i.0.pixels) (s.0.4 ∙ ap (λ l. [ (0, l) ]) i.4) in
+         (D.0, shown.2 ∙ ap (λ b. Ok b) (buffer i.0.width i.0.height (argb_to_rgba i.0.pixels) wi hi same ∙ sym D.1)))
+    | inr no_ ↦
+        (let i = lossy_image libwebp_quirks F alph bits img no_ s.0.1 in
+         let f = i.0 in
+         let plane = i.1 in
+         let ask = passes no_ in
+         let wi = w_is ∙ i.4 in
+         let hi = h_is ∙ i.5 in
+         let fits : FitsCanvas vp8x f.width f.height =
+             subst (λ w. FitsCanvas vp8x w f.height) wi (subst (λ h. FitsCanvas vp8x out.width h) hi s.1) in
+         let D = lossy f plane
+             (dm, tag_is bits.tag tag no_, fits, (all_bytes (payload F bits) bytes, i.2, plane_from F alph f plane i.3, ask.0, ask.1), small) in
+         let same = one_frame (picture f plane) (s.0.4 ∙ ap (λ l. [ (0, l) ]) i.6) in
+         (D.0, shown.2 ∙ ap (λ b. Ok b) (buffer f.width f.height (picture f plane) wi hi same ∙ sym D.1)))
+    ]
+
+-- **The theorem.** `F` is a still image file under 2 GiB that the specification decodes (in libwebp mode), with
+-- `LossyPasses` if it is lossy: the conditions of `rgba_shown`. However `F` is cut, a new decoder that is given the pieces with
+-- `webp_i_append` is done after the last one, and `webp_decode_rgba` returns for `F` what it holds.
+pub still_pieces : (F : List ℕ) (q : AnimQuirks) (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk) (out : Output)
+    → Demux F (Layout.still vp8x alph bits)
+    → decode_layout_with q (lossy_with libwebp_quirks) F (Layout.still vp8x alph bits) ≡ Some out → LossyPasses F alph bits
+    → Bytes (payload F bits) → length F < 2147483648
+    → (result : Result WebPDecBuffer VP8StatusCode) → DecodesRgba F result
+    → (ps : List (List ℕ)) (i i' : WebPIDecoder) → AsNewLossy i → Appended i ps i' → joined ps ≡ F
+    → (i'.state ≡ DecState.Done) × (result ≡ Ok i'.params.output)
+still_pieces F q vp8x alph bits out dm h passes bytes small result one ps i i' new run all =
+    ends_same F q vp8x alph bits out dm h passes bytes small result one i'
+      (λ img L. pieces_picture F vp8x alph bits img L ps i i' new.0 (appended_less ps i i' run) all)
+      (λ f plane L. lossy_pieces F vp8x alph bits f plane L ps i i' new (appended_lossy ps i i' run) all)
+
+-- The same for `webp_i_update`.
+pub still_updates : (F : List ℕ) (q : AnimQuirks) (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk) (out : Output)
+    → Demux F (Layout.still vp8x alph bits)
+    → decode_layout_with q (lossy_with libwebp_quirks) F (Layout.still vp8x alph bits) ≡ Some out → LossyPasses F alph bits
+    → Bytes (payload F bits) → length F < 2147483648
+    → (result : Result WebPDecBuffer VP8StatusCode) → DecodesRgba F result
+    → (ps : List (List ℕ)) (i i' : WebPIDecoder) → AsNewLossy i → Updated F i 0 ps i' (length F)
+    → (i'.state ≡ DecState.Done) × (result ≡ Ok i'.params.output)
+still_updates F q vp8x alph bits out dm h passes bytes small result one ps i i' new run =
+    ends_same F q vp8x alph bits out dm h passes bytes small result one i'
+      (λ img L. updates_picture F vp8x alph bits img L ps i i' new.0 (updated_less F ps 0 (length F) i i' run))
+      (λ f plane L. lossy_updates F vp8x alph bits f plane L ps i i' new (updated_lossy F ps 0 (length F) i i' run))
