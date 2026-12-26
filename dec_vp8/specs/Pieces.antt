@@ -1,0 +1,328 @@
+-- A frame that comes in pieces, for the caller of `vp8_begin`, `vp8_suspend`, `vp8_resume` and `vp8_decode_part`: what is
+-- held between two calls (`Dozes`) and during one (`Awake`), and that all the calls together are one call of
+-- `VP8Decode` on the whole frame.
+
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.dec_common.types use VP8Io, VP8StatusCode
+from Rattle.dec_vp8.specs.Carried use
+    Asleep, Begun, Carried, begun_front, carried_on, carried_woke, held_woke, piece_front, rest_front, wholes, wholes_last, wholes_piece, wholes_small
+from Rattle.dec_vp8.specs.Decode use DecodeRuns, SetsRel, TearsRel
+from Rattle.dec_vp8.specs.Enough use AtItsStart, just_started, not_too_much
+from Rattle.dec_vp8.specs.Filter use FreshDeltas
+from Rattle.dec_vp8.specs.FirstState use Begins, first_held, first_heads, first_stock, keeps_input, one_call, one_stop
+from Rattle.dec_vp8.specs.FrameRows use FrameStops
+from Rattle.dec_vp8.specs.HeaderPart use HeadsRead, height_on, width_on
+from Rattle.dec_vp8.specs.Headers use GetsHeaders, SizesRead
+from Rattle.dec_vp8.specs.Held use Held, PartEnds, Supplied
+from Rattle.dec_vp8.specs.Info use byte_is, height_of, width_of
+from Rattle.dec_vp8.specs.Lifted use over
+from Rattle.dec_vp8.specs.LiftedMb use Wholes, all_from, lift, over_all
+from Rattle.dec_vp8.specs.LoopRow use PutsRel
+from Rattle.dec_vp8.specs.NoPanic use Readable
+from Rattle.dec_vp8.specs.Partitions use Bytes, total
+from Rattle.dec_vp8.specs.Placed use Placed
+from Rattle.dec_vp8.specs.SafeAlphaRows use chunk_of
+from Rattle.dec_vp8.specs.SafePart use Reseated
+from Rattle.dec_vp8.specs.Woken use FitsIn, KeepsInput, KeepsReaders, Slept, Woke, piece, rest_of
+from Rattle.dec_vp8.types use vp8i_dec-VP8Decoder as VP8Decoder
+from Rattle.dec_vp8l.specs.SafeState use StateSafe
+from Rattle.utils_vp8.specs use Starts, gone
+from Rattle.utils_vp8.types use bit_reader_utils-VP8BitReader as VP8BitReader
+from Rattle.webp_spec_vp8.specs.BoolDecoder use byte_at as spec_byte
+from Rattle.webp_spec_vp8.specs.Dixie use Headers, decode_headers
+from Rattle.webp_spec_vp8.specs.BoolDecoder use spec_prims
+from Rattle.webp_lemmas.specs.BitLaws use Bytes as BitBytes
+from RattleOwnership.References use RefValue
+from native.List use drop-append_of_le, get_elem?, length-append, length-drop, length-eq-zero_iff
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, false, inl, inr, length, pos, refl, take, true, ℕ, ◌*◌, ◌/◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌⊎◌, ◌∷◌
+
+nothing : (l : List ℕ) → l ++ [] ≡ l
+nothing [] = refl
+nothing (x ∷ l) = ap (λ l. x ∷ l) (nothing l)
+
+-- The partitions of `W`, by the headers that `d` holds.
+abbrev pub fulls : List ℕ → VP8Decoder → Wholes
+fulls W d = wholes W d.frm_hdr.partition_length d.num_parts_minus_one
+
+abbrev pub tail_of : List ℕ → VP8Decoder → List ℕ
+tail_of dat d = rest_of (drop (10 + d.frm_hdr.partition_length) dat) d.num_parts_minus_one
+
+-- What a call is given of the frame `W`: a first part of it, or all.
+abbrev pub Handed : List ℕ → List ℕ → Bool → Type 0
+Handed t W more = ((more ≡ true) × Starts W t) ⊎ ((more ≡ false) × (t ≡ W))
+
+abbrev pub Alike : VP8Decoder → VP8Decoder → Type 0
+Alike d d1 = (d.frm_hdr ≡ d1.frm_hdr) × (d.num_parts_minus_one ≡ d1.num_parts_minus_one) × (d.alpha_data ≡ d1.alpha_data)
+
+-- Between two calls: `e` has the first `length dat` bytes behind it. `d1` is the decoder that `VP8GetHeaders` left, and
+-- `d3` the one before the first row.
+pub record Dozes {S : Type 0} (Puts : PutsRel S) (W : List ℕ) (d1 d3 : VP8Decoder) (io2 : VP8Io) (h2 : S) (e : VP8Decoder) (io : VP8Io)
+    (h : S) (modes n : ℕ) : Type 0 where
+  pub dat : List ℕ
+  pub starts : Starts W dat
+  pub len : length dat ≤ n
+  pub whole : ℕ
+  pub asleep : Asleep Puts W dat whole (lift (fulls W d1) d3) io2 h2 e io h modes
+  pub alike : Alike asleep.d d1
+  pub two : (starts.0 ≡ []) ⊎ (2 ≤ length (tail_of dat asleep.d))
+
+-- During a call that is given `t`.
+pub record Awake {S : Type 0} (Puts : PutsRel S) (W t : List ℕ) (more : Bool) (d1 d3 : VP8Decoder) (io2 : VP8Io) (h2 : S) (D : VP8Decoder)
+    (io : VP8Io) (h : S) (modes : ℕ) : Type 0 where
+  pub starts : Starts W t
+  pub carried : Carried t D
+  pub whole : ℕ
+  pub held : Held Puts (fulls W d1) whole (lift (fulls W d1) d3) io2 h2 D io h modes
+  pub supplied : Supplied (fulls W d1) whole D.num_parts_minus_one more
+  pub alike : Alike D d1
+  pub two : (starts.0 ≡ []) ⊎ (2 ≤ length (tail_of t D))
+
+fulls_same : (W : List ℕ) (d d1 : VP8Decoder) → Alike d d1 → fulls W d ≡ fulls W d1
+fulls_same W d d1 A = λ i. wholes W ((A.0 i).partition_length) (A.1 i)
+
+small_all : (W : List ℕ) (d1 : VP8Decoder) → Bytes W → (i : ℕ) → BitBytes (fulls W d1 i)
+small_all W d1 small i k x is =
+    omega (wholes_small W d1.frm_hdr.partition_length d1.num_parts_minus_one small i k (at_bound (fulls W d1 i) k is), byte_is (fulls W d1 i) k x is)
+
+-- How many partitions are there in full.
+sup : (W : List ℕ) (d1 : VP8Decoder) (last : ℕ) (more : Bool) → Bytes W → Supplied (fulls W d1) (cond more last (last + 1)) last more
+sup W d1 last true small = (small_all W d1 small, omega, (λ e. absurd (grind (e))))
+sup W d1 last false small = (small_all W d1 small, omega, (λ e. omega))
+
+room : (last : ℕ) (more : Bool) (q : List ℕ) → (more ≡ true) ⊎ (q ≡ []) → (cond more last (last + 1) ≤ last) ⊎ (q ≡ [])
+room last true q w = inl omega
+room last false q w = elim w [ inl e ↦ absurd (grind (e)) | inr n ↦ inr n ]
+
+-- ---- The first call
+
+-- Where the first partition's reader is.
+pub at_its_start : (dat q : List ℕ) (d : VP8Decoder) → 10 + d.frm_hdr.partition_length ≤ length dat
+    → Placed (drop (10 + d.frm_hdr.partition_length) dat) d.num_parts_minus_one d.parts → Readable d
+    → AtItsStart (over_all (fulls (dat ++ q) d) d.parts)
+at_its_start dat q d fits P ok br at_ some =
+    let n = d.frm_hdr.partition_length in
+    let last = d.num_parts_minus_one in
+    let a = drop (10 + n) dat in
+    let f = all_from (fulls (dat ++ q) d) d.parts 0 br at_ in
+    let b = f.0 in
+    let sound = ok.1 0 omega b f.1 in
+    let F_len : 1 ≤ length (fulls (dat ++ q) d 0) = omega (some, ap (λ (x : VP8BitReader). length x.buf.now) f.2) in
+    let ways : (0 < last) ⊎ (last ≡ 0) = omega in
+    let g : gone b ≤ℤ pos 8 =
+        elim ways [
+          inl lt ↦
+            let is : fulls (dat ++ q) d 0 ≡ piece a last 0 =
+                wholes_piece (dat ++ q) n last 0 lt ∙ ap (λ l. piece l last 0) (drop-append_of_le (10 + n) dat q fits)
+                ∙ piece_front a q last 0 P.0 lt in
+            just_started (piece a last 0) b (P.1 0 b lt f.1).1 (omega (F_len, ap (λ (l : List ℕ). length l) is)) sound
+        | inr z ↦
+            let L = rest_of a last in
+            let long : 1 ≤ length L = omega (P.0, length-drop (3 * last + total a last) a) in
+            just_started L b (P.2 b (ap (λ k. get_elem? d.parts k) z ∙ f.1)).1 long sound
+        ] in
+    subst (λ (x : VP8BitReader). gone x ≤ℤ pos 8) (sym f.2) g
+
+pub first_awake : {S : Type 0} (Sets : SetsRel S) (Puts : PutsRel S) (dat q : List ℕ) (H : Headers) (d1 d1' : VP8Decoder) (io1 io2 : VP8Io)
+    (h1 h2 : S) (more : Bool) → Bytes (dat ++ q) → HeadsRead (dat ++ q) H dat d1
+    → Placed (drop (10 + d1.frm_hdr.partition_length) dat) d1.num_parts_minus_one d1.parts → Readable d1 → Carried dat d1
+    → (more ≡ true) ⊎ (q ≡ []) → (q ≡ []) ⊎ (2 ≤ length (tail_of dat d1))
+    → (B : Begins Sets d1 d1' io1 io2 h1 h2) → KeepsReaders d1 d1'
+    → Awake Puts (dat ++ q) dat more d1 B.d3 io2 h2 d1' io2 h2 0
+first_awake {S} Sets Puts dat q H d1 d1' io1 io2 h1 h2 more small R P ok C all two B K =
+    let last = d1.num_parts_minus_one in
+    let stock = first_stock dat q H d1 small R P ok two (cond more last (last + 1)) (room last more q all) in
+    record {
+      starts = (q, refl);
+      carried = carried_on dat d1 d1' (keeps_input d1 d1' K) C;
+      whole = cond more last (last + 1);
+      held = first_held Sets Puts (fulls (dat ++ q) d1) (cond more last (last + 1)) d1 d1' io1 io2 h1 h2 B K stock;
+      supplied = subst (λ l. Supplied (fulls (dat ++ q) d1) (cond more last (last + 1)) l more) (sym K.2) (sup (dat ++ q) d1 last more small);
+      alike = (K.3, K.2, K.5);
+      two = elim two [
+          inl none ↦ inl none
+        | inr some ↦ inr (subst (λ l. 2 ≤ length l) (λ i. rest_of (drop (10 + (sym K.3 i).partition_length) dat) (sym K.2 i)) some)
+        ];
+    }
+
+-- ---- A later call
+
+-- `t` goes on where `dat` ends.
+goes_on : (W dat t : List ℕ) → Starts W dat → Starts W t → length dat ≤ length t → (r : List ℕ) × (dat ++ r ≡ t)
+goes_on W dat t A B le =
+    ( drop (length dat) t
+    , ap (λ l. l ++ drop (length dat) t)
+        (sym (take_front dat A.0) ∙ ap (λ l. take (length dat) l) (sym A.1 ∙ B.1) ∙ take_less t B.0 (length dat) le)
+      ∙ halves (length dat) t )
+  where
+    take_front : (a r : List ℕ) → take (length a) (a ++ r) ≡ a
+    take_front a r = native.List.take-append_of_le (length a) a r omega ∙ native.List.take_of_length-le a omega
+    take_less : (a r : List ℕ) (k : ℕ) → k ≤ length a → take k (a ++ r) ≡ take k a
+    take_less a r k h = native.List.take-append_of_le k a r h
+    halves : (k : ℕ) (l : List ℕ) → take k l ++ drop k l ≡ l
+    halves k l = native.List.take-append-drop k l
+
+mod _ {S : Type 0} (Puts : PutsRel S) (d1 d3 : VP8Decoder) (io2 : VP8Io) (h2 : S) (e : VP8Decoder) (io : VP8Io) (h : S) (modes : ℕ)
+      (a : Option (RefValue (List ℕ))) (D : VP8Decoder) (dat : List ℕ) (more : Bool) where
+
+  abbrev Wakes : List ℕ → List ℕ → List ℕ → Type 0
+  Wakes q' W t =
+      (whole : ℕ) (none : (q : List ℕ) × (W ≡ dat ++ q)) (A : Asleep Puts W dat whole (lift (fulls W d1) d3) io2 h2 e io h modes) → Alike A.d d1
+      → (none.0 ≡ []) ⊎ (2 ≤ length (tail_of dat A.d)) → Bytes W → (more ≡ true) ⊎ (q' ≡ []) → Reseated e D → Woke e D t (chunk_of a)
+      → D.alpha_data ≡ a → a ≡ d1.alpha_data → W ≡ t ++ q' → Awake Puts W t more d1 d3 io2 h2 D io h modes
+
+  wakes : (r q' : List ℕ) → Wakes q' ((dat ++ r) ++ q') (dat ++ r)
+  wakes r q' whole none A same two small all RD W_ al al1 split =
+      let d = A.d in
+      let C = A.carried in
+      let n = d.frm_hdr.partition_length in
+      let last = d.num_parts_minus_one in
+      let same_ : D.alpha_data ≡ d.alpha_data = al ∙ al1 ∙ sym same.2 in
+      let chunk_is : chunk_of a ≡ chunk_of d.alpha_data = ap chunk_of (al1 ∙ sym same.2) in
+      let to_d : (D.frm_hdr ≡ d.frm_hdr) × (D.num_parts_minus_one ≡ d.num_parts_minus_one) =
+          ( ap (λ (x : VP8Decoder). x.frm_hdr) RD.0 ∙ ap (λ (x : VP8Decoder). x.frm_hdr) A.reseated.0
+          , ap (λ (x : VP8Decoder). x.num_parts_minus_one) RD.0 ∙ ap (λ (x : VP8Decoder). x.num_parts_minus_one) A.reseated.0 ) in
+      let like : Alike D d1 = (to_d.0 ∙ same.0, to_d.1 ∙ same.1, al ∙ al1) in
+      let long : length (rest_of (drop (10 + n) dat ++ r) last) ≡ length (tail_of dat d) + length r =
+          ap (λ (l : List ℕ). length l) (rest_front (drop (10 + n) dat) r last C.begun) ∙ length-append (tail_of dat d) r in
+      let two' : (q' ≡ []) ⊎ (2 ≤ length (rest_of (drop (10 + n) dat ++ r) last)) =
+          elim two [
+            inl no_ ↦
+              inl ((length-eq-zero_iff q').0
+                (omega ( ap (λ (l : List ℕ). length l) (none.1 ∙ ap (λ l. dat ++ l) no_ ∙ nothing dat)
+                       , length-append (dat ++ r) q', length-append dat r )))
+          | inr some ↦ inr (omega (some, long))
+          ] in
+      let held = held_woke dat r d e D (chunk_of a) C A.slept A.reseated RD W_ A.safe A.max_ same_ chunk_is Puts q' whole (cond more last (last + 1))
+          (lift (fulls ((dat ++ r) ++ q') d1) d3) io2 h2 io h modes A.held (room last more q' all) two' in
+      record {
+        starts = (q', refl);
+        carried = carried_woke dat r d e D (chunk_of a) C A.slept A.reseated RD W_ A.safe A.max_ same_ chunk_is;
+        whole = cond more last (last + 1);
+        held = subst (λ G. Held Puts G (cond more last (last + 1)) (lift (fulls ((dat ++ r) ++ q') d1) d3) io2 h2 D io h modes)
+                 (fulls_same ((dat ++ r) ++ q') D d1 like) held;
+        supplied = subst (λ l. Supplied (fulls ((dat ++ r) ++ q') d1) (cond more last (last + 1)) l more) (sym to_d.1)
+                     (sup ((dat ++ r) ++ q') d1 last more small);
+        alike = like;
+        two = elim two' [
+            inl no_ ↦ inl no_
+          | inr some ↦
+              inr (subst (λ l. 2 ≤ length l)
+                (sym ((λ i. rest_of (drop (10 + (to_d.0 i).partition_length) (dat ++ r)) (to_d.1 i))
+                      ∙ ap (λ l. rest_of l last) (drop-append_of_le (10 + n) dat r C.head))) some)
+          ];
+      }
+
+  pub wakes_at : (W t r q' : List ℕ) → dat ++ r ≡ t → t ++ q' ≡ W → Wakes q' W t
+  wakes_at W t r q' t_is W_is =
+      subst (λ x. Wakes q' x t) W_is (subst (λ x. Wakes q' (x ++ q') x) t_is (wakes r q'))
+
+pub wake : {S : Type 0} (Puts : PutsRel S) (W t : List ℕ) (more : Bool) (d1 d3 : VP8Decoder) (io2 : VP8Io) (h2 : S) (e D : VP8Decoder)
+    (io : VP8Io) (h : S) (modes n : ℕ) (a : Option (RefValue (List ℕ))) → Bytes W → Dozes Puts W d1 d3 io2 h2 e io h modes n → n ≤ length t
+    → Handed t W more → Reseated e D → Woke e D t (chunk_of a) → D.alpha_data ≡ a → a ≡ d1.alpha_data
+    → Awake Puts W t more d1 d3 io2 h2 D io h modes
+wake Puts W t more d1 d3 io2 h2 e D io h modes n a small Z le given RD W_ al al1 =
+    let S' : Starts W t = elim given [ inl g ↦ g.1 | inr g ↦ ([], sym (nothing t ∙ g.1)) ] in
+    let all : (more ≡ true) ⊎ (S'.0 ≡ []) = elim given [ inl g ↦ inl g.0 | inr g ↦ inr (ends t W S'.0 S'.1 g.1) ] in
+    let r = goes_on W Z.dat t Z.starts S' (omega (Z.len, le)) in
+    wakes_at Puts d1 d3 io2 h2 e io h modes a D Z.dat more W t r.0 S'.0 r.1 (sym S'.1) Z.whole Z.starts Z.asleep Z.alike Z.two small all RD W_ al al1 S'.1
+  where
+    ends : (t W q : List ℕ) → W ≡ t ++ q → t ≡ W → q ≡ []
+    ends t W q e s = (length-eq-zero_iff q).0 (omega (ap (λ (l : List ℕ). length l) (s ∙ e), length-append t q))
+
+-- The sleeping decoder can be put over more input.
+pub dozes_fit : {S : Type 0} (Puts : PutsRel S) (W t : List ℕ) (d1 d3 : VP8Decoder) (io2 : VP8Io) (h2 : S) (e : VP8Decoder)
+    (io : VP8Io) (h : S) (modes n : ℕ) → Dozes Puts W d1 d3 io2 h2 e io h modes n → n ≤ length t → Starts W t → FitsIn t e
+dozes_fit Puts W t d1 d3 io2 h2 e io h modes n Z le B =
+    let r = goes_on W Z.dat t Z.starts B (omega (Z.len, le)) in
+    let d = Z.asleep.d in
+    let C = Z.asleep.carried in
+    let k = d.frm_hdr.partition_length in
+    let hdr : d.frm_hdr.partition_length ≡ e.frm_hdr.partition_length = sym (ap (λ (x : VP8Decoder). x.frm_hdr.partition_length) Z.asleep.reseated.0) in
+    let num : d.num_parts_minus_one ≡ e.num_parts_minus_one = sym (ap (λ (x : VP8Decoder). x.num_parts_minus_one) Z.asleep.reseated.0) in
+    let b : Begun (drop (10 + k) (Z.dat ++ r.0)) d.num_parts_minus_one =
+        subst (λ l. Begun l d.num_parts_minus_one) (sym (drop-append_of_le (10 + k) Z.dat r.0 C.head))
+          (begun_front (drop (10 + k) Z.dat) r.0 d.num_parts_minus_one C.begun) in
+    subst (λ l. FitsIn l e) r.1
+      ( omega (C.head, hdr, length-append Z.dat r.0)
+      , subst (λ k. 3 * e.num_parts_minus_one + total (drop (10 + k) (Z.dat ++ r.0)) e.num_parts_minus_one ≤ length (drop (10 + k) (Z.dat ++ r.0))) hdr
+          (subst (λ m. 3 * m + total (drop (10 + k) (Z.dat ++ r.0)) m ≤ length (drop (10 + k) (Z.dat ++ r.0))) num (omega (b))) )
+
+-- `vp8_decode_part` waits.
+pub went : {S : Type 0} (Puts : PutsRel S) (W t : List ℕ) (more : Bool) (d1 d3 : VP8Decoder) (io2 : VP8Io) (h2 : S) (D D' : VP8Decoder)
+    (io io' : VP8Io) (h h' : S) (modes modes' : ℕ) (A : Awake Puts W t more d1 d3 io2 h2 D io h modes) → KeepsInput D D'
+    → D'.alpha_data ≡ D.alpha_data → Held Puts (fulls W d1) A.whole (lift (fulls W d1) d3) io2 h2 D' io' h' modes'
+    → Awake Puts W t more d1 d3 io2 h2 D' io' h' modes'
+went Puts W t more d1 d3 io2 h2 D D' io io' h h' modes modes' A K al H =
+    record {
+      starts = A.starts; carried = carried_on t D D' K A.carried; whole = A.whole; held = H;
+      supplied = subst (λ l. Supplied (fulls W d1) A.whole l more) (sym K.3) A.supplied;
+      alike = (K.6 ∙ A.alike.0, K.3 ∙ A.alike.1, al ∙ A.alike.2);
+      two = elim A.two [
+          inl no_ ↦ inl no_
+        | inr some ↦ inr (subst (λ l. 2 ≤ length l) (λ i. rest_of (drop (10 + (sym K.6 i).partition_length) t) (sym K.3 i)) some)
+        ];
+    }
+
+-- `vp8_suspend`.
+pub doze : {S : Type 0} (Puts : PutsRel S) (W t : List ℕ) (more : Bool) (d1 d3 : VP8Decoder) (io2 : VP8Io) (h2 : S) (D e : VP8Decoder)
+    (io : VP8Io) (h : S) (modes : ℕ) → Awake Puts W t more d1 d3 io2 h2 D io h modes → Slept D e → Reseated D e → StateSafe D.alpha → Readable D
+    → Dozes Puts W d1 d3 io2 h2 e io h modes (length t)
+doze Puts W t more d1 d3 io2 h2 D e io h modes A E R safe ok =
+    record {
+      dat = t; starts = A.starts; len = omega; whole = A.whole;
+      asleep = record {
+        d = D; slept = E; reseated = R; safe = safe; max_ = ok.0.4; carried = A.carried;
+        held = subst (λ G. Held Puts G A.whole (lift (fulls W d1) d3) io2 h2 D io h modes) (sym (fulls_same W D d1 A.alike)) A.held; };
+      alike = A.alike; two = A.two;
+    }
+
+-- ---- The end
+
+-- All rows are out, or the decoder gives up: either way it is what one call of `VP8Decode` does. `d1` is the decoder
+-- after `VP8GetHeaders`, and its frame begins at its start.
+pub all_done : {S : Type 0} (Sets : SetsRel S) (Puts : PutsRel S) (Tears : TearsRel S) (W : List ℕ) (d1 d1' D' : VP8Decoder) (io1 io2 io' : VP8Io)
+    (h1 h2 h' h9 : S) (more : Bool) (whole modes' : ℕ) (r : VP8StatusCode) (B : Begins Sets d1 d1' io1 io2 h1 h2) → d1.ready ≡ true
+    → AtItsStart (over_all (fulls W d1) d1.parts) → KeepsReaders d1 d1'
+    → PartEnds Puts (fulls W d1) whole (lift (fulls W d1) B.d3) io2 h2 D' io' h' modes' more r → r ≢ VP8StatusCode.Suspended → Tears h' io' h9
+    → ((r ≡ VP8StatusCode.Ok) × DecodeRuns Sets Puts Tears (lift (fulls W d1) d1) io1 h1 h9 true)
+      ⊎ ((r ≢ VP8StatusCode.Ok) × DecodeRuns Sets Puts Tears (lift (fulls W d1) d1) io1 h1 h9 false)
+all_done Sets Puts Tears W d1 d1' D' io1 io2 io' h1 h2 h' h9 more whole modes' r B ready start K E goes torn =
+    elim (fine r) [
+      inl ok ↦ inl (ok, one_call Sets Puts Tears (fulls W d1) d1 d1' D' io1 io2 io' h1 h2 h' h9 B ready (E.done ok) torn)
+    | inr no_ ↦
+        let first : AtItsStart (lift (fulls W d1) B.d3).parts =
+            subst (λ (l : List VP8BitReader). AtItsStart (over_all (fulls W d1) l)) (sym K.1 ∙ ap (λ (x : VP8Decoder). x.parts) B.now) start in
+        elim (E.stops no_ goes) [
+          inl s ↦ inr (no_, one_stop Sets Puts Tears (fulls W d1) d1 d1' D' io1 io2 io' h1 h2 h' h9 B ready s torn)
+        | inr much ↦ absurd (not_too_much Puts (fulls W d1) whole (lift (fulls W d1) B.d3) io2 h2 first much.1)
+        ]
+    ]
+  where
+    fine : (r : VP8StatusCode) → (r ≡ VP8StatusCode.Ok) ⊎ (r ≢ VP8StatusCode.Ok)
+    fine VP8StatusCode.Ok = inl refl
+    fine VP8StatusCode.OutOfMemory = inr (λ e. grind (e))
+    fine VP8StatusCode.InvalidParam = inr (λ e. grind (e))
+    fine VP8StatusCode.BitstreamError = inr (λ e. grind (e))
+    fine VP8StatusCode.UnsupportedFeature = inr (λ e. grind (e))
+    fine VP8StatusCode.Suspended = inr (λ e. grind (e))
+    fine VP8StatusCode.UserAbort = inr (λ e. grind (e))
+    fine VP8StatusCode.NotEnoughData = inr (λ e. grind (e))
+
+-- The headers are those of the whole frame.
+pub gets_whole : (dat q : List ℕ) (H : Headers) (dz d1 : VP8Decoder) → (small : Bytes (dat ++ q)) → decode_headers spec_prims (dat ++ q) ≡ Some H
+    → HeadsRead (dat ++ q) H dat d1 → Placed (drop (10 + d1.frm_hdr.partition_length) dat) d1.num_parts_minus_one d1.parts → Readable d1
+    → (q ≡ []) ⊎ (2 ≤ length (tail_of dat d1)) → GetsHeaders dz (dat ++ q) (lift (fulls (dat ++ q) d1) d1) true
+gets_whole dat q H dz d1 small accepts R P ok two H' accepts' fresh =
+    let e : H ≡ H' = some-injective H H' (sym accepts ∙ accepts') in
+    let heads = first_heads dat q H d1 small R P ok two in
+    ( (λ open_. ((λ a b c. refl), (λ t. subst (λ X. Rattle.dec_vp8.specs.Headers.SameHeaders (dat ++ q) X (lift (fulls (dat ++ q) d1) d1)) e heads)))
+    , (λ some a b c shut. absurd (grind (shut, R.open_))) )
+
+pub sizes_whole : (dat q : List ℕ) (d1 : VP8Decoder) → 10 ≤ length dat → SizesRead dat d1 → SizesRead (dat ++ q) d1
+sizes_whole dat q d1 long s =
+    let w = width_on (dat ++ q) dat (q, refl) long in
+    let h = height_on (dat ++ q) dat (q, refl) long in
+    (s.0 ∙ w, s.1 ∙ h, s.2 ∙ ap (λ x. (x + 15) / 16) h, s.3 ∙ ap (λ x. (x + 15) / 16) w)
