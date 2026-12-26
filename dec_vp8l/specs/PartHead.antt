@@ -1,0 +1,151 @@
+-- `VP8LDecodeHeader` on a part of the data: where it succeeds, it leaves what the specification reads in the whole file
+-- (`Headed`, specs/Pieces.antt). The 40 bits of `ReadImageInfo` are in the first 8 bytes.
+
+from Rattle.dec_vp8l.specs.Header use InfoRead, header_read
+from Rattle.dec_vp8l.specs.Main use Task, header_as
+from Rattle.dec_vp8l.specs.Monad use rb_is
+from Rattle.dec_vp8l.specs.PartHeader use End, Part, mode_fresh
+from Rattle.dec_vp8l.specs.PartMode use Way
+from Rattle.dec_vp8l.specs.PartReader use Fresh as FreshTo, room_to
+from Rattle.dec_vp8l.specs.PartStream use StreamPart, seen
+from Rattle.dec_vp8l.specs.Pieces use Headed
+from Rattle.dec_vp8l.specs.Listed use ListHeld
+from Rattle.dec_vp8l.specs.Pixels use PlaceTo
+from Rattle.dec_vp8l.specs.Reader use ready_place, room_less
+from Rattle.dec_vp8l.specs.Stream use StreamDone, StreamGiven
+from Rattle.dec_vp8l.specs.Whole use Fresh, decode_parts
+from Rattle.dec_vp8l.types use vp8l_dec-VP8LDecodeState as DecodeState
+from Rattle.dec_vp8l.types use vp8l_dec-VP8LDecoder as Decoder
+from Rattle.utils_vp8l.specs.BitReader use Loaded, Started, position, ready_loaded, ready_room
+from Rattle.utils_vp8l.specs.Part use Begins, over, over_loaded, part_bits
+from Rattle.utils_vp8l.types use bit_reader_utils-VP8LBitReader as BitReader
+from Rattle.webp_lemmas.specs.BitLaws use Bytes
+from Rattle.webp_lemmas.specs.PrefixKeys use read_bits_val_lt
+from Rattle.webp_spec.specs.Bits use read_bits_val
+from Rattle.webp_spec.specs.Core use if◌then◌else◌
+from Rattle.webp_spec.specs.Lossless use
+    Image, M, Transform, and_then, apply_inverse_transforms, decode, decode_image_stream, pure, rb, read_header, spec_prims, throw_if,
+    ◌>>=◌, ◌>>◌
+from RattleGenerated.Prelude use
+    Bool, List, Option, Some, eqb, inl, inr, length, not, refl, true, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌, ⊤
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- The header in a part of the data
+
+rb_part : (t d : List ℕ) → Begins t d → 8 ≤ length t → (n at : ℕ) → at + n ≤ 64
+    → rb spec_prims t n at ≡ Some (read_bits_val d at n, at + n)
+rb_part t d B long n at inside =
+    rb_is t n at (omega (long, inside)) ∙ ap (λ x. Some (x, at + n)) (part_bits t d B n at (omega (long, inside)))
+
+abbrev after5 : (w h : ℕ) → Bool → ℕ → M (ℕ × ℕ × Bool)
+after5 w h a version = do
+  throw_if (not (eqb version 0))
+  pure (w, h, a)
+
+abbrev after4 : List ℕ → (w h : ℕ) → ℕ → M (ℕ × ℕ × Bool)
+after4 d w h a = do
+  version ← rb spec_prims d 3
+  after5 w h (eqb a 1) version
+
+abbrev after3 : List ℕ → ℕ → ℕ → M (ℕ × ℕ × Bool)
+after3 d w h_m1 = do
+  a ← rb spec_prims d 1
+  after4 d w (h_m1 + 1) a
+
+abbrev after2 : List ℕ → ℕ → M (ℕ × ℕ × Bool)
+after2 d w_m1 = do
+  h_m1 ← rb spec_prims d 14
+  after3 d (w_m1 + 1) h_m1
+
+abbrev after1 : List ℕ → ℕ → M (ℕ × ℕ × Bool)
+after1 d signature = do
+  throw_if (not (eqb signature 0x2f))
+  w_m1 ← rb spec_prims d 14
+  after2 d w_m1
+
+header_begins : (t d : List ℕ) → Begins t d → 8 ≤ length t → (r : (ℕ × ℕ × Bool) × ℕ)
+    → read_header spec_prims d 0 ≡ Some r → read_header spec_prims t 0 ≡ Some r
+unfolding read_header
+header_begins t d B long r given =
+    let H = header_read d 0 r given in
+    let w = read_bits_val d 8 14 in
+    let h = read_bits_val d 22 14 in
+    let a = read_bits_val d 36 1 in
+    let e1 : rb spec_prims t 8 0 ≡ Some (47, 8) = rb_part t d B long 8 0 omega ∙ ap (λ x. Some (x, 8)) H.1 in
+    let e2 : rb spec_prims t 14 8 ≡ Some (w, 22) = rb_part t d B long 14 8 omega in
+    let e3 : rb spec_prims t 14 22 ≡ Some (h, 36) = rb_part t d B long 14 22 omega in
+    let e4 : rb spec_prims t 1 36 ≡ Some (a, 37) = rb_part t d B long 1 36 omega in
+    let e5 : rb spec_prims t 3 37 ≡ Some (0, 40) = rb_part t d B long 3 37 omega ∙ ap (λ x. Some (x, 40)) H.5 in
+    ap (λ o. and_then o (after1 t)) e1
+    ∙ ap (λ o. and_then o (after2 t)) e2
+    ∙ ap (λ o. and_then o (after3 t (w + 1))) e3
+    ∙ ap (λ o. and_then o (after4 t (w + 1) (h + 1))) e4
+    ∙ ap (λ o. and_then o (after5 (w + 1) (h + 1) (eqb a 1))) e5
+    ∙ ap (λ x. Some ((x, h + 1, eqb a 1), 40)) (sym H.2)
+    ∙ ap (λ x. Some ((r.0.0, x, eqb a 1), 40)) (sym H.3)
+    ∙ ap (λ x. Some ((r.0.0, r.0.1, x), 40)) (sym H.4)
+    ∙ ap (λ x. Some (r.0, x)) (sym H.6)
+
+pub header_way : (t d : List ℕ) → Way t d → (r : (ℕ × ℕ × Bool) × ℕ)
+    → read_header spec_prims d 0 ≡ Some r → read_header spec_prims t 0 ≡ Some r
+header_way t d way r given =
+    elim way [
+      inl all ↦ subst (λ x. read_header spec_prims x 0 ≡ Some r) (sym all) given
+    | inr part ↦ header_begins t d part.0 part.1 r given
+    ]
+
+-- ---- `VP8LDecodeHeader`
+
+-- The clause `part`: `iw` and `ih` are the sizes handed on.
+abbrev pub HeaderPart : List ℕ → Decoder → Decoder → (iw ih : ℕ) → Bool → Type 0
+HeaderPart t old new iw ih result =
+    result ≡ true → (d : List ℕ) → Bytes d → Way t d → (img : Image) → decode d ≡ Some img → Fresh old
+    → (iw ≡ img.width) × (ih ≡ img.height) × (new.state ≡ DecodeState.ReadHdr)
+      × (S : Task) × (ts : List Transform) × (S.d ≡ d) × (S.h ≡ img.height)
+      × (img.pixels ≡ apply_inverse_transforms S.h ts S.R.0) × Headed S img.width ts new
+
+-- `B` is the decoder before the call of `DecodeImageStream`, `N` the one after it.
+pub header_part : (t d : List ℕ) (B N : Decoder) (b1 : BitReader) (w h : ℕ) (a res : Bool) (img : Image) → Bytes d → Way t d
+    → Started t b1 → InfoRead b1 B.br w h a res → Fresh B → decode d ≡ Some img → B.br.buf.now ≡ t
+    → N.br.buf.now ≡ B.br.buf.now → FreshTo (End B.br) N.br → StreamPart B w h N true
+    → (w ≡ img.width) × (h ≡ img.height) × (N.state ≡ DecodeState.ReadHdr)
+      × (S : Task) × (ts : List Transform) × (S.d ≡ d) × (S.h ≡ img.height)
+      × (img.pixels ≡ apply_inverse_transforms S.h ts S.R.0) × Headed S img.width ts N
+header_part t d B N b1 w h a res img bytes way started read fresh given buf kept end run =
+    let P = decode_parts d img given in
+    let R = P.2 in
+    let r : (ℕ × ℕ × Bool) × ℕ = ((img.width, img.height, P.0), P.1) in
+    let here : read_header spec_prims b1.buf.now (position b1) ≡ Some r =
+        ap (λ b. read_header spec_prims b (position b1)) started.2 ∙ ap (λ p. read_header spec_prims t p) started.1
+        ∙ header_way t d way r P.3 in
+    let got = read (ready_loaded b1 started.0) (room_less b1 56 8 (ready_room b1 started.0) omega) img.width img.height P.0 P.1 here in
+    let sizes = header_read d 0 r P.3 in
+    let wide : img.width ≤ 2 ^ 14 = omega (sizes.2, read_bits_val_lt d 14 8) in
+    let tall : img.height ≤ 2 ^ 14 = omega (sizes.3, read_bits_val_lt d 14 22) in
+    let way1 : Way B.br.buf.now d = subst (λ x. Way x d) (sym buf) way in
+    let way2 : Way N.br.buf.now d = subst (λ x. Way x d) (sym (kept ∙ buf)) way in
+    let place = ready_place B.br got.4 in
+    let loaded : Loaded (over B.br d) =
+        elim way1 [
+          inl all ↦ subst (λ x. Loaded (over B.br x)) all place.0
+        | inr part ↦ over_loaded B.br d part.0 part.1 place.0
+        ] in
+    let first : StreamGiven (End B.br) (seen B d) w h R =
+        ( (loaded, room_to B.br 1 place.1), fresh.1, fresh.2, fresh.3, omega (got.1, wide), fresh.4, fresh.5, fresh.6
+        , ap (λ x. decode_image_stream spec_prims d x h (position B.br)) got.1
+          ∙ ap (λ x. decode_image_stream spec_prims d img.width x (position B.br)) got.2
+          ∙ ap (λ p. decode_image_stream spec_prims d img.width img.height p) got.5 ∙ P.4 ) in
+    let D = run d ((bytes, way1, mode_fresh B.br.buf.now d N.br way1 end), inr refl) R first in
+    let S = D.1 in
+    let ts = D.2 in
+    let h_is : S.h ≡ img.height = D.4 ∙ got.2 in
+    let listed : ListHeld N.transforms S.h 0 ts img.width S.w =
+        subst (λ x. ListHeld N.transforms x 0 ts img.width S.w) (sym D.4)
+          (subst (λ x. ListHeld N.transforms h 0 ts x S.w) got.1 D.17) in
+    ( got.1, got.2, ap (λ x. x.state) D.21, S, ts, D.3, h_is
+    , sym P.5 ∙ D.18 ∙ ap (λ x. apply_inverse_transforms x ts S.R.0) (sym D.4)
+    , ( D.6, D.7 ∙ sym D.4, D.5, omega (sizes.2), wide, omega (h_is, tall)
+      , D.10, ap (λ x. x.last_row) D.21 ∙ fresh.0, ap (λ x. x.last_out_row) D.21 ∙ fresh.7
+      , header_as (S.e ≡ End B.br) ⊤ S N.hdr D.12 tt, D.13, D.14, D.16, listed, D.20
+      , subst (λ x. Bytes x) (sym D.3) bytes, subst (λ x. Way N.br.buf.now x) (sym D.3) way2
+      , End B.br, omega (ap (λ x. length x) kept), subst (λ x. PlaceTo (End B.br) (over N.br x)) (sym D.3) D.8 ) )

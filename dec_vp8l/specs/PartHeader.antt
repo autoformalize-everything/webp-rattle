@@ -1,0 +1,195 @@
+-- The header's readers on a part of the data: what each contract says where the reader has only the first bytes `t` of the
+-- file `d`. A call that succeeds without going past `t` did what the specification does on `d`.
+
+from Rattle.dec_vp8l.specs.Groups use CodesLoop, GroupsLoop, GroupsRead
+from Rattle.dec_vp8l.specs.Lengths use CodeAsked, CodeRead, LengthsLoop, LengthsRead, OrderLoop, Within
+from Rattle.dec_vp8l.specs.Tables use GroupsStored, SkipLoop, TablesLoop, TreesLoop
+from Rattle.utils_vp8l.types use huffman_utils-HTreeGroup as HTreeGroup, huffman_utils-HTreeRef as HTreeRef, huffman_utils-HuffmanTables as HuffmanTables
+from Rattle.dec_vp8l.specs.PartMode use Mode, ReadTells, ReadsTo, Way, mode_back, mode_read, reads_to
+from Rattle.dec_vp8l.specs.PartReader use Fresh
+from Rattle.utils_vp8l.specs.BitReader use Moved, Reads
+from Rattle.utils_vp8l.specs.Part use Full, Past, Spent, begins_length, over, spent_less
+from Rattle.utils_vp8l.types use bit_reader_utils-VP8LBitReader as BitReader
+from Rattle.webp_lemmas.specs.BitLaws use Bytes
+from Rattle.webp_spec.specs.Prefix use Code
+from RattleGenerated.Prelude use
+    Bool, List, Option, false, inl, inr, length, refl, true, ℕ, ℤ, ◌*◌, ◌+◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The end of the data that a reader has, in bits.
+abbrev pub End : BitReader → ℕ
+End br = 8 * length br.buf.now
+
+-- `d` is the file, and the reader `br` of a loop that began with `start` has not gone past what has come.
+abbrev pub Going : BitReader → BitReader → List ℕ → Type 0
+Going start br d = Bytes d × Way start.buf.now d × Mode start.buf.now d br
+
+-- The same for a call, which can be compared with the specification: it had all of the data, or it succeeded (`Ok`).
+abbrev pub Part : BitReader → BitReader → Type 0 → List ℕ → Type 0
+Part old new Ok d = Going old new d × ((old.buf.now ≡ d) ⊎ Ok)
+
+-- With all of the data.
+pub part_whole : (old new : BitReader) (Ok : Type 0) → Bytes old.buf.now → Part old new Ok old.buf.now
+part_whole old new Ok bytes = ((bytes, inl refl, inl refl), inl refl)
+
+-- The reader has not read past the end of its data, by more than it can hold.
+abbrev pub FreshIn : BitReader → BitReader → Type 0
+FreshIn old new = Fresh (8 * length old.buf.now) new
+
+-- What a call that succeeds and tests for the end leaves: it did not go past the data, and neither had the reader before it.
+abbrev pub StaysIn : BitReader → BitReader → Type 0
+StaysIn old new = (Past old → Past new) × Fresh (8 * length old.buf.now) new
+
+-- A contract on a part, for a reader that comes later in the same data `t`.
+pub part_at : (Ok : Type 0) (F : ℕ → List ℕ → Type 0) (old new : BitReader) (t d : List ℕ) → old.buf.now ≡ t
+    → ((z : List ℕ) → Part old new Ok z → F (End old) z) → Bytes d → Way t d → (t ≡ d) ⊎ Ok → Mode t d new → F (8 * length t) d
+part_at Ok F old new t d buf given bytes way told mode =
+    subst (λ x. F (8 * length x) d) buf
+      (given d ( (bytes, subst (λ x. Way x d) (sym buf) way, subst (λ x. Mode x d new) (sym buf) mode)
+               , subst (λ x. (x ≡ d) ⊎ Ok) (sym buf) told ))
+
+pub going_at : (F : ℕ → List ℕ → Type 0) (start br : BitReader) (t d : List ℕ) → start.buf.now ≡ t
+    → ((z : List ℕ) → Going start br z → F (End start) z) → Bytes d → Way t d → Mode t d br → F (8 * length t) d
+going_at F start br t d buf given bytes way mode =
+    subst (λ x. F (8 * length x) d) buf
+      (given d (bytes, subst (λ x. Way x d) (sym buf) way, subst (λ x. Mode x d br) (sym buf) mode))
+
+pub mode_fresh : (t d : List ℕ) (br : BitReader) → Way t d → Fresh (8 * length t) br → Mode t d br
+mode_fresh t d br way fresh = elim way [ inl whole ↦ inl whole | inr part ↦ inr (part.0, part.1, fresh) ]
+
+pub mode_within : (t d : List ℕ) (br : BitReader) → Mode t d br → Within (8 * length t) d (over br d)
+mode_within t d br mode =
+    elim mode [
+      inl whole ↦ inl (ap (λ x. 8 * length x) whole)
+    | inr part ↦ inr (omega (part.1, begins_length t d part.0), part.2.1)
+    ]
+
+-- A reader that `VP8LReadBits` left with `eos` clear.
+pub fresh_read : (n : ℕ) (br : BitReader) → n ≡ length br.buf.now → br.pos ≤ length br.buf.now → br.bit_pos ≤ 64 → br.eos ≡ false
+    → Fresh (8 * n) br
+fresh_read n br n_is inside low going = (going, omega (n_is, inside, low))
+
+pub moved_over : (d : List ℕ) (old new : BitReader) (v : ℕ) → Moved old v new → Moved (over old d) v (over new d)
+moved_over d old new v m = (m.0, m.1, m.2, m.3, refl)
+
+pub moved_past : (old new : BitReader) (n : ℕ) → Moved old (old.bit_pos + n) new → Past old → Past new
+moved_past old new n m P =
+    elim P [ inl e ↦ inl (m.1 ∙ e) | inr far ↦ inr (omega (far, m.0, m.3, ap length m.4)) ]
+
+pub past_read : (old new : BitReader) (n : ℕ) → ReadTells old n new → Past old → Past new
+past_read old new n tells P = inl (tells (spent_less old 0 n omega P))
+
+pub full_moved : (old new : BitReader) (n : ℕ) → Moved old (old.bit_pos + n) new → n ≤ 32 → Full 32 old → Full 0 new
+full_moved old new n m small F =
+    elim F [
+      inl e ↦ inl (m.1 ∙ e)
+    | inr o ↦ elim o [
+        inl r ↦ inr (inl (omega (r, m.0, small)))
+      | inr z ↦ inr (inr (omega (z, m.3, ap length m.4)))
+      ]
+    ]
+
+-- One read, seen over `d`, with the mode before it.
+pub reads_on : (t d : List ℕ) (old new : BitReader) (n result : ℕ) → old.buf.now ≡ t → new.buf.now ≡ old.buf.now → Way t d
+    → old.pos ≤ length old.buf.now → Mode t d new → Reads old n new result → ReadTells old n new
+    → ReadsTo (8 * length t) (over old d) n (over new d) result × Mode t d old
+reads_on t d old new n result buf kept way inside mode reads tells =
+    (reads_to t d old new n result buf kept way inside mode reads tells, mode_read t d old new n buf kept tells mode)
+
+-- ---- `ReadHuffmanCodeLengths`
+
+abbrev pub LengthsPart : List ℕ → ℕ → BitReader → BitReader → List ℕ → List ℕ → Bool → Type 0
+LengthsPart cl n old new cl0 cl1 result =
+    (d : List ℕ) → Part old new (result ≡ true) d → LengthsRead (End old) cl n (over old d) (over new d) cl0 cl1 result
+
+abbrev pub LengthsPartLoop : List ℕ → ℕ → BitReader → List ℕ → BitReader → List ℕ → (symbol mx prev : ℕ) → Type 0
+LengthsPartLoop cl n old cl0 br cur symbol mx prev =
+    (d : List ℕ) → Going old br d → LengthsLoop (End old) cl n (over old d) cl0 (over br d) cur symbol mx prev
+
+-- ---- `ReadHuffmanCode`
+
+abbrev pub OrderPart : BitReader → ℕ → BitReader → ℕ → List ℕ → Type 0
+OrderPart start num br i cl = (d : List ℕ) → Going start br d → OrderLoop (End start) (over start d) num (over br d) i cl
+
+-- ---- From one code to the next
+
+pub going_is : (start br br' : BitReader) (d : List ℕ) → br' ≡ br → Going start br' d → Going start br d
+going_is start br br' d same G = (G.0, G.1, subst (λ x. Mode start.buf.now d x) same G.2)
+
+pub going_back : (start br br' : BitReader) (d : List ℕ) → br.buf.now ≡ start.buf.now → br'.buf.now ≡ br.buf.now
+    → (Past br → Past br') → Going start br' d → Going start br d
+going_back start br br' d buf kept stays G = (G.0, G.1, mode_back start.buf.now d br br' buf kept stays G.2)
+
+abbrev pub CodeReads : ℕ → BitReader → BitReader → List ℕ → ℕ → ℕ → List ℕ → Type 0
+CodeReads n old new cl result fin d =
+    (code : Code) (q : ℕ) → CodeAsked fin n (over old d) code q → CodeRead fin n (over old d) (over new d) cl code q result
+
+pub code_at : (n : ℕ) (start br br' : BitReader) (cl : List ℕ) (result : ℕ) (d : List ℕ) → br.buf.now ≡ start.buf.now
+    → result ≢ 0 → ((z : List ℕ) → Part br br' (result ≢ 0) z → CodeReads n br br' cl result (End br) z) → Going start br' d
+    → CodeReads n br br' cl result (End start) d
+code_at n start br br' cl result d buf nz given G =
+    part_at (result ≢ 0) (CodeReads n br br' cl result) br br' start.buf.now d buf given G.0 G.1 (inr nz) G.2
+
+pub code_whole : (n : ℕ) (start br br' : BitReader) (cl : List ℕ) (result : ℕ) (d : List ℕ) → br.buf.now ≡ start.buf.now
+    → ((z : List ℕ) → Part br br' (result ≢ 0) z → CodeReads n br br' cl result (End br) z) → Bytes d → start.buf.now ≡ d
+    → CodeReads n br br' cl result (End start) d
+code_whole n start br br' cl result d buf given bytes all =
+    part_at (result ≢ 0) (CodeReads n br br' cl result) br br' start.buf.now d buf given bytes (inl all) (inl all) (inl all)
+
+-- ---- `ReadHuffmanCodesHelper`
+
+abbrev pub GroupsPart : ℕ → ℕ → BitReader → BitReader → Bool → Type 0
+GroupsPart cb total old new result =
+    (d : List ℕ) → Part old new (result ≡ true) d → GroupsRead (End old) cb total (over old d) (over new d) result
+
+abbrev pub StoredPart : ℕ → ℕ → Option (List ℤ) → BitReader → BitReader → HuffmanTables → List HTreeGroup → Bool → Type 0
+StoredPart cb total mapping old new tables groups result =
+    (d : List ℕ) → Part old new (result ≡ true) d → GroupsStored (End old) cb total mapping (over old d) tables groups
+
+abbrev pub GroupsPartLoop : ℕ → ℕ → BitReader → BitReader → ℕ → Type 0
+GroupsPartLoop cb total start br i = (d : List ℕ) → Going start br d → GroupsLoop (End start) cb total (over start d) (over br d) i
+
+abbrev pub CodesPartLoop : ℕ → ℕ → BitReader → BitReader → ℕ → ℕ → Type 0
+CodesPartLoop cb total start br i j =
+    (d : List ℕ) → Going start br d → CodesLoop (End start) cb total (over start d) (over br d) i j
+
+abbrev pub TablesPartLoop : ℕ → ℕ → Option (List ℤ) → BitReader → BitReader → HuffmanTables → List HTreeGroup → ℕ → Type 0
+TablesPartLoop cb total mapping start br tables groups i =
+    (d : List ℕ) → Going start br d → TablesLoop (End start) cb total mapping (over start d) (over br d) tables groups i
+
+abbrev pub SkipPartLoop : ℕ → ℕ → Option (List ℤ) → BitReader → BitReader → HuffmanTables → List HTreeGroup → ℕ → ℕ → Type 0
+SkipPartLoop cb total mapping start br tables groups i j =
+    (d : List ℕ) → Going start br d → SkipLoop (End start) cb total mapping (over start d) (over br d) tables groups i j
+
+abbrev pub TreesPartLoop : ℕ → ℕ → Option (List ℤ) → BitReader → BitReader → HuffmanTables → List HTreeGroup
+    → List HTreeRef → (gi i j : ℕ) → Bool → ℕ → ℕ → Type 0
+TreesPartLoop cb total mapping start br tables groups htrees gi i j triv tsize maxb =
+    (d : List ℕ) → Going start br d
+    → TreesLoop (End start) cb total mapping (over start d) (over br d) tables groups htrees gi i j triv tsize maxb
+
+-- What a loop keeps of its reader: going past the data stays, and after the first turn the end was tested.
+abbrev pub Tested : BitReader → BitReader → ℕ → Type 0
+Tested start br i = (Past start → Past br) × (1 ≤ i → Fresh (End start) br)
+
+-- ---- A call later in the same data
+
+pub part_from : (start br br' : BitReader) (Ok : Type 0) (d : List ℕ) → br.buf.now ≡ start.buf.now → Going start br' d
+    → (start.buf.now ≡ d) ⊎ Ok → Part br br' Ok d
+part_from start br br' Ok d buf G told =
+    ( (G.0, subst (λ x. Way x d) (sym buf) G.1, subst (λ x. Mode x d br') (sym buf) G.2)
+    , subst (λ x. (x ≡ d) ⊎ Ok) (sym buf) told )
+
+pub groups_at : (cb total : ℕ) (start br br' : BitReader) (result : Bool) (d : List ℕ) → br.buf.now ≡ start.buf.now
+    → GroupsPart cb total br br' result → Part start br' (result ≡ true) d
+    → GroupsRead (End start) cb total (over br d) (over br' d) result
+groups_at cb total start br br' result d buf given G =
+    subst (λ e. GroupsRead e cb total (over br d) (over br' d) result) (ap (λ x. 8 * length x) buf)
+      (given d (part_from start br br' (result ≡ true) d buf G.0 G.1))
+
+pub stored_part_at : (cb total : ℕ) (mapping : Option (List ℤ)) (start br br' : BitReader) (tables : HuffmanTables)
+    (groups : List HTreeGroup) (result : Bool) (d : List ℕ) → br.buf.now ≡ start.buf.now
+    → StoredPart cb total mapping br br' tables groups result → Part start br' (result ≡ true) d
+    → GroupsStored (End start) cb total mapping (over br d) tables groups
+stored_part_at cb total mapping start br br' tables groups result d buf given G =
+    subst (λ e. GroupsStored e cb total mapping (over br d) tables groups) (ap (λ x. 8 * length x) buf)
+      (given d (part_from start br br' (result ≡ true) d buf G.0 G.1))
