@@ -1,0 +1,283 @@
+-- How many bits a coefficient can take: 85, whatever the data is. Seven reads with probabilities of the frame (7 bits
+-- each at most), the extra bits of its category (35 at most), and its sign.
+
+from Rattle.utils_vp8.specs use CostsAtMost, CostsBit
+from Rattle.utils_vp8.specs.Costs use costs_more, costs_then, no_cost
+from Rattle.utils_vp8.types use bit_reader_utils-VP8BitReader as VP8BitReader
+from Rattle.webp_lemmas_vp8.specs.BoolLaws use norm_shift
+from Rattle.dec_vp8.specs.TokenLaws use cat_tab
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_same
+from RattleIntegers.Integer use negsuc
+from RattleTyping.Scalars use integers
+from native.List use set, drop-eq-get_or-cons, get_elem?, get_elem?-eq-get_or, get_or
+from std.Path use ap, subst, sym, ◌∙◌
+from RattleGenerated.Prelude use
+    Bool, List, Some, [], cond, drop, eqb, false, inl, inr, leb, length, max, pos, refl, true, ℕ, ℤ, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌⊎◌
+
+-- The most bits that reads with the probabilities `l` (up to a 0) can take, from the range `r`: both sides of each split.
+pub most : List ℕ → ℕ → ℕ
+most [] r = 0
+most (p ∷ l) r =
+    cond (eqb p 0) 0
+      (max (norm_shift (r - r * p / 2 ^ 8) + most l ((r - r * p / 2 ^ 8) * 2 ^ norm_shift (r - r * p / 2 ^ 8) - 1))
+           (norm_shift (r * p / 2 ^ 8 + 1) + most l ((r * p / 2 ^ 8 + 1) * 2 ^ norm_shift (r * p / 2 ^ 8 + 1) - 1)))
+
+within_all : List ℕ → ℕ → ℕ → Bool
+within_all l zero r = true
+within_all l (suc k) r = leb (most l r) 35 && within_all l k (r + 1)
+
+both : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+both true b h = (refl, h)
+both false b h = absurd (grind (h))
+
+from_all : (l : List ℕ) (k r x : ℕ) → within_all l k r ≡ true → r ≤ x → x < r + k → most l x ≤ 35
+unfolding within_all
+from_all l zero r x h lo hi = absurd (omega (lo, hi))
+from_all l (suc k) r x h lo hi =
+    let b = both (leb (most l r) 35) (within_all l k (r + 1)) h in
+    let here : (r ≡ x) ⊎ (r + 1 ≤ x) = omega (lo) in
+    elim here [
+      inl is ↦ subst (λ t. most l t ≤ 35) is (grind (b.0))
+    | inr up ↦ from_all l k (r + 1) x b.1 up (omega (hi))
+    ]
+
+checked : (within_all (cat_tab 0) 129 127 ≡ true) × (within_all (cat_tab 1) 129 127 ≡ true)
+    × (within_all (cat_tab 2) 129 127 ≡ true) × (within_all (cat_tab 3) 129 127 ≡ true)
+unfolding within_all most norm_shift
+checked = (refl, refl, refl, refl)
+
+pub extras : (cat r : ℕ) → cat ≤ 3 → 127 ≤ r → r ≤ 255 → most (cat_tab cat) r ≤ 35
+extras cat r small lo hi =
+    let ways : (cat ≡ 0) ⊎ ((cat ≡ 1) ⊎ ((cat ≡ 2) ⊎ (cat ≡ 3))) = omega (small) in
+    let on : (c : ℕ) → cat ≡ c → within_all (cat_tab c) 129 127 ≡ true → most (cat_tab cat) r ≤ 35 =
+        λ c is ok. subst (λ k. most (cat_tab k) r ≤ 35) (sym is) (from_all (cat_tab c) 129 127 r ok lo (omega (hi))) in
+    elim ways [
+      inl a ↦ on 0 a checked.0
+    | inr (inl a) ↦ on 1 a checked.1
+    | inr (inr (inl a)) ↦ on 2 a checked.2
+    | inr (inr (inr a)) ↦ on 3 a checked.3
+    ]
+
+pub costs_bit : (a b : VP8BitReader) (p : ℕ) → CostsBit a p b → CostsAtMost 7 a b
+costs_bit a b p c = costs_more (norm_shift c.0) 7 a b c.3 c.4
+
+some_inj : {A : Type 0} {x y : A} → Some x ≡ Some y → x ≡ y
+some_inj e = grind (e)
+
+-- In the loop over the extra bits: `u` bits so far, and what is left takes no more than the rest of 63.
+pub Paying : (old cur : VP8BitReader) (tab : List ℕ) (i : ℕ) → Type 0
+Paying old cur tab i = (u : ℕ) × CostsAtMost u old cur × (u + most (drop i tab) cur.range ≤ 63)
+
+pub paying_starts : (old cur : VP8BitReader) (tab : List ℕ) (cat : ℕ) → tab ≡ cat_tab cat → cat ≤ 3 → 127 ≤ cur.range → cur.range ≤ 255
+    → CostsAtMost 28 old cur → Paying old cur tab 0
+unfolding Paying
+paying_starts old cur tab cat is small lo hi c =
+    (28, c, omega (subst (λ l. most l cur.range ≤ 35) (sym is) (extras cat cur.range small lo hi)))
+
+max_left : (a b : ℕ) → a ≤ max a b
+max_left a b = grind
+max_right : (a b : ℕ) → b ≤ max a b
+max_right a b = grind
+
+most_step : (p : ℕ) (l : List ℕ) (r n : ℕ) → p ≢ 0 → (n ≡ r - r * p / 2 ^ 8) ⊎ (n ≡ r * p / 2 ^ 8 + 1)
+    → norm_shift n + most l (n * 2 ^ norm_shift n - 1) ≤ most (p ∷ l) r
+unfolding most
+most_step p l r n some way =
+    let f : ℕ → ℕ = λ n. norm_shift n + most l (n * 2 ^ norm_shift n - 1) in
+    let a = r - r * p / 2 ^ 8 in
+    let b = r * p / 2 ^ 8 + 1 in
+    let on : most (p ∷ l) r ≡ max (f a) (f b) = grind (some) in
+    subst (λ t. f n ≤ t) (sym on)
+      (elim way [
+        inl is ↦ subst (λ t. f t ≤ max (f a) (f b)) (sym is) (max_left (f a) (f b))
+      | inr is ↦ subst (λ t. f t ≤ max (f a) (f b)) (sym is) (max_right (f a) (f b))
+      ])
+
+pub paying_next : (old cur new : VP8BitReader) (tab : List ℕ) (i i' p : ℕ) → get_elem? tab i ≡ Some p → p ≢ 0 → i < length tab → i' ≡ i + 1
+    → CostsBit cur p new → Paying old cur tab i → Paying old new tab i'
+unfolding Paying
+paying_next old cur new tab i i' p at_ some inside next c P =
+    let n = c.0 in
+    let s = norm_shift n in
+    let split : drop i tab ≡ p ∷ drop i' tab =
+        drop-eq-get_or-cons tab i 0 inside ∙ (λ k. grind_value k ∷ drop (sym next_suc k) tab) in
+    let step = most_step p (drop i' tab) cur.range n some c.1 in
+    ( P.0 + s
+    , costs_then P.0 s old cur new P.1 c.4
+    , omega ( P.2, ap (λ l. most l cur.range) split, step, ap (λ r. most (drop i' tab) r) c.2) )
+  where
+    grind_value : get_or tab i 0 ≡ p
+    grind_value = some_inj (sym (get_elem?-eq-get_or tab 0 inside) ∙ at_)
+    next_suc : i' ≡ suc i
+    next_suc = omega (next)
+
+pub paid : (old cur : VP8BitReader) (tab : List ℕ) (i : ℕ) → Paying old cur tab i → CostsAtMost 63 old cur
+unfolding Paying
+paid old cur tab i P = costs_more P.0 63 old cur (omega (P.2)) P.1
+
+-- In the loops over the coefficients: 85 bits for each position that is done, and `k` more.
+abbrev pub PaysUpTo : (k : ℕ) (old cur : VP8BitReader) (n0 n : ℕ) → Type 0
+PaysUpTo k old cur n0 n = (n0 ≤ n) × (n ≤ 16) × CostsAtMost (85 * (n - n0) + k) old cur
+
+pub pays_start : (old : VP8BitReader) (n0 : ℕ) → n0 < 16 → CostsAtMost 0 old old → PaysUpTo 0 old old n0 n0
+pays_start old n0 lt c = (omega, omega (lt), costs_more 0 (85 * (n0 - n0) + 0) old old omega c)
+
+-- `j` more bits and `m` more positions.
+pub pays_on : (k k' j : ℕ) (old cur new : VP8BitReader) (n0 n n' : ℕ) → PaysUpTo k old cur n0 n → CostsAtMost j cur new → n ≤ n' → n' ≤ 16
+    → k + j ≤ 85 * (n' - n) + k' → PaysUpTo k' old new n0 n'
+pays_on k k' j old cur new n0 n n' P c le top fits =
+    ( omega (P.0, le), top
+    , costs_more (85 * (n - n0) + k + j) (85 * (n' - n0) + k') old new (omega (P.0, le, fits)) (costs_then (85 * (n - n0) + k) j old cur new P.2 c) )
+
+pub pays_all : (k : ℕ) (old new : VP8BitReader) (n0 n : ℕ) → PaysUpTo k old new n0 n → 85 * n + k ≤ 85 * 16 → CostsAtMost (85 * (16 - n0)) old new
+pays_all k old new n0 n P fits = costs_more (85 * (n - n0) + k) (85 * (16 - n0)) old new (omega (P.0, P.1, fits)) P.2
+
+-- ---- `ParseResiduals`: 384 coefficients
+
+-- `y` rows of luma blocks and `x` blocks are done; with `first ≡ 1` a block of sixteen DCs was read before.
+pub record LumaCosts (parts : List VP8BitReader) (t : ℕ) (cur : VP8BitReader) (first dst : ℕ) (y x : ℤ) : Type 0 where
+  pub br : VP8BitReader
+  pub at_ : get_elem? parts t ≡ Some br
+  pub yn : ℕ
+  pub xn : ℕ
+  pub y_is : y ≡ pos yn
+  pub x_is : x ≡ pos xn
+  pub y_le : yn ≤ 4
+  pub x_le : xn ≤ 4
+  pub dst_is : dst ≡ 64 * yn + 16 * xn
+  pub u : ℕ
+  pub u_is : ((first ≡ 0) × (u ≡ 1360 * (4 * yn + xn))) ⊎ ((first ≡ 1) × (u ≡ 1360 + 1275 * (4 * yn + xn)))
+  pub costs : CostsAtMost u br cur
+
+-- `c` planes of chroma, `y` rows and `x` blocks are done.
+pub record ChromaCosts (parts : List VP8BitReader) (t : ℕ) (cur : VP8BitReader) (dst : ℕ) (ch y x : ℤ) : Type 0 where
+  pub br : VP8BitReader
+  pub at_ : get_elem? parts t ≡ Some br
+  pub cn : ℕ
+  pub yn : ℕ
+  pub xn : ℕ
+  pub c_is : ch ≡ pos (2 * cn)
+  pub y_is : y ≡ pos yn
+  pub x_is : x ≡ pos xn
+  pub c_le : cn ≤ 2
+  pub y_le : yn ≤ 2
+  pub x_le : xn ≤ 2
+  pub dst_is : dst ≡ 256 + 64 * cn + 32 * yn + 16 * xn
+  pub costs : CostsAtMost (85 * dst) br cur
+
+below : (x : ℤ) (n k : ℕ) → x ≡ pos n → x <ℤ pos k → n < k
+below x n k is lt = grind integers
+
+past : (x : ℤ) (n k : ℕ) → x ≡ pos n → pos k ≤ℤ x → k ≤ n
+past x n k is le = grind integers
+
+one_on : (x x' : ℤ) (n k : ℕ) → x ≡ pos n → x' ≡ x +ℤ pos k → x' ≡ pos (n + k)
+one_on x x' n k is next = grind integers
+
+mod _ (parts : List VP8BitReader) (t : ℕ) where
+
+  pub luma_i4 : (br : VP8BitReader) (first : ℕ) → get_elem? parts t ≡ Some br → first ≡ 0 → LumaCosts parts t br first 0 (pos 0) (pos 0)
+  luma_i4 br first at_ is =
+      record { br = br; at_ = at_; yn = 0; xn = 0; y_is = refl; x_is = refl; y_le = omega; x_le = omega; dst_is = omega;
+               u = 0; u_is = inl (is, refl); costs = no_cost br }
+
+  pub luma_i16 : (br cur : VP8BitReader) (first : ℕ) → get_elem? parts t ≡ Some br → first ≡ 1 → CostsAtMost 1360 br cur
+      → LumaCosts parts t cur first 0 (pos 0) (pos 0)
+  luma_i16 br cur first at_ is c =
+      record { br = br; at_ = at_; yn = 0; xn = 0; y_is = refl; x_is = refl; y_le = omega; x_le = omega; dst_is = omega;
+               u = 1360; u_is = inr (is, refl); costs = c }
+
+  pub luma_block : (cur new : VP8BitReader) (first dst dst' : ℕ) (y x x' : ℤ) → LumaCosts parts t cur first dst y x → x <ℤ pos 4
+      → CostsAtMost (85 * (16 - first)) cur new → dst' ≡ dst + 16 → x' ≡ x +ℤ pos 1 → LumaCosts parts t new first dst' y x'
+  luma_block cur new first dst dst' y x x' L lt c dst_is x_is =
+      let less = below x L.xn 4 L.x_is lt in
+      record { br = L.br; at_ = L.at_; yn = L.yn; xn = L.xn + 1; y_is = L.y_is; x_is = one_on x x' L.xn 1 L.x_is x_is; y_le = L.y_le; x_le = omega (less);
+               dst_is = omega (dst_is, L.dst_is); u = L.u + 85 * (16 - first);
+               u_is = elim L.u_is [ inl z ↦ inl (z.0, omega (z.0, z.1)) | inr o ↦ inr (o.0, omega (o.0, o.1)) ];
+               costs = costs_then L.u (85 * (16 - first)) L.br cur new L.costs c }
+
+  pub luma_row : (cur : VP8BitReader) (first dst : ℕ) (y y' x : ℤ) → LumaCosts parts t cur first dst y x → y <ℤ pos 4 → pos 4 ≤ℤ x
+      → y' ≡ y +ℤ pos 1 → LumaCosts parts t cur first dst y' (pos 0)
+  luma_row cur first dst y y' x L lt ge y_is =
+      let less = below y L.yn 4 L.y_is lt in
+      let full = past x L.xn 4 L.x_is ge in
+      record { br = L.br; at_ = L.at_; yn = L.yn + 1; xn = 0; y_is = one_on y y' L.yn 1 L.y_is y_is; x_is = refl; y_le = omega (less); x_le = omega;
+               dst_is = omega (L.dst_is, full, L.x_le); u = L.u;
+               u_is = elim L.u_is [ inl z ↦ inl (z.0, omega (z.1, full, L.x_le)) | inr o ↦ inr (o.0, omega (o.1, full, L.x_le)) ];
+               costs = L.costs }
+
+  pub chroma_start : (cur : VP8BitReader) (first dst : ℕ) (y : ℤ) → LumaCosts parts t cur first dst y (pos 0) → pos 4 ≤ℤ y
+      → ChromaCosts parts t cur dst (pos 0) (pos 0) (pos 0)
+  chroma_start cur first dst y L ge =
+      let full = past y L.yn 4 L.y_is ge in
+      let none : L.xn ≡ 0 = zero_of L.xn L.x_is in
+      record { br = L.br; at_ = L.at_; cn = 0; yn = 0; xn = 0; c_is = refl; y_is = refl; x_is = refl; c_le = omega; y_le = omega; x_le = omega;
+               dst_is = omega (L.dst_is, full, L.y_le, none);
+               costs = costs_more L.u (85 * dst) L.br cur
+                 (elim L.u_is [ inl z ↦ omega (z.1, L.dst_is, full, L.y_le, none) | inr o ↦ omega (o.1, L.dst_is, full, L.y_le, none) ]) L.costs }
+    where
+      zero_of : (n : ℕ) → pos 0 ≡ pos n → n ≡ 0
+      zero_of n is = grind (is)
+
+  pub chroma_block : (cur new : VP8BitReader) (dst dst' : ℕ) (ch y x x' : ℤ) → ChromaCosts parts t cur dst ch y x → x <ℤ pos 2
+      → CostsAtMost (85 * (16 - 0)) cur new → dst' ≡ dst + 16 → x' ≡ x +ℤ pos 1 → ChromaCosts parts t new dst' ch y x'
+  chroma_block cur new dst dst' ch y x x' L lt c dst_is x_is =
+      let less = below x L.xn 2 L.x_is lt in
+      record { br = L.br; at_ = L.at_; cn = L.cn; yn = L.yn; xn = L.xn + 1; c_is = L.c_is; y_is = L.y_is; x_is = one_on x x' L.xn 1 L.x_is x_is;
+               c_le = L.c_le; y_le = L.y_le; x_le = omega (less); dst_is = omega (dst_is, L.dst_is);
+               costs = costs_more (85 * dst + 85 * (16 - 0)) (85 * dst') L.br new (omega (dst_is)) (costs_then (85 * dst) (85 * (16 - 0)) L.br cur new L.costs c) }
+
+  pub chroma_row : (cur : VP8BitReader) (dst : ℕ) (ch y y' x : ℤ) → ChromaCosts parts t cur dst ch y x → y <ℤ pos 2 → pos 2 ≤ℤ x
+      → y' ≡ y +ℤ pos 1 → ChromaCosts parts t cur dst ch y' (pos 0)
+  chroma_row cur dst ch y y' x L lt ge y_is =
+      let less = below y L.yn 2 L.y_is lt in
+      let full = past x L.xn 2 L.x_is ge in
+      record { br = L.br; at_ = L.at_; cn = L.cn; yn = L.yn + 1; xn = 0; c_is = L.c_is; y_is = one_on y y' L.yn 1 L.y_is y_is; x_is = refl;
+               c_le = L.c_le; y_le = omega (less); x_le = omega; dst_is = omega (L.dst_is, full, L.x_le); costs = L.costs }
+
+  pub chroma_plane : (cur : VP8BitReader) (dst : ℕ) (ch ch' y : ℤ) → ChromaCosts parts t cur dst ch y (pos 0) → ch <ℤ pos 4 → pos 2 ≤ℤ y
+      → ch' ≡ ch +ℤ pos 2 → ChromaCosts parts t cur dst ch' (pos 0) (pos 0)
+  chroma_plane cur dst ch ch' y L lt ge ch_is =
+      let less = below ch (2 * L.cn) 4 L.c_is lt in
+      let full = past y L.yn 2 L.y_is ge in
+      let none : L.xn ≡ 0 = zero_of L.xn L.x_is in
+      record { br = L.br; at_ = L.at_; cn = L.cn + 1; yn = 0; xn = 0;
+               c_is = one_on ch ch' (2 * L.cn) 2 L.c_is ch_is ∙ ap (λ k. pos k) (twice L.cn);
+               y_is = refl; x_is = refl; c_le = omega (less); y_le = omega; x_le = omega; dst_is = omega (L.dst_is, full, L.y_le, none); costs = L.costs }
+    where
+      zero_of : (n : ℕ) → pos 0 ≡ pos n → n ≡ 0
+      zero_of n is = grind (is)
+      twice : (n : ℕ) → 2 * n + 2 ≡ 2 * (n + 1)
+      twice n = omega
+
+  pub chroma_end : (cur : VP8BitReader) (dst : ℕ) (ch : ℤ) → ChromaCosts parts t cur dst ch (pos 0) (pos 0) → pos 4 ≤ℤ ch
+      → (br : VP8BitReader) × (get_elem? parts t ≡ Some br) × CostsAtMost 32640 br cur
+  chroma_end cur dst ch L ge =
+      let full = past ch (2 * L.cn) 4 L.c_is ge in
+      let y0 : L.yn ≡ 0 = zero_of L.yn L.y_is in
+      let x0 : L.xn ≡ 0 = zero_of L.xn L.x_is in
+      (L.br, L.at_, costs_more (85 * dst) 32640 L.br cur (omega (L.dst_is, full, L.c_le, y0, x0)) L.costs)
+    where
+      zero_of : (n : ℕ) → pos 0 ≡ pos n → n ≡ 0
+      zero_of n is = grind (is)
+
+-- **A macroblock takes at most 32640 bits of its partition: 4080 bytes.**
+abbrev pub MbCosts : (parts parts' : List VP8BitReader) (t : ℕ) → Type 0
+MbCosts parts parts' t =
+    (br br' : VP8BitReader) → get_elem? parts t ≡ Some br → get_elem? parts' t ≡ Some br' → CostsAtMost 32640 br br'
+
+pub mb_costs : (parts : List VP8BitReader) (t : ℕ) (cur : VP8BitReader) → (br : VP8BitReader) × (get_elem? parts t ≡ Some br) × CostsAtMost 32640 br cur
+    → MbCosts parts (set parts t cur) t
+mb_costs parts t cur x br br' at_ at_' =
+    let is : cur ≡ br' = some_inj (sym (at_set_same parts t cur (at_bound parts t at_)) ∙ at_') in
+    subst (λ b. CostsAtMost 32640 br b) is (subst (λ b. CostsAtMost 32640 b cur) (some_inj (sym x.1 ∙ at_)) x.2)
+
+pub mb_free : (parts : List VP8BitReader) (t : ℕ) → MbCosts parts parts t
+mb_free parts t br br' at_ at_' =
+    subst (λ b. CostsAtMost 32640 br b) (some_inj (sym at_ ∙ at_')) (costs_more 0 32640 br br omega (no_cost br))
+
+-- A coefficient's value times its factor.
+pub product_fits : (v s q : ℤ) → (pos 0 ≤ℤ v) × (v ≤ℤ pos 4096) → (s ≡ v) ⊎ (s ≡ pos 0 -ℤ v) → (pos 0 ≤ℤ q) × (q ≤ℤ pos 1000)
+    → (negsuc (2 ^ 31 - 1) ≤ℤ s *ℤ q) × (s *ℤ q ≤ℤ pos (2 ^ 31 - 1))
+product_fits v s q v_in s_is q_in = grind (integers, v_in, s_is, q_in)
