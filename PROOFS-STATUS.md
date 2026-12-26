@@ -461,6 +461,38 @@ the finished rows after each call, for several ways to cut the file. Against lib
 `tools/inc_same.c` compares libwebp in pieces with libwebp at once. The pixels and rows are the same; the status can differ for a file that fails at once.
 So the theorem to prove would be: if `webp_decode` succeeds, then so does the incremental decoder on any pieces, with the same picture.
 
+That statement was tested with every cut in two pieces (`webp_cli inc` and `tools/inc_log.c` with a size as the last argument), on files of at most
+1,500 bytes: 3,866,070 runs, and the port and libwebp log the same in each. Counted by file, from libwebp's log and `WebPDecode`:
+
+| `WebPDecode` at once | In pieces | Files |
+|---|---|---|
+| succeeds | the same picture for every cut | 2,502 |
+| fails | never finishes | 6,146 |
+| fails | the same picture for every cut | 1,765 |
+| fails | finishes or waits for more, depending on the cut | 6 |
+
+The six are cut-off files, for which `WebPDecode` says `NOT_ENOUGH_DATA`. The theorem says nothing about files that fail at once.
+
+### The proof that pieces give the same picture: begun
+
+Proved, for the lossless side, and not yet used by any theorem about pictures:
+
+* `utils_vp8l/specs/Part.antt`: a part of the data has the same bits as the whole (`part_bits`, `part_le`), and a reader in place over a part of at
+  least 8 bytes is in place over the whole (`over_loaded`). A reader that went past its buffer stays past it, and the next refill or
+  `VP8LReadBits` tells (`Past`, the clauses `past`).
+* `dec_vp8l/specs/PartSymbol.antt`: what `ReadSymbol` does depends on the window only (`Looks`), so its contract holds of the reader over the whole
+  file too (`symbol_over`). A symbol whose codeword does not end in the window takes more bits than the window has (`looks_over`).
+
+To do, in this order:
+
+1. The packed table, `VP8LReadBits` and the prefix codes of lengths and distances: the same two facts.
+2. The step lemmas of `DecodeImageData` (`Pixels.antt`, `Main.antt`) use `Room`: the window has room, or the *file* is at its end. For a part it is
+   the *part* that is at its end, so `Room` needs that end as a parameter. Then the loop's invariant, and going back to the last checkpoint.
+3. The header. With fewer than 8 bytes the reader does not notice that it is past the end until bit 64, so a header that is accepted has to be shown to
+   need more than that. (libwebp's own check is the same.)
+4. The boolean decoder, the macroblocks and the alpha rows.
+5. The states of `idec_dec.rt` over a sequence of calls, joined with the theorem for `webp_decode_rgba`.
+
 ## The crate `webp`: strict and lenient
 
 The crate `webp` is not a port. Its functions use the port's, and list the ways in which a file breaks the specification (`Warnings`); with
