@@ -327,7 +327,7 @@ Cropping is not covered.
 The `spec` and `exact` clauses speak of normal returns. That a call does return is `#[total]`'s part: on inputs that meet the
 `requires` it ends and does not panic, so a change that turns a result into an overflow stop is refused by the build. (Before the
 functions were `#[total]`, only the corpus comparison showed this.) What the contracts do not say is that the port refuses a file
-exactly when libwebp does: libwebp's C has no formal model here, so that rests on the comparison.
+exactly when libwebp does: libwebp's C has no formal model here, so that is tested ("Do libwebp and the port accept the same files?" below).
 
 A dispatcher is only as distinguishing as its callees' clauses: `vp8_pred_chroma8` could call
 `dc8uv_no_left_c` where it calls `dc8uv_no_top_c` and still satisfy its `spec` clauses, since under
@@ -391,6 +391,32 @@ Decided by the user on 2026-12-19. Everywhere else the port follows libwebp.
   stills and 2 more animations differ from libwebp, all files of the fuzzer, and the specification
   refuses every one of them. On the 22 stills the port gives what libwebp gives on the file cut at the
   chunk's end.
+
+## Do libwebp and the port accept the same files?
+
+Tested, not proved: libwebp's C has no formal model here. `tools/chosen.patch` makes the four choices above in libwebp's C and
+changes nothing else; `tools/build_ref_chosen.sh` builds it. Against that build the port gave the same output on every file, byte
+for byte with the error codes, in the modes `still`, `anim`, `info` and `demux` (2026-12-26):
+
+| Files | Number |
+|---|---|
+| the corpora | 7,457 |
+| random damage to the container, the animation headers and the image data (`tools/mutate_container.py`, `mutate_anim.py`, byte flips) | 21,937 |
+| systematic edge cases of small files: every prefix, chunk sizes 0 to 24, chunks moved, removed, doubled (`tools/edge_files.py`) | 94,162 |
+
+(314 files of over 2^24 pixels were compared in `info` and `demux` only.) So on these files the two differ on validity only through
+the four choices. Against libwebp as it is, `tools/validity.py` finds 560 of the first 29,394 files on which one accepts and the
+other refuses:
+
+| Choice | Files | Who accepts |
+|---|---|---|
+| the image data ends where its chunk ends | 308 | libwebp only |
+| ALPH before VP8L is ignored | 241 | the port only (demuxer and animation decoder) |
+| a partition of one byte reads as zeros | 11 | the port only |
+
+Coverage of libwebp by these files: the refusals in `webp_dec.c`, `vp8_dec.c`, `vp8l_dec.c`, `alpha_dec.c`, `demux.c` and
+`huffman_utils.c` that no file reached were read one by one. They are failed allocations, arguments that a file does not set,
+or tests that an earlier one makes redundant (read, not proved).
 
 ## Future work
 

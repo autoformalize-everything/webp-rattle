@@ -21,7 +21,7 @@ ref=$2
 modes=$3
 f=$4
 limit=${WEBP_TEST_TIMEOUT:-120}
-ref_demux=$(dirname "$ref")/../runs_tmp/ref_demux
+ref_demux=${REF_DEMUX:-$(dirname "$ref")/../runs_tmp/ref_demux}
 
 # The command line of the reference program, or of the port, for a mode.
 ref_cmd() {

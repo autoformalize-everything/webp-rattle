@@ -1,0 +1,66 @@
+diff -ru a/src/dec/webp_dec.c b/src/dec/webp_dec.c
+--- a/src/dec/webp_dec.c	2026-11-06 10:29:08.000000000 +0000
++++ b/src/dec/webp_dec.c	2026-12-26 05:35:11.390553668 +0000
+@@ -490,7 +490,8 @@
+     return VP8_STATUS_INVALID_PARAM;
+   }
+   io.data = headers.data + headers.offset;
+-  io.data_size = headers.data_size - headers.offset;
++  // Choice: the image data ends where its chunk ends.
++  io.data_size = headers.compressed_size;
+   WebPInitCustomIo(params, &io);  // Plug the I/O functions.
+ 
+   if (!headers.is_lossless) {
+diff -ru a/src/demux/demux.c b/src/demux/demux.c
+--- a/src/demux/demux.c	2026-11-06 10:29:08.000000000 +0000
++++ b/src/demux/demux.c	2026-12-26 05:35:11.390659595 +0000
+@@ -256,7 +256,13 @@
+         }
+         break;
+       case MKFOURCC('V', 'P', '8', 'L'):
+-        if (alpha_chunks > 0) return PARSE_ERROR;  // VP8L has its own alpha
++        // Choice: an ALPH chunk in front of VP8L is ignored.
++        if (alpha_chunks > 0) {
++          if (image_chunks > 0) return PARSE_ERROR;
++          frame->img_components[1].offset = 0;
++          frame->img_components[1].size = 0;
++          frame->has_alpha = 0;
++        }
+         // fall through
+       case MKFOURCC('V', 'P', '8', ' '):
+         if (image_chunks == 0) {
+diff -ru a/src/utils/bit_reader_utils.c b/src/utils/bit_reader_utils.c
+--- a/src/utils/bit_reader_utils.c	2026-11-06 10:29:08.000000000 +0000
++++ b/src/utils/bit_reader_utils.c	2026-12-26 05:35:11.390738252 +0000
+@@ -37,6 +37,7 @@
+   assert(start != NULL);
+   br->buf = start;
+   br->buf_end = start + size;
++  br->one_byte = (size == 1);
+   br->buf_max =
+       (size >= sizeof(lbit_t)) ? start + size - sizeof(lbit_t) + 1 : start;
+ }
+@@ -93,6 +94,12 @@
+ 
+ void VP8LoadFinalBytes(VP8BitReader* const br) {
+   assert(br != NULL && br->buf != NULL);
++  // Choice: the byte of a one-byte partition is ignored, zeros are read for ever.
++  if (br->one_byte) {
++    br->bits += 8;
++    br->value <<= 8;
++    return;
++  }
+   // Only read 8bits at a time
+   if (br->buf < br->buf_end) {
+     br->bits += 8;
+diff -ru a/src/utils/bit_reader_utils.h b/src/utils/bit_reader_utils.h
+--- a/src/utils/bit_reader_utils.h	2026-11-06 10:29:08.000000000 +0000
++++ b/src/utils/bit_reader_utils.h	2026-12-26 05:35:11.390879588 +0000
+@@ -110,6 +110,7 @@
+   // max packed-read position on buffer
+   const uint8_t* WEBP_UNSAFE_INDEXABLE buf_max;
+   int eof;  // true if input is exhausted
++  int one_byte;  // the partition is one byte long
+ };
+ 
+ // Initialize the bit reader and the boolean decoder.
