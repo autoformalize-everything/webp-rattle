@@ -1,0 +1,380 @@
+-- The frame that `vp8_decode_part` has decoded so far, over all its calls, said of the decoder with the whole
+-- partitions (`lift`): the rows before `mb_y` have gone through, and of row `mb_y` the modes and the macroblocks
+-- before `mb_x` are read.
+
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other, at_set_same, at_bound, same_elements, same_or_not
+from Rattle.dec_common.types use VP8Io
+from Rattle.utils_vp8.types use bit_reader_utils-VP8BitReader as VP8BitReader
+from Rattle.webp_lemmas.specs.BitLaws use Bytes
+from Rattle.dec_vp8.specs.FrameRows use
+    DecodedMb, FrameStops, ModesRead, ParsesOnly, RanMbs, RanRows, RowRefused, RowTurn, TriedMb, next_col, part_of
+from Rattle.dec_vp8.specs.LiftedMb use
+    Fair, HereAt, MbGave, SeenAt, Wholes, gave_false, gave_true, here_mb, lift, lifted_mb, over_all, seen_mb
+from Rattle.dec_vp8.specs.LiftedRows use Tried, again, lifted_process
+from Rattle.dec_vp8.specs.LoopRow use PutsRel
+from Rattle.dec_vp8.specs.MbInfo use StillOpen, scanline_begun
+from Rattle.dec_vp8.specs.NoPanic use SoundAt, SoundTo
+from Rattle.dec_vp8.specs.WorkBuffer use ProcessesRow, TypedRow
+from Rattle.dec_vp8.types use
+    vp8i_dec-VP8Decoder as VP8Decoder, vp8i_dec-VP8FInfo as VP8FInfo, vp8i_dec-VP8MB as VP8MB, vp8i_dec-VP8MBData as VP8MBData
+from Prim.Native.Nat use suc, zero
+from native.List use get_elem?, set, set-set
+from std.Path use ap, subst, sym, ◌∙◌
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, bit_and, false, inl, inr, length, not, pos, refl, true, ℕ, ℤ, ⊤,
+    ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+
+-- ---- The readers
+
+-- Each reader has seen its partition, and the first `whole` have all of it.
+pub record Stock (Fs : Wholes) (whole last : ℕ) (parts : List VP8BitReader) : Type 0 where
+  pub seen : (i : ℕ) → i ≤ last → SeenAt Fs parts i
+  pub here : (i : ℕ) → i < whole → i ≤ last → HereAt Fs parts i
+  pub open_ : (br : VP8BitReader) → get_elem? parts last ≡ Some br → br.eof ≡ false
+
+-- ---- A row
+
+-- `d` after some macroblocks of the row that begins with `p`.
+pub record InRow (p d : VP8Decoder) : Type 0 where
+  pub b : VP8Decoder
+  pub modes : ModesRead p b true
+  pub c : VP8Decoder
+  pub mbs : p.mb_x ≡ 0 → RanMbs c.mb_x (part_of p) b c
+  pub moved : ParsesOnly p c
+  pub wide : c.mb_x ≤ p.mb_w
+  pub now : (d ≡ c) ⊎ (Tried c d × (c.mb_x < p.mb_w))
+
+moved_mb : (p c m : VP8Decoder) → ParsesOnly p c
+    → m ≡ record c { parts = m.parts; mb_data = m.mb_data; mb_info = m.mb_info; f_info = m.f_info; }
+    → ParsesOnly p (next_col m)
+moved_mb p c m P M =
+    let on = λ (x : VP8Decoder). record x {
+        br = m.br; intra_t = m.intra_t; intra_l = m.intra_l; mb_data = m.mb_data; parts = m.parts; mb_info = m.mb_info;
+        f_info = m.f_info; mb_x = m.mb_x + 1; } in
+    ap on M ∙ ap on P
+
+-- The modes.
+pub row_starts : (p b : VP8Decoder) → p.mb_x ≡ 0 → ModesRead p b true → InRow p b
+row_starts p b first R =
+    let x : b.mb_x ≡ 0 = ap (λ (d : VP8Decoder). d.mb_x) R.1 ∙ first in
+    record {
+      b = b; modes = R; c = b;
+      mbs = λ _. subst (λ n. RanMbs n (part_of p) b b) (sym x) refl;
+      moved =
+        (let on = λ (y : VP8Decoder). record y {
+            br = b.br; intra_t = b.intra_t; intra_l = b.intra_l; mb_data = b.mb_data; parts = b.parts; mb_info = b.mb_info;
+            f_info = b.f_info; mb_x = b.mb_x; } in ap on R.1);
+      wide = omega (x); now = inl refl;
+    }
+
+-- What a macroblock did to `d`, it does to `c`.
+pub on_ideal : (gave : Bool) (t : ℕ) (p d m : VP8Decoder) (I : InRow p d) → MbGave gave t d m → MbGave gave t I.c m
+on_ideal gave t p d m I D =
+    elim I.now [
+      inl e ↦ subst (λ x. MbGave gave t x m) e D
+    | inr T ↦ again gave t I.c d m T.0 D
+    ]
+
+pub ideal_x : (p d : VP8Decoder) (I : InRow p d) → d.mb_x ≡ I.c.mb_x
+ideal_x p d I = elim I.now [ inl e ↦ ap (λ (x : VP8Decoder). x.mb_x) e | inr T ↦ ap (λ (x : VP8Decoder). x.mb_x) T.0.only ]
+
+pub row_goes : (p d m : VP8Decoder) → InRow p d → d.mb_x < p.mb_w → MbGave true (part_of p) d m → InRow p (next_col m)
+row_goes p d m I more D =
+    let D' = on_ideal true (part_of p) p d m I D in
+    let x : m.mb_x ≡ I.c.mb_x = ap (λ (y : VP8Decoder). y.mb_x) D'.only in
+    let next : suc I.c.mb_x ≡ m.mb_x + 1 = omega (x) in
+    record {
+      b = I.b; modes = I.modes; c = next_col m;
+      mbs = λ first. subst (λ n. RanMbs n (part_of p) I.b (next_col m)) next
+        (I.c, m, I.mbs first, gave_true (part_of p) I.c m D', refl);
+      moved = moved_mb p I.c m I.moved D'.only;
+      wide = omega (x, ideal_x p d I, more); now = inl refl;
+    }
+
+-- A macroblock that did not have the input it needs, and the decoder `e` that `RestoreContext` makes.
+pub tried_of : (t : ℕ) (d m e : VP8Decoder) → MbGave false t d m → e ≡ record d { mb_data = m.mb_data; f_info = m.f_info }
+    → ((br : VP8BitReader) → get_elem? d.parts t ≡ Some br → br.eof ≡ false) → Tried d e
+tried_of t d m e D E open_ =
+    let was = D.found.1 in
+    let R = D.residuals was.0 was.1 in
+    let reads : cond d.use_skip_proba was.0.skip false ≡ false =
+        elim (bool_is (cond d.use_skip_proba was.0.skip false)) [
+          inr no_ ↦ no_
+        | inl skips ↦
+            let r = D.found.0 in
+            let still : get_elem? m.parts t ≡ Some r.0 = ap (λ l. get_elem? l t) (R.1 skips).0 ∙ r.1 in
+            absurd (clash r.0.eof (D.open_ r.0 still) (open_ r.0 r.1))
+        ] in
+    let there : (y : VP8MBData) × (get_elem? m.mb_data d.mb_x ≡ Some y) × (m.mb_data ≡ set d.mb_data d.mb_x y)
+                × (y ≡ record was.0 { coeffs = y.coeffs; non_zero_y = y.non_zero_y; non_zero_uv = y.non_zero_uv; dither = y.dither; }) =
+        (let q = D.matrix was.0 was.1 reads in
+         let z = (R.0 reads).1 D.found.0.0 was.0 q.0 D.found.2.0 D.found.3.0 D.found.0.1 was.1 q.1 D.found.2.1 D.found.3.1 omega in
+         let k = D.keep was.0 z.1 was.1 z.5 in
+         (z.1, z.5, k.0, k.1)) in
+    let data_is : e.mb_data ≡ m.mb_data = ap (λ (x : VP8Decoder). x.mb_data) E in
+    let f_is : e.f_info ≡ m.f_info = ap (λ (x : VP8Decoder). x.f_info) E in
+    record {
+      only = E ∙ (λ i. record d { mb_data = sym data_is i; f_info = sym f_is i });
+      was = was.0; is = there.0; was_at = was.1;
+      is_at = ap (λ l. get_elem? l d.mb_x) data_is ∙ there.1;
+      «data» = data_is ∙ there.2; like = there.3; reads = reads;
+      plain = λ none. f_is ∙ D.filter.0 none;
+      filters = λ some.
+        let like = there.3 in
+        let seg : was.0.segment ≡ there.0.segment = sym (ap (λ (b : VP8MBData). b.segment) like) in
+        let i4 : was.0.is_i4x4 ≡ there.0.is_i4x4 = sym (ap (λ (b : VP8MBData). b.is_i4x4) like) in
+        let g = (D.strength some).0 was.0 was.1 in
+        let v = D.filter.1 some there.0 g.0 g.1 there.1 (ap (λ k. get_elem? d.fstrengths k) (sym seg) ∙ g.2)
+                  (ap (λ k. get_elem? g.0 (cond k 1 0)) (sym i4) ∙ g.3) in
+        (_, f_is ∙ v);
+    }
+  where
+    bool_is : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+    bool_is true = inl refl
+    bool_is false = inr refl
+    clash : (b : Bool) → false ≡ not b → b ≡ false → ⊥
+    clash true e f = absurd (grind (f))
+    clash false e f = absurd (grind (e))
+
+pub tried_twice : (c d e : VP8Decoder) → Tried c d → Tried d e → Tried c e
+tried_twice c d e T U =
+    let O = T.only in
+    let x : d.mb_x ≡ c.mb_x = ap (λ (y : VP8Decoder). y.mb_x) O in
+    let kind : d.filter_type ≡ c.filter_type = ap (λ (y : VP8Decoder). y.filter_type) O in
+    let same : T.is ≡ U.was = grind (T.is_at, U.was_at, x) in
+    let put = λ (y : VP8MBData). record y { coeffs = U.is.coeffs; non_zero_y = U.is.non_zero_y; non_zero_uv = U.is.non_zero_uv; dither = U.is.dither; } in
+    record {
+      only = U.only ∙ ap (λ (y : VP8Decoder). record y { mb_data = e.mb_data; f_info = e.f_info }) O;
+      was = T.was; is = U.is; was_at = T.was_at;
+      is_at = ap (λ k. get_elem? e.mb_data k) (sym x) ∙ U.is_at;
+      «data» = U.«data» ∙ (λ i. set (T.«data» i) (x i) U.is) ∙ set-set c.mb_data c.mb_x T.is U.is;
+      like = U.like ∙ ap put (sym same) ∙ ap put T.like;
+      reads = T.reads;
+      plain = λ none. U.plain (kind ∙ none) ∙ T.plain none;
+      filters = λ some.
+        let a = T.filters some in
+        let b = U.filters (λ z. some (sym kind ∙ z)) in
+        (b.0, b.1 ∙ (λ i. set (a.1 i) (x i) b.0) ∙ set-set c.f_info c.mb_x a.0 b.0);
+    }
+
+pub row_waits : (p d e : VP8Decoder) → InRow p d → d.mb_x < p.mb_w → Tried d e → InRow p e
+row_waits p d e I more U =
+    let x_is = ideal_x p d I in
+    record {
+      b = I.b; modes = I.modes; c = I.c; mbs = I.mbs; moved = I.moved; wide = I.wide;
+      now = inr
+        ( elim I.now [ inl g ↦ subst (λ y. Tried y e) g U | inr T ↦ tried_twice I.c d e T.0 U ]
+        , omega (x_is, more) );
+    }
+
+-- After the last macroblock nothing is left of a try.
+pub row_full : (p d : VP8Decoder) (I : InRow p d) → p.mb_w ≤ d.mb_x → (d ≡ I.c) × (d.mb_x ≡ p.mb_w)
+row_full p d I full =
+    let x = ideal_x p d I in
+    elim I.now [
+      inl e ↦ (e, omega (x, I.wide, full))
+    | inr T ↦ absurd (omega (T.1, x, full))
+    ]
+
+-- ---- The rows
+
+-- `d` (lifted) with `io` and the hooks at `h`, from `d0`, `io0` and `h0`, and `modes` rows with their modes read.
+pub record Trail {S : Type 0} (Puts : PutsRel S) (d0 : VP8Decoder) (io0 : VP8Io) (h0 : S)
+    (d : VP8Decoder) (io : VP8Io) (h : S) (modes : ℕ) : Type 0 where
+  pub p : VP8Decoder
+  pub ran : RanRows Puts d.mb_y d0 p io0 io h0 h
+  pub first : p.mb_x ≡ 0
+  pub row : p.mb_y ≡ d.mb_y
+  pub rows : p.br_mb_y ≡ d0.br_mb_y
+  pub now : ((modes ≤ d.mb_y) × (d ≡ p)) ⊎ ((d.mb_y < modes) × (modes ≤ d.mb_y + 1) × InRow p d)
+
+-- ---- The steps
+
+abbrev part : ℕ → ℕ → ℕ
+part y n = bit_and y n
+
+all_ways : (i n : ℕ) → i ≤ n → (i ≡ n) ⊎ (i < n)
+all_ways i n le = omega
+
+pub stock_goes : (Fs : Wholes) (whole last t : ℕ) (d m : VP8Decoder) → Stock Fs whole last d.parts → t ≤ last
+    → SoundAt m.parts t → MbGave true t d m → Stock Fs whole last m.parts
+stock_goes Fs whole last t d m K le sound D =
+    record {
+      seen = λ i inside.
+        elim (same_or_not i t) [
+          inl e ↦ subst (λ k. SeenAt Fs m.parts k) (sym e) (seen_mb Fs t d m (K.seen t le) sound D)
+        | inr other ↦ (λ br at. K.seen i inside br (sym (D.others.1 i other) ∙ at))
+        ];
+      here = λ i lt inside.
+        elim (same_or_not i t) [
+          inl e ↦ subst (λ k. HereAt Fs m.parts k) (sym e)
+            (here_mb Fs true t d m (subst (λ k. HereAt Fs d.parts k) e (K.here i lt inside)) sound D)
+        | inr other ↦ (λ br at. K.here i lt inside br (sym (D.others.1 i other) ∙ at))
+        ];
+      open_ = λ br at.
+        elim (same_or_not last t) [
+          inl e ↦ is_open br.eof (D.open_ br (ap (λ k. get_elem? m.parts k) (sym e) ∙ at))
+        | inr other ↦ K.open_ br (sym (D.others.1 last other) ∙ at)
+        ];
+    }
+  where
+    is_open : (b : Bool) → true ≡ not b → b ≡ false
+    is_open true e = absurd (grind (e))
+    is_open false e = refl
+
+mod _ {S : Type 0} (Puts : PutsRel S) (Fs : Wholes) (d0 : VP8Decoder) (io0 : VP8Io) (h0 : S) where
+
+  abbrev Now : (d : VP8Decoder) (io : VP8Io) (h : S) (modes : ℕ) → Type 0
+  Now d io h modes = Trail Puts d0 io0 h0 (lift Fs d) io h modes
+
+  -- `VP8ParseIntraModeRow`
+  pub trail_modes : (d b : VP8Decoder) (io : VP8Io) (h : S) (modes : ℕ) → Now d io h modes → modes ≤ d.mb_y
+      → ModesRead d b true → Now b io h (d.mb_y + 1)
+  trail_modes d b io h modes T due R =
+      let y : b.mb_y ≡ d.mb_y = ap (λ (x : VP8Decoder). x.mb_y) R.1 in
+      let e : lift Fs d ≡ T.p = elim T.now [ inl n ↦ n.1 | inr n ↦ absurd (omega (n.0, due)) ] in
+      let R' : ModesRead (lift Fs d) (lift Fs b) true = (R.0, ap (lift Fs) R.1) in
+      record {
+        p = T.p;
+        ran = subst (λ n. RanRows Puts n d0 T.p io0 io h0 h) (sym y) T.ran;
+        first = T.first; row = T.row ∙ sym y; rows = T.rows;
+        now = inr (omega (y), omega (y), row_starts T.p (lift Fs b) T.first (subst (λ x. ModesRead x (lift Fs b) true) e R'));
+      }
+
+  in_row : (d : VP8Decoder) (io : VP8Io) (h : S) (T : Now d io h (d.mb_y + 1)) → InRow T.p (lift Fs d)
+  in_row d io h T = elim T.now [ inl n ↦ absurd (omega (n.0)) | inr n ↦ n.2 ]
+
+  same_part : (d : VP8Decoder) (io : VP8Io) (h : S) (T : Now d io h (d.mb_y + 1)) → part_of T.p ≡ part_of d
+  same_part d io h T =
+      let I = in_row d io h T in
+      let n : d.num_parts_minus_one ≡ T.p.num_parts_minus_one =
+          elim I.now [ inl e ↦ ap (λ (x : VP8Decoder). x.num_parts_minus_one) e | inr t ↦ ap (λ (x : VP8Decoder). x.num_parts_minus_one) t.0.only ]
+          ∙ ap (λ (x : VP8Decoder). x.num_parts_minus_one) I.moved in
+      (λ i. Rattle.dec_vp8.specs.Trail.part (T.row i) (sym n i))
+
+  same_width : (d : VP8Decoder) (io : VP8Io) (h : S) (T : Now d io h (d.mb_y + 1)) → d.mb_w ≡ T.p.mb_w
+  same_width d io h T =
+      let I = in_row d io h T in
+      elim I.now [ inl e ↦ ap (λ (x : VP8Decoder). x.mb_w) e | inr t ↦ ap (λ (x : VP8Decoder). x.mb_w) t.0.only ]
+      ∙ ap (λ (x : VP8Decoder). x.mb_w) I.moved
+
+  -- `VP8DecodeMB` gave true
+  pub trail_mb : (d m : VP8Decoder) (io : VP8Io) (h : S) (t : ℕ) → Now d io h (d.mb_y + 1) → t ≡ part_of d → d.mb_x < d.mb_w
+      → Bytes (Fs t) → SeenAt Fs d.parts t → SoundAt m.parts t → MbGave true t d m
+      → Now (next_col m) io h (m.mb_y + 1)
+  trail_mb d m io h t T t_is more small seen sound D =
+      let I = in_row d io h T in
+      let y : m.mb_y ≡ d.mb_y = ap (λ (x : VP8Decoder). x.mb_y) D.only in
+      let L : MbGave true t (lift Fs d) (lift Fs m) = lifted_mb Fs true t d m small (inl (seen, refl)) sound D in
+      let L' = subst (λ k. MbGave true k (lift Fs d) (lift Fs m)) (t_is ∙ sym (same_part d io h T)) L in
+      record {
+        p = T.p;
+        ran = subst (λ n. RanRows Puts n d0 T.p io0 io h0 h) (sym y) T.ran;
+        first = T.first; row = T.row ∙ sym y; rows = T.rows;
+        now = inr (omega, omega, row_goes T.p (lift Fs d) (lift Fs m) I (omega (more, same_width d io h T)) L');
+      }
+
+  -- ... and false, but there will be more
+  pub trail_waits : (d m e : VP8Decoder) (io : VP8Io) (h : S) (t : ℕ) → Now d io h (d.mb_y + 1) → d.mb_x < d.mb_w
+      → MbGave false t d m → e ≡ record d { mb_data = m.mb_data; f_info = m.f_info }
+      → ((br : VP8BitReader) → get_elem? d.parts t ≡ Some br → br.eof ≡ false)
+      → Now e io h (d.mb_y + 1)
+  trail_waits d m e io h t T more D E open_ =
+      let I = in_row d io h T in
+      let U = tried_of t d m e D E open_ in
+      let y : e.mb_y ≡ d.mb_y = ap (λ (x : VP8Decoder). x.mb_y) E in
+      let U' : Tried (lift Fs d) (lift Fs e) =
+          record {
+            only = ap (lift Fs) U.only; was = U.was; is = U.is; was_at = U.was_at; is_at = U.is_at; «data» = U.«data»;
+            like = U.like; reads = U.reads; plain = U.plain; filters = U.filters;
+          } in
+      record {
+        p = T.p;
+        ran = subst (λ n. RanRows Puts n d0 T.p io0 io h0 h) (sym y) T.ran;
+        first = T.first; row = T.row ∙ sym y; rows = T.rows;
+        now = inr (omega (y), omega (y), row_waits T.p (lift Fs d) (lift Fs e) I (omega (more, same_width d io h T)) U');
+      }
+
+  -- `VP8InitScanline` and `VP8ProcessRow`
+  pub trail_row : (d a e : VP8Decoder) (io iq : VP8Io) (h hq : S) → Now d io h (d.mb_y + 1) → d.mb_w ≤ d.mb_x
+      → a ≡ scanline_begun d → TypedRow a → ProcessesRow Puts a e io iq h hq true
+      → e.mb_y ≡ a.mb_y → e.mb_x ≡ a.mb_x → e.br_mb_y ≡ a.br_mb_y
+      → Now (record e { mb_y = e.mb_y + 1 }) iq hq (d.mb_y + 1)
+  trail_row d a e io iq h hq T full scan typed P y_is x_is rows_is =
+      let I = in_row d io h T in
+      let F = row_full T.p (lift Fs d) I (omega (full, same_width d io h T)) in
+      let q = record e { mb_y = e.mb_y + 1 } in
+      let y : e.mb_y ≡ d.mb_y = y_is ∙ ap (λ (x : VP8Decoder). x.mb_y) scan in
+      let rows : e.br_mb_y ≡ T.p.br_mb_y =
+          rows_is ∙ ap (λ (x : VP8Decoder). x.br_mb_y) scan ∙ ap (λ (x : VP8Decoder). x.br_mb_y) F.0 ∙ ap (λ (x : VP8Decoder). x.br_mb_y) I.moved in
+      let A : lift Fs a ≡ scanline_begun I.c = ap (lift Fs) scan ∙ ap scanline_begun F.0 in
+      let n : I.c.mb_x ≡ T.p.mb_w = sym (ap (λ (x : VP8Decoder). x.mb_x) F.0) ∙ F.1 in
+      let turn : RowTurn Puts T.p (lift Fs q) io iq h hq =
+          record {
+            a = lift Fs a; e = lift Fs e;
+            parses = subst (λ x. ParsesOnly T.p x) (sym A) (ap scanline_begun I.moved);
+            b = I.b; c = I.c; modes = I.modes.0; modes_only = I.modes.1;
+            mbs = λ zero'. subst (λ k. RanMbs k (part_of T.p) I.b I.c) n (I.mbs zero');
+            scan = A; process = lifted_process Puts Fs a e io iq h hq true P; typed = typed; next = refl;
+          } in
+      let next : suc d.mb_y ≡ e.mb_y + 1 = omega (y) in
+      record {
+        p = lift Fs q;
+        ran = subst (λ k. RanRows Puts k d0 (lift Fs q) io0 iq h0 hq) next (T.p, io, h, T.ran, turn);
+        first = x_is ∙ ap (λ (x : VP8Decoder). x.mb_x) scan;
+        row = refl; rows = rows ∙ T.rows;
+        now = inl (omega (y), refl);
+      }
+
+  pub trail_refused : (d a e : VP8Decoder) (io iq : VP8Io) (h hq : S) → Now d io h (d.mb_y + 1) → d.mb_y < d.br_mb_y → d.mb_w ≤ d.mb_x
+      → a ≡ scanline_begun d → TypedRow a → ProcessesRow Puts a e io iq h hq false
+      → FrameStops Puts d0 io0 h0 hq
+  trail_refused d a e io iq h hq T more full scan typed P =
+      let I = in_row d io h T in
+      let F = row_full T.p (lift Fs d) I (omega (full, same_width d io h T)) in
+      let rows : d.br_mb_y ≡ T.p.br_mb_y =
+          ap (λ (x : VP8Decoder). x.br_mb_y) F.0 ∙ ap (λ (x : VP8Decoder). x.br_mb_y) I.moved in
+      let A : lift Fs a ≡ scanline_begun I.c = ap (lift Fs) scan ∙ ap scanline_begun F.0 in
+      let n : I.c.mb_x ≡ T.p.mb_w = sym (ap (λ (x : VP8Decoder). x.mb_x) F.0) ∙ F.1 in
+      ( d.mb_y, T.p, io, h, omega (more, rows, T.rows), T.ran
+      , inr (inr (record {
+          a = lift Fs a; e = lift Fs e; iq = iq;
+          parses = subst (λ x. ParsesOnly T.p x) (sym A) (ap scanline_begun I.moved);
+          b = I.b; c = I.c; modes = I.modes;
+          mbs = λ zero'. subst (λ k. RanMbs k (part_of T.p) I.b I.c) n (I.mbs zero');
+          scan = A; process = lifted_process Puts Fs a e io iq h hq false P; typed = typed;
+        })) )
+
+  -- The modes, or the tokens of a partition that is whole, end too early
+  pub trail_no_modes : (d b : VP8Decoder) (io : VP8Io) (h : S) (modes : ℕ) → Now d io h modes → modes ≤ d.mb_y → d.mb_y < d.br_mb_y
+      → ModesRead d b false → FrameStops Puts d0 io0 h0 h
+  trail_no_modes d b io h modes T due more R =
+      let e : lift Fs d ≡ T.p = elim T.now [ inl n ↦ n.1 | inr n ↦ absurd (omega (n.0, due)) ] in
+      let R' : ModesRead (lift Fs d) (lift Fs b) false = (R.0, ap (lift Fs) R.1) in
+      ( d.mb_y, T.p, io, h, omega (more, ap (λ (x : VP8Decoder). x.br_mb_y) e, T.rows), T.ran
+      , inl ((lift Fs b, subst (λ x. ModesRead x (lift Fs b) false) e R'), refl) )
+
+  pub trail_no_tokens : (d m : VP8Decoder) (io : VP8Io) (h : S) (t : ℕ) → Now d io h (d.mb_y + 1) → t ≡ part_of d → d.mb_y < d.br_mb_y
+      → d.mb_x < d.mb_w → Bytes (Fs t) → HereAt Fs d.parts t → SoundAt m.parts t → MbGave false t d m
+      → FrameStops Puts d0 io0 h0 h
+  trail_no_tokens d m io h t T t_is more left small here sound D =
+      let I = in_row d io h T in
+      let x_is = ideal_x T.p (lift Fs d) I in
+      let L : MbGave false t (lift Fs d) (lift Fs m) = lifted_mb Fs false t d m small (inr here) sound D in
+      let L' = subst (λ k. MbGave false k (lift Fs d) (lift Fs m)) (t_is ∙ sym (same_part d io h T)) L in
+      let rows : d.br_mb_y ≡ T.p.br_mb_y =
+          elim I.now [ inl e ↦ ap (λ (x : VP8Decoder). x.br_mb_y) e | inr k ↦ ap (λ (x : VP8Decoder). x.br_mb_y) k.0.only ]
+          ∙ ap (λ (x : VP8Decoder). x.br_mb_y) I.moved in
+      ( d.mb_y, T.p, io, h, omega (more, rows, T.rows), T.ran
+      , inr (inl
+          ( ( I.b, I.c, lift Fs m, I.modes, I.mbs, omega (left, x_is, same_width d io h T)
+            , gave_false (part_of T.p) I.c (lift Fs m) (on_ideal false (part_of T.p) T.p (lift Fs d) (lift Fs m) I L') )
+          , refl )) )
+
+  -- The end
+  pub trail_end : (d : VP8Decoder) (io : VP8Io) (h : S) (modes : ℕ) → Now d io h modes → modes ≤ d.mb_y → d.br_mb_y ≤ d.mb_y → d.mb_y ≤ d0.br_mb_y
+      → d.br_mb_y ≡ d0.br_mb_y → RanRows Puts d0.br_mb_y d0 (lift Fs d) io0 io h0 h
+  trail_end d io h modes T due full le rows =
+      let e : T.p ≡ lift Fs d = elim T.now [ inl n ↦ sym n.1 | inr n ↦ absurd (omega (n.0, due)) ] in
+      let k : d.mb_y ≡ d0.br_mb_y = omega (full, le, rows) in
+      subst (λ x. RanRows Puts d0.br_mb_y d0 x io0 io h0 h) e (subst (λ n. RanRows Puts n d0 T.p io0 io h0 h) k T.ran)
