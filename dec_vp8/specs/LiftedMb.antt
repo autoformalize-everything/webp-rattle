@@ -1,0 +1,234 @@
+-- A macroblock that the decoder read with the first bytes of its partition, as one that the decoder with the whole
+-- partitions read (Lifted.antt has one reader's part of it).
+
+from Rattle.utils_vp8.types use bit_reader_utils-VP8BitReader as VP8BitReader
+from Rattle.utils_vp8.specs use Inside, Sound, Starts
+from Rattle.webp_lemmas.specs.BitLaws use Bytes
+from Rattle.webp_spec_vp8.specs.BoolDecoder use BoolDecoder
+from Rattle.webp_spec_vp8.specs.Tokens use TokenCtx
+from Rattle.dec_vp8.specs.Alike use SameInput, al_tokens, input_kept
+from Rattle.dec_vp8.specs.FrameRows use DecodedMb, RanMbs, next_col
+from Rattle.dec_vp8.specs.Lifted use Behind, Entered, Partly, aheads, behind_kept, enter, marked, over, seal, unmarked_after
+from Rattle.dec_vp8.specs.MbInfo use DecodesMb, MbFound, MbOthers, StillOpen
+from Rattle.dec_vp8.specs.NoPanic use SoundAt
+from Rattle.dec_vp8.specs.Residuals use Call, Hyps, MbPost, ParsesResiduals, ReadsMb, SameCtx, Whole
+from Rattle.dec_vp8.specs.MbLaws use St
+from Rattle.dec_vp8.specs.Codes use Summary
+from Rattle.dec_vp8.specs.Room use Rel, input_get
+from Rattle.dec_vp8.types use
+    vp8i_dec-VP8BandProbas as VP8BandProbas, vp8i_dec-VP8Decoder as VP8Decoder, vp8i_dec-VP8MB as VP8MB,
+    vp8i_dec-VP8MBData as VP8MBData, vp8i_dec-VP8QuantMatrix as VP8QuantMatrix
+from Prim.Native.Nat use suc, zero
+from native.List use get_elem?
+from std.Path use ap, subst, sym, ◌∙◌
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, false, inl, inr, length, not, pos, refl, true, ℕ, ℤ, ⊤,
+    ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+
+-- ---- One reader
+
+-- The reader has all of `F`, or its first bytes.
+abbrev pub Seen : List ℕ → VP8BitReader → Type 0
+Seen F br = (over F br ≡ br) ⊎ (Partly F br × (br.eof ≡ false))
+
+pub here_is : (F : List ℕ) (br : VP8BitReader) → br.buf.now ≡ F → br.buf_max ≡ length br.buf.now - 7 → over F br ≡ br
+here_is F br buf_is max_is =
+    let m : length F - 7 ≡ br.buf_max = ap (λ (l : List ℕ). length l - 7) (sym buf_is) ∙ sym max_is in
+    (λ i. record br { buf = record { now = sym buf_is i }; buf_max = m i })
+
+seen_max : (F : List ℕ) (old new : VP8BitReader) → over F old ≡ old → new.buf.now ≡ old.buf.now
+    → new.buf_max ≡ length new.buf.now - 7 → over F new ≡ new
+seen_max F old new here same max_is = here_is F new (same ∙ sym (ap (λ (b : VP8BitReader). b.buf.now) here)) max_is
+
+partly_on : (F : List ℕ) (old new : VP8BitReader) → Partly F old → new.buf.now ≡ old.buf.now → Inside old new
+    → new.buf_max ≡ length new.buf.now - 7 → Partly F new
+partly_on F old new p same in_ max_is =
+    record {
+      starts = subst (λ l. Starts F l) (sym same) p.starts;
+      some = subst (λ (l : List ℕ). 2 ≤ length l) (sym same) p.some;
+      inside = in_ p.inside; max_is = max_is;
+    }
+
+pub seen_on : (F : List ℕ) (old new : VP8BitReader) → Seen F old → new.buf.now ≡ old.buf.now → Inside old new
+    → new.buf_max ≡ length new.buf.now - 7 → new.eof ≡ false → Seen F new
+seen_on F old new seen same in_ max_is open_ =
+    elim seen [ inl here ↦ inl (seen_max F old new here same max_is) | inr p ↦ inr (partly_on F old new p.0 same in_ max_is, open_) ]
+
+-- ---- The residuals of one macroblock
+
+lifted_reads : (F : List ℕ) (br new : VP8BitReader) (bands : List (List VP8BandProbas)) (bands_ptr : List (List ℕ))
+    (q : VP8QuantMatrix) (i4 : Bool) (lm am : VP8MB) (C : List ℤ) (lm' am' : VP8MB) (Q : ℕ → Type 0)
+    → Bytes F → Partly F br → br.eof ≡ false → new.buf_max ≡ length new.buf.now - 7 → new.eof ≡ false
+    → ReadsMb (br, bands, bands_ptr, q, i4, lm, am) new C lm' am' Q
+    → ReadsMb (over F br, bands, bands_ptr, q, i4, lm, am) (over F new) C lm' am' Q
+lifted_reads F br new bands bands_ptr q i4 lm am C lm' am' Q small part start_ max_is open_ reads =
+    let c : Call = (br, bands, bands_ptr, q, i4, lm, am) in
+    let c' : Call = (over F br, bands, bands_ptr, q, i4, lm, am) in
+    let part' : Partly F new = partly_on F br new part reads.3 reads.4 max_is in
+    ( reads.0
+    , (λ d probs factor left pre Ac post a_off mode hyps _.
+        let e : Entered F br d = enter F br d small part start_ hyps.0 in
+        let xs : List ℕ = seal e.whole e.off in
+        let above : TokenCtx = pre ++ (Ac ++ post) in
+        let hyps' : Hyps c (aheads xs d) probs factor left pre Ac post a_off mode =
+            (marked F br d part e, hyps.1, hyps.2, hyps.3, hyps.4, hyps.5, hyps.6) in
+        let post_ = reads.1 (aheads xs d) probs factor left pre Ac post a_off mode hyps' open_ in
+        let r : St × BoolDecoder = Whole d probs factor left pre Ac post a_off mode in
+        let r' : St × BoolDecoder = Whole (aheads xs d) probs factor left pre Ac post a_off mode in
+        let like = al_tokens (Behind xs) (behind_kept xs) left above a_off mode probs factor d (aheads xs d) refl in
+        let keep = al_tokens (SameInput d.input) (input_kept input_get d.input) left above a_off mode probs factor d d (refl, refl) in
+        let rel : Rel (over F new) r.1 =
+            unmarked_after F br new d r.1 e part' keep.1.1 reads.3 part (subst (λ x. Rel new x) like.1 post_.0) in
+        let rest : MbPost c' (over F new) C lm' am' Q pre post (r'.0, r.1) =
+            (rel, post_.1, post_.2, post_.3, post_.4) in
+        subst (λ (s : St). MbPost c' (over F new) C lm' am' Q pre post (s, r.1)) (sym like.0) rest)
+    , (λ d probs factor left pre Ac post a_off mode hyps _ shut. absurd (grind (open_, shut)))
+    , refl
+    , (λ _. omega (part'.inside, ap length part'.starts.1, more new.buf.now part'.starts.0)) )
+  where
+    more : (l m : List ℕ) → length (l ++ m) ≡ length l + length m
+    more [] m = omega
+    more (x ∷ l) m = omega (more l m)
+
+-- ---- The readers of all partitions
+
+abbrev pub Wholes : Type 0
+Wholes = ℕ → List ℕ
+
+pub over_from : ℕ → Wholes → List VP8BitReader → List VP8BitReader
+over_from k Fs [] = []
+over_from k Fs (b ∷ l) = over (Fs k) b ∷ over_from (suc k) Fs l
+
+abbrev pub over_all : Wholes → List VP8BitReader → List VP8BitReader
+over_all Fs l = over_from 0 Fs l
+
+over_len : (k : ℕ) (Fs : Wholes) (l : List VP8BitReader) → length (over_from k Fs l) ≡ length l
+unfolding over_from
+over_len k Fs [] = refl
+over_len k Fs (b ∷ l) = ap suc (over_len (suc k) Fs l)
+
+abbrev on_some : (VP8BitReader → VP8BitReader) → Option VP8BitReader → Option VP8BitReader
+on_some f None = None
+on_some f (Some b) = Some (f b)
+
+over_at : (k : ℕ) (Fs : Wholes) (l : List VP8BitReader) (i : ℕ) → get_elem? (over_from k Fs l) i ≡ on_some (over (Fs (k + i))) (get_elem? l i)
+unfolding over_from
+over_at k Fs [] zero = refl
+over_at k Fs [] (suc i) = refl
+over_at k Fs (b ∷ l) zero = let e : k ≡ k + 0 = omega in ap (λ n. Some (over (Fs n) b)) e
+over_at k Fs (b ∷ l) (suc i) =
+    let e : suc k + i ≡ k + suc i = omega in
+    over_at (suc k) Fs l i ∙ ap (λ n. on_some (over (Fs n)) (get_elem? l i)) e
+
+over_here : (Fs : Wholes) (l : List VP8BitReader) (i : ℕ) → get_elem? (over_all Fs l) i ≡ on_some (over (Fs i)) (get_elem? l i)
+over_here Fs l i =
+    let e : 0 + i ≡ i = omega in
+    over_at 0 Fs l i ∙ ap (λ n. on_some (over (Fs n)) (get_elem? l i)) e
+
+pub all_at : (Fs : Wholes) (l : List VP8BitReader) (i : ℕ) (b : VP8BitReader) → get_elem? l i ≡ Some b
+    → get_elem? (over_all Fs l) i ≡ Some (over (Fs i) b)
+all_at Fs l i b at = over_here Fs l i ∙ ap (on_some (over (Fs i))) at
+
+some_one : (a b : VP8BitReader) → Some a ≡ Some b → a ≡ b
+some_one a b e = grind (e)
+
+pub all_from : (Fs : Wholes) (l : List VP8BitReader) (i : ℕ) (b' : VP8BitReader) → get_elem? (over_all Fs l) i ≡ Some b'
+    → (b : VP8BitReader) × (get_elem? l i ≡ Some b) × (b' ≡ over (Fs i) b)
+all_from Fs l i b' at = pick (get_elem? l i) refl (sym (over_here Fs l i) ∙ at)
+  where
+    pick : (o : Option VP8BitReader) → get_elem? l i ≡ o → on_some (over (Fs i)) o ≡ Some b'
+        → (b : VP8BitReader) × (get_elem? l i ≡ Some b) × (b' ≡ over (Fs i) b)
+    pick None is e = absurd (grind (e))
+    pick (Some b) is e = (b, is, sym (some_one (over (Fs i) b) b' e))
+
+-- Reader `t` has seen its partition.
+abbrev pub SeenAt : Wholes → List VP8BitReader → ℕ → Type 0
+SeenAt Fs l t = (br : VP8BitReader) → get_elem? l t ≡ Some br → Seen (Fs t) br
+
+-- ---- The macroblock
+
+lifted_residuals : (Fs : Wholes) (parts0 : List VP8BitReader) (bands : List (List VP8BandProbas))
+    (bands_ptr : List (List ℕ)) (data0 : List VP8MBData) (mb_x : ℕ) (dqm : List VP8QuantMatrix)
+    (info0 : List VP8MB) (mb t : ℕ) (parts' : List VP8BitReader) (data' : List VP8MBData)
+    (info' : List VP8MB) (result : Bool)
+    → Bytes (Fs t) → SeenAt Fs parts0 t → SoundAt parts' t → StillOpen parts' t true
+    → ParsesResiduals parts0 bands bands_ptr data0 mb_x dqm info0 mb t parts' data' info' result
+    → ParsesResiduals (over_all Fs parts0) bands bands_ptr data0 mb_x dqm info0 mb t (over_all Fs parts') data' info' result
+lifted_residuals Fs parts0 bands bands_ptr data0 mb_x dqm info0 mb t parts' data' info' result small seen sound still parses =
+    λ b blk q lm am at_b at_blk at_q at_lm at_am mb_is.
+    let f = all_from Fs parts0 t b at_b in
+    let br = f.0 in
+    let r = parses br blk q lm am f.1 at_blk at_q at_lm at_am mb_is in
+    let br' = r.0 in
+    let blk' = r.1 in
+    let open_ : br'.eof ≡ false = is_open br'.eof (still br' r.4) in
+    let max_is = (sound br' r.4).4 in
+    let Q : ℕ → Type 0 = Summary blk'.coeffs blk'.non_zero_y blk'.non_zero_uv in
+    let reads : ReadsMb (over (Fs t) br, bands, bands_ptr, q, blk.is_i4x4, lm, am) (over (Fs t) br') blk'.coeffs r.2 r.3 Q =
+        elim (seen br f.1) [
+          inl here ↦
+            subst (λ x. ReadsMb (over (Fs t) br, bands, bands_ptr, q, blk.is_i4x4, lm, am) x blk'.coeffs r.2 r.3 Q)
+              (sym (seen_max (Fs t) br br' here r.8.3 max_is))
+              (subst (λ x. ReadsMb (x, bands, bands_ptr, q, blk.is_i4x4, lm, am) br' blk'.coeffs r.2 r.3 Q) (sym here) r.8)
+        | inr p ↦ lifted_reads (Fs t) br br' bands bands_ptr q blk.is_i4x4 lm am blk'.coeffs r.2 r.3 Q small p.0 p.1 max_is open_ r.8
+        ] in
+    ( over (Fs t) br', blk', r.2, r.3, all_at Fs parts' t br' r.4, r.5, r.6, r.7
+    , subst (λ x. ReadsMb (x, bands, bands_ptr, q, blk.is_i4x4, lm, am) (over (Fs t) br') blk'.coeffs r.2 r.3 Q) (sym f.2) reads
+    , r.9, r.10, r.11 )
+  where
+    is_open : (b : Bool) → true ≡ not b → b ≡ false
+    is_open true e = absurd (grind (e))
+    is_open false e = refl
+
+-- The decoder with the whole partitions.
+abbrev pub lift : Wholes → VP8Decoder → VP8Decoder
+lift Fs d = record d { parts = over_all Fs d.parts }
+
+pub lifted_mb : (Fs : Wholes) (t : ℕ) (p m : VP8Decoder) → Bytes (Fs t) → SeenAt Fs p.parts t → SoundAt m.parts t
+    → DecodedMb t p m → DecodedMb t (lift Fs p) (lift Fs m)
+lifted_mb Fs t p m small seen sound D =
+    record {
+      filter = D.filter;
+      residuals = λ blk at.
+        let r = D.residuals blk at in
+        ( (λ reads.
+            let x = r.0 reads in
+            ( x.0
+            , lifted_residuals Fs p.parts p.proba.bands p.proba.bands_ptr p.mb_data p.mb_x p.dqm p.mb_info (p.mb_x + 1) t
+                m.parts m.mb_data m.mb_info x.0 small seen sound D.open_ x.1 ))
+        , (λ skips. let x = r.1 skips in (ap (over_all Fs) x.0, x.1, x.2)) );
+      keep = D.keep;
+      only = ap (lift Fs) D.only;
+      others =
+        ( over_len 0 Fs m.parts ∙ D.others.0 ∙ sym (over_len 0 Fs p.parts)
+        , (λ j other. over_here Fs m.parts j ∙ ap (on_some (over (Fs j))) (D.others.1 j other) ∙ sym (over_here Fs p.parts j))
+        , D.others.2, D.others.3 );
+      found = ((over (Fs t) D.found.0.0, all_at Fs p.parts t D.found.0.0 D.found.0.1), D.found.1, D.found.2, D.found.3);
+      matrix = D.matrix; strength = D.strength; sized = D.sized;
+      open_ = λ b at. let f = all_from Fs m.parts t b at in D.open_ f.0 f.1 ∙ ap (λ (x : VP8BitReader). not x.eof) (sym f.2);
+    }
+
+-- The reader has seen its partition afterwards too.
+pub seen_mb : (Fs : Wholes) (t : ℕ) (p m : VP8Decoder) → SeenAt Fs p.parts t → SoundAt m.parts t
+    → DecodedMb t p m → SeenAt Fs m.parts t
+seen_mb Fs t p m seen sound D = λ br' at'.
+    let F = D.found in
+    let blk = F.1.0 in
+    let r = D.residuals blk F.1.1 in
+    elim (bool_is (cond p.use_skip_proba blk.skip false)) [
+      inl skips ↦ seen br' (ap (λ l. get_elem? l t) (sym (r.1 skips).0) ∙ at')
+    | inr reads ↦
+        let q = D.matrix blk F.1.1 reads in
+        let x = (r.0 reads).1 F.0.0 blk q.0 F.2.0 F.3.0 F.0.1 F.1.1 q.1 F.2.1 F.3.1 omega in
+        let one : x.0 ≡ br' = grind (x.4, at') in
+        let S = sound x.0 x.4 in
+        subst (Seen (Fs t)) one
+          (seen_on (Fs t) F.0.0 x.0 (seen F.0.0 F.0.1) x.8.3 x.8.4 S.4 (is_open x.0.eof (D.open_ x.0 x.4)))
+    ]
+  where
+    bool_is : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+    bool_is true = inl refl
+    bool_is false = inr refl
+    is_open : (b : Bool) → true ≡ not b → b ≡ false
+    is_open true e = absurd (grind (e))
+    is_open false e = refl
