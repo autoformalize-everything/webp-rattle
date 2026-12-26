@@ -1,0 +1,158 @@
+-- `ReadPackedSymbols` for incremental decoding: an entry of the packed table that takes no more bits than the stream has
+-- in the window is what the specification decodes. So where the specification needs more bits, the entry takes more too.
+
+from Rattle.dec_vp8l.specs.Literal use bool_cases, tops_five
+from Rattle.dec_vp8l.specs.Shortcut use EntryOf, Window, idx1, idx2, idx3, sum_to, top_ge, top_len, tops, window_cut, window_shift
+from Rattle.dec_vp8l.specs.Tables use GroupHeld
+from Rattle.utils_vp8l.specs.Huffman use bits_at, value_at
+from Rattle.utils_vp8l.types use
+    huffman_utils-HTreeGroup as HTreeGroup, huffman_utils-HuffmanCode as HuffmanCode,
+    huffman_utils-HuffmanCode32 as HuffmanCode32, huffman_utils-HuffmanTables as HuffmanTables
+from Rattle.webp_lemmas.specs.HuffmanCover use covered
+from Rattle.webp_lemmas.specs.HuffmanTable use Decodes
+from Rattle.webp_lemmas.specs.PrefixBuild use build_cases, build_complete
+from Rattle.webp_lemmas.specs.PrefixKeys use msb_eq_iff_key, rev_bits
+from Rattle.webp_lemmas.specs.PrefixKraft use codeword_lt, kraft_complete
+from Rattle.webp_lemmas.specs.PrefixLaws use matches_iff
+from Rattle.webp_spec.specs.Bits use read_bits_val
+from Rattle.webp_spec.specs.Lossless use Group
+from Rattle.webp_spec.specs.Prefix use Code, bits_msb, build, codeword, matches_at
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from RattleGenerated.Prelude use
+    List, Some, [], false, inl, inr, length, refl, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, get_or
+from native.Nat use div-le_self
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- One root entry whose bits are the stream's.
+entry_sound : (B V : ℕ → ℕ) (root : ℕ) (d lens : List ℕ) (code : Code) → build d lens ≡ Some code → Decodes B V root lens
+    → (c : ℕ) → c < 2 ^ root → top_len lens ≤ root
+    → (B c ≤ top_len lens)
+      × ((at n : ℕ) → Window d at c n → B c ≤ n → at + n ≤ 8 * length d → code.decode at ≡ Some (V c, at + B c))
+entry_sound B V root d lens code built table c small low =
+    let cases = build_cases d lens code built in
+    elim cases.1 [
+      inl one ↦
+        let e = table.0 one.0 one.1 c small in
+        ( omega (e.0)
+        , λ at n win fits inside.
+            let end_is : at ≡ at + B c = omega (e.0) in
+            one.2 at ∙ ap (λ v. Some (v, at)) (sym e.1) ∙ ap (λ q. Some (V c, q)) end_is )
+    | inr many ↦
+        let full = kraft_complete lens cases.0 many.1 in
+        let cov = covered lens full.0 c in
+        let s = cov.0 in
+        let l = get_or lens s 0 in
+        let k = codeword lens s in
+        let short : l ≤ root = omega (top_ge lens s, low) in
+        let e = (table.1 many.0 s cov.1).0 short c small cov.2 in
+        ( omega (e.0, top_ge lens s)
+        , λ at n win fits inside.
+            let key : read_bits_val d at l ≡ rev_bits l k = sym (win l (omega (e.0, fits))) ∙ cov.2 in
+            let tiny : k < 2 ^ l = codeword_lt lens full.1 s cov.1 (cases.0 s) in
+            let lead : bits_msb d at l ≡ k = (msb_eq_iff_key d at l k tiny).1 key in
+            let some : l ≢ 0 = (λ z. omega (z, cov.1)) in
+            let hit : matches_at d lens at s ≡ true =
+                (matches_iff d lens at s).1 (some, omega (e.0, fits, inside), lead) in
+            build_complete d lens code built many.0 at s hit
+            ∙ ap (λ v. Some (v, at + l)) (sym e.1) ∙ ap (λ b. Some (V c, at + b)) (sym e.0) )
+    ]
+
+-- What the entry takes from the window.
+abbrev pub Takes : HuffmanCode32 → ℕ → Type 0
+Takes e n = (e.bits < 256 → e.bits ≤ n) × (256 ≤ e.bits → e.bits - 256 ≤ n)
+
+abbrev pub Reaches : List ℕ → Group → (at n : ℕ) → Type 0
+Reaches d g at n =
+    (s q1 : ℕ) → g.green.decode at ≡ Some (s, q1)
+    → (256 ≤ s → q1 - at ≤ n)
+      × (s < 256 → (r q2 b q3 a q4 : ℕ) → g.red.decode q1 ≡ Some (r, q2) → g.blue.decode q2 ≡ Some (b, q3)
+         → g.alpha.decode q3 ≡ Some (a, q4) → q4 - at ≤ n)
+
+reach : (d : List ℕ) (tables : HuffmanTables) (hg : HTreeGroup) (g : Group) (held : GroupHeld d tables hg g) (c : ℕ)
+    (e : HuffmanCode32) → EntryOf held.1 c e → c < 64 → sum_to (tops held.0) 5 < 6
+    → (at n N : ℕ) → Window d at c n → at + n ≤ 8 * length d → n ≤ N → (N ≤ n) ⊎ (n ≡ 6) → Takes e N → Reaches d g at N
+reach d tables hg g held c e model c_lt few at n N win inside le whole takes s q1 dec0 =
+    let L = held.0 in
+    let P = held.1 in
+    let tf = tops_five L in
+    let k0 = held.2 0 omega in
+    let k1 = held.2 1 omega in
+    let k2 = held.2 2 omega in
+    let k3 = held.2 3 omega in
+    let i1 = idx1 P c in
+    let i2 = idx2 P c in
+    let i3 = idx3 P c in
+    let s1 : i1 < 64 = omega (div-le_self c (2 ^ bits_at (P 0) c), c_lt) in
+    let s2 : i2 < 64 = omega (div-le_self i1 (2 ^ bits_at (P 1) i1), s1) in
+    let s3 : i3 < 64 = omega (div-le_self i2 (2 ^ bits_at (P 2) i2), s2) in
+    let e0 = entry_sound (bits_at (P 0)) (value_at (P 0)) 8 d (L 0) g.green k0.3 k0.2.2.1 c (omega (c_lt)) (omega (tf, few)) in
+    let e1 = entry_sound (bits_at (P 1)) (value_at (P 1)) 8 d (L 1) g.red k1.3 k1.2.2.1 i1 (omega (s1)) (omega (tf, few)) in
+    let e2 = entry_sound (bits_at (P 2)) (value_at (P 2)) 8 d (L 2) g.blue k2.3 k2.2.2.1 i2 (omega (s2)) (omega (tf, few)) in
+    let e3 = entry_sound (bits_at (P 3)) (value_at (P 3)) 8 d (L 3) g.alpha k3.3 k3.2.2.1 i3 (omega (s3)) (omega (tf, few)) in
+    let b0 = bits_at (P 0) c in
+    let b1 = bits_at (P 1) i1 in
+    let b2 = bits_at (P 2) i2 in
+    let b3 = bits_at (P 3) i3 in
+    elim model [
+      inl m ↦
+        let fits : b0 ≤ n = omega (takes.1 (omega (m.1)), m.1, whole, e0.0, tf, few) in
+        let same : Some (s, q1) ≡ Some (value_at (P 0) c, at + b0) = sym dec0 ∙ e0.1 at n win fits inside in
+        let s_is : s ≡ value_at (P 0) c = cc same in
+        let q_is : q1 ≡ at + b0 = cc same in
+        ( (λ big. omega (q_is, fits, le))
+        , (λ lit r q2 b q3 a q4 dec1 dec2 dec3. absurd (omega (lit, s_is, m.0))) )
+    | inr m ↦
+        let all : b0 + b1 + b2 + b3 ≤ n =
+            omega (takes.0 (omega (m.1, e0.0, e1.0, e2.0, e3.0, tf, few)), m.1, whole, e0.0, e1.0, e2.0, e3.0, tf, few) in
+        let same : Some (s, q1) ≡ Some (value_at (P 0) c, at + b0) = sym dec0 ∙ e0.1 at n win (omega (all)) inside in
+        let s_is : s ≡ value_at (P 0) c = cc same in
+        let q_is : q1 ≡ at + b0 = cc same in
+        ( (λ big. absurd (omega (big, s_is, m.0)))
+        , (λ lit r q2 b q3 a q4 dec1 dec2 dec3.
+            let W1 : Window d (at + b0) i1 (n - b0) = window_shift d at c n b0 win (omega (all)) in
+            let D1 : Some (r, q2) ≡ Some (value_at (P 1) i1, at + b0 + b1) =
+                sym dec1 ∙ ap (λ q. g.red.decode q) q_is ∙ e1.1 (at + b0) (n - b0) W1 (omega (all)) (omega (all, inside)) in
+            let q2_is : q2 ≡ at + b0 + b1 = cc D1 in
+            let W2 : Window d (at + b0 + b1) i2 (n - b0 - b1) =
+                window_shift d (at + b0) i1 (n - b0) b1 W1 (omega (all)) in
+            let D2 : Some (b, q3) ≡ Some (value_at (P 2) i2, at + b0 + b1 + b2) =
+                sym dec2 ∙ ap (λ q. g.blue.decode q) q2_is
+                ∙ e2.1 (at + b0 + b1) (n - b0 - b1) W2 (omega (all)) (omega (all, inside)) in
+            let q3_is : q3 ≡ at + b0 + b1 + b2 = cc D2 in
+            let W3 : Window d (at + b0 + b1 + b2) i3 (n - b0 - b1 - b2) =
+                window_shift d (at + b0 + b1) i2 (n - b0 - b1) b2 W2 (omega (all)) in
+            let D3 : Some (a, q4) ≡ Some (value_at (P 3) i3, at + b0 + b1 + b2 + b3) =
+                sym dec3 ∙ ap (λ q. g.alpha.decode q) q3_is
+                ∙ e3.1 (at + b0 + b1 + b2) (n - b0 - b1 - b2) W3 (omega (all)) (omega (all, inside)) in
+            let q4_is : q4 ≡ at + b0 + b1 + b2 + b3 = cc D3 in
+            omega (q4_is, all, le)) )
+    ]
+
+-- `w` is the window: its low `N` bits are the stream's.
+pub packed_reach : (d : List ℕ) (tables : HuffmanTables) (hg : HTreeGroup) (g : Group) → GroupHeld d tables hg g
+    → (c w : ℕ) (e : HuffmanCode32) → get_elem? hg.packed_table c ≡ Some e → c ≡ w % 2 ^ 6
+    → (at N : ℕ) → Window d at w N → at + N ≤ 8 * length d → Takes e N → Reaches d g at N
+packed_reach d tables hg g held c w e got c_is at N win inside takes =
+    let L = held.0 in
+    let sc = held.3 in
+    let full : hg.packed_table ≢ [] = λ none. absurd (cc (sym got ∙ ap (λ l. get_elem? l c) none)) in
+    let code_no : hg.is_trivial_code ≡ false =
+        elim (bool_cases hg.is_trivial_code) [ inl a ↦ absurd (full (sc.5 (inl a))) | inr b ↦ b ] in
+    let side : (6 ≤ sum_to (tops L) 5) ⊎ (sum_to (tops L) 5 < 6) = omega in
+    let few : sum_to (tops L) 5 < 6 = elim side [ inl a ↦ absurd (full (sc.5 (inr a))) | inr b ↦ b ] in
+    let table = sc.6 code_no few in
+    let c_lt : c < 64 = omega (at_bound hg.packed_table c got, table.0) in
+    let en = table.1 c c_lt in
+    let e_is : e ≡ en.0 = cc (sym got ∙ en.1) in
+    let model : EntryOf held.1 c e = subst (λ x. EntryOf held.1 c x) (sym e_is) en.2 in
+    let depth : (N ≤ 6) ⊎ (6 < N) = omega in
+    elim depth [
+      inl low ↦
+        reach d tables hg g held c e model c_lt few at N N
+          (subst (λ x. Window d at x N) (sym c_is) (window_cut d at w N 6 win low)) inside omega (inl omega) takes
+    | inr high ↦
+        reach d tables hg g held c e model c_lt few at 6 N
+          (subst (λ x. Window d at x 6) (sym c_is) (window_cut d at w 6 6 (λ m le. win m (omega (le, high))) omega))
+          (omega (inside, high)) (omega (high)) (inr refl) takes
+    ]
