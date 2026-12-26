@@ -1,0 +1,201 @@
+-- A token reader with the first bytes of its partition, seen as a reader of the whole partition (`over`): what a
+-- macroblock did for the one it did for the other. So the frame that a decoder reads in pieces is a frame of the
+-- decoder that has everything from the start, and all that is known of that one holds for it.
+--
+-- The contract of the macroblock speaks of every decoder related to the reader that has the part (`Rel`). For a decoder
+-- of the whole partition it is used with the marked one (`aheads`), and the mark is taken off after it (Alike.antt).
+
+from Rattle.utils_vp8.types use bit_reader_utils-VP8BitReader as VP8BitReader
+from Rattle.utils_vp8.specs use RelAt, RelOn, Sound, Starts, avail, loaded
+from Rattle.webp_lemmas.specs.BitLaws use Bytes
+from Rattle.webp_lemmas_vp8.specs.CoreLaws use Core
+from Rattle.webp_lemmas_vp8.specs.ReaderLaws use Framed
+from Rattle.webp_spec.specs.Bits use byte
+from Rattle.webp_spec_vp8.specs.BoolDecoder use BoolDecoder, BoolM, bool_get, byte_at
+from Rattle.dec_vp8.specs.Alike use Alike, Kept2, SameInput, ahead, input_kept, shifted_kept
+from Rattle.dec_vp8.specs.Room use Cut, Marked, Rel, Sealed, input_get
+from RattleIntegers.Integer use positive_part
+from Prim.Native.Nat use suc, zero
+from native.List use get_or, get_or-append_right, length-append, take-append
+from std.Path use ap, subst, sym, ◌∙◌
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+-- ---- More bytes in front
+
+abbrev pub aheads : List ℕ → BoolDecoder → BoolDecoder
+aheads [] d = d
+aheads (x ∷ xs) d = ahead x (aheads xs d)
+
+abbrev pub Behind : (xs : List ℕ) (d e : BoolDecoder) → Type 0
+Behind xs d e = e ≡ aheads xs d
+
+pub behind_kept : (xs : List ℕ) → Kept2 (Behind xs)
+behind_kept [] p d e r = (sym (ap (λ x. (bool_get x p).0) r), ap (λ x. (bool_get x p).1) r)
+behind_kept (x ∷ xs) p d e r =
+    let h = behind_kept xs p d (aheads xs d) refl in
+    let k = shifted_kept x p (aheads xs d) e r in
+    (h.0 ∙ k.0, k.1 ∙ ap (ahead x) h.1)
+
+record Fields (xs : List ℕ) (d : BoolDecoder) : Type 0 where
+  input : (aheads xs d).input ≡ xs ++ d.input
+  pos_ : (aheads xs d).pos ≡ length xs + d.pos
+  range : (aheads xs d).range ≡ d.range
+  value : (aheads xs d).value ≡ d.value
+  bit_count : (aheads xs d).bit_count ≡ d.bit_count
+  input_len : (aheads xs d).input_len ≡ d.input_len
+
+fields : (xs : List ℕ) (d : BoolDecoder) → Fields xs d
+fields [] d = record { input = refl; pos_ = omega; range = refl; value = refl; bit_count = refl; input_len = refl }
+fields (x ∷ xs) d =
+    let f = fields xs d in
+    record { input = ap (λ l. x ∷ l) f.input; pos_ = omega (f.pos_); range = f.range; value = f.value; bit_count = f.bit_count; input_len = f.input_len }
+
+at_ahead : (xs l : List ℕ) (i : ℕ) → byte_at (xs ++ l) (length xs + i) ≡ byte_at l i
+at_ahead xs l i =
+    let e : length xs + i - length xs ≡ i = omega in
+    get_or-append_right xs l 0 (length xs + i) omega ∙ ap (λ j. get_or l j 0) e
+
+core_ahead : (xs whole : List ℕ) (value range e l : ℕ) (d : BoolDecoder) (off : ℕ)
+    → Core whole value range e l d off → Core whole value range e l (aheads xs d) (length xs + off)
+core_ahead xs whole value range e l d off c =
+    let g = fields xs d in
+    let f = c.4 in
+    let framed : Framed whole e l (aheads xs d) (length xs + off) =
+        ( f.0, f.1, f.2, g.bit_count ∙ f.3, omega (g.pos_, f.4), g.input_len ∙ f.5
+        , (λ i lt.
+            let j : length xs + off + i ≡ length xs + (off + i) = omega in
+            (λ k. byte_at (g.input k) (j k)) ∙ at_ahead xs d.input (off + i) ∙ f.6 i lt) ) in
+    ( g.range ∙ c.0, omega (g.range, c.1), omega (g.range, c.2), omega (g.range, g.value, c.3), framed
+    , subst (λ v. Rattle.webp_lemmas_vp8.specs.ReaderLaws.ValuedAt whole value e l v) (sym g.value) c.5 )
+
+core_back : (xs whole : List ℕ) (value range e l : ℕ) (d : BoolDecoder) (off : ℕ)
+    → Core whole value range e l (aheads xs d) (length xs + off) → Core whole value range e l d off
+core_back xs whole value range e l d off c =
+    let g = fields xs d in
+    let f = c.4 in
+    let framed : Framed whole e l d off =
+        ( f.0, f.1, f.2, sym g.bit_count ∙ f.3, omega (g.pos_, f.4), sym g.input_len ∙ f.5
+        , (λ i lt.
+            let j : length xs + off + i ≡ length xs + (off + i) = omega in
+            sym (at_ahead xs d.input (off + i)) ∙ (λ k. byte_at (sym g.input k) (sym j k)) ∙ f.6 i lt) ) in
+    ( sym g.range ∙ c.0, omega (g.range, c.1), omega (g.range, c.2), omega (g.range, g.value, c.3), framed
+    , subst (λ v. Rattle.webp_lemmas_vp8.specs.ReaderLaws.ValuedAt whole value e l v) g.value c.5 )
+
+-- ---- The reader over the whole partition
+
+abbrev pub over : List ℕ → VP8BitReader → VP8BitReader
+over F br = record br { buf = record { now = F }; buf_max = length F - 7 }
+
+-- What holds of a reader that has the first bytes of `F` and is not at its end.
+pub record Partly (F : List ℕ) (br : VP8BitReader) : Type 0 where
+  pub starts : Starts F br.buf.now
+  pub some : 2 ≤ length br.buf.now
+  pub inside : br.pos ≤ length br.buf.now
+  pub max_is : br.buf_max ≡ length br.buf.now - 7
+
+-- The mark for the partition `whole` at `off`.
+abbrev seal : (whole : List ℕ) (off : ℕ) → List ℕ
+seal whole off = 256 ∷ (off ∷ (length whole ∷ whole))
+
+sealed_is : (whole : List ℕ) (off : ℕ) (d : BoolDecoder) → Sealed whole (length (seal whole off) + off) (aheads (seal whole off) d).input
+sealed_is whole off d = (off, d.input, (fields (seal whole off) d).input, omega)
+
+heads : (a b : ℕ) (l m : List ℕ) → a ∷ l ≡ b ∷ m → (a ≡ b) × (l ≡ m)
+heads a b l m e = (ap (λ l. get_or l 0 0) e, ap (drop 1) e)
+
+-- The mark says which.
+sealed_one : (whole whole' : List ℕ) (off off' : ℕ) (input : List ℕ) → Sealed whole off input → Sealed whole' off' input
+    → (whole ≡ whole') × (off ≡ off')
+sealed_one whole whole' off off' input s t =
+    let a = heads 256 256 _ _ (sym s.2 ∙ t.2) in
+    let b = heads s.0 t.0 _ _ a.1 in
+    let c = heads (length whole) (length whole') _ _ b.1 in
+    let w : whole ≡ whole' =
+        sym (front whole s.1) ∙ (λ i. take (c.0 i) (c.1 i)) ∙ front whole' t.1 in
+    (w, omega (s.3, t.3, b.0, c.0))
+  where
+    front : (l m : List ℕ) → take (length l) (l ++ m) ≡ l
+    front [] m = refl
+    front (x ∷ l) m = ap (λ l. x ∷ l) (front l m)
+
+-- A decoder of the reader over the whole partition: `on` what, and that it stays so.
+abbrev Known : (F whole : List ℕ) (off : ℕ) (input : List ℕ) → Type 0
+Known F whole off input = Sealed whole off input ⊎ ((length whole ≤ length F + 2) × (get_or input 0 0 ≡ 256 → ⊥))
+
+record Entered (F : List ℕ) (br : VP8BitReader) (d : BoolDecoder) : Type 0 where
+  whole : List ℕ
+  bytes : Bytes whole
+  off : ℕ
+  starts : Starts whole F
+  on : RelOn whole off (avail br) (over F br) d
+  known : Known F whole off d.input
+
+enter : (F : List ℕ) (br : VP8BitReader) (d : BoolDecoder) → Bytes F → Partly F br → br.eof ≡ false → Rel (over F br) d → Entered F br d
+enter F br d small part open_ rel =
+    let more : length br.buf.now ≤ length F = omega (ap length part.starts.1, length-append br.buf.now part.starts.0) in
+    elim rel [
+      inl plain ↦
+        elim plain.0 [
+          inl at ↦
+            (let r = at.1 in
+             let l_is : loaded (over F br) ≡ br.pos = ap (λ b. br.pos + cond b 1 0) open_ ∙ omega in
+             record {
+               whole = F; bytes = small; off = at.0; starts = ([], end F);
+               on = (r.0, r.1, r.2, open_, r.4, subst (λ l. Core F br.value br.range (avail br) l d at.0) l_is r.5, r.6);
+               known = inr (omega, plain.1);
+             })
+        | inr idle ↦ absurd (omega (idle.1.3, part.some, more))
+        ]
+    | inr c ↦ record { whole = c.0; bytes = c.1; off = c.2; starts = c.3; on = c.4; known = c.5 }
+    ]
+  where
+    end : (l : List ℕ) → l ≡ l ++ []
+    end [] = refl
+    end (x ∷ l) = ap (λ l. x ∷ l) (end l)
+
+twice : (whole F part : List ℕ) → Starts whole F → Starts F part → Starts whole part
+twice whole F part a b = (b.0 ++ a.0, a.1 ∙ ap (λ l. l ++ a.0) b.1 ∙ join part b.0 a.0)
+  where
+    join : (x y z : List ℕ) → (x ++ y) ++ z ≡ x ++ (y ++ z)
+    join [] y z = refl
+    join (a ∷ x) y z = ap (λ l. a ∷ l) (join x y z)
+
+-- The reader that has the part, and the marked decoder.
+marked : (F : List ℕ) (br : VP8BitReader) (d : BoolDecoder) → Partly F br → (e : Entered F br d) → Rel br (aheads (seal e.whole e.off) d)
+marked F br d part e =
+    let xs = seal e.whole e.off in
+    let r = e.on in
+    inr ( e.whole, e.bytes, length xs + e.off, twice e.whole F br.buf.now e.starts part.starts
+        , ( r.0, r.1, part.inside, r.3, part.max_is, core_ahead xs e.whole br.value br.range (avail br) br.pos d e.off r.5
+          , (λ one. omega (one, part.some)) )
+        , inl (sealed_is e.whole e.off d) )
+
+-- And back: `d'` is what a program made of `d`.
+unmarked_after : (F : List ℕ) (br br' : VP8BitReader) (d d' : BoolDecoder) (e : Entered F br d) → Partly F br' → d'.input ≡ d.input
+    → br'.buf.now ≡ br.buf.now → Partly F br
+    → Rel br' (aheads (seal e.whole e.off) d') → Rel (over F br') d'
+unmarked_after F br br' d d' e part' same buf_is part rel =
+    let xs = seal e.whole e.off in
+    let s : Sealed e.whole (length xs + e.off) (aheads xs d').input = sealed_is e.whole e.off d' in
+    let is_marked : Marked (aheads xs d') = ap (λ l. get_or l 0 0) s.2 in
+    elim rel [
+      inl plain ↦ absurd (plain.1 is_marked)
+    | inr c ↦
+        elim c.5 [
+          inr short ↦ absurd (short.1 is_marked)
+        | inl t ↦
+            (let one = sealed_one c.0 e.whole c.2 (length xs + e.off) (aheads xs d').input t s in
+             let r = c.4 in
+             let core : Core e.whole br'.value br'.range (avail br') br'.pos (aheads xs d') (length xs + e.off) =
+                 subst (λ w. Core w br'.value br'.range (avail br') br'.pos (aheads xs d') (length xs + e.off)) one.0
+                   (subst (Core c.0 br'.value br'.range (avail br') br'.pos (aheads xs d')) one.1 r.5) in
+             let more : length br'.buf.now ≤ length F = omega (ap length part'.starts.1, length-append br'.buf.now part'.starts.0) in
+             inr ( e.whole, e.bytes, e.off, e.starts
+                 , ( r.0, r.1, omega (r.2, more), r.3, refl, core_back xs e.whole br'.value br'.range (avail br') br'.pos d' e.off core
+                   , (λ one. omega (one, part'.some, more)) )
+                 , subst (Known F e.whole e.off) (sym same) e.known ))
+        ]
+    ]
