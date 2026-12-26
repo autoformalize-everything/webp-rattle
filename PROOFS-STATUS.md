@@ -324,11 +324,10 @@ Cropping is not covered.
 
 ## Limits of the contracts here
 
-The contracts speak of normal returns. In the Rust dialect an overflowing checked operator stops
-the program, and a change to the code that only turns a result into such a stop satisfies the same
-contract: `value > split` changed to `value >= split` in `vp8_get_bit` is such a change (it then
-underflows on the next line when the two are equal). The corpus comparison, not the proofs, is
-what shows that the port does not stop where libwebp goes on.
+The `spec` and `exact` clauses speak of normal returns. That a call does return is `#[total]`'s part: on inputs that meet the
+`requires` it ends and does not panic, so a change that turns a result into an overflow stop is refused by the build. (Before the
+functions were `#[total]`, only the corpus comparison showed this.) What the contracts do not say is that the port refuses a file
+exactly when libwebp does: libwebp's C has no formal model here, so that rests on the comparison.
 
 A dispatcher is only as distinguishing as its callees' clauses: `vp8_pred_chroma8` could call
 `dc8uv_no_left_c` where it calls `dc8uv_no_top_c` and still satisfy its `spec` clauses, since under
