@@ -17,7 +17,7 @@
 //
 // for testing `webp::decode_webp`, many files in one run:
 //
-//   webp_cli judge LIST OUT       LIST names a file in each line. For each, a line
+//   webp_cli judge LIST OUT [decode|anim|demux]   (`AnimationDecoder` and `demux_webp`.) LIST names a file in each line. For each, a line
 //                                 "<lenient> <warnings> <strict> <file>": the results are "OK", "ERR<status>" or "REFUSED"
 //                                 (NotConforming), the warnings one letter each (`letters`) or "-". (tools/judge.py)
 //
@@ -48,7 +48,7 @@ use demux::{
     WebPMuxAnimDispose,
 };
 
-use webp::{decode_webp, Decoding, Error, Warnings};
+use webp::{decode_webp, demux_webp, AnimationDecoder, Decoding, Error, Warnings};
 
 fn status_number(status: VP8StatusCode) -> u32 {
     match status {
@@ -72,33 +72,87 @@ fn letters(w: &Warnings) -> String {
     if w.misplaced_chunk { s.push('m'); }
     if w.alpha_size { s.push('a'); }
     if w.reserved_bits { s.push('c'); }
+    if w.animation_header { s.push('n'); }
+    if w.frame_header { s.push('f'); }
+    if w.frame_size { s.push('s'); }
     if s.is_empty() { s.push('-'); }
     s
 }
 
-fn judge(list: &[u8], out: &mut File) {
+/// "OK", "ERR<status>" or "REFUSED", and the warnings.
+fn verdict(error: Error) -> String {
+    match error {
+        Error::Decode(st) => format!("ERR{} -", status_number(st)),
+        Error::NotConforming(w) => format!("REFUSED {}", letters(&w)),
+    }
+}
+
+fn judge_decode(data: &[u8], mode: Decoding) -> (String, Vec<Vec<u8>>) {
+    match decode_webp(data, mode) {
+        Ok(d) => (format!("OK {}", letters(&d.warnings)), vec![d.image.rgba]),
+        Err(e) => (verdict(e), Vec::new()),
+    }
+}
+
+/// FNV-1a over words, so that long animations are not kept in memory.
+fn digest(bytes: &[u8]) -> Vec<u8> {
+    let mut h = 0xcbf29ce484222325u64;
+    for c in bytes.chunks(8) {
+        let mut w = 0u64;
+        for b in c { w = w << 8 | *b as u64; }
+        h = (h ^ w).wrapping_mul(0x100000001b3);
+        h ^= h >> 29;
+    }
+    h.to_le_bytes().to_vec()
+}
+
+fn judge_anim(data: &[u8], mode: Decoding) -> (String, Vec<Vec<u8>>) {
+    let mut frames: Vec<Vec<u8>> = Vec::new();
+    let mut dec = match AnimationDecoder::new(data, mode) {
+        Ok(dec) => dec,
+        Err(e) => return (verdict(e), frames),
+    };
+    loop {
+        match dec.next_frame() {
+            None => break,
+            Some(Err(e)) => return (verdict(e), Vec::new()),
+            Some(Ok(f)) => frames.push(digest(&f.image.rgba)),
+        }
+    }
+    // (A number of frames other than the one in `info` is an error too.)
+    if frames.len() != dec.info().frame_count {
+        return (String::from("COUNT -"), frames);
+    }
+    (format!("OK {}", letters(&dec.warnings())), frames)
+}
+
+fn judge_demux(data: &[u8], mode: Decoding) -> (String, Vec<Vec<u8>>) {
+    match demux_webp(data, mode) {
+        Ok(d) => {
+            let all = format!("{} {} {} {} {:?} {:?} {:?} {:?}", d.width, d.height, d.loop_count, d.background, d.frames, d.iccp, d.exif, d.xmp);
+            (format!("OK {}", letters(&d.warnings)), vec![all.into_bytes()])
+        }
+        Err(e) => (verdict(e), Vec::new()),
+    }
+}
+
+fn judge(list: &[u8], out: &mut File, what: &str) {
     for name in std::str::from_utf8(list).unwrap().lines() {
         let data = match std::fs::read(name) {
             Ok(d) => d,
             Err(_) => { eprintln!("cannot read {}", name); std::process::exit(2); }
         };
-        let mut line = String::new();
-        let mut rgba: Option<Vec<u8>> = None;
-        match decode_webp(&data, Decoding::Lenient) {
-            Ok(d) => {
-                line.push_str(format!("OK {}", letters(&d.warnings)).as_str());
-                rgba = Some(d.image.rgba);
-            }
-            Err(Error::Decode(st)) => line.push_str(format!("ERR{} -", status_number(st)).as_str()),
-            Err(Error::NotConforming(w)) => line.push_str(format!("REFUSED {}", letters(&w)).as_str()),
+        let run = |mode: Decoding| {
+            if what == "demux" { judge_demux(&data, mode) } else if what == "anim" { judge_anim(&data, mode) } else { judge_decode(&data, mode) }
+        };
+        let (lenient, a) = run(Decoding::Lenient);
+        let (strict, b) = run(Decoding::Strict);
+        // What Strict gives has to be what Lenient gives.
+        let word = if strict.as_str() == "OK -" && a != b { "DIFFERS" } else { strict.split(' ').next().unwrap() };
+        out.write_all(format!("{} {} {}\n", lenient, word, name).as_bytes()).unwrap();
+        if what == "demux" && a.len() == 1 {
+            out.write_all(format!("  {}\n", std::str::from_utf8(&a[0]).unwrap()).as_bytes()).unwrap();
         }
-        match decode_webp(&data, Decoding::Strict) {
-            Ok(d) => line.push_str(if rgba == Some(d.image.rgba) && d.warnings.is_empty() { " OK" } else { " DIFFERS" }),
-            Err(Error::Decode(st)) => line.push_str(format!(" ERR{}", status_number(st)).as_str()),
-            Err(Error::NotConforming(_)) => line.push_str(" REFUSED"),
-        }
-        line.push_str(format!(" {}\n", name).as_str());
-        out.write_all(line.as_bytes()).unwrap();
     }
 }
 
@@ -416,7 +470,7 @@ fn main() {
     } else if mode == "anim" {
         anim(&data, &mut out);
     } else if mode == "judge" {
-        judge(&data, &mut out);
+        judge(&data, &mut out, if args.len() > 4 { args[4].as_str() } else { "decode" });
     } else if mode == "demux" {
         demux_dump(&data, &mut out);
     } else if mode == "yuv2rgba" {

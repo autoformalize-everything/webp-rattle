@@ -1,0 +1,233 @@
+-- The chunks of an animation (`check_animation`, `src/demuxing.rt`): `ICCP* ANIM ANMF+`, with unknown chunks and metadata anywhere.
+from Rattle.webp.types use
+    Layout as Found, Span, demuxing-Animated as Animated, demuxing-Progress as Progress
+from Rattle.webp.specs.Frame use FrameOk
+from Rattle.webp.specs.Walk use Contained, KindIs, after, animation_at, chunk_of
+from Rattle.webp.specs.Whole use Headed, first_span, riff_file
+from Rattle.webp.specs.Walk use Vp8xFits
+from Rattle.webp.types use Kind
+from Rattle.webp.specs.Steps use dropped, kept
+from Rattle.webp.specs.Whole use chunk_is, over
+from Rattle.dec_webp.specs.Chunks use chunk_at, seq_cases, seq_head, seq_le
+from Rattle.webp_spec.specs.Bits use ALPH, ANIM, ANMF, ICCP, RIFF, VP8, VP8L, VP8X, WEBP, u16, u24, u32
+from Rattle.webp_spec.specs.Container use
+    CanvasOk, Chunk, ChunkSeq, Demux, FrameInCanvas, FrameInfo, Frames, Layout, FrameChunk, VP8XInfo, VP8XInfo-animation, is_bitstream, is_recon,
+    vp8x_info
+from Rattle.webp_spec.specs.Core use ForAll, filter
+from RattleGenerated.Prelude use
+    Bool, List, [], eqb, false, inl, inr, length, refl, true, ℕ, ◌++◌, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌, ◌↔◌
+from std.Bool use false≢true
+from std.List use cons-ne-nil, head-eq_of_cons-eq, tail-eq_of_cons-eq
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- What `check_still` leaves for an animation: the header is there, and 'VP8X' is whole.
+abbrev pub Opened : List ℕ → Found → Type 0
+Opened d l =
+    Headed d l.stop × (u32 d 12 ≡ VP8X) × (l.next ≡ after d 12) × (l.next ≤ l.stop) × (animation_at d 20 ≡ true)
+    × ((l.warnings.vp8x_header ≡ false) ↔ Vp8xFits d (first_span d))
+
+-- It has nothing to say of frames and image data.
+abbrev pub StillOnly : Found → Type 0
+StillOnly l =
+    (l.warnings.animation_header ≡ false) × (l.warnings.frame_header ≡ false) × (l.warnings.frame_size ≡ false)
+    × (l.warnings.alpha_size ≡ false) × (l.warnings.reserved_bits ≡ false)
+
+-- How every animation begins.
+abbrev pub Begins : List ℕ → Type 0
+Begins d =
+    (u32 d 0 ≡ RIFF) × (u32 d 8 ≡ WEBP) × (u32 d 4 + 8 ≤ length d) × (after d 12 ≤ u32 d 4 + 8) × (u32 d 12 ≡ VP8X)
+    × (animation_at d 20 ≡ true)
+
+-- Every chunk is an 'ANMF' chunk with a good frame.
+abbrev pub FramesOk : List ℕ → (W H : ℕ) → List Chunk → Type 0
+FramesOk d W H cs = ForAll (λ c. FrameOk d (record { offset = c.off; size = c.size }) W H × (c.tag ≡ ANMF)) cs
+
+-- What is still to come, in each stage: `l` are the chunks for reconstruction.
+abbrev pub Left : List ℕ → (W H : ℕ) → Progress → List Chunk → Type 0
+Left d W H Progress.Profiles l =
+    (iccps : List Chunk) × (a : Chunk) × (anmfs : List Chunk) × (l ≡ iccps ++ (a ∷ anmfs))
+    × ForAll (λ c. c.tag ≡ ICCP) iccps × (a.tag ≡ ANIM) × (6 ≤ a.size) × (anmfs ≢ []) × FramesOk d W H anmfs
+Left d W H Progress.Started l = (l ≢ []) × FramesOk d W H l
+Left d W H Progress.Frames l = FramesOk d W H l
+
+abbrev pub ToCome : List ℕ → (W H : ℕ) → Progress → List Chunk → Type 0
+ToCome d W H g rest = Left d W H g (filter is_recon rest)
+
+abbrev pub AnimatedSound : List ℕ → (W H : ℕ) → Animated → ℕ → Span → Animated → Type 0
+AnimatedSound d W H s t p s' =
+    Contained s'.warnings
+    → Contained s.warnings × ((rest : List Chunk) → ToCome d W H s'.progress rest → ToCome d W H s.progress (chunk_of t p ∷ rest))
+
+abbrev pub AnimatedComplete : List ℕ → (W H : ℕ) → Animated → ℕ → Span → Animated → Type 0
+AnimatedComplete d W H s t p s' =
+    Contained s.warnings → (rest : List Chunk) → ToCome d W H s.progress (chunk_of t p ∷ rest)
+    → Contained s'.warnings × ToCome d W H s'.progress rest
+
+abbrev pub AnimationOk : List ℕ → (next stop W H : ℕ) → Type 0
+AnimationOk d next stop W H = (rest : List Chunk) × ChunkSeq d next stop rest × ToCome d W H Progress.Profiles rest
+
+abbrev pub AnimationWalkSound : List ℕ → (next p stop W H : ℕ) → Animated → Type 0
+AnimationWalkSound d next p stop W H s =
+    Contained s.warnings → (rest : List Chunk) → ChunkSeq d p stop rest → ToCome d W H s.progress rest → AnimationOk d next stop W H
+
+abbrev pub AnimationWalkComplete : List ℕ → (next p stop W H : ℕ) → Animated → Type 0
+AnimationWalkComplete d next p stop W H s =
+    AnimationOk d next stop W H
+    → Contained s.warnings × ((rest : List Chunk) × ChunkSeq d p stop rest × ToCome d W H s.progress rest)
+
+-- ---- One chunk
+
+-- The first chunk, before 'ANIM'.
+pub first_left : (d : List ℕ) (W H : ℕ) (c : Chunk) (l : List Chunk) → Left d W H Progress.Profiles (c ∷ l)
+    → ((c.tag ≡ ICCP) × Left d W H Progress.Profiles l) ⊎ ((c.tag ≡ ANIM) × (6 ≤ c.size) × Left d W H Progress.Started l)
+first_left d W H c l ([], a, anmfs, eq, f, tag, six, ne, ok) =
+    let h = head-eq_of_cons-eq eq in
+    let t = tail-eq_of_cons-eq eq in
+    inr (ap (λ z. z.tag) h ∙ tag, subst (λ z. 6 ≤ z.size) (sym h) six, (λ e. ne (sym t ∙ e), subst (FramesOk d W H) (sym t) ok))
+first_left d W H c l (y ∷ ys, a, anmfs, eq, f, tag, six, ne, ok) =
+    inl (ap (λ z. z.tag) (head-eq_of_cons-eq eq) ∙ f.0, (ys, a, anmfs, tail-eq_of_cons-eq eq, f.1, tag, six, ne, ok))
+
+pub iccp_left : (d : List ℕ) (W H : ℕ) (c : Chunk) (l : List Chunk) → c.tag ≡ ICCP → Left d W H Progress.Profiles l
+    → Left d W H Progress.Profiles (c ∷ l)
+iccp_left d W H c l t (ys, a, anmfs, eq, f, tag, six, ne, ok) =
+    (c ∷ ys, a, anmfs, ap (λ r. c ∷ r) eq, (t, f), tag, six, ne, ok)
+
+pub anim_left : (d : List ℕ) (W H : ℕ) (c : Chunk) (l : List Chunk) → c.tag ≡ ANIM → 6 ≤ c.size → Left d W H Progress.Started l
+    → Left d W H Progress.Profiles (c ∷ l)
+anim_left d W H c l t six (ne, ok) = ([], c, l, refl, tt, t, six, ne, ok)
+
+pub frame_left : (d : List ℕ) (W H : ℕ) (g : Progress) (c : Chunk) (l : List Chunk) → g ≢ Progress.Profiles
+    → FrameOk d (record { offset = c.off; size = c.size }) W H → c.tag ≡ ANMF → FramesOk d W H l → Left d W H g (c ∷ l)
+frame_left d W H Progress.Profiles c l not f t ok = absurd (not refl)
+frame_left d W H Progress.Started c l not f t ok = (cons-ne-nil c l, ((f, t), ok))
+frame_left d W H Progress.Frames c l not f t ok = ((f, t), ok)
+
+pub left_frame : (d : List ℕ) (W H : ℕ) (g : Progress) (c : Chunk) (l : List Chunk) → g ≢ Progress.Profiles
+    → Left d W H g (c ∷ l) → (FrameOk d (record { offset = c.off; size = c.size }) W H × (c.tag ≡ ANMF)) × FramesOk d W H l
+left_frame d W H Progress.Profiles c l not h = absurd (not refl)
+left_frame d W H Progress.Started c l not h = h.1
+left_frame d W H Progress.Frames c l not h = h
+
+-- The tag of a chunk that is kept.
+abbrev pub Allowed : Progress → ℕ → Type 0
+Allowed Progress.Profiles t = (t ≡ ICCP) ⊎ (t ≡ ANIM)
+Allowed Progress.Started t = t ≡ ANMF
+Allowed Progress.Frames t = t ≡ ANMF
+
+pub allowed : (d : List ℕ) (W H : ℕ) (g : Progress) (c : Chunk) (l : List Chunk) → Left d W H g (c ∷ l) → Allowed g c.tag
+allowed d W H Progress.Profiles c l h = elim (first_left d W H c l h) [ inl w ↦ inl w.0 | inr w ↦ inr w.0 ]
+allowed d W H Progress.Started c l h = h.1.0.1
+allowed d W H Progress.Frames c l h = h.0.1
+
+-- ---- Steps
+
+pub passes_over : (d : List ℕ) (W H : ℕ) (s : Animated) (t : ℕ) (p : Span) → KindIs Kind.Other t
+    → AnimatedSound d W H s t p s × AnimatedComplete d W H s t p s
+passes_over d W H s t p k =
+    ( λ ok. (ok, λ rest h. subst (Left d W H s.progress) (sym (dropped is_recon (chunk_of t p) rest skip)) h)
+    , λ ok rest h. (ok, subst (Left d W H s.progress) (dropped is_recon (chunk_of t p) rest skip) h) )
+  where
+    skip : is_recon (chunk_of t p) ≡ false
+    skip = grind
+
+pub bad_sound : (d : List ℕ) (W H : ℕ) (s : Animated) (t : ℕ) (p : Span) (s' : Animated) → s'.warnings.misplaced_chunk ≡ true
+    → AnimatedSound d W H s t p s'
+bad_sound d W H s t p s' bad ok = absurd (false≢true (sym ok.3 ∙ bad))
+
+pub bad_complete : (d : List ℕ) (W H : ℕ) (s : Animated) (t : ℕ) (p : Span) (s' : Animated) → is_recon (chunk_of t p) ≡ true
+    → (Allowed s.progress t → ⊥) → AnimatedComplete d W H s t p s'
+bad_complete d W H s t p s' k never ok rest h =
+    absurd (never (allowed d W H s.progress (chunk_of t p) (filter is_recon rest)
+      (subst (Left d W H s.progress) (kept is_recon (chunk_of t p) rest k) h)))
+
+-- ---- One turn, and the end
+
+pub animation_turns_sound : (d : List ℕ) (next q stop W H n t : ℕ) (p : Span) (s s' : Animated) → t ≡ u32 d q → p.offset ≡ q + 8
+    → p.size ≡ u32 d (q + 4) → n ≡ after d q → AnimatedSound d W H s t p s' → AnimationWalkSound d next q stop W H s
+    → AnimationWalkSound d next n stop W H s'
+animation_turns_sound d next q stop W H n t p s s' e o z m step w ok rest seq left =
+    let a = step ok in
+    w a.0 (chunk_at d q ∷ rest) (ChunkSeq.cons q stop rest (subst (λ x. ChunkSeq d x stop rest) m seq))
+      (subst (λ x. ToCome d W H s.progress (x ∷ rest)) (chunk_is d q t p e o z) (a.1 rest left))
+
+pub animation_turns_complete : (d : List ℕ) (next q stop W H n t : ℕ) (p : Span) (s s' : Animated) → t ≡ u32 d q → p.offset ≡ q + 8
+    → p.size ≡ u32 d (q + 4) → n ≡ after d q → q < stop → AnimatedComplete d W H s t p s'
+    → AnimationWalkComplete d next q stop W H s → AnimationWalkComplete d next n stop W H s'
+animation_turns_complete d next q stop W H n t p s s' e o z m lt step w file =
+    let i = w file in
+    elim (seq_cases i.1.1) [
+      inl x ↦ absurd (omega (x.1, lt))
+    | inr r ↦
+        let g = step i.0 r.0
+                  (subst (ToCome d W H s.progress) (r.1 ∙ ap (λ x. x ∷ r.0) (sym (chunk_is d q t p e o z))) i.1.2) in
+        (g.0, (r.0, subst (λ x. ChunkSeq d x stop r.0) (sym m) r.2, g.1))
+    ]
+
+pub animation_ends_sound : (d : List ℕ) (next q stop W H : ℕ) (s : Animated) → stop ≡ q → Contained s.warnings
+    → s.progress ≡ Progress.Frames → AnimationWalkSound d next q stop W H s → AnimationOk d next stop W H
+animation_ends_sound d next q stop W H s e ok at w =
+    w ok [] (subst (λ x. ChunkSeq d q x []) (sym e) (ChunkSeq.nil q)) (subst (λ g. Left d W H g []) (sym at) tt)
+
+pub animation_ends_complete : (d : List ℕ) (next q stop W H : ℕ) (s : Animated) → stop ≤ q → AnimationWalkComplete d next q stop W H s
+    → AnimationOk d next stop W H → Contained s.warnings × (s.progress ≡ Progress.Frames)
+animation_ends_complete d next q stop W H s ge w file =
+    let i = w file in
+    (i.0, done s.progress (subst (ToCome d W H s.progress) (over i.1.1 ge) i.1.2))
+  where
+    snoc : (l : List Chunk) (a : Chunk) (m : List Chunk) → [] ≡ l ++ (a ∷ m) → ⊥
+    snoc [] a m e = cons-ne-nil a m (sym e)
+    snoc (x ∷ l) a m e = cons-ne-nil x (l ++ (a ∷ m)) (sym e)
+    done : (g : Progress) → Left d W H g [] → g ≡ Progress.Frames
+    done Progress.Profiles h = absurd (snoc h.0 h.1 h.2 h.3)
+    done Progress.Started h = absurd (h.0 refl)
+    done Progress.Frames h = refl
+
+-- ---- The whole file
+
+abbrev pub width_at : List ℕ → ℕ
+width_at d = u24 d 24 + 1
+
+abbrev pub height_at : List ℕ → ℕ
+height_at d = u24 d 27 + 1
+
+frames_of : (d : List ℕ) (W H : ℕ) (cs : List Chunk) → FramesOk d W H cs
+    → (fs : List FrameInfo) × Frames d cs fs × ForAll (λ f. (f.x + f.width ≤ W) × (f.y + f.height ≤ H)) fs
+frames_of d W H [] h = ([], Frames.nil, tt)
+frames_of d W H (c ∷ cs) (((f, fc, x, y), t), more) =
+    let r = frames_of d W H cs more in
+    ( f ∷ r.0
+    , Frames.cons c f cs r.0 (subst (λ t. FrameChunk d (record { tag = t; off = c.off; size = c.size }) f) (sym t) fc) r.1
+    , ((x, y), r.2) )
+
+frames_from : (d : List ℕ) (W H : ℕ) {cs : List Chunk} {fs : List FrameInfo} → Frames d cs fs
+    → ForAll (λ f. (f.x + f.width ≤ W) × (f.y + f.height ≤ H)) fs → FramesOk d W H cs
+frames_from d W H Frames.nil h = tt
+frames_from d W H (Frames.cons c f cs fs fc more) h =
+    ( ( (f, subst (λ t. FrameChunk d (record { tag = t; off = c.off; size = c.size }) f) fc.0 fc, h.0.0, h.0.1), fc.0 )
+    , frames_from d W H more h.1 )
+
+pub animation_made : (d : List ℕ) (l : Found) → Opened d l → length d < 2147483648 → l.warnings.vp8x_header ≡ false
+    → AnimationOk d l.next l.stop (width_at d) (height_at d) → (L : Layout) × Demux d L
+animation_made d l o small good (rest, seq, (iccps, a, anmfs, eq, f, tag, six, ne, ok)) =
+    let fits = o.5.0 good in
+    let fr = frames_of d (width_at d) (height_at d) anmfs ok in
+    ( _
+    , Demux.animated (chunk_at d 12) rest iccps a anmfs fr.0
+        (riff_file d l.stop rest o.0 small (subst (λ q. ChunkSeq d q l.stop rest) o.2 seq)) o.1 fits.0 fits.1 o.4 eq f tag six ne fr.1 fr.2 )
+
+-- What a file is that the specification accepts.
+abbrev pub Is : List ℕ → Type 0
+Is d = Begins d × Vp8xFits d (first_span d) × AnimationOk d (after d 12) (u32 d 4 + 8) (width_at d) (height_at d)
+
+pub animation_is : {d : List ℕ} {x : VP8XInfo} {b n : ℕ} {fs : List FrameInfo} → Demux d (Layout.animated x b n fs) → Is d
+animation_is {d} (Demux.animated x rest iccps a anmfs frames riff tag long canvas anim eq f at six ne fr inside) =
+    let q = seq_head riff.chunks in
+    let e : 8 + u32 d 4 ≡ u32 d 4 + 8 = omega in
+    let c = q.0 in
+    ( ( riff.riff, riff.webp, omega (riff.fits), omega (seq_le q.1), ap (λ z. z.tag) (sym c) ∙ tag
+      , subst (λ z. VP8XInfo-animation (vp8x_info d z) ≡ true) c anim )
+    , (subst (λ z. 10 ≤ z.size) c long, subst (λ z. CanvasOk (vp8x_info d z)) c canvas)
+    , ( rest, subst (λ z. ChunkSeq d (after d 12) z rest) e q.1
+      , ( iccps, a, anmfs, eq, f, at, six, ne
+        , frames_from d (width_at d) (height_at d) fr
+          (subst (λ z. ForAll (λ f. FrameInCanvas (vp8x_info d z) f) frames) c inside) ) ) )

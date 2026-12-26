@@ -1,0 +1,169 @@
+-- The chunks in an 'ANMF' chunk (`read_frame`, `check_frame`, `src/demuxing.rt`). They are walked over by the machine of a still image
+-- (`Walk.antt`), from the state after 'VP8X': where only the chunks of a frame are allowed, the two grammars keep the same chunks.
+from Rattle.webp.types use Span, Stage, State, demuxing-FrameChunks as FrameChunks
+from Rattle.webp.specs.Walk use Ahead, AheadAt, Complete, Sound, after, alpha_of, chunk_of, image_tag
+from Rattle.webp.specs.Steps use dropped, kept
+from Rattle.webp.specs.Whole use chunk_is, end_complete, end_sound, extended_state, over
+from Rattle.dec_webp.specs.Chunks use chunk_at, seq_cases
+from Rattle.webp_spec.specs.Bits use ALPH, ANIM, ANMF, EXIF, ICCP, VP8, VP8L, VP8X, XMP, u24, u32
+from Rattle.webp_spec.specs.Container use
+    Chunk, ChunkSeq, FrameChunk, FrameData, FrameInfo, anmf_info, frame_sub_ok, is_bitstream, is_frame_data, is_known, is_still_recon
+from Rattle.webp_spec.specs.Core use ForAll, all, filter, to_list
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, not, refl, true, ℕ, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from std.Bool use false≢true
+from std.List use cons-ne-nil, head-eq_of_cons-eq
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub Metadata : ℕ → Type 0
+Metadata t = (t ≡ EXIF) ⊎ (t ≡ XMP)
+
+-- ---- A step
+
+abbrev pub FrameSound : State → ℕ → Span → State → Type 0
+FrameSound s t p s' = Sound s t p s' × (s'.misplaced ≡ false → frame_sub_ok (chunk_of t p) ≡ true)
+
+abbrev pub FrameComplete : State → ℕ → Span → State → Type 0
+FrameComplete s t p s' = frame_sub_ok (chunk_of t p) ≡ true → Complete s t p s'
+
+-- ---- The chunks of a frame
+
+-- The chunks from `start` to `stop` are those of a frame with the alpha chunk `alph` and the bitstream `bits`.
+abbrev pub FrameSub : List ℕ → (start stop : ℕ) → Option Chunk → Chunk → Type 0
+FrameSub d start stop alph bits =
+    (sub : List Chunk) × ChunkSeq d start stop sub × (all sub frame_sub_ok ≡ true) × FrameData (filter is_frame_data sub) alph bits
+
+abbrev pub Whole : FrameChunks → Type 0
+Whole r = (r.broken ≡ false) × (r.state.misplaced ≡ false) × (r.state.stage ≡ Stage.Done)
+
+abbrev pub FrameRead : List ℕ → (start stop : ℕ) → FrameChunks → Type 0
+FrameRead d start stop r =
+    Whole r → FrameSub d start stop (alpha_of r.state.alpha) (chunk_of (image_tag r.state.lossy) r.state.bitstream)
+
+abbrev pub FrameReads : List ℕ → (start stop : ℕ) → FrameChunks → Type 0
+FrameReads d start stop r =
+    (alph : Option Chunk) (bits : Chunk) → FrameSub d start stop alph bits
+    → Whole r × (alph ≡ alpha_of r.state.alpha) × (bits ≡ chunk_of (image_tag r.state.lossy) r.state.bitstream)
+
+-- The walk, at the chunk at `p`.
+abbrev pub FrameWalkSound : List ℕ → (start p stop : ℕ) → State → Type 0
+FrameWalkSound d start p stop s =
+    s.misplaced ≡ false
+    → (rest : List Chunk) (alph : Option Chunk) (bits : Chunk) → ChunkSeq d p stop rest → all rest frame_sub_ok ≡ true
+    → Ahead s rest alph bits → FrameSub d start stop alph bits
+
+abbrev pub FrameWalkComplete : List ℕ → (start p stop : ℕ) → State → Type 0
+FrameWalkComplete d start p stop s =
+    (alph : Option Chunk) (bits : Chunk) → FrameSub d start stop alph bits
+    → (s.misplaced ≡ false) × ((rest : List Chunk) × ChunkSeq d p stop rest × (all rest frame_sub_ok ≡ true) × Ahead s rest alph bits)
+
+-- ---- The two filters
+
+pub all_cons : (c : Chunk) (cs : List Chunk) → frame_sub_ok c ≡ true → all cs frame_sub_ok ≡ true → all (c ∷ cs) frame_sub_ok ≡ true
+all_cons c cs a b = ap (λ x. x && all cs frame_sub_ok) a ∙ b
+
+pub all_split : (c : Chunk) (cs : List Chunk) → all (c ∷ cs) frame_sub_ok ≡ true → (frame_sub_ok c ≡ true) × (all cs frame_sub_ok ≡ true)
+all_split c cs h = split (frame_sub_ok c) (all cs frame_sub_ok) h
+  where
+    split : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+    split true b e = (refl, e)
+    split false b e = absurd (false≢true e)
+
+same_kept : (c : Chunk) → frame_sub_ok c ≡ true → is_frame_data c ≡ is_still_recon c
+same_kept c h = grind
+
+same_filter : (cs : List Chunk) → all cs frame_sub_ok ≡ true → filter is_frame_data cs ≡ filter is_still_recon cs
+same_filter [] h = refl
+same_filter (c ∷ cs) h =
+    let a = all_split c cs h in
+    ap (λ t. cond t (c ∷ filter is_frame_data cs) (filter is_frame_data cs)) (same_kept c a.0)
+    ∙ ap (λ l. cond (is_still_recon c) (c ∷ l) l) (same_filter cs a.1)
+
+-- What a filter keeps passes it.
+passes : (p : Chunk → Bool) (cs : List Chunk) (y : Chunk) (ys : List Chunk) → filter p cs ≡ y ∷ ys → p y ≡ true
+passes p [] y ys h = absurd (cons-ne-nil y ys (sym h))
+passes p (c ∷ cs) y ys h = go (p c) refl (passes p cs y ys)
+  where
+    go : (t : Bool) → p c ≡ t → (filter p cs ≡ y ∷ ys → p y ≡ true) → p y ≡ true
+    go true e later = ap p (sym (head-eq_of_cons-eq (sym (kept p c cs e) ∙ h))) ∙ e
+    go false e later = later (sym (dropped p c cs e) ∙ h)
+
+iccp_not_data : (c : Chunk) → c.tag ≡ ICCP → is_frame_data c ≡ false
+iccp_not_data c h = ap (λ t. is_frame_data (record { tag = t; off = c.off; size = c.size })) h
+
+pub frame_begins_sound : (d : List ℕ) (start stop : ℕ) → FrameWalkSound d start start stop extended_state
+frame_begins_sound d start stop _ rest alph bits seq ok (iccps, eq, profiles, tag, bit) =
+    (rest, seq, ok, go iccps (same_filter rest ok ∙ eq) profiles)
+  where
+    go : (iccps : List Chunk) → filter is_frame_data rest ≡ (iccps ++ to_list alph) ++ (bits ∷ []) → ForAll (λ c. c.tag ≡ ICCP) iccps
+        → FrameData (filter is_frame_data rest) alph bits
+    go [] e f = (e, tag, bit)
+    go (y ∷ ys) e f =
+        absurd (false≢true (sym (iccp_not_data y f.0) ∙ passes is_frame_data rest y ((ys ++ to_list alph) ++ (bits ∷ [])) e))
+
+pub frame_begins_complete : (d : List ℕ) (start stop : ℕ) → FrameWalkComplete d start start stop extended_state
+frame_begins_complete d start stop alph bits (sub, seq, ok, fd) =
+    (refl, (sub, seq, ok, ([], sym (same_filter sub ok) ∙ fd.0, tt, fd.1, fd.2)))
+
+-- ---- One turn, and the end
+
+pub frame_turns_sound : (d : List ℕ) (start q stop next t : ℕ) (p : Span) (s s' : State) → t ≡ u32 d q → p.offset ≡ q + 8
+    → p.size ≡ u32 d (q + 4) → next ≡ after d q → FrameSound s t p s' → FrameWalkSound d start q stop s
+    → FrameWalkSound d start next stop s'
+frame_turns_sound d start q stop next t p s s' e o z n step w ok rest alph bits seq good ahead =
+    let a = step.0 ok in
+    let c = chunk_is d q t p e o z in
+    w a.0 (chunk_at d q ∷ rest) alph bits (ChunkSeq.cons q stop rest (subst (λ x. ChunkSeq d x stop rest) n seq))
+      (all_cons (chunk_at d q) rest (ap frame_sub_ok (sym c) ∙ step.1 ok) good)
+      (subst (λ x. Ahead s (x ∷ rest) alph bits) c (a.2 rest alph bits ahead))
+
+pub frame_turns_complete : (d : List ℕ) (start q stop next t : ℕ) (p : Span) (s s' : State) → t ≡ u32 d q → p.offset ≡ q + 8
+    → p.size ≡ u32 d (q + 4) → next ≡ after d q → q < stop → FrameComplete s t p s' → FrameWalkComplete d start q stop s
+    → FrameWalkComplete d start next stop s'
+frame_turns_complete d start q stop next t p s s' e o z n lt step w alph bits sub =
+    let i = w alph bits sub in
+    let c = chunk_is d q t p e o z in
+    elim (seq_cases i.1.1) [
+      inl x ↦ absurd (omega (x.1, lt))
+    | inr r ↦
+        let good = all_split (chunk_at d q) r.0 (ap (λ l. all l frame_sub_ok) (sym r.1) ∙ i.1.2) in
+        let g = step (ap frame_sub_ok c ∙ good.0) r.0 alph bits
+                  (subst (λ l. Ahead s l alph bits) (r.1 ∙ ap (λ x. x ∷ r.0) (sym c)) i.1.3) in
+        (g.0 ∙ i.0, (r.0, subst (λ x. ChunkSeq d x stop r.0) (sym n) r.2, good.1, g.2))
+    ]
+
+pub frame_ends_sound : (d : List ℕ) (start q stop : ℕ) (s : State) → stop ≡ q → s.misplaced ≡ false → s.stage ≡ Stage.Done
+    → FrameWalkSound d start q stop s → FrameSub d start stop (alpha_of s.alpha) (chunk_of (image_tag s.lossy) s.bitstream)
+frame_ends_sound d start q stop s e ok done w =
+    w ok [] _ _ (subst (λ x. ChunkSeq d q x []) (sym e) (ChunkSeq.nil q)) refl (end_sound s done)
+
+pub frame_ends_complete : (d : List ℕ) (start q stop : ℕ) (s : State) (alph : Option Chunk) (bits : Chunk) → stop ≤ q
+    → FrameWalkComplete d start q stop s → FrameSub d start stop alph bits
+    → (s.misplaced ≡ false) × (s.stage ≡ Stage.Done) × (alph ≡ alpha_of s.alpha) × (bits ≡ chunk_of (image_tag s.lossy) s.bitstream)
+frame_ends_complete d start q stop s alph bits ge w sub =
+    let i = w alph bits sub in
+    let g = end_complete s alph bits (subst (λ l. Ahead s l alph bits) (over i.1.1 ge) i.1.3) in
+    (i.0, g.0, g.1, g.2)
+
+-- ---- The 'ANMF' chunk
+
+-- The frame at `at` is in the canvas.
+abbrev pub InCanvas : List ℕ → (at W H : ℕ) → Type 0
+InCanvas d at W H =
+    (2 * u24 d at + (u24 d (at + 6) + 1) ≤ W) × (2 * u24 d (at + 3) + (u24 d (at + 9) + 1) ≤ H)
+
+abbrev pub FrameOk : List ℕ → Span → (W H : ℕ) → Type 0
+FrameOk d p W H = (f : FrameInfo) × FrameChunk d (chunk_of ANMF p) f × (f.x + f.width ≤ W) × (f.y + f.height ≤ H)
+
+pub frame_made : (d : List ℕ) (p : Span) (W H : ℕ) (alph : Option Chunk) (bits : Chunk) → 16 ≤ p.size → InCanvas d p.offset W H
+    → FrameSub d (p.offset + 16) (p.offset + p.size) alph bits → FrameOk d p W H
+frame_made d p W H alph bits long inside sub =
+    (anmf_info d (chunk_of ANMF p) alph bits, (refl, long, (sub.0, sub.1, sub.2, sub.3, refl)), inside.0, inside.1)
+
+pub frame_parts : {d : List ℕ} {p : Span} {W H : ℕ} → FrameOk d p W H
+    → (16 ≤ p.size) × InCanvas d p.offset W H
+      × ((alph : Option Chunk) × (bits : Chunk) × FrameSub d (p.offset + 16) (p.offset + p.size) alph bits)
+frame_parts {d} {p} {W} {H} (f, (tag, long, (sub, seq, ok, fd, is)), x, y) =
+    ( long
+    , (subst (λ f. f.x + f.width ≤ W) is x, subst (λ f. f.y + f.height ≤ H) is y)
+    , (f.alph, f.bits, (sub, seq, ok, fd)) )

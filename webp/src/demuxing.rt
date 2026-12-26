@@ -1,0 +1,458 @@
+//! `demux_webp` and `check_webp`: what is in a WebP file, still image or animation, without decoding an image.
+
+use dec_common::VP8StatusCode;
+use dec_webp::format_constants::{ANIM_CHUNK_SIZE, ANMF_CHUNK_SIZE, TAG_EXIF, TAG_ICCP, TAG_XMP};
+use dec_webp::utils::{get_le24, get_le32, has_tag};
+use demux::demux::{synthesize_frame, webp_demux_get_chunk, WebPChunkIterator};
+use demux::{webp_demux, webp_demux_get_i, WebPDemuxer, WebPFormatFeature, WebPIterator, WebPMuxAnimBlend, WebPMuxAnimDispose};
+
+use crate::{
+    advance, check_image_data, check_still, get_byte, misplace, read_chunk, refuses, stage_is_done, Chunk, Decoding, Error, Kind, Layout, Span, Stage,
+    State, Warnings,
+};
+
+/// A frame of an animation, or the only one of a still image.
+#[derive(Clone, Copy, Debug)]
+pub struct FrameInfo {
+    /// Where the frame is in the canvas.
+    pub x: usize,
+    pub y: usize,
+    pub width: usize,
+    pub height: usize,
+    /// In milliseconds.
+    pub duration: usize,
+    /// The frame is blended with what is under it, and does not replace it.
+    pub blend: bool,
+    /// The area of the frame is cleared after it was shown.
+    pub dispose: bool,
+    pub has_alpha: bool,
+    /// The chunks of the frame's image in the file, from the header of the first to the padding of the last.
+    pub data: Span,
+}
+
+/// What is in a file.
+#[derive(Clone, Debug)]
+pub struct Demuxed {
+    pub width: usize,
+    pub height: usize,
+    /// 0 is for ever.
+    pub loop_count: u32,
+    /// Blue, green, red, alpha, from the low byte to the high one.
+    pub background: u32,
+    pub frames: Vec<FrameInfo>,
+    /// The payload of the first chunk with the color profile, and of those with metadata.
+    pub iccp: Option<Span>,
+    pub exif: Option<Span>,
+    pub xmp: Option<Span>,
+    /// Empty if no violation of the specification was found, and always empty for `Strict`.
+    pub warnings: Warnings,
+}
+
+// ---- Checks
+
+/// `a` and `b` together.
+#[total]
+fn both(a: Warnings, b: Warnings) -> Warnings
+    ensures sound { specs.Contained result → specs.Contained a × specs.Contained b }
+    ensures complete { specs.Contained a → specs.Contained b → specs.Contained result }
+{
+    Warnings {
+        riff_header: a.riff_header || b.riff_header,
+        vp8x_header: a.vp8x_header || b.vp8x_header,
+        broken_chunk: a.broken_chunk || b.broken_chunk,
+        misplaced_chunk: a.misplaced_chunk || b.misplaced_chunk,
+        alpha_size: a.alpha_size || b.alpha_size,
+        reserved_bits: a.reserved_bits || b.reserved_bits,
+        animation_header: a.animation_header || b.animation_header,
+        frame_header: a.frame_header || b.frame_header,
+        frame_size: a.frame_size || b.frame_size,
+    }
+}
+
+/// The size of an image, from its header. (Only right if the image has one: the decoder refuses it otherwise.)
+#[total]
+fn image_size(bytes: &[u8], bitstream: Span, lossy: bool) -> (usize, usize)
+{
+    let start = bitstream.offset;
+    let at = if lossy { start.wrapping_add(6) } else { start.wrapping_add(1) };
+    let b0 = get_byte(bytes, at) as usize;
+    let b1 = get_byte(bytes, at.wrapping_add(1)) as usize;
+    let b2 = get_byte(bytes, at.wrapping_add(2)) as usize;
+    let b3 = get_byte(bytes, at.wrapping_add(3)) as usize;
+    if lossy {
+        ((b0 + 256 * b1) % 16384, (b2 + 256 * b3) % 16384)
+    } else {
+        let bits = b0 + 256 * b1 + 65536 * b2 + 16777216 * b3;
+        (1 + bits % 16384, 1 + bits / 16384 % 16384)
+    }
+}
+
+/// The chunk with the header at `pos` holds metadata, which no 'ANMF' chunk may contain.
+#[total]
+fn is_metadata(bytes: &[u8], pos: usize) -> bool
+    requires room { pos + 8 ≤ length bytes.now }
+    ensures exact { (result ≡ true) ↔ specs.Metadata (specs.u32 bytes.now pos) }
+{
+    has_tag(bytes, pos, TAG_EXIF) || has_tag(bytes, pos, TAG_XMP)
+}
+
+/// `state` after a chunk in an 'ANMF' chunk.
+#[total]
+fn advance_frame(state: State, kind: Kind, metadata: bool, tag: u32, payload: Span) -> State
+    requires kind { specs.KindIs kind tag }
+    requires metadata { (metadata ≡ true) ↔ specs.Metadata tag }
+    ensures sound { specs.FrameSound state tag payload result }
+    ensures complete { specs.FrameComplete state tag payload result }
+{
+    match kind {
+        Kind::Alpha => advance(state, kind, tag, payload),
+        Kind::Lossy => advance(state, kind, tag, payload),
+        Kind::Lossless => advance(state, kind, tag, payload),
+        Kind::Other => {
+            if metadata {
+                misplace(state)
+            } else {
+                state
+            }
+        }
+        _ => misplace(state),
+    }
+}
+
+/// What the chunks in an 'ANMF' chunk are.
+#[derive(Clone, Copy, Debug)]
+pub struct FrameChunks {
+    pub broken: bool,
+    pub state: State,
+}
+
+/// Reads the chunks in an 'ANMF' chunk, from `start` to `stop`.
+#[total]
+fn read_frame(bytes: &[u8], start: usize, stop: usize) -> FrameChunks
+    requires room { (stop ≤ length bytes.now) × (length bytes.now < 2147483648) × (start ≤ stop) }
+    ensures sound { specs.FrameRead bytes.now start stop result }
+    ensures complete { specs.FrameReads bytes.now start stop result }
+{
+    let mut broken = false;
+    let nowhere = Span { offset: 0, size: 0 };
+    let mut state = State { extended: true, stage: Stage::Start, alpha: None, bitstream: nowhere, lossy: false, misplaced: false };
+    let mut pos = start;
+    'chunks: while pos < stop {
+        match read_chunk(bytes, pos, stop) {
+            None => {
+                broken = true;
+                break;
+            }
+            Some(chunk) => {
+                state = advance_frame(state, chunk.kind, is_metadata(bytes, pos), get_le32(bytes, pos), chunk.payload);
+                pos = chunk.next;
+            }
+        }
+    }
+    FrameChunks { broken, state }
+}
+
+/// The frame of an 'ANMF' chunk is within the canvas.
+#[total]
+fn is_in_canvas(bytes: &[u8], at: usize, canvas_width: usize, canvas_height: usize) -> bool
+    requires room { (at + 16 ≤ length bytes.now) × (length bytes.now < 2147483648) }
+    ensures exact { (result ≡ true) ↔ specs.InCanvas bytes.now at canvas_width canvas_height }
+{
+    let x = 2 * get_le24(bytes, at) as usize;
+    let y = 2 * get_le24(bytes, at + 3) as usize;
+    let width = 1 + get_le24(bytes, at + 6) as usize;
+    let height = 1 + get_le24(bytes, at + 9) as usize;
+    x + width <= canvas_width && y + height <= canvas_height
+}
+
+/// Holds an 'ANMF' chunk to the specification. The canvas has `canvas_width` times `canvas_height` pixels.
+#[total]
+fn check_frame(bytes: &[u8], frame: Span, canvas_width: usize, canvas_height: usize) -> Warnings
+    requires room { (frame.offset + frame.size ≤ length bytes.now) × (length bytes.now < 2147483648) }
+    ensures sound { specs.Contained result → specs.FrameOk bytes.now frame canvas_width canvas_height }
+    ensures complete { specs.FrameOk bytes.now frame canvas_width canvas_height → specs.Contained result }
+{
+    let mut warnings = Warnings::none();
+    if frame.size < ANMF_CHUNK_SIZE {
+        warnings.frame_header = true;
+        return warnings;
+    }
+    warnings.frame_header = !is_in_canvas(bytes, frame.offset, canvas_width, canvas_height);
+    let chunks = read_frame(bytes, frame.offset + ANMF_CHUNK_SIZE, frame.offset + frame.size);
+    let state = chunks.state;
+    warnings.broken_chunk = chunks.broken;
+    warnings.misplaced_chunk = state.misplaced || !stage_is_done(state.stage);
+    let layout = Layout { warnings, animation: false, alpha: state.alpha, bitstream: state.bitstream, lossy: state.lossy, next: 0, stop: 0 };
+    let (width, height) = image_size(bytes, state.bitstream, state.lossy);
+    let mut warnings = check_image_data(bytes, &layout, width, height);
+    warnings.frame_size = width != 1 + get_le24(bytes, frame.offset + 6) as usize || height != 1 + get_le24(bytes, frame.offset + 9) as usize;
+    warnings
+}
+
+/// How far the chunks of an animation have come: `ICCP* ANIM ANMF+`.
+#[derive(Clone, Copy, Debug)]
+pub enum Progress {
+    /// Nothing but color profiles yet.
+    Profiles,
+    /// After 'ANIM'.
+    Started,
+    /// After a frame.
+    Frames,
+}
+
+/// What was seen of an animation.
+#[derive(Clone, Copy, Debug)]
+pub struct Animated {
+    pub progress: Progress,
+    pub warnings: Warnings,
+}
+
+/// `state` after a chunk that is not where it has to be.
+#[total]
+fn misplace_animated(state: Animated) -> Animated
+    ensures marked { result.warnings.misplaced_chunk ≡ true }
+{
+    let mut warnings = state.warnings;
+    warnings.misplaced_chunk = true;
+    Animated { progress: state.progress, warnings }
+}
+
+/// `state` after an 'ANIM' chunk.
+#[total]
+fn start_animation(state: Animated, size: usize) -> Animated
+    ensures sound {
+        specs.Contained result.warnings
+        → specs.Contained state.warnings × (state.progress ≡ types.demuxing-Progress.Profiles) × (6 ≤ size)
+          × (result.progress ≡ types.demuxing-Progress.Started)
+    }
+    ensures complete {
+        specs.Contained state.warnings → state.progress ≡ types.demuxing-Progress.Profiles → 6 ≤ size
+        → specs.Contained result.warnings × (result.progress ≡ types.demuxing-Progress.Started)
+    }
+{
+    match state.progress {
+        Progress::Profiles => {
+            let mut warnings = state.warnings;
+            if size < ANIM_CHUNK_SIZE {
+                warnings.animation_header = true;
+            }
+            Animated { progress: Progress::Started, warnings }
+        }
+        _ => misplace_animated(state),
+    }
+}
+
+/// `state` after an 'ANMF' chunk, in which `found` is wrong.
+#[total]
+fn add_frame(state: Animated, found: Warnings) -> Animated
+    ensures sound {
+        specs.Contained result.warnings
+        → specs.Contained state.warnings × specs.Contained found × (state.progress ≢ types.demuxing-Progress.Profiles)
+          × (result.progress ≡ types.demuxing-Progress.Frames)
+    }
+    ensures complete {
+        specs.Contained state.warnings → specs.Contained found → state.progress ≢ types.demuxing-Progress.Profiles
+        → specs.Contained result.warnings × (result.progress ≡ types.demuxing-Progress.Frames)
+    }
+{
+    match state.progress {
+        Progress::Profiles => misplace_animated(state),
+        _ => Animated { progress: Progress::Frames, warnings: both(state.warnings, found) },
+    }
+}
+
+/// `state` after a chunk of an animation.
+#[total]
+fn advance_animation(bytes: &[u8], state: Animated, chunk: Chunk, tag: u32, canvas_width: usize, canvas_height: usize) -> Animated
+    requires room { (chunk.payload.offset + chunk.payload.size ≤ length bytes.now) × (length bytes.now < 2147483648) }
+    requires kind { specs.KindIs chunk.kind tag }
+    ensures sound { specs.AnimatedSound bytes.now canvas_width canvas_height state tag chunk.payload result }
+    ensures complete { specs.AnimatedComplete bytes.now canvas_width canvas_height state tag chunk.payload result }
+{
+    match chunk.kind {
+        Kind::Other => state,
+        Kind::Iccp => {
+            match state.progress {
+                Progress::Profiles => state,
+                _ => misplace_animated(state),
+            }
+        }
+        Kind::Anim => start_animation(state, chunk.payload.size),
+        Kind::Anmf => add_frame(state, check_frame(bytes, chunk.payload, canvas_width, canvas_height)),
+        _ => misplace_animated(state),
+    }
+}
+
+#[total]
+fn has_frames(progress: Progress) -> bool
+    ensures yes { result ≡ true → progress ≡ types.demuxing-Progress.Frames }
+    ensures no_ { result ≡ false → progress ≢ types.demuxing-Progress.Frames }
+{
+    match progress {
+        Progress::Frames => true,
+        _ => false,
+    }
+}
+
+/// Holds the chunks of an animation after 'VP8X', from `next` to `stop`, to the specification.
+#[total]
+fn check_animation(bytes: &[u8], next: usize, stop: usize, canvas_width: usize, canvas_height: usize) -> Warnings
+    requires room { (stop ≤ length bytes.now) × (length bytes.now < 2147483648) × (next ≤ stop) }
+    ensures sound { specs.Contained result → specs.AnimationOk bytes.now next stop canvas_width canvas_height }
+    ensures complete { specs.AnimationOk bytes.now next stop canvas_width canvas_height → specs.Contained result }
+{
+    let mut state = Animated { progress: Progress::Profiles, warnings: Warnings::none() };
+    let mut broken = false;
+    let mut pos = next;
+    'chunks: while pos < stop {
+        match read_chunk(bytes, pos, stop) {
+            None => {
+                broken = true;
+                break;
+            }
+            Some(chunk) => {
+                state = advance_animation(bytes, state, chunk, get_le32(bytes, pos), canvas_width, canvas_height);
+                pos = chunk.next;
+            }
+        }
+    }
+    let mut warnings = state.warnings;
+    if broken {
+        warnings.broken_chunk = true;
+    }
+    if !has_frames(state.progress) {
+        warnings.misplaced_chunk = true;
+    }
+    warnings
+}
+
+/// Says in which ways a file breaks the specification, as far as can be seen without decoding its images.
+#[total]
+pub fn check_webp(bytes: &[u8]) -> Warnings
+    requires small { length bytes.now < 2147483648 }
+    ensures sound { specs.Contained result → (L : specs.FileLayout) × specs.Demux bytes.now L }
+    ensures complete { (L : specs.FileLayout) → specs.Demux bytes.now L → specs.Contained result }
+{
+    let layout = check_still(bytes);
+    if layout.animation {
+        let mut header = Warnings::none();
+        if layout.warnings.vp8x_header {
+            header.vp8x_header = true;
+            return header;
+        }
+        // (The payload of 'VP8X' is at 20.)
+        let canvas_width = 1 + get_le24(bytes, 24) as usize;
+        let canvas_height = 1 + get_le24(bytes, 27) as usize;
+        check_animation(bytes, layout.next, layout.stop, canvas_width, canvas_height)
+    } else if layout.warnings.is_empty() {
+        let (width, height) = image_size(bytes, layout.bitstream, layout.lossy);
+        check_image_data(bytes, &layout, width, height)
+    } else {
+        layout.warnings
+    }
+}
+
+// ---- The demuxer
+
+#[total]
+fn blends(method: WebPMuxAnimBlend) -> bool {
+    match method {
+        WebPMuxAnimBlend::Blend => true,
+        WebPMuxAnimBlend::NoBlend => false,
+    }
+}
+
+#[total]
+fn disposes(method: WebPMuxAnimDispose) -> bool {
+    match method {
+        WebPMuxAnimDispose::DisposeNone => false,
+        WebPMuxAnimDispose::DisposeBackground => true,
+    }
+}
+
+/// The first chunk with the tag `tag`.
+#[total]
+fn find_chunk(dmux: &WebPDemuxer<'_>, tag: [u8; 4]) -> Option<Span>
+    requires browsable { specs.Browsable dmux.now }
+{
+    let mut iter = WebPChunkIterator::new();
+    if webp_demux_get_chunk(dmux, tag, 1, &mut iter) {
+        Some(Span { offset: iter.chunk_offset, size: iter.chunk_size })
+    } else {
+        None
+    }
+}
+
+/// The frame of a still image, from its 'ALPH' chunk on. libwebp's demuxer leaves that chunk out if the flag for
+/// alpha in 'VP8X' is not set, but the image has it all the same: `decode_webp` uses it, as libwebp's decoder does.
+#[total]
+fn with_alpha(frame: FrameInfo, layout: &Layout) -> FrameInfo {
+    match layout.alpha {
+        None => frame,
+        Some(alpha) => {
+            let start = alpha.offset.wrapping_sub(8);
+            if layout.animation || !layout.lossy || start >= frame.data.offset {
+                return frame;
+            }
+            let size = frame.data.size.wrapping_add(frame.data.offset - start);
+            FrameInfo { has_alpha: true, data: Span { offset: start, size }, ..frame }
+        }
+    }
+}
+
+/// The frames, in their order. `layout` is what `check_still` says of the file.
+#[total]
+fn list_frames(dmux: &WebPDemuxer<'_>, layout: &Layout) -> Vec<FrameInfo>
+    requires browsable { specs.Browsable dmux.now }
+{
+    let mut frames: Vec<FrameInfo> = Vec::new();
+    let mut i = 0;
+    'frames: while i < dmux.frames.len() {
+        let mut iter = WebPIterator::new();
+        synthesize_frame(dmux, &dmux.frames[i], &mut iter);
+        let frame = FrameInfo {
+            x: iter.x_offset,
+            y: iter.y_offset,
+            width: iter.width,
+            height: iter.height,
+            duration: iter.duration,
+            blend: blends(iter.blend_method),
+            dispose: disposes(iter.dispose_method),
+            has_alpha: iter.has_alpha,
+            data: Span { offset: iter.fragment_offset, size: iter.fragment_size },
+        };
+        frames.push(with_alpha(frame, layout));
+        i += 1;
+    }
+    frames
+}
+
+/// Lists the frames and the metadata of a WebP file. A still image has one frame, which is the canvas.
+///
+/// The images are not decoded: that `Strict` gives a result does not say that they can be.
+#[total]
+pub fn demux_webp(bytes: &[u8], mode: Decoding) -> Result<Demuxed, Error>
+    requires small { length bytes.now < 2147483648 }
+{
+    let warnings = check_webp(bytes);
+    if refuses(mode, &warnings) {
+        return Err(Error::NotConforming(warnings));
+    }
+    let dmux = match webp_demux(bytes) {
+        Some(dmux) => dmux,
+        None => {
+            return Err(Error::Decode(VP8StatusCode::BitstreamError));
+        }
+    };
+    Ok(Demuxed {
+        width: webp_demux_get_i(&dmux, WebPFormatFeature::CanvasWidth) as usize,
+        height: webp_demux_get_i(&dmux, WebPFormatFeature::CanvasHeight) as usize,
+        loop_count: webp_demux_get_i(&dmux, WebPFormatFeature::LoopCount),
+        background: webp_demux_get_i(&dmux, WebPFormatFeature::BackgroundColor),
+        frames: list_frames(&dmux, &check_still(bytes)),
+        iccp: find_chunk(&dmux, TAG_ICCP),
+        exif: find_chunk(&dmux, TAG_EXIF),
+        xmp: find_chunk(&dmux, TAG_XMP),
+        warnings,
+    })
+}

@@ -4,8 +4,11 @@
 //! `decode_webp`: a still WebP file to RGBA, with the caller's choice of what to do with a file that
 //! breaks the specification (RFC 9649, and RFC 6386 for lossy images) but that libwebp decodes.
 //!
+//! `demux_webp` lists the frames and the metadata of a still image or an animation, and `AnimationDecoder` decodes them one
+//! after the other, with the same choice. `check_webp` only says what is wrong with a file.
+//!
 //! This crate is not a port: libwebp has nothing like it. The decoding is `dec_webp`'s, unchanged.
-//! `check_layout` reads the chunk headers only and holds them to the container grammar of the
+//! `check_still` reads the chunk headers only and holds them to the container grammar of the
 //! specification (`Demux`, spec/specs/Container.antt); `check_image_data` holds the two things in the
 //! image data to it that libwebp is known to let pass.
 
@@ -16,6 +19,12 @@ use dec_webp::format_constants::{
 };
 use dec_webp::utils::{get_le24, get_le32, has_tag};
 use dec_webp::webp_decode_rgba;
+
+pub mod animation;
+pub mod demuxing;
+
+pub use animation::{AnimationDecoder, AnimationFrame, AnimationInfo};
+pub use demuxing::{check_webp, demux_webp, Demuxed, FrameInfo};
 
 /// What to do with a file that breaks the specification.
 #[derive(Clone, Copy, Debug)]
@@ -49,6 +58,12 @@ pub struct Warnings {
     pub alpha_size: bool,
     /// A lossy image with the color space or the clamping bit set, which are reserved.
     pub reserved_bits: bool,
+    /// Animations: the 'ANIM' chunk is too short.
+    pub animation_header: bool,
+    /// Animations: an 'ANMF' chunk is too short, or its frame is not within the canvas.
+    pub frame_header: bool,
+    /// Animations: the image of a frame does not have the size that its 'ANMF' chunk says.
+    pub frame_size: bool,
 }
 
 /// What `decode_webp` gives.
@@ -74,7 +89,7 @@ pub struct Span {
     pub size: usize,
 }
 
-/// What `check_layout` finds.
+/// What `check_still` finds.
 #[derive(Clone, Copy, Debug)]
 pub struct Layout {
     pub warnings: Warnings,
@@ -85,6 +100,9 @@ pub struct Layout {
     /// The 'VP8 ' or 'VP8L' chunk.
     pub bitstream: Span,
     pub lossy: bool,
+    /// Where the chunks after 'VP8X' start and end, for an animation.
+    pub next: usize,
+    pub stop: usize,
 }
 
 impl Warnings {
@@ -99,6 +117,9 @@ impl Warnings {
             misplaced_chunk: false,
             alpha_size: false,
             reserved_bits: false,
+            animation_header: false,
+            frame_header: false,
+            frame_size: false,
         }
     }
 
@@ -112,6 +133,9 @@ impl Warnings {
             && !self.misplaced_chunk
             && !self.alpha_size
             && !self.reserved_bits
+            && !self.animation_header
+            && !self.frame_header
+            && !self.frame_size
     }
 }
 
@@ -347,17 +371,21 @@ fn get_byte(bytes: &[u8], at: usize) -> u8
 #[total]
 fn no_layout(warnings: Warnings) -> Layout
     ensures same { result.warnings ≡ warnings }
+    ensures still { result.animation ≡ false }
 {
-    Layout { warnings, animation: false, alpha: None, bitstream: Span { offset: 0, size: 0 }, lossy: false }
+    Layout { warnings, animation: false, alpha: None, bitstream: Span { offset: 0, size: 0 }, lossy: false, next: 0, stop: 0 }
 }
 
 /// Reads the chunk headers of a still image and holds them to the container grammar of the
 /// specification. There is no warning exactly if the file has the grammar's form, or says that it is an animation.
 #[total]
-pub fn check_layout(bytes: &[u8]) -> Layout
+pub fn check_still(bytes: &[u8]) -> Layout
     requires small { length bytes.now < 2147483648 }
     ensures sound { specs.LayoutSound bytes.now result }
     ensures complete { specs.LayoutComplete bytes.now result }
+    ensures opened { result.animation ≡ true → specs.Opened bytes.now result }
+    ensures begins { specs.Begins bytes.now → result.animation ≡ true }
+    ensures whole { specs.StillOnly result }
 {
     let mut warnings = Warnings::none();
     let len = bytes.len();
@@ -412,7 +440,7 @@ pub fn check_layout(bytes: &[u8]) -> Layout
         }
     }
     warnings.misplaced_chunk = state.misplaced || !stage_is_done(state.stage);
-    Layout { warnings, animation, alpha: state.alpha, bitstream: state.bitstream, lossy: state.lossy }
+    Layout { warnings, animation, alpha: state.alpha, bitstream: state.bitstream, lossy: state.lossy, next: first.next, stop }
 }
 
 /// Whether `size` is one byte and then one for each pixel. (A lossy image is at most 16383 pixels wide and high.)
@@ -434,8 +462,13 @@ fn check_image_data(bytes: &[u8], layout: &Layout, width: usize, height: usize) 
     let mut warnings = layout.warnings;
     if layout.lossy {
         // The two bits are the first of the first partition, which starts after the ten bytes of the
-        // frame header. The boolean decoder gives a bit of probability 1/2 at its start as is.
-        if get_byte(bytes, layout.bitstream.offset.wrapping_add(10)) >= 64 {
+        // frame header. The boolean decoder gives a bit of probability 1/2 at its start as is. (A
+        // partition of less than two bytes reads as zeros. The size is in the first three bytes, above five bits.)
+        let start = layout.bitstream.offset;
+        let two_or_more = get_byte(bytes, start) >= 64
+            || get_byte(bytes, start.wrapping_add(1)) != 0
+            || get_byte(bytes, start.wrapping_add(2)) != 0;
+        if two_or_more && get_byte(bytes, start.wrapping_add(10)) >= 64 {
             warnings.reserved_bits = true;
         }
         // (An 'ALPH' chunk beside a lossless image is ignored.)
@@ -474,7 +507,7 @@ pub fn decode_webp(bytes: &[u8], mode: Decoding) -> Result<Decoded, Error>
     ensures image { specs.ImageDecoded bytes.now result }
     ensures still { specs.StillGiven bytes.now mode result }
 {
-    let layout = check_layout(bytes);
+    let layout = check_still(bytes);
     if !layout.animation && refuses(mode, &layout.warnings) {
         return Err(Error::NotConforming(layout.warnings));
     }
