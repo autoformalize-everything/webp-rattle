@@ -114,8 +114,11 @@ function is the one to port: `*_C`), the encoder, the muxer. Where a C function 
 these, keep the branch that runs for `WebPDecodeRGBA` / `WebPAnimDecoder` with default options,
 and note the others as not ported in a comment.
 
-**Do not fix libwebp.** (Four exceptions, decided by the user and marked `DEVIATION from libwebp` in the code: a one-byte VP8
-partition, an ALPH chunk before VP8L, and no reading past the end of a 'VP8 ' or of a 'VP8L' chunk. See `PROOFS-STATUS.md`.) If the C accepts a corrupted file, so does the port. If you believe the C
+**The version ported** is libwebp's `main` at `7dbad401` (2026-12-23), the commit that `../libwebp` is at. The first port was of
+`646eb380` (2026-11-06); "moving to a newer libwebp" in `PROOFS-STATUS.md` says what changed.
+
+**Do not fix libwebp.** (Two exceptions, decided by the user and marked `DEVIATION from libwebp` in the code: a one-byte VP8
+partition, and an ALPH chunk before VP8L. See `PROOFS-STATUS.md`.) If the C accepts a corrupted file, so does the port. If you believe the C
 reads out of bounds or overflows on some input, do not paper over it: write it down with the input
 that shows it.
 

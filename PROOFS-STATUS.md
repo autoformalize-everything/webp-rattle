@@ -357,8 +357,7 @@ Everything not listed above. In `demux`: still images in the demuxer, the partia
 demuxer.
 In `dec_vp8l`: cropping.
 In `dec_vp8`: cropping.
-In `dec_webp`: `webp_decode` into a buffer that is neither the caller's memory nor empty (a configuration used
-twice): the status is covered, the bytes are not. Output other than RGBA.
+In `dec_webp`: output other than RGBA.
 For whole files, see the list under "The main theorem".
 
 ## Where the port follows the specification and not libwebp
@@ -375,48 +374,49 @@ Decided by the user on 2026-12-19. Everywhere else the port follows libwebp.
   animation output equals libwebp's on the file without these chunks (`runs_tmp/check_alph.py`). That
   such animations are accepted is proved (`passes`, `notes/P19.md`).
 
-- **In the tree: the VP8 decoder's data ends where the 'VP8 ' chunk ends** (`../FINDINGS.md` 9).
-  libwebp goes on into the padding byte and later chunks. Proved in `decode_into`:
-  the slice is the chunk's payload (`notes/P19.md`). 70 stills and 3 animations of the corpora differ from libwebp for this reason, all
-  of them files of the fuzzer whose token data runs out inside the chunk; none is from libwebp's own
-  test files (`runs_tmp/check_cut.py`, `check_short.py`):
-  - 53 stills are refused by the specification too; libwebp decodes 47 of them from bytes outside
-    the chunk, and gives another error code on 6;
-  - 17 stills and the 3 animations are decoded by the specification, which reads zeros once the data
-    has run out, where libwebp's reader reports an error (`../FINDINGS.md`, VP8 table, 1 and 2). The
-    port now gives that error (the animations stop at that frame). Before, 15 of the 17 stills had
-    other pixels than the specification's and 2 had the same.
-
-- **In the tree: the same for a 'VP8L' chunk** (`runs_tmp/check_cutl.py`, proof in `notes/P21.md`): 22 more
-  stills and 2 more animations differ from libwebp, all files of the fuzzer, and the specification
-  refuses every one of them. On the 22 stills the port gives what libwebp gives on the file cut at the
-  chunk's end.
+Until 2026-12-26 there were two more: the data of the VP8 and of the VP8L decoder ends where the chunk ends (`../FINDINGS.md` 9).
+libwebp does the same since `c3fe5bb6` (2026-11-10), so they are not deviations any more. The proofs did not change (`notes/P19.md`,
+`notes/P21.md`).
 
 ## Do libwebp and the port accept the same files?
 
-Tested, not proved: libwebp's C has no formal model here. `tools/chosen.patch` makes the four choices above in libwebp's C and
-changes nothing else; `tools/build_ref_chosen.sh` builds it. Against that build the port gave the same output on every file, byte
-for byte with the error codes, in the modes `still`, `anim`, `info` and `demux` (2026-12-26):
+Tested, not proved: libwebp's C has no formal model here. `tools/chosen.patch` makes the two choices above in libwebp's C and
+changes nothing else; `tools/build_ref_chosen.sh` builds it. Against that build (libwebp `7dbad401`) the port gave the same output
+on every file, byte for byte with the error codes, in the modes `still`, `anim`, `info` and `demux` (`tools/cmp_many.c`,
+2026-12-26):
 
 | Files | Number |
 |---|---|
-| the corpora | 7,457 |
-| random damage to the container, the animation headers and the image data (`tools/mutate_container.py`, `mutate_anim.py`, byte flips) | 21,937 |
+| the corpora, and random damage to the container, the animation headers and the image data | 29,394 |
+| new random damage, other seeds (`tools/mutate_container.py`, `mutate_anim.py`, byte flips) | 71,033 |
 | systematic edge cases of small files: every prefix, chunk sizes 0 to 24, chunks moved, removed, doubled (`tools/edge_files.py`) | 94,162 |
+| what a coverage-guided campaign of `../fuzz` on libwebp `7dbad401` kept (28 workers for 75 s, and its findings) | 30,494 |
 
-(314 files of over 2^24 pixels were compared in `info` and `demux` only.) So on these files the two differ on validity only through
-the four choices. Against libwebp as it is, `tools/validity.py` finds 560 of the first 29,394 files on which one accepts and the
-other refuses:
+(1,406 files of over 2^24 pixels were compared in `info` and `demux` only.) The files of the last row may hold duplicates. The
+campaign's coverage is that of libwebp and the Lean decoder; the port itself is not instrumented.
 
-| Choice | Files | Who accepts |
+Against libwebp as it is, 278 of the 29,394 files of the first row differ:
+
+| Choice | Files | Modes |
 |---|---|---|
-| the image data ends where its chunk ends | 308 | libwebp only |
-| ALPH before VP8L is ignored | 241 | the port only (demuxer and animation decoder) |
-| a partition of one byte reads as zeros | 11 | the port only |
+| ALPH before VP8L is ignored; libwebp refuses the frame | 243 | `demux`, `anim` |
+| a partition of one byte reads as zeros | 35 | `still`, `anim` |
 
-Coverage of libwebp by these files: the refusals in `webp_dec.c`, `vp8_dec.c`, `vp8l_dec.c`, `alpha_dec.c`, `demux.c` and
-`huffman_utils.c` that no file reached were read one by one. They are failed allocations, arguments that a file does not set,
-or tests that an earlier one makes redundant (read, not proved).
+## Moving to a newer libwebp
+
+On 2026-12-26 the port moved from `646eb380` to `7dbad401`. What changed in the port, because libwebp's behaviour did:
+
+- `demux`: the chunks inside an 'ANMF' chunk must fill it, a truncated one is an error and not "more data needed", and after the
+  image only unknown chunks may follow (`ac7db8b2`; `store_anmf_image`, `skip_anmf_trailing_chunks`). `store_anmf_image` is a
+  function of the port only: the C has it inside `ParseAnimationFrame`.
+- `demux`: `webp_demux_next_chunk` and `prev_chunk` give false for an iterator that is at no chunk.
+- `dec_webp`: the image data ends at its chunk; internal output memory is always allocated anew, so a configuration used twice is
+  covered by the contracts now.
+- `dec_vp8l`: the end of the data is noticed while the code lengths are read and at the end of the 8-bit pixel loop, which only
+  changes which error is given.
+
+Not taken over, because it changes no output: the bounds annotations, the compact Huffman tables, the new 32-bit pixel loop, the
+smaller rectangles of the animation decoder.
 
 ## Future work
 
