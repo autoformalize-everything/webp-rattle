@@ -67,6 +67,8 @@ libwebp takes patches through Gerrit (chromium-review.googlesource.com, `webm/li
   scalers; `EmitRescaledAlphaYUV` takes the row to write to from the scaler of alpha instead of `last_y`. libwebp's still test images, YUV and YUVA,
   8 scales (2,064 runs): MSan finds nothing in the reported rows (528,478 of 1,493,856 calls before), finished pictures are the same, ASan and UBSan
   are clean. Not run against libwebp's own tests.
+  `tools/uv_rows_fix_uv_lag.patch` is an earlier version, kept for reference: it adds a field `uv_lag` and subtracts it in the getters. Apply one or
+  the other, not both.
 * **2x too:** `uv_rows` leaves out a chroma row that is shared with a row not reported yet. Counting it, 2x is affected as well: `test.webp` to
   128x256 has 15 rows of chroma at `last_y` 31, and needs 16.
 * **State:** the port has neither scaling nor YUV output. Found by `tools/api_fuzz.c` with MSan (`API_FUZZ_UV=1`).
