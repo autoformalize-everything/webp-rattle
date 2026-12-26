@@ -1,8 +1,17 @@
 -- A call of `DecodeImageData` that ran out of data, and going back to where it started (`vp8l_decode_image_part`).
 
 from Rattle.dec_vp8l.types use vp8l_dec-ProcessRowsFunc as RowsFunc, vp8l_dec-VP8LDecoder as Decoder
+from Rattle.dec_vp8l.specs.Linked use Above, Link, link_write
+from Rattle.dec_vp8l.specs.Main use Framed, MainAt, PartFrom, Task, here, row_before, span
+from Rattle.dec_vp8l.specs.Pixels use pixels_settled
+from Rattle.dec_vp8l.specs.SafePixels use Ordered, kind
+from Rattle.dec_vp8l.specs.Shift use Still
 from Rattle.dec_vp8l.specs.Window use Aside, LastRow
-from RattleGenerated.Prelude use Bool, List, inl, inr, refl, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other
+from RattleGenerated.Prelude use
+    Bool, List, Some, false, inl, inr, length, min, refl, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, get_or, set
+from native.Nat use le-div_iff_mul-le, mul-le-mul_right
 from std.Path use ap, subst, sym, ◌∙◌
 
 -- The loop is at pixel `p` of the image or further. (A shift of the window does not change the row and the column.)
@@ -35,3 +44,92 @@ batched_call (RowsFunc.ProcessRows io out) dec dec' lr0 row none some B =
     batched_step lr0 row dec.last_row dec'.last_row (some (λ e. cc (e))) B
 batched_call (RowsFunc.ExtractAlphaRows A) dec dec' lr0 row none some B =
     batched_step lr0 row dec.last_row dec'.last_row (some (λ e. cc (e))) B
+
+-- ---- What the round that broke off wrote
+
+pub aside_same : (lo hi : ℕ) (old new : List ℕ) → new ≡ old → Aside lo hi old new
+aside_same lo hi old new same k out = ap (λ b. get_elem? b k) same
+
+pub aside_set : (lo hi : ℕ) (old new : List ℕ) (v : ℕ) → lo < hi → new ≡ set old lo v → Aside lo hi old new
+aside_set lo hi old new v some is k out =
+    ap (λ b. get_elem? b k) is ∙ at_set_other old lo k v (elim out [ inl l ↦ omega (l) | inr r ↦ omega (r, some) ])
+
+pub aside_both : (lo hi : ℕ) (old mid new : List ℕ) → Aside lo hi old mid → Aside lo hi mid new → Aside lo hi old new
+aside_both lo hi old mid new A B k out = B k out ∙ A k out
+
+-- ---- The clause `stopped`
+
+-- After a call that ran out of data: the pixels up to the one it started at are still in the window (which may have moved),
+-- the rows handed on are linked as between two calls of the row function, and the loop had come to row `row`.
+abbrev pub StoppedAt : Task → (px0 : List ℕ) → Decoder → RowsFunc → Decoder → RowsFunc → List ℕ → Type 0
+StoppedAt S px0 dec0 pf0 dec pf buf =
+    ((k : ℕ) → dec.window_start_row * S.w + k < dec0.last_pixel
+     → get_elem? buf k ≡ Some (get_or px0 (dec.window_start_row * S.w + k) 0))
+    × (row : ℕ) × (dec0.last_pixel / S.w ≤ row) × (row < S.last)
+    × (kind pf0 ≡ 1 → (dec.last_row ≤ row) × (row / 16 * 16 ≤ dec.last_row))
+    × Batched dec0.last_row dec.last_row
+    × Link S.w S.h (span S) dec0 pf0 dec pf buf row × Still pf0 pf
+    × (dec.hdr ≡ record (dec0.hdr) { color_cache = dec.hdr.color_cache })
+    × (dec.width ≡ dec0.width) × (dec.height ≡ dec0.height) × (dec.num_window_rows ≡ dec0.num_window_rows)
+    × (dec.argb_cache ≡ dec0.argb_cache)
+    × (dec.next_transform ≡ dec0.next_transform) × (dec.transforms ≡ dec0.transforms)
+
+abbrev pub ImageStopped : Decoder → RowsFunc → List ℕ → (width height last_row : ℕ) → Decoder → RowsFunc → List ℕ → Bool → Type 0
+ImageStopped dec0 pf0 data0 width height last_row dec pf buf result =
+    (S : Task) (px0 cache0 : List ℕ) → PartFrom S px0 cache0 dec0 pf0 data0 width height last_row
+    → result ≡ false → dec.br.eos ≡ true → StoppedAt S px0 dec0 pf0 dec pf buf
+
+-- It follows from the invariant at the head of the round that broke off: `decP`, `bufP`.
+pub stopped_from : (S : Task) (px0 cache0 : List ℕ) (dec0 : Decoder) (pf0 : RowsFunc) (data0 : List ℕ) (width height last_row : ℕ)
+    (decP dec : Decoder) (pf pf' : RowsFunc) (bufP buf : List ℕ) (src lc row col e l tree : ℕ)
+    → PartFrom S px0 cache0 dec0 pf0 data0 width height last_row
+    → MainAt S dec0 pf0 decP pf bufP src lc row col e l tree → src < l → Onward dec0.last_pixel S.w row col
+    → (kind pf0 ≡ 1 → (decP.last_row ≤ min row S.last) × (min row S.last / 16 * 16 ≤ decP.last_row))
+    → Batched dec0.last_row decP.last_row
+    → Aside src (src + (S.w - col)) bufP buf → pf' ≡ pf → dec ≡ record decP { br = dec.br; status = dec.status }
+    → StoppedAt S px0 dec0 pf0 dec pf' buf
+stopped_from S px0 cache0 dec0 pf0 data0 width height last_row decP dec pf pf' bufP buf src lc row col e l tree part at going onward
+      order batched aside pf_is same =
+    let given = part.3 in
+    let px = at.0 in
+    let on = at.2 in
+    let st = decP.window_start_row * S.w in
+    let p = dec0.last_pixel in
+    let D : Decoder = record decP { br = dec.br; status = dec.status } in
+    let some : 0 < S.w = omega (at.4) in
+    let low : row < S.last = row_before row S.w S.last col (st + src) at.3 (omega (going, at.6.0)) in
+    let started : p / S.w ≤ row =
+        let cases : (p / S.w ≤ row) ⊎ (row + 1 ≤ p / S.w) = omega in
+        elim cases [
+          inl le ↦ le
+        | inr ge ↦
+            let far : (row + 1) * S.w ≤ p = (le-div_iff_mul-le {x = row + 1} {y = p} some).0 ge in
+            let split : (row + 1) * S.w ≡ row * S.w + S.w = grind in
+            absurd (omega (far, split, onward, at.4))
+        ] in
+    let above : Above S.cap bufP buf = λ k le.
+        aside k
+          (inr
+            (let split : (row + 1) * S.w ≡ row * S.w + S.w = grind in
+             let turn : S.last * S.w ≡ S.w * S.last = grind in
+             let under : (row + 1) * S.w ≤ S.last * S.w = mul-le-mul_right S.w (let t : row + 1 ≤ S.last = omega (low) in t) in
+             elim at.13 [
+               inl fit ↦ omega (fit.0, fit.1, le, at.3, split, turn, under, at.6.1, at.4)
+             | inr r ↦ omega (r.1, le, at.4)
+             ])) in
+    let link : Link S.w S.h (span S) dec0 pf0 decP pf buf row =
+        link_write S.w S.h (span S) dec0 pf0 decP pf bufP buf row above at.10 in
+    let fr = at.8 in
+    let min_is : min row S.last ≡ row = omega (low) in
+    let there : StoppedAt S px0 dec0 pf0 D pf buf =
+        ( (λ k lt.
+            let k_lt : k < src = omega (lt, onward, at.3) in
+            aside k (inl k_lt) ∙ on.4 k k_lt
+            ∙ ap (λ v. Some v)
+                (sym (pixels_settled S.d S.w S.h S.cb S.groups S.mi (st + src) px at.1 _ S.R on.8 (st + k) (omega (k_lt)))
+                 ∙ pixels_settled S.d S.w S.h S.cb S.groups S.mi p px0 cache0 _ S.R given.11.8 (st + k) lt))
+        , row, started, low
+        , (λ one. let O = order one in (omega (O.0, min_is), subst (λ r. r / 16 * 16 ≤ decP.last_row) min_is O.1))
+        , batched, link, at.9, fr.0, fr.1, fr.2, fr.3, fr.4, fr.5, fr.6 ) in
+    subst (λ q. StoppedAt S px0 dec0 pf0 dec q buf) (sym pf_is)
+      (subst (λ d. StoppedAt S px0 dec0 pf0 d pf buf) (sym same) there)
