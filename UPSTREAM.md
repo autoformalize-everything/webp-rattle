@@ -1,7 +1,8 @@
 # To be sent to libwebp
 
-Places where libwebp's `main` (`7dbad401`, 2026-12-23) breaks a specification and the port does not follow it. Nothing here has been
-sent yet. `tools/chosen.patch` has all of them as changes to libwebp's C; it is for testing, not in the form of a contribution.
+Bugs of libwebp's `main` (`7dbad401`, 2026-12-23). Nothing here has been sent yet. 1 to 5 are places where it breaks a specification and the
+port does not follow it; `tools/chosen.patch` has those five as changes to libwebp's C, for testing, not in the form of a contribution. 6 is
+in code that the port does not have.
 libwebp takes patches through Gerrit (chromium-review.googlesource.com, `webm/libwebp`), not GitHub.
 
 ## 1. `ParseVP8X` refuses a 'VP8X' chunk of more than ten bytes
@@ -49,3 +50,18 @@ libwebp takes patches through Gerrit (chromium-review.googlesource.com, `webm/li
 * **Why:** RFC 6386's reference decoder ignores the byte and reads zeros; libwebp reads it and then reports the end of the data.
 * **Sample:** `../fuzz/repro/libwebp-vp8-one-byte-partition/`. `../FINDINGS.md`, VP8 table, 12.
 * **State:** in the patch and in the port. Only of interest for files made by hand.
+
+## 6. An incremental decoder that scales to YUV reports rows whose U and V are not written
+
+* **Where:** `EmitRescaledYUV`, `src/dec/io_dec.c`. It calls `Rescale` for Y, U and V and returns the number of rows of Y alone; `CustomPut` adds
+  that to `last_y`. The rescalers of U and V can be behind that of Y. `ExportRGB` in the same file takes care of it ("Hence the double test").
+* **Why it is wrong:** `src/webp/decode.h` describes `last_y` as the last decoded row, and says that this part of the picture can be shown after
+  each `WebPIAppend`. `WebPIDecodedArea` gives the same number as the height of the "visible rectangular area so far".
+* **Effect:** a caller that draws the partial picture draws chroma rows that were not written: with a buffer from libwebp, uninitialised memory.
+  Nothing is read or written out of bounds, Y is right, and so is the finished picture.
+* **How often:** `tools/uv_rows.c` counts only chroma rows whose luma rows are all below `last_y`. Of 99 lossy files that decode, scaled in height, 16 bytes at
+  a time: 3 at 0.9x, 66 at 1.3x, 90 at 3x, 91 at 6x (up to 3 rows of chroma); none at 1/3, 2x or one row more or less.
+* **Sample:** `uv_rows ../corpus-src/libwebp-test-data/vp80-00-comprehensive-016.webp 176 187 16`.
+* **Fix (not tried):** report the rows that all planes have. `EmitRescaledAlphaYUV` uses `last_y` as the row to write to, so the row of Y and the
+  row to report have to be kept apart.
+* **State:** the port has neither scaling nor YUV output. Found by `tools/api_fuzz.c` with MSan (`API_FUZZ_UV=1`).

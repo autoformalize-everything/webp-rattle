@@ -435,8 +435,9 @@ Not ported: the incremental decoder (`idec_dec.c`), scaling, cropping, the outpu
 UBSan and under MSan, with SIMD and in plain C (`tools/build_api_fuzz.sh`). It runs 94% of those lines. It is a test, not a proof. On `7dbad401`
 (2026-12-26) it found no access out of bounds, no use after free and no undefined behaviour; three planted bugs were found. One defect:
 
-* An incremental decoder that scales to YUV reports `last_y` rows, but U and V are up to a few rows behind until the picture is done. A caller
-  that draws them sees memory that was not written. Not out of bounds, and the finished picture is right. (`API_FUZZ_UV=1` shows it with MSan.)
+* A bug: an incremental decoder that scales to YUV reports `last_y` rows, but U and V can be up to a few rows behind until the picture is done.
+  A caller that draws them sees memory that was not written. Not out of bounds, and the finished picture is right. `UPSTREAM.md` 6,
+  `tools/uv_rows.c`.
 
 ## The crate `webp`: strict and lenient
 
