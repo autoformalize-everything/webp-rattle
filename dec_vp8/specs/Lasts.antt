@@ -1,6 +1,6 @@
 -- **The condition on the stream** under which no reader of the port is at its end (`eof`) where the decoder tests
 -- it, on the specification's side alone: the specification's row loop is run from a state in which every partition
--- has been padded (`Room.pad`, `Room.pad_part`), and after the last row no partition is `Spent`.
+-- has been padded (`Room.pad`, `Room.pad_part`), and after the last row no partition is `Gone`.
 
 from Rattle.webp_spec_vp8.specs.Basics use for_count, if◌then◌else◌
 from Rattle.webp_spec_vp8.specs.BoolDecoder use BoolDecoder, bool_get, init_bool_decoder, normalize, shift_once, spec_prims
@@ -13,7 +13,8 @@ from Rattle.webp_spec_vp8.specs.Tokens use tokens_process_row
 from Rattle.dec_vp8.specs.Headers use Accepted, accepted, d_ent, d_filter, d_first, d_parts, d_quant, d_ref, d_seg
 from Rattle.dec_vp8.specs.LoopRow use for_last
 from Rattle.dec_vp8.specs.Modes use keeps_mode_row
-from Rattle.dec_vp8.specs.Room use Keeps, Spent, init_input, pad, pad_part, spent_get
+from Rattle.dec_vp8.specs.Room use Gone, Keeps, Spent, init_input, input_get, pad, pad_part, spent_get
+from Rattle.dec_vp8.specs.Alike use SameInput, al_mode_row, al_token_row, input_kept
 from Rattle.dec_vp8.specs.SpecFrames use one_row
 from Rattle.dec_vp8.specs.Steady use st_entropy, st_filter, st_get, st_quant, st_segment, st_uint
 from Rattle.dec_vp8.specs.TokenRow use keeps_token_row
@@ -53,37 +54,11 @@ pub record StreamLasts (buf : List ℕ) (H : Headers) (n h : ℕ) : Type 0 where
   -- at the end of the frame header a byte of the first partition is left to take in (or it has at most one byte)
   pub head : (H.bool.pos ≡ 0) ⊎ (0 < H.bool.input_len)
   -- the first partition after the modes of the last row
-  pub modes : Spent (padded_at buf H n h h).st.bool → ⊥
+  pub modes : Gone (padded_at buf H n h h).st.bool → ⊥
   -- the token partitions after the last row
-  pub tokens : (i : ℕ) → i < length H.parts → Spent (get_or (padded_at buf H n h h).st.token_bools i (init_bool_decoder buf 0 0)) → ⊥
+  pub tokens : (i : ℕ) → i < length H.parts → Gone (get_or (padded_at buf H n h h).st.token_bools i (init_bool_decoder buf 0 0)) → ⊥
   -- a partition that some row uses is not empty
   pub some : (i s sz : ℕ) → i < h → get_elem? H.parts i ≡ Some (s, sz) → 1 ≤ sz
-
--- No read changes the bytes.
-input_shift : (d : BoolDecoder) → (shift_once d).input ≡ d.input
-unfolding shift_once
-input_shift d = grind
-
-input_normal : (n : ℕ) (d : BoolDecoder) → (normalize n d).input ≡ d.input
-unfolding normalize
-input_normal zero d = refl
-input_normal (suc n) d = either (ltb d.range 128) (input_normal n (shift_once d) ∙ input_shift d)
-  where
-    either : (b : Bool) → (normalize n (shift_once d)).input ≡ d.input → (if b then normalize n (shift_once d) else d).input ≡ d.input
-    either true e = e
-    either false e = refl
-
-abbrev which : Bool → BoolDecoder → BoolDecoder → Bool × BoolDecoder
-which b x y = if b then (true, x) else (false, y)
-
-input_get : (p : ℕ) (d : BoolDecoder) → (bool_get d p).1.input ≡ d.input
-unfolding bool_get
-input_get p d = either _ _ _ (input_normal 8 _) (input_normal 8 _)
-  where
-    either : (b : Bool) (x y : BoolDecoder) → x.input ≡ d.input → y.input ≡ d.input
-        → (which b x y).1.input ≡ d.input
-    either true x y p q = p
-    either false x y p q = q
 
 -- The header's programs read `buf`.
 pub header_input : (buf : List ℕ) (H : Headers) → decode_headers spec_prims buf ≡ Some H → H.bool.input ≡ buf
@@ -186,3 +161,34 @@ mod _ (buf : List ℕ) (H : Headers) (n : ℕ) where
         subst (λ m. Spent (get_or (at_ m).st.token_bools i dummy)) e
           (subst (λ q. Spent (get_or q.st.token_bools i dummy)) (sym (padded_next (j + k)))
             (tokens_kept (j + k) (at_ (j + k)) i (omega (lt, count_is (j + k))) (tokens_on j k i lt s)))
+
+    -- No row changes the bytes that a decoder reads.
+    pub modes_input : (k : ℕ) → (at_ k).st.bool.input ≡ (pad H.bool).input
+    unfolding for_count row_step
+    modes_input zero = refl
+    modes_input (suc k) =
+        ap (λ q. q.st.bool.input) (padded_next k)
+        ∙ (let q = at_ k in
+           let l : List ℕ = (pad H.bool).input in
+           (al_mode_row (SameInput l) (input_kept input_get l) H.seg H.ent q.st.above n q.st.bool q.st.bool (refl, modes_input k)).1.1)
+
+    pub tokens_input : (k i : ℕ) → i < length H.parts
+        → (get_or (at_ k).st.token_bools i dummy).input ≡ (get_or (padded_begin buf H n h).st.token_bools i dummy).input
+    unfolding for_count
+    tokens_input zero i lt = refl
+    tokens_input (suc k) i lt =
+        ap (λ q. (get_or q.st.token_bools i dummy).input) (padded_next k)
+        ∙ (let q = at_ k in
+           let l : List ℕ = (get_or (padded_begin buf H n h).st.token_bools i dummy).input in
+           let ih : (get_or q.st.token_bools i dummy).input ≡ l = tokens_input k i lt in
+           let ways : (i ≡ q.st.partition) ⊎ (i ≢ q.st.partition) = omega in
+           elim ways [
+             inl e ↦
+               (let d = get_or q.st.token_bools q.st.partition dummy in
+                ap (λ j. (get_or (after k q).st.token_bools j dummy).input) e
+                ∙ ap (λ d. d.input) (used_is k q (omega (lt, e, count_is k)))
+                ∙ (al_token_row (SameInput l) (input_kept input_get l) H.ent.coeff_probs (dequant_init H.seg H.quant)
+                     (modemv_process_row spec_prims H.seg H.ent q.st.above n q.st.bool).0 q.st.above_ctx d d
+                     (refl, ap (λ j. (get_or q.st.token_bools j dummy).input) (sym e) ∙ ih)).1.1)
+           | inr ne ↦ ap (λ d. d.input) (other_is k q i ne) ∙ ih
+           ])

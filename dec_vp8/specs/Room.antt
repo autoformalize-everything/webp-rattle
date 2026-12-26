@@ -9,7 +9,7 @@
 
 from Rattle.utils_vp8.types use bit_reader_utils-VP8BitReader as VP8BitReader
 from Rattle.utils_vp8.specs use
-    Fresh, GetsBit, GetsSign, Idle, RelAt, Started, Within, avail, fresh_of_input, gets_bit_open, gets_sign_open,
+    Fresh, GetsBit, GetsSign, Idle, RelAt, RelOn, Started, Starts, Within, avail, fresh_of_input, gets_bit_open, gets_sign_open,
     loaded, position, rel_open_within
 from Rattle.utils_vp8.specs use Rel as ReadsAs
 from Rattle.webp_lemmas.specs.BitLaws use Bytes, byte_lt
@@ -26,7 +26,7 @@ from RattleIntegers.Integer use ltb_ℤ, neg_ℤ, positive_part
 from Prim.Native.Nat use suc, zero
 from native.Bits use bit_or-zero
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
-from native.List use get_elem?, get_elem?-eq-get_or, get_or, get_or-append, get_or-append_right, get_or-eq_default, get_or-take, length-take
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, get_or-append, get_or-append_right, get_or-eq_default, get_or-take, length-append, length-take
 from std.Path use ap, subst, sym, ◌∙◌
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
@@ -37,37 +37,74 @@ from RattleGenerated.Prelude use
 
 -- (`pos` is 0 only for the decoder of a partition of at most one byte, which the specification does not look
 -- at: it gives zeros for ever, and libwebp's reader, as it is ported, is never at `eof` on one byte.)
+abbrev pub Gone : BoolDecoder → Type 0
+Gone d = (d.pos ≢ 0) × ((d.input_len ≡ 0) ⊎ ((d.input_len ≡ 1) × (0 < d.bit_count)))
+
+-- A decoder may be marked: 256, which is no byte, stands at the front of its `input`, where nothing reads it.
+abbrev pub Marked : BoolDecoder → Type 0
+Marked d = get_or d.input 0 0 ≡ 256
+
+-- Used up, or marked. A reader that has only the first bytes of a partition (`Cut`, below) can be at its end where
+-- the specification's decoder is not; such a reader is related to marked decoders, for which this says nothing.
 abbrev pub Spent : BoolDecoder → Type 0
-Spent d = (d.pos ≢ 0) × ((d.input_len ≡ 0) ⊎ ((d.input_len ≡ 1) × (0 < d.bit_count)))
+Spent d = Gone d ⊎ Marked d
 
 -- `m` reads on: what is used up stays so.
 abbrev pub Keeps : {A : Type 0} → BoolM A → Type 0
 Keeps m = (d : BoolDecoder) → Spent d → Spent (m d).1
 
-spent_shift : (d : BoolDecoder) → Spent d → Spent (shift_once d)
+gone_shift : (d : BoolDecoder) → Gone d → Gone (shift_once d)
 unfolding shift_once
-spent_shift d s = grind
+gone_shift d s = grind
 
-spent_if : (b : Bool) (x y : BoolDecoder) → Spent x → Spent y → Spent (if b then x else y)
-spent_if true x y a b = a
-spent_if false x y a b = b
+gone_if : (b : Bool) (x y : BoolDecoder) → Gone x → Gone y → Gone (if b then x else y)
+gone_if true x y a b = a
+gone_if false x y a b = b
 
-spent_normal : (n : ℕ) (d : BoolDecoder) → Spent d → Spent (normalize n d)
+gone_normal : (n : ℕ) (d : BoolDecoder) → Gone d → Gone (normalize n d)
 unfolding normalize
-spent_normal zero d s = s
-spent_normal (suc n) d s =
-    spent_if (ltb d.range 128) (normalize n (shift_once d)) d (spent_normal n (shift_once d) (spent_shift d s)) s
+gone_normal zero d s = s
+gone_normal (suc n) d s =
+    gone_if (ltb d.range 128) (normalize n (shift_once d)) d (gone_normal n (shift_once d) (gone_shift d s)) s
 
 abbrev which : Bool → BoolDecoder → BoolDecoder → Bool × BoolDecoder
 which b x y = if b then (true, x) else (false, y)
 
-pair_if : (b : Bool) (x y : BoolDecoder) → Spent x → Spent y → Spent (which b x y).1
+pair_if : (b : Bool) (x y : BoolDecoder) → Gone x → Gone y → Gone (which b x y).1
 pair_if true x y a b = a
 pair_if false x y a b = b
 
-pub spent_get : (p : ℕ) (d : BoolDecoder) → Spent d → Spent (bool_get d p).1
+gone_get : (p : ℕ) (d : BoolDecoder) → Gone d → Gone (bool_get d p).1
 unfolding bool_get
-spent_get p d s = pair_if _ _ _ (spent_normal 8 _ s) (spent_normal 8 _ s)
+gone_get p d s = pair_if _ _ _ (gone_normal 8 _ s) (gone_normal 8 _ s)
+
+-- No read changes the bytes.
+input_shift : (d : BoolDecoder) → (shift_once d).input ≡ d.input
+unfolding shift_once
+input_shift d = grind
+
+input_normal : (n : ℕ) (d : BoolDecoder) → (normalize n d).input ≡ d.input
+unfolding normalize
+input_normal zero d = refl
+input_normal (suc n) d = either (ltb d.range 128) (input_normal n (shift_once d) ∙ input_shift d)
+  where
+    either : (b : Bool) → (normalize n (shift_once d)).input ≡ d.input → (if b then normalize n (shift_once d) else d).input ≡ d.input
+    either true e = e
+    either false e = refl
+
+pub input_get : (p : ℕ) (d : BoolDecoder) → (bool_get d p).1.input ≡ d.input
+unfolding bool_get
+input_get p d = either _ _ _ (input_normal 8 _) (input_normal 8 _)
+  where
+    either : (b : Bool) (x y : BoolDecoder) → x.input ≡ d.input → y.input ≡ d.input → (which b x y).1.input ≡ d.input
+    either true x y p q = p
+    either false x y p q = q
+
+pub marked_get : (p : ℕ) (d : BoolDecoder) → Marked d → Marked (bool_get d p).1
+marked_get p d m = ap (λ l. get_or l 0 0) (input_get p d) ∙ m
+
+pub spent_get : (p : ℕ) (d : BoolDecoder) → Spent d → Spent (bool_get d p).1
+spent_get p d s = elim s [ inl g ↦ inl (gone_get p d g) | inr m ↦ inr (marked_get p d m) ]
 
 pub keeps_get : (p : ℕ) → Keeps (get spec_prims p)
 unfolding spec_prims
@@ -125,8 +162,18 @@ Padded br e =
     Bytes br.buf.now × ((d : BoolDecoder) × ((off : ℕ) × RelAt off br d) × Pads br.buf.now (position br) d e)
 
 -- The reader `br` is where the decoder `d` is: on the partition itself, or on the padded one.
+abbrev pub Here : VP8BitReader → BoolDecoder → Type 0
+Here br d = ReadsAs br d ⊎ Padded br d
+
+-- The reader has the first bytes of the partition `whole`, and the decoder has all of it. The decoder is marked, or
+-- what the reader does not have is the two bytes of the padding.
+abbrev pub Cut : VP8BitReader → BoolDecoder → Type 0
+Cut br d =
+    (whole : List ℕ) × Bytes whole × (off : ℕ) × Starts whole br.buf.now × RelOn whole off (avail br) br d
+    × (Marked d ⊎ (length whole ≤ length br.buf.now + 2))
+
 abbrev pub Rel : VP8BitReader → BoolDecoder → Type 0
-Rel br d = ReadsAs br d ⊎ Padded br d
+Rel br d = Here br d ⊎ Cut br d
 
 no_bits : (x b k : ℕ) → b ≡ 0 → bit_or x (b * 2 ^ k % 2 ^ 32) ≡ x
 no_bits x b k z =
@@ -386,9 +433,9 @@ pads_next old new d e off p bytes rel pads small buf_is steps fresh =
     ]
 
 -- The reader is not inside the partition, so the padded decoder is used up.
-pads_spent : (br : VP8BitReader) (d e : BoolDecoder) (off : ℕ) → RelAt off br d → Pads br.buf.now (position br) d e
-    → Within br → 8 * length br.buf.now < position br + 8 → Spent e
-pads_spent br d e off rel pads within over =
+pads_gone : (br : VP8BitReader) (d e : BoolDecoder) (off : ℕ) → RelAt off br d → Pads br.buf.now (position br) d e
+    → Within br → 8 * length br.buf.now < position br + 8 → Gone e
+pads_gone br d e off rel pads within over =
     let bc : e.bit_count ≡ position br % 8 = pads.bit_count ∙ rel.5.4.3 in
     let cases : (length br.buf.now - position br / 8 ≡ 0)
                 ⊎ ((length br.buf.now - position br / 8 ≡ 1) × (0 < position br % 8)) = omega (within, over) in
@@ -407,8 +454,8 @@ idle_place br d idle =
     let l_is : loaded br ≡ 0 = ap (λ b. br.pos + cond b 1 0) w.6 ∙ omega (w.4) in
     omega (l_is)
 
-spent_of : (br : VP8BitReader) (d : BoolDecoder) → Rel br d → br.eof ≡ false → 8 * length br.buf.now < position br + 8 → Spent d
-spent_of br d rel open_ over =
+gone_of : (br : VP8BitReader) (d : BoolDecoder) → Here br d → br.eof ≡ false → 8 * length br.buf.now < position br + 8 → Gone d
+gone_of br d rel open_ over =
     elim rel [
       inl plain ↦
         (let left : (d.input_len ≡ 0) ⊎ (0 < d.input_len) = omega in
@@ -426,7 +473,7 @@ spent_of br d rel open_ over =
          | inr some ↦ absurd (omega (fresh_of_input br d plain some, over)) ])
     | inr pad ↦
         (let w = pad.1 in
-         pads_spent br w.0 d w.1.0 w.1.1 w.2 (rel_open_within br w.0 (inl w.1) open_) over)
+         pads_gone br w.0 d w.1.0 w.1.1 w.2 (rel_open_within br w.0 (inl w.1) open_) over)
     ]
 
 open_before : (old new : VP8BitReader) → (old.eof ≡ true → new.eof ≡ true) → new.eof ≡ false → old.eof ≡ false
@@ -439,10 +486,10 @@ open_before old new mono open_ = go old.eof refl
 -- ---- `VP8GetBit` and `VP8GetSigned` for this relation
 
 -- The reader is open after the call: the call agreed with `bool_get`.
-pub gets_open : (old new : VP8BitReader) (p result : ℕ) → GetsBit old p new result
-    → (d : BoolDecoder) → Rel old d → p ≤ 255 → new.eof ≡ false
-    → (result ≡ bool_to_nat (bool_get d p).0) × Rel new (bool_get d p).1 × Started (bool_get d p).1
-gets_open old new p result gets d rel small open_ =
+here_gets_open : (old new : VP8BitReader) (p result : ℕ) → GetsBit old p new result
+    → (d : BoolDecoder) → Here old d → p ≤ 255 → new.eof ≡ false
+    → (result ≡ bool_to_nat (bool_get d p).0) × Here new (bool_get d p).1 × Started (bool_get d p).1
+here_gets_open old new p result gets d rel small open_ =
     elim rel [
       inl plain ↦ (let h = gets_bit_open old new p result gets d plain small open_ in (h.0, inl h.1, h.2))
     | inr pad ↦
@@ -454,36 +501,23 @@ gets_open old new p result gets d rel small open_ =
          (h.0 ∙ ap bool_to_nat (sym n.0), inr n.1, n.2))
     ]
 
--- The call sets `eof`: it still agreed with `bool_get`, and the decoder is used up before it, and so after it.
-pub gets_shut_is : (old new : VP8BitReader) (p result : ℕ) → GetsBit old p new result
-    → (d : BoolDecoder) → Rel old d → p ≤ 255 → old.eof ≡ false → new.eof ≡ true
-    → (result ≡ bool_to_nat (bool_get d p).0) × Spent (bool_get d p).1
-gets_shut_is old new p result gets d rel small before shut =
+-- The call sets `eof`: the decoder was used up before it.
+here_shut : (old new : VP8BitReader) (p result : ℕ) → GetsBit old p new result
+    → (d : BoolDecoder) → Here old d → p ≤ 255 → old.eof ≡ false → new.eof ≡ true → Gone d
+here_shut old new p result gets d rel small before shut =
     let room : (position old + 8 ≤ 8 * length old.buf.now) ⊎ (8 * length old.buf.now < position old + 8) = omega in
     elim room [
       inl fresh ↦
         (let d0 : (d0 : BoolDecoder) × ReadsAs old d0 = elim rel [ inl plain ↦ (d, plain) | inr pad ↦ (pad.1.0, inl pad.1.1) ] in
          let h = gets.3 d0.0 d0.1 small (rel_open_within old d0.0 d0.1 before) in
          absurd (grind (h.6.1 (before, fresh), shut)))
-    | inr over ↦
-        ( elim rel [
-            inl plain ↦ (gets.3 d plain small (rel_open_within old d plain before)).0
-          | inr pad ↦
-              (let w = pad.1 in
-               let h = gets.3 w.0 (inl w.1) small (rel_open_within old w.0 (inl w.1) before) in
-               h.0 ∙ ap bool_to_nat (sym (same_get old w.0 d p (place_of old w.0 d w.1.0 pad.0 w.1.1 w.2) w.2 small).bit))
-          ]
-        , spent_get p d (spent_of old d rel before over) )
+    | inr over ↦ gone_of old d rel before over
     ]
 
-pub gets_shut : (old new : VP8BitReader) (p result : ℕ) → GetsBit old p new result
-    → (d : BoolDecoder) → Rel old d → p ≤ 255 → old.eof ≡ false → new.eof ≡ true → Spent (bool_get d p).1
-gets_shut old new p result gets d rel small before shut = (gets_shut_is old new p result gets d rel small before shut).1
-
-pub signs_open : (old new : VP8BitReader) (v result : ℤ) → GetsSign old v new result
-    → (d : BoolDecoder) → Rel old d → Started d → new.eof ≡ false
-    → (result ≡ cond (bool_get d 128).0 (neg_ℤ v) v) × Rel new (bool_get d 128).1 × Started (bool_get d 128).1
-signs_open old new v result gets d rel started open_ =
+here_signs_open : (old new : VP8BitReader) (v result : ℤ) → GetsSign old v new result
+    → (d : BoolDecoder) → Here old d → Started d → new.eof ≡ false
+    → (result ≡ cond (bool_get d 128).0 (neg_ℤ v) v) × Here new (bool_get d 128).1 × Started (bool_get d 128).1
+here_signs_open old new v result gets d rel started open_ =
     elim rel [
       inl plain ↦ (let h = gets_sign_open old new v result gets d plain started open_ in (h.0, inl h.1, h.2))
     | inr pad ↦
@@ -496,9 +530,9 @@ signs_open old new v result gets d rel started open_ =
          (h.0 ∙ ap (λ b. cond b (neg_ℤ v) v) (sym n.0), inr n.1, n.2))
     ]
 
-pub signs_shut : (old new : VP8BitReader) (v result : ℤ) → GetsSign old v new result
-    → (d : BoolDecoder) → Rel old d → Started d → old.eof ≡ false → new.eof ≡ true → Spent (bool_get d 128).1
-signs_shut old new v result gets d rel started before shut =
+here_signs_shut : (old new : VP8BitReader) (v result : ℤ) → GetsSign old v new result
+    → (d : BoolDecoder) → Here old d → Started d → old.eof ≡ false → new.eof ≡ true → Gone d
+here_signs_shut old new v result gets d rel started before shut =
     let room : (position old + 8 ≤ 8 * length old.buf.now) ⊎ (8 * length old.buf.now < position old + 8) = omega in
     elim room [
       inl fresh ↦
@@ -506,8 +540,81 @@ signs_shut old new v result gets d rel started before shut =
              elim rel [ inl plain ↦ (d, plain, started) | inr pad ↦ (pad.1.0, inl pad.1.1, omega (started, pad.1.2.range)) ] in
          let h = gets.2 d0.0 d0.1 d0.2 (rel_open_within old d0.0 d0.1 before) in
          absurd (grind (h.4.1 (before, fresh), shut)))
-    | inr over ↦ spent_get 128 d (spent_of old d rel before over)
+    | inr over ↦ gone_of old d rel before over
     ]
+
+-- ---- With the first bytes of the partition
+
+cut_keeps : (old new : VP8BitReader) (d : BoolDecoder) (p : ℕ) (c : Cut old d) → new.buf.now ≡ old.buf.now
+    → RelOn c.0 c.2 (avail new) new (bool_get d p).1 → Cut new (bool_get d p).1
+cut_keeps old new d p c same rel =
+    ( c.0, c.1, c.2, (c.3.0, c.3.1 ∙ ap (λ l. l ++ c.3.0) (sym same)), rel
+    , elim c.5 [ inl m ↦ inl (marked_get p d m) | inr few ↦ inr (omega (few, ap length same)) ] )
+
+-- Where the reader finds no byte, the decoder is marked, or it has only the padding left.
+cut_spent : (br : VP8BitReader) (d : BoolDecoder) → Cut br d → 8 * length br.buf.now < position br + 8 → Spent d
+cut_spent br d c over =
+    elim c.5 [
+      inl m ↦ inr m
+    | inr few ↦
+        (let w = c.0 in
+         let r = c.4 in
+         let f = r.5.4 in
+         let e = avail br in
+         let q = 8 * br.pos - e in
+         let l_is : 8 * (br.pos + cond br.eof 1 0) ≡ 8 * br.pos = ap (λ b. 8 * (br.pos + cond b 1 0)) r.3 ∙ omega in
+         let q_is : position br ≡ q = omega (l_is) in
+         let more : length br.buf.now ≤ length w = omega (ap length c.3.1, length-append br.buf.now c.3.0) in
+         let two : 2 ≤ length br.buf.now = omega (f.0, f.1, r.2, r.6) in
+         let ways : (d.input_len ≡ 0) ⊎ ((d.input_len ≡ 1) × (0 < q % 8)) = omega (f.5, few, over, q_is, more, two) in
+         inl
+           ( omega (f.4, two, more)
+           , elim ways [ inl z ↦ inl z | inr o ↦ inr (o.0, omega (o.1, f.3)) ] ))
+    ]
+
+pub gets_open : (old new : VP8BitReader) (p result : ℕ) → GetsBit old p new result
+    → (d : BoolDecoder) → Rel old d → p ≤ 255 → new.eof ≡ false
+    → (result ≡ bool_to_nat (bool_get d p).0) × Rel new (bool_get d p).1 × Started (bool_get d p).1
+gets_open old new p result gets d rel small open_ =
+    elim rel [
+      inl here ↦ (let h = here_gets_open old new p result gets d here small open_ in (h.0, inl h.1, h.2))
+    | inr c ↦
+        (let h = (gets.5 c.0 d c.2 c.1 c.3 c.4 small).0 open_ in
+         (h.0, inr (cut_keeps old new d p c gets.0 h.1), h.2))
+    ]
+
+-- The call sets `eof`: the decoder was used up before it, and so after it.
+pub gets_shut_before : (old new : VP8BitReader) (p result : ℕ) → GetsBit old p new result
+    → (d : BoolDecoder) → Rel old d → p ≤ 255 → old.eof ≡ false → new.eof ≡ true → Spent d
+gets_shut_before old new p result gets d rel small before shut =
+    elim rel [
+      inl here ↦ inl (here_shut old new p result gets d here small before shut)
+    | inr c ↦ cut_spent old d c ((gets.5 c.0 d c.2 c.1 c.3 c.4 small).1 shut)
+    ]
+
+pub gets_shut : (old new : VP8BitReader) (p result : ℕ) → GetsBit old p new result
+    → (d : BoolDecoder) → Rel old d → p ≤ 255 → old.eof ≡ false → new.eof ≡ true → Spent (bool_get d p).1
+gets_shut old new p result gets d rel small before shut = spent_get p d (gets_shut_before old new p result gets d rel small before shut)
+
+pub signs_open : (old new : VP8BitReader) (v result : ℤ) → GetsSign old v new result
+    → (d : BoolDecoder) → Rel old d → Started d → new.eof ≡ false
+    → (result ≡ cond (bool_get d 128).0 (neg_ℤ v) v) × Rel new (bool_get d 128).1 × Started (bool_get d 128).1
+signs_open old new v result gets d rel started open_ =
+    elim rel [
+      inl here ↦ (let h = here_signs_open old new v result gets d here started open_ in (h.0, inl h.1, h.2))
+    | inr c ↦
+        (let h = (gets.4 c.0 d c.2 c.1 c.3 c.4 started).0 open_ in
+         (h.0, inr (cut_keeps old new d 128 c gets.0 h.1), h.2))
+    ]
+
+pub signs_shut : (old new : VP8BitReader) (v result : ℤ) → GetsSign old v new result
+    → (d : BoolDecoder) → Rel old d → Started d → old.eof ≡ false → new.eof ≡ true → Spent (bool_get d 128).1
+signs_shut old new v result gets d rel started before shut =
+    spent_get 128 d
+      (elim rel [
+         inl here ↦ inl (here_signs_shut old new v result gets d here started before shut)
+       | inr c ↦ cut_spent old d c ((gets.4 c.0 d c.2 c.1 c.3 c.4 started).1 shut)
+       ])
 
 -- ---- Programs of the specification that a piece of the port runs
 
@@ -590,11 +697,11 @@ cut_out k l j le = behind (take k l) j (omega (length-take k l, le))
 
 -- A reader that has not yet come to the last byte of its partition, or has read nothing of it: the padded
 -- decoder is where the reader is.
-pub pad_reads : (br : VP8BitReader) (d : BoolDecoder) → Bytes br.buf.now → ReadsAs br d
-    → (d.pos ≡ 0) ⊎ ((d.pos ≢ 0) × (2 + position br / 8 ≤ length br.buf.now)) → Rel br (pad d)
-pad_reads br d bytes rel ways =
+here_pad : (br : VP8BitReader) (d : BoolDecoder) → Bytes br.buf.now → ReadsAs br d
+    → (d.pos ≡ 0) ⊎ ((d.pos ≢ 0) × (2 + position br / 8 ≤ length br.buf.now)) → Here br (pad d)
+here_pad br d bytes rel ways =
     elim ways [
-      inl none ↦ subst (Rel br) (sym (pad_none d none)) (inl rel)
+      inl none ↦ subst (Here br) (sym (pad_none d none)) (inl rel)
     | inr some ↦
         (let buf = br.buf.now in
          let p = position br in
@@ -618,7 +725,7 @@ pad_reads br d bytes rel ways =
                          cut_out k d.input (d.pos + i) (omega (past))
                          ∙ sym (get_or-eq_default buf 0 (omega (past, left_is, some.1)))
                      ]) in
-              subst (Rel br) (sym (pad_some d some.0))
+              subst (Here br) (sym (pad_some d some.0))
                 (inr (bytes, (d, on, record {
                   range = refl; value = refl; bit_count = refl; input_len = inl (omega (left_is, some.1)); moved = some.0; bytes = at;
                 }))))
@@ -635,7 +742,7 @@ pad_part buf start sz =
     if eqb sz 2 then record e { input_len = 1 } else e
 
 part_two : (buf : List ℕ) (start : ℕ) (br : VP8BitReader) → Bytes br.buf.now → br.eof ≡ false
-    → ((off : ℕ) × RelAt off br (init_bool_decoder buf start 2)) → Rel br (pad_part buf start 2)
+    → ((off : ℕ) × RelAt off br (init_bool_decoder buf start 2)) → Here br (pad_part buf start 2)
 unfolding init_bool_decoder
 part_two buf start br bytes open_ on =
     let d : BoolDecoder = init_bool_decoder buf start 2 in
@@ -655,7 +762,7 @@ part_two buf start br bytes open_ on =
           range = refl; value = refl; bit_count = refl; input_len = inr (room, gone); moved = some;
           bytes = λ i lt. cut_out k buf (start + 2 + i) omega ∙ sym (gone (2 + p / 8 + i) omega);
         } in
-    subst (Rel br) (sym (ap (λ (x : BoolDecoder). record x { input_len = 1 }) (pad_some d some))) (inr (bytes, (d, on, pads)))
+    subst (Here br) (sym (ap (λ (x : BoolDecoder). record x { input_len = 1 }) (pad_some d some))) (inr (bytes, (d, on, pads)))
 
 pub bytes_of : (l : List ℕ) → ((i : ℕ) → i < length l → byte l i < 256) → Bytes l
 bytes_of l small i x at =
@@ -675,12 +782,12 @@ init_input buf start sz = either (leb 2 sz) _ _ refl refl
     either false x y p q = q
 
 -- Any partition that is not empty, as `VP8InitBitReader` has left the reader.
-pub part_reads : (buf : List ℕ) (start sz : ℕ) (br : VP8BitReader) → Bytes buf → br.eof ≡ false → 1 ≤ sz
-    → length br.buf.now ≡ sz → ReadsAs br (init_bool_decoder buf start sz) → Rel br (pad_part buf start sz)
+here_part : (buf : List ℕ) (start sz : ℕ) (br : VP8BitReader) → Bytes buf → br.eof ≡ false → 1 ≤ sz
+    → length br.buf.now ≡ sz → ReadsAs br (init_bool_decoder buf start sz) → Here br (pad_part buf start sz)
 unfolding init_bool_decoder
-part_reads buf start zero br small open_ some len rel = absurd (omega (some))
-part_reads buf start (suc zero) br small open_ some len rel = subst (Rel br) (sym (pad_none _ refl)) (inl rel)
-part_reads buf start (suc (suc n)) br small open_ some len rel =
+here_part buf start zero br small open_ some len rel = absurd (omega (some))
+here_part buf start (suc zero) br small open_ some len rel = subst (Here br) (sym (pad_none _ refl)) (inl rel)
+here_part buf start (suc (suc n)) br small open_ some len rel =
     elim rel [
       inr idle ↦ absurd (omega (idle.1.3, len))
     | inl on ↦
@@ -707,23 +814,23 @@ part_reads buf start (suc (suc n)) br small open_ some len rel =
          let is : (init_bool_decoder buf start (suc (suc (suc m)))).pos ≡ start + 2 = ap (λ b. (if b then long m else short).pos) on in
          omega (is))
     go : (m : ℕ) → ((off : ℕ) × RelAt off br (init_bool_decoder buf start (suc (suc m)))) → Bytes br.buf.now
-        → length br.buf.now ≡ suc (suc m) → Rel br (pad_part buf start (suc (suc m)))
+        → length br.buf.now ≡ suc (suc m) → Here br (pad_part buf start (suc (suc m)))
     go zero on bytes len = part_two buf start br bytes open_ on
     go (suc m) on bytes len =
         (let n : ℕ = suc (suc (suc m)) in
          let d : BoolDecoder = init_bool_decoder buf start n in
          let left_is : d.input_len ≡ suc m = more_left m in
          let more : eqb n 2 ≡ false = grind in
-         subst (λ b. Rel br (if b then record (pad d) { input_len = 1 } else pad d)) (sym more)
-           (pad_reads br d bytes (inl on) (inr (more_pos m, omega (on.1.5.4.5, left_is, len)))))
+         subst (λ b. Here br (if b then record (pad d) { input_len = 1 } else pad d)) (sym more)
+           (here_pad br d bytes (inl on) (inr (more_pos m, omega (on.1.5.4.5, left_is, len)))))
 
 -- The first partition after the frame header.
-pub first_reads : (buf : List ℕ) (br : VP8BitReader) (d : BoolDecoder) → Bytes buf → d.input ≡ buf → ReadsAs br d
-    → (d.pos ≡ 0) ⊎ (0 < d.input_len) → Rel br (pad d)
-first_reads buf br d small same rel ways =
+here_first : (buf : List ℕ) (br : VP8BitReader) (d : BoolDecoder) → Bytes buf → d.input ≡ buf → ReadsAs br d
+    → (d.pos ≡ 0) ⊎ (0 < d.input_len) → Here br (pad d)
+here_first buf br d small same rel ways =
     let at : (d.pos ≡ 0) ⊎ (d.pos ≢ 0) = omega in
     elim at [
-      inl none ↦ subst (Rel br) (sym (pad_none d none)) (inl rel)
+      inl none ↦ subst (Here br) (sym (pad_none d none)) (inl rel)
     | inr some ↦
         (elim ways [
            inl none ↦ absurd (some none)
@@ -734,8 +841,38 @@ first_reads buf br d small same rel ways =
                    let bytes : Bytes br.buf.now =
                        bytes_of br.buf.now
                          (λ i lt. omega (f.6 i lt, ap (λ l. byte_at l (on.0 + i)) same, byte_lt buf small (on.0 + i))) in
-                   pad_reads br d bytes (inl on) (inr (some, omega (f.5, left))))
+                   here_pad br d bytes (inl on) (inr (some, omega (f.5, left))))
               | inr idle ↦ absurd (omega (idle.1.8.4, left))
               ])
          ])
     ]
+
+-- A padded partition is not marked: its first byte is a byte, or 0.
+pub pad_unmarked : (d : BoolDecoder) → Bytes d.input → Marked (pad d) → ⊥
+pad_unmarked d small m =
+    let ways : (d.pos ≡ 0) ⊎ (d.pos ≢ 0) = omega in
+    let first : get_or d.input 0 0 < 256 = byte_lt d.input small 0 in
+    elim ways [
+      inl z ↦ omega (first, ap (λ (e : BoolDecoder). get_or e.input 0 0) (sym (pad_none d z)) ∙ m)
+    | inr some ↦
+        (let k : ℕ = d.pos + d.input_len in
+         let is : get_or (take k d.input ++ [ 0, 0 ]) 0 0 ≡ 256 = ap (λ (e : BoolDecoder). get_or e.input 0 0) (sym (pad_some d some)) ∙ m in
+         omega (first, cut_in k d.input 0 (omega (some)), is))
+    ]
+
+pub part_unmarked : (buf : List ℕ) (start sz : ℕ) → Bytes buf → Marked (pad_part buf start sz) → ⊥
+part_unmarked buf start sz small m =
+    let d : BoolDecoder = init_bool_decoder buf start sz in
+    pad_unmarked d (subst Bytes (sym (init_input buf start sz)) small) (go (eqb sz 2) (pad d) m)
+  where
+    go : (b : Bool) (e : BoolDecoder) → Marked (if b then record e { input_len = 1 } else e) → Marked e
+    go true e m = m
+    go false e m = m
+
+pub part_reads : (buf : List ℕ) (start sz : ℕ) (br : VP8BitReader) → Bytes buf → br.eof ≡ false → 1 ≤ sz
+    → length br.buf.now ≡ sz → ReadsAs br (init_bool_decoder buf start sz) → Rel br (pad_part buf start sz)
+part_reads buf start sz br small open_ some len rel = inl (here_part buf start sz br small open_ some len rel)
+
+pub first_reads : (buf : List ℕ) (br : VP8BitReader) (d : BoolDecoder) → Bytes buf → d.input ≡ buf → ReadsAs br d
+    → (d.pos ≡ 0) ⊎ (0 < d.input_len) → Rel br (pad d)
+first_reads buf br d small same rel ways = inl (here_first buf br d small same rel ways)
