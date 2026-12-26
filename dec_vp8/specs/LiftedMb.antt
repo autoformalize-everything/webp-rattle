@@ -7,9 +7,10 @@ from Rattle.webp_lemmas.specs.BitLaws use Bytes
 from Rattle.webp_spec_vp8.specs.BoolDecoder use BoolDecoder
 from Rattle.webp_spec_vp8.specs.Tokens use TokenCtx
 from Rattle.dec_vp8.specs.Alike use SameInput, al_tokens, input_kept
-from Rattle.dec_vp8.specs.FrameRows use DecodedMb, RanMbs, next_col
+from Rattle.dec_vp8.specs.FrameRows use DecodedMb, TriedMb
 from Rattle.dec_vp8.specs.Lifted use Behind, Entered, Partly, aheads, behind_kept, enter, marked, over, seal, unmarked_after
-from Rattle.dec_vp8.specs.MbInfo use DecodesMb, MbFound, MbOthers, StillOpen
+from Rattle.dec_vp8.specs.MbInfo use
+    DecodesMb, FindsStrength, MatrixUnlessSkip, MbFound, MbOthers, ParsesKeep, SizedCoeffs, StillOpen, StoresFilter
 from Rattle.dec_vp8.specs.NoPanic use SoundAt
 from Rattle.dec_vp8.specs.Residuals use Call, Hyps, MbPost, ParsesResiduals, ReadsMb, SameCtx, Whole
 from Rattle.dec_vp8.specs.MbLaws use St
@@ -147,35 +148,78 @@ SeenAt Fs l t = (br : VP8BitReader) → get_elem? l t ≡ Some br → Seen (Fs t
 
 -- ---- The macroblock
 
+-- `VP8DecodeMB` gives `r`: `p` before, `b` after (`DecodedMb` for true, `TriedMb` for false).
+pub record MbGave (r : Bool) (token_br : ℕ) (p b : VP8Decoder) : Type 0 where
+  pub filter : StoresFilter p.filter_type p.fstrengths p.f_info p.mb_x b.mb_data b.f_info
+  pub residuals : DecodesMb p.use_skip_proba p.parts p.proba.bands p.proba.bands_ptr p.mb_data p.mb_x p.dqm p.mb_info token_br
+      b.parts b.mb_data b.mb_info
+  pub keep : ParsesKeep p.mb_data p.mb_x b.mb_data
+  pub only : b ≡ record p { parts = b.parts; mb_data = b.mb_data; mb_info = b.mb_info; f_info = b.f_info; }
+  pub others : MbOthers p.parts p.mb_info (p.mb_x + 1) token_br b.parts b.mb_info
+  pub found : MbFound p.parts p.mb_data p.mb_x p.mb_info (p.mb_x + 1) token_br
+  pub matrix : MatrixUnlessSkip p.use_skip_proba p.mb_data p.mb_x p.dqm
+  pub strength : p.filter_type ≢ 0 → FindsStrength p.mb_data p.mb_x p.fstrengths × (p.mb_x < length p.f_info)
+  pub sized : SizedCoeffs b.mb_data p.mb_x
+  pub open_ : StillOpen b.parts token_br r
+
+pub gave_true : (t : ℕ) (p b : VP8Decoder) → MbGave true t p b → DecodedMb t p b
+gave_true t p b D =
+    record {
+      filter = D.filter; residuals = D.residuals; keep = D.keep; only = D.only; others = D.others; found = D.found;
+      matrix = D.matrix; strength = D.strength; sized = D.sized; open_ = D.open_;
+    }
+
+pub gave_false : (t : ℕ) (p b : VP8Decoder) → MbGave false t p b → TriedMb t p b
+gave_false t p b D =
+    record { residuals = D.residuals; only = D.only; others = D.others; found = D.found; matrix = D.matrix; ended = D.open_; }
+
+-- Reader `t` has all of its partition.
+abbrev pub HereAt : Wholes → List VP8BitReader → ℕ → Type 0
+HereAt Fs l t = (br : VP8BitReader) → get_elem? l t ≡ Some br → over (Fs t) br ≡ br
+
+-- What is needed to know the reader afterwards: that it did not run out, or that nothing was missing.
+abbrev pub Fair : Wholes → List VP8BitReader → ℕ → Bool → Type 0
+Fair Fs l t r = (SeenAt Fs l t × (r ≡ true)) ⊎ HereAt Fs l t
+
 lifted_residuals : (Fs : Wholes) (parts0 : List VP8BitReader) (bands : List (List VP8BandProbas))
     (bands_ptr : List (List ℕ)) (data0 : List VP8MBData) (mb_x : ℕ) (dqm : List VP8QuantMatrix)
     (info0 : List VP8MB) (mb t : ℕ) (parts' : List VP8BitReader) (data' : List VP8MBData)
-    (info' : List VP8MB) (result : Bool)
-    → Bytes (Fs t) → SeenAt Fs parts0 t → SoundAt parts' t → StillOpen parts' t true
+    (info' : List VP8MB) (result gave : Bool)
+    → Bytes (Fs t) → Fair Fs parts0 t gave → SoundAt parts' t → StillOpen parts' t gave
     → ParsesResiduals parts0 bands bands_ptr data0 mb_x dqm info0 mb t parts' data' info' result
     → ParsesResiduals (over_all Fs parts0) bands bands_ptr data0 mb_x dqm info0 mb t (over_all Fs parts') data' info' result
-lifted_residuals Fs parts0 bands bands_ptr data0 mb_x dqm info0 mb t parts' data' info' result small seen sound still parses =
+lifted_residuals Fs parts0 bands bands_ptr data0 mb_x dqm info0 mb t parts' data' info' result gave small fair sound still parses =
     λ b blk q lm am at_b at_blk at_q at_lm at_am mb_is.
     let f = all_from Fs parts0 t b at_b in
     let br = f.0 in
     let r = parses br blk q lm am f.1 at_blk at_q at_lm at_am mb_is in
     let br' = r.0 in
     let blk' = r.1 in
-    let open_ : br'.eof ≡ false = is_open br'.eof (still br' r.4) in
     let max_is = (sound br' r.4).4 in
     let Q : ℕ → Type 0 = Summary blk'.coeffs blk'.non_zero_y blk'.non_zero_uv in
     let reads : ReadsMb (over (Fs t) br, bands, bands_ptr, q, blk.is_i4x4, lm, am) (over (Fs t) br') blk'.coeffs r.2 r.3 Q =
-        elim (seen br f.1) [
-          inl here ↦
-            subst (λ x. ReadsMb (over (Fs t) br, bands, bands_ptr, q, blk.is_i4x4, lm, am) x blk'.coeffs r.2 r.3 Q)
-              (sym (seen_max (Fs t) br br' here r.8.3 max_is))
-              (subst (λ x. ReadsMb (x, bands, bands_ptr, q, blk.is_i4x4, lm, am) br' blk'.coeffs r.2 r.3 Q) (sym here) r.8)
-        | inr p ↦ lifted_reads (Fs t) br br' bands bands_ptr q blk.is_i4x4 lm am blk'.coeffs r.2 r.3 Q small p.0 p.1 max_is open_ r.8
+        elim fair [
+          inr here ↦ whole br br' blk'.coeffs r.2 r.3 q blk.is_i4x4 lm am Q (here br f.1) max_is r.8
+        | inl ok ↦
+            elim (ok.0 br f.1) [
+              inl here ↦ whole br br' blk'.coeffs r.2 r.3 q blk.is_i4x4 lm am Q here max_is r.8
+            | inr p ↦
+                lifted_reads (Fs t) br br' bands bands_ptr q blk.is_i4x4 lm am blk'.coeffs r.2 r.3 Q small p.0 p.1 max_is
+                  (is_open br'.eof (sym ok.1 ∙ still br' r.4)) r.8
+            ]
         ] in
     ( over (Fs t) br', blk', r.2, r.3, all_at Fs parts' t br' r.4, r.5, r.6, r.7
     , subst (λ x. ReadsMb (x, bands, bands_ptr, q, blk.is_i4x4, lm, am) (over (Fs t) br') blk'.coeffs r.2 r.3 Q) (sym f.2) reads
     , r.9, r.10, r.11 )
   where
+    whole : (br br' : VP8BitReader) (C : List ℤ) (lm' am' : VP8MB) (q : VP8QuantMatrix) (i4 : Bool) (lm am : VP8MB) (Q : ℕ → Type 0)
+        → over (Fs t) br ≡ br → br'.buf_max ≡ length br'.buf.now - 7
+        → ReadsMb (br, bands, bands_ptr, q, i4, lm, am) br' C lm' am' Q
+        → ReadsMb (over (Fs t) br, bands, bands_ptr, q, i4, lm, am) (over (Fs t) br') C lm' am' Q
+    whole br br' C lm' am' q i4 lm am Q here max_is reads =
+        subst (λ x. ReadsMb (over (Fs t) br, bands, bands_ptr, q, i4, lm, am) x C lm' am' Q)
+          (sym (seen_max (Fs t) br br' here reads.3 max_is))
+          (subst (λ x. ReadsMb (x, bands, bands_ptr, q, i4, lm, am) br' C lm' am' Q) (sym here) reads)
     is_open : (b : Bool) → true ≡ not b → b ≡ false
     is_open true e = absurd (grind (e))
     is_open false e = refl
@@ -184,9 +228,9 @@ lifted_residuals Fs parts0 bands bands_ptr data0 mb_x dqm info0 mb t parts' data
 abbrev pub lift : Wholes → VP8Decoder → VP8Decoder
 lift Fs d = record d { parts = over_all Fs d.parts }
 
-pub lifted_mb : (Fs : Wholes) (t : ℕ) (p m : VP8Decoder) → Bytes (Fs t) → SeenAt Fs p.parts t → SoundAt m.parts t
-    → DecodedMb t p m → DecodedMb t (lift Fs p) (lift Fs m)
-lifted_mb Fs t p m small seen sound D =
+pub lifted_mb : (Fs : Wholes) (gave : Bool) (t : ℕ) (p m : VP8Decoder) → Bytes (Fs t) → Fair Fs p.parts t gave → SoundAt m.parts t
+    → MbGave gave t p m → MbGave gave t (lift Fs p) (lift Fs m)
+lifted_mb Fs gave t p m small seen sound D =
     record {
       filter = D.filter;
       residuals = λ blk at.
@@ -195,7 +239,7 @@ lifted_mb Fs t p m small seen sound D =
             let x = r.0 reads in
             ( x.0
             , lifted_residuals Fs p.parts p.proba.bands p.proba.bands_ptr p.mb_data p.mb_x p.dqm p.mb_info (p.mb_x + 1) t
-                m.parts m.mb_data m.mb_info x.0 small seen sound D.open_ x.1 ))
+                m.parts m.mb_data m.mb_info x.0 gave small seen sound D.open_ x.1 ))
         , (λ skips. let x = r.1 skips in (ap (over_all Fs) x.0, x.1, x.2)) );
       keep = D.keep;
       only = ap (lift Fs) D.only;
@@ -210,7 +254,7 @@ lifted_mb Fs t p m small seen sound D =
 
 -- The reader has seen its partition afterwards too.
 pub seen_mb : (Fs : Wholes) (t : ℕ) (p m : VP8Decoder) → SeenAt Fs p.parts t → SoundAt m.parts t
-    → DecodedMb t p m → SeenAt Fs m.parts t
+    → MbGave true t p m → SeenAt Fs m.parts t
 seen_mb Fs t p m seen sound D = λ br' at'.
     let F = D.found in
     let blk = F.1.0 in
@@ -232,3 +276,23 @@ seen_mb Fs t p m seen sound D = λ br' at'.
     is_open : (b : Bool) → true ≡ not b → b ≡ false
     is_open true e = absurd (grind (e))
     is_open false e = refl
+
+-- A reader with the whole partition has it after any macroblock.
+pub here_mb : (Fs : Wholes) (gave : Bool) (t : ℕ) (p m : VP8Decoder) → HereAt Fs p.parts t → SoundAt m.parts t
+    → MbGave gave t p m → HereAt Fs m.parts t
+here_mb Fs gave t p m here sound D = λ br' at'.
+    let F = D.found in
+    let blk = F.1.0 in
+    let r = D.residuals blk F.1.1 in
+    elim (bool_is (cond p.use_skip_proba blk.skip false)) [
+      inl skips ↦ here br' (ap (λ l. get_elem? l t) (sym (r.1 skips).0) ∙ at')
+    | inr reads ↦
+        let q = D.matrix blk F.1.1 reads in
+        let x = (r.0 reads).1 F.0.0 blk q.0 F.2.0 F.3.0 F.0.1 F.1.1 q.1 F.2.1 F.3.1 omega in
+        let one : x.0 ≡ br' = grind (x.4, at') in
+        subst (λ b. over (Fs t) b ≡ b) one (seen_max (Fs t) F.0.0 x.0 (here F.0.0 F.0.1) x.8.3 (sound x.0 x.4).4)
+    ]
+  where
+    bool_is : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+    bool_is true = inl refl
+    bool_is false = inr refl

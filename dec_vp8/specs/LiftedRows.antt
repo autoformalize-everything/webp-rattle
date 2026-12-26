@@ -1,0 +1,136 @@
+-- The rows of a frame that is decoded in pieces, as rows of the decoder with the whole partitions (`lift`), and a
+-- macroblock that is decoded again after the input ran out.
+
+from Rattle.dec_common.types use VP8Io
+from Rattle.utils_vp8.types use bit_reader_utils-VP8BitReader as VP8BitReader
+from Rattle.webp_lemmas.specs.BitLaws use Bytes
+from Rattle.dec_vp8.specs.FrameRows use
+    DecodedMb, ModesRead, ParsesOnly, RanMbs, RowModes, RowTurn, TriedMb, next_col, part_of
+from Rattle.dec_vp8.specs.LiftedMb use MbGave, SeenAt, Wholes, lift, lifted_mb, over_all
+from Rattle.dec_vp8.specs.LoopRow use PutsRel
+from Rattle.dec_vp8.specs.MbInfo use scanline_begun
+from Rattle.dec_vp8.specs.NoPanic use SoundAt
+from Rattle.dec_vp8.specs.WorkBuffer use ProcessesRow, TypedRow
+from Rattle.dec_vp8.types use
+    vp8i_dec-VP8Decoder as VP8Decoder, vp8i_dec-VP8FInfo as VP8FInfo, vp8i_dec-VP8MB as VP8MB, vp8i_dec-VP8MBData as VP8MBData
+from Prim.Native.Nat use suc, zero
+from native.List use get_elem?, set, set-set
+from std.Path use ap, subst, sym, ◌∙◌
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, false, inl, inr, length, not, pos, refl, true, ℕ, ℤ, ⊤,
+    ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+
+-- ---- `VP8ProcessRow` does not look at the readers
+
+pub lifted_process : {S : Type 0} (Puts : PutsRel S) (Fs : Wholes) (a e : VP8Decoder) (ip iq : VP8Io) (hp hq : S) (r : Bool)
+    → ProcessesRow Puts a e ip iq hp hq r → ProcessesRow Puts (lift Fs a) (lift Fs e) ip iq hp hq r
+lifted_process Puts Fs a e ip iq hp hq r P =
+    (lift Fs P.0, P.1, ap (lift Fs) P.2, P.3, (λ fine. ap (lift Fs) (P.4 fine)), P.5, P.6)
+
+-- ---- The same macroblock again
+
+-- `e` is `c` after a macroblock was tried on it for which there was not enough input: what `VP8DecodeMB` wrote into the
+-- macroblock's data and its filter entry is still there.
+pub record Tried (c e : VP8Decoder) : Type 0 where
+  pub only : e ≡ record c { mb_data = e.mb_data; f_info = e.f_info }
+  pub was : VP8MBData
+  pub is : VP8MBData
+  pub was_at : get_elem? c.mb_data c.mb_x ≡ Some was
+  pub is_at : get_elem? e.mb_data c.mb_x ≡ Some is
+  pub «data» : e.mb_data ≡ set c.mb_data c.mb_x is
+  pub like : is ≡ record was { coeffs = is.coeffs; non_zero_y = is.non_zero_y; non_zero_uv = is.non_zero_uv; dither = is.dither; }
+  pub reads : cond c.use_skip_proba was.skip false ≡ false
+  pub plain : c.filter_type ≡ 0 → e.f_info ≡ c.f_info
+  pub filters : c.filter_type ≢ 0 → (v : VP8FInfo) × (e.f_info ≡ set c.f_info c.mb_x v)
+
+set_len : (l : List VP8FInfo) (i : ℕ) (v : VP8FInfo) → length (set l i v) ≡ length l
+set_len [] i v = refl
+set_len (y ∷ l) zero v = refl
+set_len (y ∷ l) (suc i) v = ap suc (set_len l i v)
+
+-- What was said of a macroblock's data after the second try, said of the data before the first.
+pub again : (gave : Bool) (t : ℕ) (c e m : VP8Decoder) → Tried c e → MbGave gave t e m → MbGave gave t c m
+again gave t c e m T D =
+    let E = T.only in
+    let x_is : e.mb_x ≡ c.mb_x = ap (λ (d : VP8Decoder). d.mb_x) E in
+    let same : (d : VP8Decoder) → d ≡ record c { mb_data = d.mb_data; f_info = d.f_info } → MbGave gave t d m
+            → d.mb_data ≡ set c.mb_data c.mb_x T.is → get_elem? d.mb_data c.mb_x ≡ Some T.is
+            → (c.filter_type ≡ 0 → d.f_info ≡ c.f_info) → (c.filter_type ≢ 0 → (v : VP8FInfo) × (d.f_info ≡ set c.f_info c.mb_x v))
+            → MbGave gave t c m =
+        λ d is D' at_ here plain filters. from_ d is D' at_ here plain filters in
+    same e E D T.«data» T.is_at T.plain T.filters
+  where
+    one : (a b : VP8MBData) (o : Option VP8MBData) → o ≡ Some a → o ≡ Some b → a ≡ b
+    one a b o p q = grind (p, q)
+    from_ : (d : VP8Decoder) → d ≡ record c { mb_data = d.mb_data; f_info = d.f_info } → MbGave gave t d m
+        → d.mb_data ≡ set c.mb_data c.mb_x T.is → get_elem? d.mb_data c.mb_x ≡ Some T.is
+        → (c.filter_type ≡ 0 → d.f_info ≡ c.f_info) → (c.filter_type ≢ 0 → (v : VP8FInfo) × (d.f_info ≡ set c.f_info c.mb_x v))
+        → MbGave gave t c m
+    from_ d is D' at_ here plain filters =
+        let F = d.f_info in
+        let B = d.mb_data in
+        let D : MbGave gave t (record c { mb_data = B; f_info = F }) m = subst (λ x. MbGave gave t x m) is D' in
+        let blk = T.is in
+        let was = T.was in
+        let i4 : blk.is_i4x4 ≡ was.is_i4x4 = ap (λ (b : VP8MBData). b.is_i4x4) T.like in
+        let seg : blk.segment ≡ was.segment = ap (λ (b : VP8MBData). b.segment) T.like in
+        let skip : blk.skip ≡ was.skip = ap (λ (b : VP8MBData). b.skip) T.like in
+        let reads : cond c.use_skip_proba blk.skip false ≡ false = ap (λ s. cond c.use_skip_proba s false) skip ∙ T.reads in
+        let R = D.residuals blk here in
+        record {
+          filter =
+            ( (λ none. D.filter.0 none ∙ plain none)
+            , (λ some blk' row entry a b g.
+                let v = filters some in
+                D.filter.1 some blk' row entry a b g ∙ ap (λ l. set l c.mb_x _) v.1 ∙ set-set c.f_info c.mb_x v.0 _) );
+          residuals = λ b at_b.
+            let b_is : was ≡ b = one was b (get_elem? c.mb_data c.mb_x) T.was_at at_b in
+            subst (λ (b : VP8MBData).
+                (cond c.use_skip_proba b.skip false ≡ false
+                  → (r : Bool) × Rattle.dec_vp8.specs.Residuals.ParsesResiduals c.parts c.proba.bands c.proba.bands_ptr c.mb_data c.mb_x c.dqm
+                      c.mb_info (c.mb_x + 1) t m.parts m.mb_data m.mb_info r)
+                × (cond c.use_skip_proba b.skip false ≡ true
+                  → (m.parts ≡ c.parts)
+                    × (m.mb_data ≡ set c.mb_data c.mb_x (record b { non_zero_y = 0; non_zero_uv = 0; dither = 0; }))
+                    × ((lm am : VP8MB) → get_elem? c.mb_info 0 ≡ Some lm → get_elem? c.mb_info (c.mb_x + 1) ≡ Some am
+                        → (get_elem? m.mb_info 0 ≡ Some (Rattle.dec_vp8.specs.MbInfo.without b.is_i4x4 lm))
+                          × (get_elem? m.mb_info (c.mb_x + 1) ≡ Some (Rattle.dec_vp8.specs.MbInfo.without b.is_i4x4 am)))))
+              b_is
+              ( (λ _. let r = R.0 reads in
+                  ( r.0
+                  , (λ br bb q lm am g0 g1 g2 g3 g4 g5.
+                      let bb_is : was ≡ bb = one was bb (get_elem? c.mb_data c.mb_x) T.was_at g1 in
+                      let s : blk.segment ≡ bb.segment = seg ∙ ap (λ (b : VP8MBData). b.segment) bb_is in
+                      let i : blk.is_i4x4 ≡ bb.is_i4x4 = i4 ∙ ap (λ (b : VP8MBData). b.is_i4x4) bb_is in
+                      let z = r.1 br blk q lm am g0 here (ap (λ k. get_elem? c.dqm k) s ∙ g2) g3 g4 g5 in
+                      ( z.0, z.1, z.2, z.3, z.4, z.5, z.6, z.7
+                      , subst (λ k. Rattle.dec_vp8.specs.Residuals.ReadsMb (br, c.proba.bands, c.proba.bands_ptr, q, k, lm, am) z.0 z.1.coeffs z.2 z.3
+                                 (Rattle.dec_vp8.specs.Codes.Summary z.1.coeffs z.1.non_zero_y z.1.non_zero_uv)) i z.8
+                      , z.9, z.10, z.11 )) ))
+              , (λ skips. absurd (grind (skips, T.reads))) );
+          keep = λ b b' at_b at_b'.
+            let b_is : was ≡ b = one was b (get_elem? c.mb_data c.mb_x) T.was_at at_b in
+            let k = D.keep blk b' here at_b' in
+            let put = λ (y : VP8MBData). record y { coeffs = b'.coeffs; non_zero_y = b'.non_zero_y; non_zero_uv = b'.non_zero_uv; dither = b'.dither; } in
+            ( k.0 ∙ ap (λ l. set l c.mb_x b') at_ ∙ set-set c.mb_data c.mb_x blk b'
+            , k.1 ∙ ap put T.like ∙ ap put b_is );
+          only = D.only;
+          others = D.others;
+          found = (D.found.0, (was, T.was_at), D.found.2, D.found.3);
+          matrix = λ b at_b _.
+            let b_is : was ≡ b = one was b (get_elem? c.mb_data c.mb_x) T.was_at at_b in
+            let q = D.matrix blk here reads in
+            (q.0, ap (λ k. get_elem? c.dqm k) (sym (seg ∙ ap (λ (b : VP8MBData). b.segment) b_is)) ∙ q.1);
+          strength = λ some.
+            let s = D.strength some in
+            ( (λ b at_b.
+                let b_is : was ≡ b = one was b (get_elem? c.mb_data c.mb_x) T.was_at at_b in
+                let g = s.0 blk here in
+                ( g.0, g.1
+                , ap (λ k. get_elem? c.fstrengths k) (sym (seg ∙ ap (λ (b : VP8MBData). b.segment) b_is)) ∙ g.2
+                , ap (λ k. get_elem? g.0 (cond k 1 0)) (sym (i4 ∙ ap (λ (b : VP8MBData). b.is_i4x4) b_is)) ∙ g.3 ))
+            , (let v = filters some in omega (s.1, ap length v.1, set_len c.f_info c.mb_x v.0)) );
+          sized = D.sized;
+          open_ = D.open_;
+        }
+
