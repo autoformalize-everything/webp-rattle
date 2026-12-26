@@ -15,7 +15,8 @@ libwebp takes patches through Gerrit (chromium-review.googlesource.com, `webm/li
 * **Fix:** accept sizes from ten up to `MAX_CHUNK_PAYLOAD` and skip the whole chunk with its padding. `ParseOptionalChunks` has to
   count that size too: it starts `total_size` at 22, which would let chunks run past the RIFF payload.
 * **State:** in the patch and in the port. `../FINDINGS.md` 11. No public report was found on 2026-12-26.
-* **Still to do:** a test; the incremental decoder uses the same function and was not tested here.
+* **Still to do:** a test for libwebp's own suite. The incremental decoder uses the same function; with the patch it gives
+  what the port gives, call by call, on the files of `PROOFS-STATUS.md`, "The incremental decoder".
 
 ## 2. `ALPHInit` refuses an image whose 'ALPH' header has a reserved bit set
 

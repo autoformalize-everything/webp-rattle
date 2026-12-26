@@ -8,8 +8,8 @@ claim; nothing beyond them is claimed.
 
 ## 1. The port (memory-safe, bit-exact against libwebp but for five choices)
 
-A function-by-function port of libwebp's decoding side (plain-C paths, no SIMD, no threads, no
-incremental decoding, RGBA output only), in Rattle's Rust dialect. `bazel build` verifies every
+A function-by-function port of libwebp's decoding side (plain-C paths, no SIMD, no threads,
+RGBA output only), in Rattle's Rust dialect. `bazel build` verifies every
 library crate: no `unsafe`, no `proved = False` on a library. In this dialect that verdict means
 memory safety: an out-of-range index, an overflow of a checked operator, or a bad shift stops the
 program instead of corrupting memory.
@@ -24,10 +24,10 @@ program instead of corrupting memory.
 | `dsp_dec` | `dsp/dec.c`, `dsp/dec_clip_tables.c` | 1,386 |
 | `dec_vp8` | `dec/vp8_dec.c`, `frame_dec.c`, `tree_dec.c`, `quant_dec.c` | 3,361 |
 | `dsp_yuv` | `dsp/yuv.c`, `upsampling.c`, `alpha_processing.c` (RGBA paths) | 268 |
-| `dec_webp` | `dec/webp_dec.c`, `io_dec.c`, `buffer_dec.c` | 1,393 |
+| `dec_webp` | `dec/webp_dec.c`, `io_dec.c`, `buffer_dec.c`, `idec_dec.c` | 1,393 |
 | `demux` | `demux/demux.c`, `demux/anim_decode.c` | 1,733 |
 
-Test programs (not proved): `cli` (`webp_cli still|anim|info|demux IN OUT`), `dec_vp8_cli`,
+Test programs (not proved): `cli` (`webp_cli still|anim|info|demux IN OUT`, `webp_cli inc LIST OUT`), `dec_vp8_cli`,
 `dec_vp8l_cli`.
 
 Compared with libwebp itself (`tools/ref_decode.c`, linked against `../build/libwebp-tools`),

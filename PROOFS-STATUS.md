@@ -97,7 +97,7 @@ conditions stood in `panics_only_if` clauses, which no caller had to meet.) They
 - `vp8l_decode_image` requires room for the picture in the output buffer, where the last row can be shorter than the stride, as in
   libwebp's `CheckDecBuffer`. `decode_into` proves it, for the caller's memory too.
 - `dec_common`: every function is `#[total]`.
-- `dec_vp8l`: all 84 functions are `#[total]`, on any data. Besides the above it rests on:
+- `dec_vp8l`: all 90 functions are `#[total]`, on any data. Besides the above it rests on:
   - sizes and positions of the windows, copies and rows (`dec_vp8l/specs/SafeRoom.antt`, `SafeCopies.antt`, `SafeIndex.antt`);
   - each table holds only symbols of its own alphabet, so that the shifts and table lookups that follow a symbol are in range
     (`SafeSymbols.antt`);
@@ -111,7 +111,7 @@ conditions stood in `panics_only_if` clauses, which no caller had to meet.) They
   bytes; `decode_into` proves it from its own limit of 2^31.
 - `dsp_yuv` and `dsp_dec`: every function is `#[total]`. They need rows, blocks and edges inside their buffers, a known prediction
   mode, and filter limits below 2^30. The inverse transforms cannot overflow on any 16-bit coefficients.
-- `dec_vp8`: all 51 functions are `#[total]`, on any data. Between macroblocks the decoder is `Tidy`
+- `dec_vp8`: all 57 functions are `#[total]`, on any data. Between macroblocks the decoder is `Tidy`
   (`dec_vp8/specs/SafeDecoder.antt`): its buffers cover the picture, and its tables hold small numbers. A header gives `HeaderSmall`
   (at most 1024 macroblocks each way, at most 8 partitions, bounded filter levels and quantizers), which `vp8_decode` requires.
   `Laid` and `ModesKnown` (`SafeFrame.antt`) say where the caches lie and that the modes are known ones.
@@ -119,10 +119,10 @@ conditions stood in `panics_only_if` clauses, which no caller had to meet.) They
   `dec_vp8` proves it for each row that it hands on, and `dec_webp` so meets the preconditions of `dsp_yuv`.
 - `vp8_decode` requires that the header was read, that `setup` leaves the picture whole, and that the picture is at most
   `16 * mb_w` wide. `decode_into` proves these. `decode_into` and `webp_decode` require a stride below 2^31.
-- `dec_webp`: all 43 functions are `#[total]`, on any data. `decode_into` also requires hooks that have not run yet
+- `dec_webp`: all 65 functions are `#[total]`, on any data. `decode_into` also requires hooks that have not run yet
   (`last_y ≡ 0`); `webp_decode` makes them. The hooks count their rows (`Able`), and they never change the length, the
   dimensions or the stride of the output buffer, nor whose memory it is (`Size`).
-- `demux`: all 77 functions are `#[total]`, on any data. The cursor stays in the file, and so does each frame and chunk that is
+- `demux`: all 80 functions are `#[total]`, on any data. The cursor stays in the file, and so does each frame and chunk that is
   stored (`Parsing`, `Browsable`), and in a file that was demuxed whole each frame lies in the canvas (`AllFit`). `get_next`
   requires `Playable`, which `webp_anim_decoder_new` gives and `get_next` and `reset` keep (`demux/specs/SafeDemux.antt`).
 - **No frame is decoded past the end of the canvas**, whatever the file. libwebp decodes a frame straight into the canvas. The
@@ -426,18 +426,40 @@ Against libwebp as it is, 1,400 of 29,080 files (those of the first row of at mo
 | | Public functions | In the port |
 |---|---|---|
 | `demux.h` | 20 | 14; the other 6 are clean-up, initialization and the version |
-| `decode.h` | 31 | 5: `WebPGetInfo`, `WebPGetFeatures`, `WebPDecode` (RGBA only, no options), `WebPDecodeRGBA`, `WebPFreeDecBuffer` |
+| `decode.h` | 31 | 9: `WebPGetInfo`, `WebPGetFeatures`, `WebPDecode` (RGBA only, no options), `WebPDecodeRGBA`, `WebPFreeDecBuffer`, `WebPINewRGB` (RGBA, memory of its own), `WebPIAppend`, `WebPIUpdate`, `WebPIDecGetRGB` |
 
-The paths that the port has run 5,841 of the 9,385 lines (62%) of the decoder's portable C (`llvm-cov`, with `tools/ref_decode.c` and `ref_demux.c`).
-Not ported: the incremental decoder (`idec_dec.c`), scaling, cropping, the output formats other than RGBA, flipping, dithering, threads, SIMD.
+Without the incremental decoder, the paths that the port has run 5,841 of the 9,385 lines (62%) of the decoder's portable C (`llvm-cov`, with `tools/ref_decode.c`
+and `ref_demux.c`). Not ported: scaling, cropping, the output formats other than RGBA, flipping, dithering, threads, SIMD.
 
 `tools/api_fuzz.c` tests libwebp itself there: the whole public API with every option, buffers of the exact size, failing allocations, under ASan with
 UBSan and under MSan, with SIMD and in plain C (`tools/build_api_fuzz.sh`). It runs 94% of those lines. It is a test, not a proof. On `7dbad401`
-(2026-12-26) it found no access out of bounds, no use after free and no undefined behaviour; three planted bugs were found. One defect:
+(2026-12-26), in about 5.8 million runs, it found no access out of bounds, no use after free and no undefined behaviour; three planted bugs were
+found. One defect:
 
 * A bug: an incremental decoder that scales to YUV reports `last_y` rows, but U and V can be up to a few rows behind until the picture is done.
   A caller that draws them sees memory that was not written. Not out of bounds, and the finished picture is right. `UPSTREAM.md` 6,
   `tools/uv_rows.c`.
+
+## The incremental decoder
+
+`dec_webp/src/idec_dec.rt` is `idec_dec.c` for RGBA. Its input comes in pieces: `webp_i_append` gives the next one, `webp_i_update` all that there is so far.
+
+Proved: no call panics and each one ends, whatever the bytes are and however they are cut, as long as there are fewer than 2 GiB of them. What a
+caller keeps between two calls is `IdecReady` (`dec_webp/specs/Incremental.antt`): `webp_i_new_decoder` gives it, and each call needs it and leaves it.
+Behind it, a decoder that has given up its input (`Waiting` in `dec_vp8/specs/SafePart.antt`, `Waits` in `dec_vp8l/specs/SafeWait.antt`) can go
+on over any other input of a possible length.
+
+Not proved: that the pixels are those of `webp_decode`. That is tested only. `tools/inc_log.c` and `webp_cli inc` log the status, the rows and a hash of
+the finished rows after each call, for several ways to cut the file. Against libwebp with `tools/chosen.patch`, no line differs:
+
+| Files | Images of at most | Runs |
+|---|---|---|
+| the 223,677 of the comparison above | 6,000 pixels | 553,215 |
+| 29,080 of them | 40,000 pixels | 179,080 |
+| some larger ones | 4,000,000 pixels | 1,395 |
+
+`tools/inc_same.c` compares libwebp in pieces with libwebp at once. The pixels and rows are the same; the status can differ for a file that fails at once.
+So the theorem to prove would be: if `webp_decode` succeeds, then so does the incremental decoder on any pieces, with the same picture.
 
 ## The crate `webp`: strict and lenient
 

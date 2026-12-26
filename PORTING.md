@@ -108,8 +108,8 @@ specification:
 - A lookup table of the C is a `const` array (or a `static`) with the same values. Generate large
   tables from the C source with a script rather than typing them, and keep the script in `tools/`.
 
-**Not ported:** incremental decoding (`idec_dec.c`, `VP8LBitReaderSetBuffer`, the `incremental`
-fields), threads (`mt_method` is 0), cropping, rescaling, dithering and alpha dithering, output
+**Not ported:** of the incremental decoder all but RGBA into its own memory (`dec_webp/src/idec_dec.rt`
+says what differs from `idec_dec.c`), threads (`mt_method` is 0), cropping, rescaling, dithering and alpha dithering, output
 color spaces other than RGBA (and the lossless decoder's own BGRA), SIMD variants (the plain C
 function is the one to port: `*_C`), the encoder, the muxer. Where a C function branches on one of
 these, keep the branch that runs for `WebPDecodeRGBA` / `WebPAnimDecoder` with default options,
