@@ -402,6 +402,34 @@ Against libwebp as it is, 278 of the 29,394 files of the first row differ:
 | ALPH before VP8L is ignored; libwebp refuses the frame | 243 | `demux`, `anim` |
 | a partition of one byte reads as zeros | 35 | `still`, `anim` |
 
+## `decode_webp`: strict and lenient
+
+The crate `webp` (`webp/src/lib.rt`) is not a port. `decode_webp(bytes, mode)` decodes still images with `webp_decode_rgba`; it returns
+the image with a set of warnings, one for each way in which the file breaks the specification, or with `Strict` refuses such a file.
+
+Proved, for every input under 2 GiB (every function is `#[total]`):
+
+* `check_layout` is exact. It gives no warning, for a file that does not say it is an animation, exactly if the file is a still image of the container
+  grammar (`Demux`, spec/specs/Container.antt); and then it has found the grammar's alpha chunk and bitstream (`LayoutSound`,
+  `LayoutComplete`, webp/specs/Walk.antt).
+* `conforms`: an image without a warning is that of a file with that grammar. `strict`: `Strict` gives no image with a warning.
+  `refused`: only `Strict` refuses a file (`NotConforming`), and only with a warning.
+* `image`: the image is the one that `webp_decode_rgba` decoded. With the conditions of `port_decodes_exact` (demux/specs/Port.antt), if
+  the specification decodes the file, the image is the specification's, in both modes: `image_is_right`, `image_is_given` (webp/specs/Shows.antt).
+
+Not proved:
+
+* That an image without a warning is one that the specification decodes. The container is proved; of the image data,
+  `check_image_data` looks at the two things that libwebp is known to let pass: uncompressed alpha data of the wrong size, and the reserved bits
+  of a lossy image. That there is nothing else is only tested.
+* That `Strict` accepts every file that the specification accepts. It does not: where libwebp refuses a valid file (a 'VP8X' chunk over ten bytes, reserved bits in
+  'ALPH', lossy data that end early, an empty last partition or one that starts with 255) both modes give `Error::Decode`. Nor is it proved that a
+  warning about the image data is never wrong.
+
+Tested with `tools/judge.py`, which compares with the Lean decoder: 223,677 files (the corpora, damaged files, systematic edge cases, and files of
+the fuzzer). 48,717 give an image, 23,756 of them without a warning. Lean judged all but the largest: it accepts every image without a
+warning (23,719; 37 were too large for it), and refuses every one with a warning.
+
 ## Moving to a newer libwebp
 
 On 2026-12-26 the port moved from `646eb380` to `7dbad401`. What changed in the port, because libwebp's behaviour did:

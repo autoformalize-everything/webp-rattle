@@ -428,6 +428,8 @@ fn is_plane_size(size: usize, width: usize, height: usize) -> bool
 /// `width` times `height` pixels.
 #[total]
 fn check_image_data(bytes: &[u8], layout: &Layout, width: usize, height: usize) -> Warnings
+    ensures kept { specs.SameLayout layout.now.warnings result }
+    ensures more { specs.Clean result → specs.Clean layout.now.warnings }
 {
     let mut warnings = layout.warnings;
     if layout.lossy {
@@ -449,11 +451,15 @@ fn check_image_data(bytes: &[u8], layout: &Layout, width: usize, height: usize) 
     warnings
 }
 
+/// Whether a file with these warnings is refused.
 #[total]
-fn is_strict(mode: Decoding) -> bool {
+fn refuses(mode: Decoding, warnings: &Warnings) -> bool
+    ensures yes { result ≡ true → (mode ≡ types.Decoding.Strict) × (specs.Clean warnings.now → ⊥) }
+    ensures no_ { result ≡ false → mode ≡ types.Decoding.Strict → specs.Clean warnings.now }
+{
     match mode {
         Decoding::Lenient => false,
-        Decoding::Strict => true,
+        Decoding::Strict => !warnings.is_empty(),
     }
 }
 
@@ -462,9 +468,14 @@ fn is_strict(mode: Decoding) -> bool {
 #[total]
 pub fn decode_webp(bytes: &[u8], mode: Decoding) -> Result<Decoded, Error>
     requires small { length bytes.now < 2147483648 }
+    ensures conforms { specs.Conforms bytes.now result }
+    ensures strict { specs.StrictClean mode result }
+    ensures refused { specs.Refused mode result }
+    ensures image { specs.ImageDecoded bytes.now result }
+    ensures still { specs.StillGiven bytes.now mode result }
 {
     let layout = check_layout(bytes);
-    if is_strict(mode) && !layout.warnings.is_empty() && !layout.animation {
+    if !layout.animation && refuses(mode, &layout.warnings) {
         return Err(Error::NotConforming(layout.warnings));
     }
     let buffer = match webp_decode_rgba(bytes) {
@@ -474,11 +485,11 @@ pub fn decode_webp(bytes: &[u8], mode: Decoding) -> Result<Decoded, Error>
         Ok(buffer) => buffer,
     };
     if layout.animation {
-        // (Not reached: libwebp's status for an animation is an error.)
+        // (libwebp's status for an animation is this error, so this is not reached.)
         return Err(Error::Decode(VP8StatusCode::UnsupportedFeature));
     }
     let warnings = check_image_data(bytes, &layout, buffer.width, buffer.height);
-    if is_strict(mode) && !warnings.is_empty() {
+    if refuses(mode, &warnings) {
         return Err(Error::NotConforming(warnings));
     }
     let image = Image { width: buffer.width, height: buffer.height, rgba: buffer.rgba };

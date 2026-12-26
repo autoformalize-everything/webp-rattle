@@ -56,6 +56,18 @@ Apart from these two, the port follows libwebp where libwebp and the specificati
 pointer that leaves its buffer without being read, the port says so explicitly; each such place is
 listed under "Deviations" in the notes.
 
+### `webp`: the entry point that is not a port
+
+`webp::decode_webp(bytes, mode)` decodes a still image. The caller says what to do with a file that breaks the specification
+but that libwebp decodes: `Decoding::Lenient` decodes it, and lists what is wrong in `Decoded::warnings`; `Decoding::Strict` refuses it.
+
+```rust
+let decoded = decode_webp(bytes, Decoding::Lenient)?;   // decoded.image.{width, height, rgba}, decoded.warnings
+```
+
+`check_layout(bytes)` holds the chunks alone to the specification, without decoding. What is proved of the two, and what is only tested,
+is in `PROOFS-STATUS.md`, "`decode_webp`: strict and lenient". Animations are not decoded here: use `demux`.
+
 ## 2. The specification (AnTT, pinned to the Lean)
 
 `spec/` (RFC 9649 lossless, alpha, animation, container, top-level decoding) and `spec_vp8/`
@@ -81,7 +93,7 @@ statement.
 
 The main theorem, `port_decodes` in `demux/specs/Port.antt`, goes from the bytes of a file to its pixels, for stills and
 animations, lossless and lossy, with and without alpha. Every call is proved to end, on
-any input, valid or corrupted, and never to panic, in all ten library crates; what is left is a lack of memory or stack. Inputs have to be shorter than 2 GiB. `PROOFS-STATUS.md` has its conditions, what is proved function by
+any input, valid or corrupted, and never to panic, in all eleven library crates; what is left is a lack of memory or stack. Inputs have to be shorter than 2 GiB. `PROOFS-STATUS.md` has its conditions, what is proved function by
 function, and what is open.
 
 ## Building
