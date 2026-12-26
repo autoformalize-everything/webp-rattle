@@ -1,11 +1,12 @@
 -- The reads of the lossless decoder, with the end `e` (in bits) of the data that have come. For a reader over the whole
 -- file `e` is the file's end; for one over a part it is the part's, and the contract holds unless the read went past it.
 
+from Rattle.dec_vp8l.specs.Literal use bool_cases
 from Rattle.dec_vp8l.specs.Copy use PrefixRead, prefix_read
 from Rattle.dec_vp8l.specs.PartSymbol use LooksAt, SameWindow, looks_over, symbol_over
 from Rattle.dec_vp8l.specs.Symbol use Refers, SymbolReadAt, decode_span, symbol_fits
-from Rattle.utils_vp8l.specs.BitReader use Filled, Loaded, Moved, Room, position
-from Rattle.utils_vp8l.specs.Part use Begins, Spent, begins_length, over, over_loaded, part_bits
+from Rattle.utils_vp8l.specs.BitReader use Filled, Loaded, Moved, Room, is_end_of_stream, position
+from Rattle.utils_vp8l.specs.Part use Begins, Full, Past, Spent, begins_length, full_less, over, over_loaded, part_bits
 from Rattle.utils_vp8l.types use bit_reader_utils-VP8LBitReader as BitReader
 from Rattle.utils_vp8l.types use huffman_utils-HTreeRef as HTreeRef, huffman_utils-HuffmanTables as HuffmanTables
 from Rattle.webp_lemmas.specs.BitLaws use Bytes
@@ -13,7 +14,7 @@ from Rattle.webp_spec.specs.Bits use read_bits, read_bits_val
 from Rattle.webp_spec.specs.Lossless use prefix_value_minus_one, spec_prims
 from Rattle.webp_spec.specs.Prefix use Code, build
 from RattleGenerated.Prelude use
-    List, Some, false, inl, inr, length, refl, true, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+    Bool, List, Some, false, inl, inr, length, refl, true, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
 from std.Path use ap, subst, sym, ◌∙◌
 
 -- `Room`, where the data end at bit `e`.
@@ -37,6 +38,62 @@ to_room br n inside room = elim room [ inl fits ↦ inl fits | inr at_end ↦ in
 -- The reader has not gone past bit `e`.
 abbrev pub Fresh : ℕ → BitReader → Type 0
 Fresh e br = (br.eos ≡ false) × (8 * br.pos + br.bit_pos ≤ e + 64)
+
+-- With a full window the end-of-stream test is exact.
+pub fresh_checked : (br : BitReader) → Full 0 br → br.pos ≤ length br.buf.now → is_end_of_stream br ≡ false
+    → Fresh (8 * length br.buf.now) br
+fresh_checked br F inside more =
+    let going : br.eos ≡ false = grind (more) in
+    ( going
+    , elim F [
+        inl e ↦ absurd (cc (sym going ∙ e))
+      | inr o ↦
+          elim o [
+            inl r ↦ omega (r, inside)
+          | inr z ↦
+              let cases : (br.bit_pos ≤ 64) ⊎ (64 < br.bit_pos) = omega in
+              elim cases [ inl low ↦ omega (low, z) | inr far ↦ absurd (grind (more, z, far)) ]
+          ]
+      ] )
+
+pub fresh_back : (old new : BitReader) → (Past old → Past new) → new.buf.now ≡ old.buf.now
+    → Fresh (8 * length old.buf.now) new → Fresh (8 * length old.buf.now) old
+fresh_back old new stays kept F =
+    let len : length new.buf.now ≡ length old.buf.now = ap length kept in
+    let not_past : Past old → ⊥ = λ P.
+        elim (stays P) [ inl e ↦ cc (sym F.0 ∙ e) | inr far ↦ omega (far, F.1, len) ] in
+    let going : old.eos ≡ false =
+        elim (bool_cases old.eos) [ inl t ↦ absurd (not_past (inl t)) | inr f ↦ f ] in
+    let cases : (8 * old.pos + old.bit_pos ≤ 8 * length old.buf.now + 64)
+                ⊎ (8 * length old.buf.now + 64 < 8 * old.pos + old.bit_pos + 0) = omega in
+    (going, elim cases [ inl ok ↦ ok | inr far ↦ absurd (not_past (inr far)) ])
+
+-- What the readers do to a full window.
+pub full_symbol : (n : ℕ) (old new : BitReader) → SameWindow old new → new.bit_pos ≤ old.bit_pos + 15 → Full (n + 15) old
+    → Full n new
+full_symbol n old new W cost F =
+    elim F [
+      inl e ↦ inl (W.0 ∙ e)
+    | inr o ↦ elim o [ inl r ↦ inr (inl (omega (r, cost))) | inr z ↦ inr (inr (W.2 ∙ z ∙ ap length (sym W.3))) ]
+    ]
+
+pub past_symbol : (old new : BitReader) → SameWindow old new → old.bit_pos ≤ new.bit_pos → Past old → Past new
+past_symbol old new W on P =
+    elim P [ inl e ↦ inl (W.0 ∙ e) | inr far ↦ inr (omega (far, on, W.2, ap length W.3)) ]
+
+-- `ReadSymbol`'s clauses on the window: only the bit position moves, forward, by one codeword at most.
+abbrev pub Stepped : BitReader → BitReader → Type 0
+Stepped old new = SameWindow old new × (new.bit_pos ≤ old.bit_pos + 15) × (old.bit_pos ≤ new.bit_pos)
+
+-- A symbol, a refill and two symbols: red, blue and alpha.
+pub full_pixel : (a b c d e : BitReader) → Stepped a b → (Full 0 b → Full 32 c) → Stepped c d → Stepped d e
+    → Full 17 a → Full 2 e
+full_pixel a b c d e s1 fill s2 s3 F =
+    full_symbol 2 d e s3.0 s3.1 (full_symbol 17 c d s2.0 s2.1 (fill (full_less 2 0 b omega (full_symbol 2 a b s1.0 s1.1 F))))
+
+pub past_pixel : (a b c d e : BitReader) → Stepped a b → (Past b → Past c) → Stepped c d → Stepped d e → Past a → Past e
+past_pixel a b c d e s1 fill s2 s3 P =
+    past_symbol d e s3.0 s3.2 (past_symbol c d s2.0 s2.2 (fill (past_symbol a b s1.0 s1.2 P)))
 
 -- ---- `ReadSymbol`
 
