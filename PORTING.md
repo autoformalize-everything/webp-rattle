@@ -118,8 +118,8 @@ and note the others as not ported in a comment.
 **The version ported** is libwebp's `main` at `7dbad401` (2026-12-23), the commit that `../libwebp` is at. The first port was of
 `646eb380` (2026-11-06); "moving to a newer libwebp" in `PROOFS-STATUS.md` says what changed.
 
-**Do not fix libwebp.** (Four exceptions, decided by the user and marked `DEVIATION from libwebp` in the code: a one-byte VP8
-partition, an ALPH chunk before VP8L, a 'VP8X' chunk of more than ten bytes, and the reserved bits of an 'ALPH' chunk. See `PROOFS-STATUS.md`; what should go to
+**Do not fix libwebp.** (Five exceptions, decided by the user and marked `DEVIATION from libwebp` in the code: a one-byte VP8
+partition, an ALPH chunk before VP8L, a 'VP8X' chunk of more than ten bytes, and the reserved bits of an 'ALPH' chunk and of the 'VP8X' flags. See `PROOFS-STATUS.md`; what should go to
 libwebp is in `UPSTREAM.md`.) If the C accepts a corrupted file, so does the port. If you believe the C
 reads out of bounds or overflows on some input, do not paper over it: write it down with the input
 that shows it.

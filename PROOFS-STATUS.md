@@ -25,7 +25,7 @@ Each condition is on the bytes of the file:
 
 | Condition | Files that it leaves out | `../FINDINGS.md` |
 |---|---|---|
-| `NoReservedFlags`, `AllPacked` (animations) | reserved 'VP8X' flags set; an unknown chunk in front of a frame's image | 17, 18 |
+| `AllPacked` (animations) | an unknown chunk in front of a frame's image | 18 |
 | `HeadersPass` (lossy) | a partition that starts with 255, an empty last partition | VP8 table 3, 4 |
 | `StreamFits` (lossy) | segmentation without data, levels, quantizers and coefficients out of range | VP8 table 6 to 10 |
 | `StreamLasts` (lossy) | compressed data that run out too early | VP8 table 1, 2 |
@@ -219,8 +219,8 @@ files and the outputs are in `findings/container/`.
 |---|---|---|---|
 | `vp8x-12-bytes.webp`: a VP8X chunk whose payload is longer than ten bytes (`../FINDINGS.md` 11) | a 16x16 still | libwebp: status 3; the port decodes it, by the user's choice | covered, no condition |
 | `alph-without-flag.webp`, `flag-without-hint.webp`, `hint-without-flag.webp`: the VP8X alpha flag disagrees with the ALPH chunk or the VP8L `alpha_is_used` bit (`../FINDINGS.md` 14) | `has_alpha` is the VP8X flag | `has_alpha` from the ALPH chunk or the VP8L bit | a quirk (`alpha_flag`): proved in libwebp mode without a hypothesis, in exact mode under `AlphaMatches` |
-| `../fuzz/repro/libwebp-demux-reserved-flags/`: a reserved VP8X flag bit in an animation (17) | decodes | the demuxer refuses | the theorems speak of a demuxer that was returned |
-| `../fuzz/repro/libwebp-demux-unknown-chunk/`: an unknown chunk before the bitstream in an ANMF (18; the file is malformed, the specification tolerates it) | decodes | the demuxer refuses | as above |
+| `../fuzz/repro/libwebp-demux-reserved-flags/`: a reserved VP8X flag bit in an animation (17) | decodes | libwebp's demuxer refuses; the port decodes, by the user's choice | covered, no condition |
+| `../fuzz/repro/libwebp-demux-unknown-chunk/`: an unknown chunk before the bitstream in an ANMF (18; the file is malformed, the specification tolerates it) | decodes | the demuxer refuses | left out by `AllPacked` |
 
 The `has_alpha` case concerns only what `WebPGetFeatures` reports, not the decoded pixels. The first
 row was an exclusion until 2026-12-26 (`Vp8xTen`, which the older `notes/` still name). All differences are listed in
@@ -254,7 +254,7 @@ rectangle that the previous frame's disposal cleared. It is not from RFC 9649 an
 
 **The theorem for lossless animations** (`lossless_file_plays`, `demux/specs/Played.antt`), from the bytes of the
 file to the canvases: if the specification accepts and decodes the file, all its frames are
-lossless, and `NoReservedFlags` and `AllPacked` hold (`../FINDINGS.md` 17, 18), then
+lossless, and `AllPacked` holds (`../FINDINGS.md` 18), then
 `webp_anim_decoder_new` gives a decoder; any number of successful calls of `get_next` show the first
 canvases of the specification's output in libwebp mode; and a call gives `None` exactly when all
 have been shown. Nothing is assumed about a decoder. `demux/specs/FileWitness.antt` is a 132-byte file
@@ -264,12 +264,12 @@ With lossy frames too: `mixed_animation` (`demux/specs/Mixed.antt`), without hyp
 theorem" for what it leaves open.
 
 `webp_demux` and `webp_anim_decoder_new` do return one (`passes`, `notes/P19.md`) for every animation of
-the specification without reserved VP8X flag bits and without an unknown chunk
+the specification without an unknown chunk
 before a frame's bitstream. This also proves the deliberate deviation for an ALPH chunk before VP8L.
 After the last frame `get_next` gives `None` and changes nothing; an earlier `None` means that
 `webp_decode` refused the frame (`run_ends`), which `mixed_animation` rules out under the conditions of the main theorem. Of
-1,350 animations in the corpus that the specification decodes, the port's demuxer opens 1,319; the
-other 31 have a reserved flag bit or an unknown chunk before the bitstream (17, 18).
+1,348 animations in the corpora that the specification decodes, the port opens 1,325 (2026-12-26); the
+other 23 have no reserved flag set, and are refused for an unknown chunk before the bitstream (18).
 
 `demux/specs/RunWitness.antt` gives a concrete two-call run that meets the hypotheses.
 
@@ -361,7 +361,7 @@ For whole files, see the list under "The main theorem".
 
 ## Where the port follows the specification and not libwebp
 
-Decided by the user on 2026-12-19, the last two on 2026-12-26. What should go to libwebp is in `UPSTREAM.md`. Everywhere else the port follows libwebp.
+Decided by the user on 2026-12-19, the last three on 2026-12-26. What should go to libwebp is in `UPSTREAM.md`. Everywhere else the port follows libwebp.
 
 - **In the tree: a VP8 partition of one byte** (`../FINDINGS.md`, VP8 table, 12). The byte is ignored,
   zeros are read and the end of the partition is never reported, as in RFC 6386; libwebp reads the
@@ -381,6 +381,9 @@ Decided by the user on 2026-12-19, the last two on 2026-12-26. What should go to
   ignore this field"), as image-webp does; libwebp refuses the image. The condition `AlphaPlain` no longer speaks of them. A
   preprocessing of 2 or 3 is another matter: the RFC does not define these values and does not say what to do with them. libwebp and
   image-webp refuse the image, and so does the port, by the user's decision; the specification here (and Lean) ignores the field.
+- **In the tree: the reserved bits of the 'VP8X' flags** are ignored (`../FINDINGS.md` 17; RFC 9649 §2.7: "Readers MUST ignore this
+  field"); libwebp's demuxer, and so its animation decoder, refuses the file, its `WebPDecode` does not. The condition `NoReservedFlags`
+  is gone from every theorem (the older `notes/` still name it).
 
 Until 2026-12-26 there were two more: the data of the VP8 and of the VP8L decoder ends where the chunk ends (`../FINDINGS.md` 9).
 libwebp does the same since `c3fe5bb6` (2026-11-10), so they are not deviations any more. The proofs did not change (`notes/P19.md`,
@@ -388,7 +391,7 @@ libwebp does the same since `c3fe5bb6` (2026-11-10), so they are not deviations 
 
 ## Do libwebp and the port accept the same files?
 
-Tested, not proved: libwebp's C has no formal model here. `tools/chosen.patch` makes the four choices above in libwebp's C and
+Tested, not proved: libwebp's C has no formal model here. `tools/chosen.patch` makes the five choices above in libwebp's C and
 changes nothing else; `tools/build_ref_chosen.sh` builds it. Against that build (libwebp `7dbad401`) the port gave the same output
 on every file, byte for byte with the error codes, in the modes `still`, `anim`, `info` and `demux` (`tools/cmp_many.c`,
 2026-12-26):
@@ -403,17 +406,18 @@ on every file, byte for byte with the error codes, in the modes `still`, `anim`,
 (1,406 files of over 2^24 pixels were compared in `info` and `demux` only.) The files of the last row may hold duplicates. The
 campaign's coverage is that of libwebp and the Lean decoder; the port itself is not instrumented.
 
-Those counts are from before the last two choices. With all four in both programs, 223,677 files (nearly all of the above) and 15,936 made
+Those counts are from before the last three choices. With all five in both programs, 223,677 files (nearly all of the above) and 15,936 made
 for it (`tools/vp8x_files.py`: other sizes of the 'VP8X' chunk, with right and wrong RIFF sizes, cut off, doubled) and 15,360 with
-every value of the 'ALPH' header byte (`tools/alph_files.py`) gave no difference. (Seven
-animations with canvases of 0.5 to 2.8 billion pixels ran out of time in `anim`; run one at a time, they are the same too.)
+every value of the 'ALPH' header byte (`tools/alph_files.py`), and 7,680 with every value of the 'VP8X' flags (`tools/flag_files.py`), gave no difference. (A few
+animations with huge canvases, mostly of 0.5 to 2.8 billion pixels, ran out of time in `anim`; run one at a time, they are the same too.)
 
-Against libwebp as it is, 780 of 29,080 files (those of the first row of at most 2^24 pixels) differ:
+Against libwebp as it is, 1,400 of 29,080 files (those of the first row of at most 2^24 pixels) differ:
 
 | Choice | Files | Modes |
 |---|---|---|
 | a 'VP8X' chunk of more than ten bytes is accepted | 433 | `info`, `still`, `anim`; two files without a RIFF header in `demux` |
 | ALPH before VP8L is ignored; libwebp refuses the frame | 243 | `demux`, `anim` |
+| the reserved bits of the 'VP8X' flags are ignored | 620 more | `demux`, `anim` |
 | the reserved bits of an 'ALPH' header are ignored | 69 | `still`, `anim` |
 | a partition of one byte reads as zeros | 35 | `still`, `anim` |
 

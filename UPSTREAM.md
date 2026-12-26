@@ -26,21 +26,26 @@ libwebp takes patches through Gerrit (chromium-review.googlesource.com, `webm/li
 * **Not part of it:** the same `if` refuses a preprocessing of 2 or 3. That breaks no rule: the values are undefined, and the RFC does not
   say what a reader does with them. Do not mix the two in a report (image-webp's #207 did, and was closed for it).
 
-## 3. The demuxer refuses an 'ALPH' chunk before 'VP8L'
+## 3. The demuxer refuses a file with a reserved 'VP8X' flag set
+
+* **Where:** `IsValidExtendedFormat`, `src/demux/demux.c:686`, `feature_flags & ~ALL_VALID_FLAGS`. It affects `WebPDemux` and `WebPAnimDecoder`.
+* **Why it is wrong:** RFC 9649 §2.7 on both reserved fields of the byte (0xc0 and 0x01): "MUST be 0. Readers MUST ignore this field." libwebp's
+  own `WebPGetFeatures` and `WebPDecode` ignore them.
+* **Effect:** if one of the flags ever gets a meaning, the demuxers of today refuse the new files.
+* **Sample:** `../fuzz/repro/libwebp-demux-reserved-flags/` (`anim-control.webp` has the bits clear).
+* **Fix:** drop the test.
+* **State:** in the patch and in the port. `../FINDINGS.md` 17. An open change (9013943, "DO NOT SUBMIT") adds such a refusal to the muxer.
+
+## 4. The demuxer refuses an 'ALPH' chunk before 'VP8L'
 
 * **Where:** `StoreFrame` in `src/demux/demux.c`, "VP8L has its own alpha".
 * **Why:** RFC 9649 §2.7.1.2 says such a frame SHOULD NOT have the chunk; `WebPDecode` ignores it, the demuxer refuses the file.
 * **Sample:** `../fuzz/repro/libwebp-alph-before-vp8l/`. `../FINDINGS.md` 15.
-* **State:** in the patch and in the port. Weaker than 1 and 2: a SHOULD, and an open change goes the other way for the muxer (9013943).
+* **State:** in the patch and in the port. Weaker than 1 to 3: a SHOULD, and an open change goes the other way for the muxer (9013943).
 
-## 4. A VP8 partition of one byte
+## 5. A VP8 partition of one byte
 
 * **Where:** `src/utils/bit_reader_utils.c`.
 * **Why:** RFC 6386's reference decoder ignores the byte and reads zeros; libwebp reads it and then reports the end of the data.
 * **Sample:** `../fuzz/repro/libwebp-vp8-one-byte-partition/`. `../FINDINGS.md`, VP8 table, 12.
 * **State:** in the patch and in the port. Only of interest for files made by hand.
-
-## Not in the port
-
-`../FINDINGS.md` 17: `src/demux/demux.c` refuses animations with a reserved 'VP8X' flag set, which readers MUST ignore. The port does as
-libwebp does. Worth reporting with 1.
