@@ -6,8 +6,8 @@ use demux::{
     webp_anim_decoder_get_info, webp_anim_decoder_get_next, webp_anim_decoder_has_more_frames, webp_anim_decoder_new, WebPAnimDecoder,
 };
 
-use crate::demuxing::check_webp;
-use crate::{decode_webp, refuses, Decoding, Error, Image, Warnings};
+use crate::demuxing::check_file;
+use crate::{decode_webp, refuses, Decoding, Error, Image, Warnings, SIZE_LIMIT};
 
 /// What is the same for all frames.
 #[derive(Clone, Copy, Debug)]
@@ -61,13 +61,16 @@ impl<'a> AnimationDecoder<'a> {
     /// Opens a file. `Strict` refuses one that breaks the specification here, before any image is decoded.
     #[total]
     pub fn new(bytes: &'a [u8], mode: Decoding) -> Result<AnimationDecoder<'a>, Error>
-        requires small { length bytes.now < 2147483648 }
+        ensures limit { (result ≡ Err types.Error.TooLarge) ↔ (2147483648 ≤ length bytes.now) }
         ensures form { specs.FormShown (λ (o : types.animation-AnimationDecoder). o.warnings) bytes.now result }
         ensures strict { specs.StrictGives (λ (o : types.animation-AnimationDecoder). o.warnings) mode result }
         ensures refused { specs.OnlyStrictRefuses mode result }
         ensures live { (dec : types.animation-AnimationDecoder) → result ≡ Ok dec → specs.Live dec }
     {
-        let warnings = check_webp(bytes);
+        if bytes.len() >= SIZE_LIMIT {
+            return Err(Error::TooLarge);
+        }
+        let warnings = check_file(bytes);
         if refuses(mode, &warnings) {
             return Err(Error::NotConforming(warnings));
         }
@@ -83,7 +86,7 @@ impl<'a> AnimationDecoder<'a> {
         match webp_anim_decoder_new(bytes) {
             None => Err(Error::Decode(VP8StatusCode::BitstreamError)),
             Some(dec) => {
-                if dec.demux.mem.buf.len() >= 0x8000_0000 {
+                if dec.demux.mem.buf.len() >= SIZE_LIMIT {
                     // (Not reached: it is `bytes`. `next_frame` relies on it.)
                     return Err(Error::Decode(VP8StatusCode::InvalidParam));
                 }
@@ -145,7 +148,6 @@ impl<'a> AnimationDecoder<'a> {
 /// The only frame of a still image. (What is wrong with it was found when it was opened.)
 #[total]
 fn still_frame(bytes: &[u8]) -> Result<AnimationFrame, Error>
-    requires small { length bytes.now < 2147483648 }
 {
     match decode_webp(bytes, Decoding::Lenient) {
         Err(error) => Err(error),

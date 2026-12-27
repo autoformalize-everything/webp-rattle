@@ -84,6 +84,7 @@ fn verdict(error: Error) -> String {
     match error {
         Error::Decode(st) => format!("ERR{} -", status_number(st)),
         Error::NotConforming(w) => format!("REFUSED {}", letters(&w)),
+        Error::TooLarge => String::from("TOOLARGE -"),
     }
 }
 

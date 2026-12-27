@@ -8,7 +8,7 @@ use demux::{webp_demux, webp_demux_get_i, WebPDemuxer, WebPFormatFeature, WebPIt
 
 use crate::{
     advance, check_image_data, check_still, get_byte, misplace, read_chunk, refuses, stage_is_done, Chunk, Decoding, Error, Kind, Layout, Span, Stage,
-    State, Warnings,
+    State, Warnings, SIZE_LIMIT,
 };
 
 /// A frame of an animation, or the only one of a still image.
@@ -327,8 +327,23 @@ fn check_animation(bytes: &[u8], next: usize, stop: usize, canvas_width: usize, 
 }
 
 /// Says in which ways a file breaks the specification, as far as can be seen without decoding its images.
+/// The only error is `Error::TooLarge`.
 #[total]
-pub fn check_webp(bytes: &[u8]) -> Warnings
+pub fn check_webp(bytes: &[u8]) -> Result<Warnings, Error>
+    ensures limit { (result ≡ Err types.Error.TooLarge) ↔ (2147483648 ≤ length bytes.now) }
+    ensures only { (e : types.Error) → result ≡ Err e → e ≡ types.Error.TooLarge }
+    ensures sound { (w : types.Warnings) → result ≡ Ok w → specs.Contained w → (L : specs.FileLayout) × specs.Demux bytes.now L }
+    ensures complete { (w : types.Warnings) → result ≡ Ok w → (L : specs.FileLayout) → specs.Demux bytes.now L → specs.Contained w }
+{
+    if bytes.len() >= SIZE_LIMIT {
+        return Err(Error::TooLarge);
+    }
+    Ok(check_file(bytes))
+}
+
+/// `check_webp`, for a file that is not too large.
+#[total]
+pub(crate) fn check_file(bytes: &[u8]) -> Warnings
     requires small { length bytes.now < 2147483648 }
     ensures sound { specs.Contained result → (L : specs.FileLayout) × specs.Demux bytes.now L }
     ensures complete { (L : specs.FileLayout) → specs.Demux bytes.now L → specs.Contained result }
@@ -432,12 +447,15 @@ fn list_frames(dmux: &WebPDemuxer<'_>, layout: &Layout) -> Vec<FrameInfo>
 /// The images are not decoded: that `Strict` gives a result does not say that they can be.
 #[total]
 pub fn demux_webp(bytes: &[u8], mode: Decoding) -> Result<Demuxed, Error>
-    requires small { length bytes.now < 2147483648 }
+    ensures limit { (result ≡ Err types.Error.TooLarge) ↔ (2147483648 ≤ length bytes.now) }
     ensures form { specs.FormShown (λ (o : types.demuxing-Demuxed). o.warnings) bytes.now result }
     ensures strict { specs.StrictGives (λ (o : types.demuxing-Demuxed). o.warnings) mode result }
     ensures refused { specs.OnlyStrictRefuses mode result }
 {
-    let warnings = check_webp(bytes);
+    if bytes.len() >= SIZE_LIMIT {
+        return Err(Error::TooLarge);
+    }
+    let warnings = check_file(bytes);
     if refuses(mode, &warnings) {
         return Err(Error::NotConforming(warnings));
     }

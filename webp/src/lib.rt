@@ -80,7 +80,13 @@ pub enum Error {
     Decode(VP8StatusCode),
     /// `Decoding::Strict` only: the file breaks the specification.
     NotConforming(Warnings),
+    /// The input has 2 GiB or more (`SIZE_LIMIT`). Nothing was read.
+    TooLarge,
 }
+
+/// Inputs have to be shorter than this. (The lossy decoder needs it, as libwebp's does: there it is an `assert` only, in
+/// `VP8InitBitReader`.)
+pub const SIZE_LIMIT: usize = 0x8000_0000;
 
 /// A chunk: where its payload is, and the size in its header.
 #[derive(Clone, Copy, Debug)]
@@ -379,7 +385,7 @@ fn no_layout(warnings: Warnings) -> Layout
 /// Reads the chunk headers of a still image and holds them to the container grammar of the
 /// specification. There is no warning exactly if the file has the grammar's form, or says that it is an animation.
 #[total]
-pub fn check_still(bytes: &[u8]) -> Layout
+fn check_still(bytes: &[u8]) -> Layout
     requires small { length bytes.now < 2147483648 }
     ensures sound { specs.LayoutSound bytes.now result }
     ensures complete { specs.LayoutComplete bytes.now result }
@@ -500,13 +506,16 @@ fn refuses(mode: Decoding, warnings: &Warnings) -> bool
 /// libwebp has for it.
 #[total]
 pub fn decode_webp(bytes: &[u8], mode: Decoding) -> Result<Decoded, Error>
-    requires small { length bytes.now < 2147483648 }
+    ensures limit { (result ≡ Err types.Error.TooLarge) ↔ (2147483648 ≤ length bytes.now) }
     ensures conforms { specs.Conforms bytes.now result }
     ensures strict { specs.StrictClean mode result }
     ensures refused { specs.Refused mode result }
     ensures image { specs.ImageDecoded bytes.now result }
     ensures still { specs.StillGiven bytes.now mode result }
 {
+    if bytes.len() >= SIZE_LIMIT {
+        return Err(Error::TooLarge);
+    }
     let layout = check_still(bytes);
     if !layout.animation && refuses(mode, &layout.warnings) {
         return Err(Error::NotConforming(layout.warnings));
