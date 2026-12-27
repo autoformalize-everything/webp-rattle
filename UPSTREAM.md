@@ -2,7 +2,7 @@
 
 Bugs of libwebp's `main` (`7dbad401`, 2026-12-23). Nothing here has been sent yet. 1 to 5 are places where it breaks a specification and the
 port does not follow it; `tools/chosen.patch` has those five as changes to libwebp's C, for testing, not in the form of a contribution. 6 is
-in code that the port does not have.
+in code that the port does not have, 7 an assertion that is stricter than the format.
 libwebp takes patches through Gerrit (chromium-review.googlesource.com, `webm/libwebp`), not GitHub.
 
 ## 1. `ParseVP8X` refuses a 'VP8X' chunk of more than ten bytes
@@ -72,3 +72,13 @@ libwebp takes patches through Gerrit (chromium-review.googlesource.com, `webm/li
 * **2x too:** `uv_rows` leaves out a chroma row that is shared with a row not reported yet. Counting it, 2x is affected as well: `test.webp` to
   128x256 has 15 rows of chroma at `last_y` 31, and needs 16.
 * **State:** the port has neither scaling nor YUV output. Found by `tools/api_fuzz.c` with MSan (`API_FUZZ_UV=1`).
+
+## 7. A lossy partition of 2 GiB or more fails an assertion
+
+* **Where:** `VP8InitBitReader`, `src/utils/bit_reader_utils.c`: `assert(size < (1u << 31));  // limit ensured by format and upstream checks`.
+* **Why it is wrong:** nothing before it ensures that. The checks are against `MAX_CHUNK_PAYLOAD`, which is almost 4 GiB, as the format allows.
+* **Effect:** a build with assertions aborts. With `NDEBUG`, as the makefiles have it, a 3 GB file decoded to the right picture; the reader
+  uses pointers and `size_t`, so no harm is known on 64-bit targets. Not tried: sanitizers, 32-bit targets.
+* **Sample:** too large to keep. Any lossy still, with zeros after it up to 3,000,000,000 bytes, and the sizes of 'RIFF' and 'VP8 ' set to cover them.
+* **Fix:** drop the assertion or raise it to the format's limit, or return an error.
+* **State:** low priority. The port requires inputs under 2 GiB, and `webp` refuses larger ones (`Error::TooLarge`), also those that libwebp decodes.

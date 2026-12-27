@@ -74,7 +74,8 @@ while let Some(frame) = dec.next_frame() { let frame = frame?; } // frame.image 
 let file = demux_webp(bytes, Decoding::Lenient)?;                // file.frames, .iccp, .exif, .xmp, .loop_count, .background, .warnings
 ```
 
-`check_webp(bytes)` lists what is wrong with a file as far as can be seen without decoding it. What is proved of these, and what is only
+`check_webp(bytes)` lists what is wrong with a file as far as can be seen without decoding it. These four functions take any input: they
+refuse one of 2 GiB or more with `Error::TooLarge`. What is proved of these, and what is only
 tested, is in `PROOFS-STATUS.md`, "The crate `webp`: strict and lenient". `dec_webp` and `demux` keep libwebp's own functions.
 
 ## 2. The specification (AnTT, pinned to the Lean)
@@ -103,7 +104,7 @@ statement.
 The main theorem, `port_decodes` in `demux/specs/Port.antt`, goes from the bytes of a file to its pixels, for stills and
 animations, lossless and lossy, with and without alpha. The incremental decoder is proved to
 end with the same picture for a still image, however the file is cut into pieces. Every call is proved to end, on
-any input, valid or corrupted, and never to panic, in all eleven library crates; what is left is a lack of memory or stack. Inputs have to be shorter than 2 GiB. `PROOFS-STATUS.md` has its conditions, what is proved function by
+any input, valid or corrupted, and never to panic, in all eleven library crates; what is left is a lack of memory or stack. Inputs have to be shorter than 2 GiB: a `requires` in the port's crates, a check at run time in `webp`. `PROOFS-STATUS.md` has its conditions, what is proved function by
 function, and what is open.
 
 ## Building

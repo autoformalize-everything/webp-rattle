@@ -547,8 +547,12 @@ The crate `webp` is not a port. Its functions use the port's, and list the ways 
 `Strict` they refuse such a file (`NotConforming`). `decode_webp` (`src/lib.rt`) decodes stills, `AnimationDecoder`
 (`src/animation.rt`) stills and animations, `demux_webp` (`src/demuxing.rt`) lists frames and metadata, and `check_webp` only checks.
 
-Proved, for every input under 2 GiB (every function is `#[total]`):
+Proved, for every input (every function is `#[total]`):
 
+* An input of 2 GiB or more is refused with `Error::TooLarge` by all four functions, and no other input is (`limit`). It is a check at run time: none of
+  them has a precondition. The functions below them do (`requires small`). The only `requires` of a public function of the crate is
+  `Live`, of `AnimationDecoder::next_frame`; `new` and `next_frame` give it, and the fields are private. What follows is of the
+  smaller inputs.
 * `check_webp` is exact about the chunks. None of its six warnings about them is set exactly if the file is one of the container grammar
   (`Demux`, spec/specs/Container.antt), still or animated. (`Contained`, webp/specs/Walk.antt; the grammars are in Frame.antt and Animated.antt.)
 * All three entry points: a result without a warning about the chunks is that of a file with that grammar; `Strict` gives no result with a warning;
