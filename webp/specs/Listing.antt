@@ -1,0 +1,231 @@
+-- What `demux_webp` lists (`src/demuxing.rt`), against the layout that the specification finds in the file.
+from Rattle.webp.types use
+    Decoding, Error, Span, Warnings, demuxing-Demuxed as Demuxed, demuxing-FrameInfo as Listed
+from Rattle.webp.specs.Opening use RefusedFor
+from Rattle.webp.specs.Walk use Contained
+from Rattle.dec_webp.specs.Chunks use chunk_at, next_at, seq_cases, seq_head, seq_le
+from Rattle.demux.specs.Animation use AllShown, DemuxShows, FrameShown
+from Rattle.demux.specs.Called use FragmentOf
+from Rattle.demux.specs.Frames use blend_of, dispose_of
+from Rattle.demux.specs.Store use Located
+from Rattle.demux.specs.Opened use Accepted, Headed
+from Rattle.demux.types use demux-Frame as Frame, demux-WebPMuxAnimBlend as Blend, demux-WebPMuxAnimDispose as Dispose
+from Rattle.webp_spec.specs.Bits use VP8L, u32
+from Rattle.webp_spec.specs.Container use Chunk, ChunkSeq, Demux, FrameInfo, Layout, VP8XInfo, is_still_recon
+from Rattle.webp_spec.specs.Core use filter, to_list
+from Rattle.webp_spec.specs.Decode use Decodes, Output
+from Rattle.webp_spec_vp8.specs.VP8 use lossy
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Ok, Option, Result, Some, [], cond, eqb, false, inl, inr, length, ltb, refl, take, true, ℕ, ⊤, ◌%◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌,
+    ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?
+from std.Option use none-ne-some, some-injective
+from std.List use append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Where the data of a frame are
+
+-- The payload of the first chunk of the image. (An 'ALPH' chunk beside a lossless image does not belong to it.)
+abbrev pub image_start : Option Chunk → Chunk → ℕ
+image_start None bits = bits.off
+image_start (Some a) bits = cond (eqb bits.tag VP8L) bits.off a.off
+
+-- `s` goes from the header of that chunk to the padding of the bitstream chunk.
+abbrev pub Covers : Option Chunk → Chunk → Span → Type 0
+Covers alph bits s = (s.offset + 8 ≡ image_start alph bits) × (s.offset + s.size ≡ bits.off + bits.size + bits.size % 2)
+
+-- The entry is the specification's frame `f`.
+abbrev pub Shows : List ℕ → FrameInfo → Listed → Type 0
+Shows d f i =
+    (i.x ≡ f.x) × (i.y ≡ f.y) × (i.duration ≡ f.duration) × (i.blend ≡ f.blend) × (i.dispose ≡ f.dispose) × Covers f.alph f.bits i.data
+    × (Headed d f → (i.width ≡ f.width) × (i.height ≡ f.height))
+
+abbrev pub AllListed : List ℕ → List FrameInfo → List Listed → Type 0
+AllListed d [] [] = ⊤
+AllListed d [] (i ∷ is) = ⊥
+AllListed d (f ∷ fs) [] = ⊥
+AllListed d (f ∷ fs) (i ∷ is) = Shows d f i × AllListed d fs is
+
+-- ---- The claims
+
+-- **An animation**: its canvas, loop count, background and frames, in order. The size of a frame is right if the header of its image can be read
+-- and agrees with its 'ANMF' chunk, as in every file that decodes.
+abbrev pub ListsAnimation : List ℕ → Result Demuxed Error → Type 0
+ListsAnimation d r =
+    (out : Demuxed) → r ≡ Ok out → (x : VP8XInfo) (bg loops : ℕ) (frames : List FrameInfo) → Demux d (Layout.animated x bg loops frames)
+    → (out.width ≡ x.canvas_width) × (out.height ≡ x.canvas_height) × (out.background ≡ bg) × (out.loop_count ≡ loops)
+      × AllListed d frames out.frames
+
+-- **A still image that decodes**, under 2 GiB: one frame, which is the canvas.
+abbrev pub StillEntry : List ℕ → Option Chunk → Chunk → Output → Listed → Type 0
+StillEntry d alph bits o i =
+    (i.x ≡ 0) × (i.y ≡ 0) × (i.duration ≡ 0) × (i.width ≡ o.width) × (i.height ≡ o.height) × Covers alph bits i.data
+
+abbrev pub StillListed : List ℕ → Option Listed → Type 0
+StillListed d r =
+    (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk) → Demux d (Layout.still vp8x alph bits) → (o : Output) → Decodes lossy d o
+    → o.animated ≡ false → (i : Listed) × (r ≡ Some i) × StillEntry d alph bits o i
+
+abbrev pub ListsStill : List ℕ → Result Demuxed Error → Type 0
+ListsStill d r =
+    (out : Demuxed) → r ≡ Ok out → (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk) → Demux d (Layout.still vp8x alph bits)
+    → (o : Output) → Decodes lossy d o → o.animated ≡ false
+    → (out.width ≡ o.width) × (out.height ≡ o.height) × ((i : Listed) × (out.frames ≡ i ∷ []) × StillEntry d alph bits o i)
+
+-- **An animation that is accepted is listed**, if it is under 2 GiB; or `Strict` refuses it, for its image data.
+abbrev pub ListPasses : List ℕ → Decoding → Result Demuxed Error → Type 0
+ListPasses d mode r =
+    length d < 2147483648 → (x : VP8XInfo) (bg loops : ℕ) (frames : List FrameInfo) → Demux d (Layout.animated x bg loops frames)
+    → Accepted d x frames → ((w : Warnings) × Contained w × RefusedFor mode w r) ⊎ ((out : Demuxed) × (r ≡ Ok out))
+
+-- ---- From the frames of the demuxer to the entries
+
+abbrev pub blend_flag : Blend → Bool
+blend_flag Blend.Blend = true
+blend_flag Blend.NoBlend = false
+
+abbrev pub dispose_flag : Dispose → Bool
+dispose_flag Dispose.DisposeBackground = true
+dispose_flag Dispose.DisposeNone = false
+
+abbrev pub Entry : Frame → Listed → Type 0
+Entry fr i =
+    (i.x ≡ fr.x_offset) × (i.y ≡ fr.y_offset) × (i.width ≡ fr.width) × (i.height ≡ fr.height) × (i.duration ≡ fr.duration)
+    × (i.blend ≡ blend_flag fr.blend_method) × (i.dispose ≡ dispose_flag fr.dispose_method) × (i.has_alpha ≡ fr.has_alpha)
+    × FragmentOf fr i.data.offset i.data.size
+
+abbrev pub Entries : List Frame → List Listed → Type 0
+Entries [] [] = ⊤
+Entries [] (i ∷ is) = ⊥
+Entries (fr ∷ frs) [] = ⊥
+Entries (fr ∷ frs) (i ∷ is) = Entry fr i × Entries frs is
+
+pub entries_push : (frs : List Frame) (is : List Listed) (k : ℕ) (fr : Frame) (i : Listed) → Entries (take k frs) is → get_elem? frs k ≡ Some fr
+    → Entry fr i → Entries (take (suc k) frs) (is ++ (i ∷ []))
+entries_push [] is k fr i h at one = absurd (none-ne-some fr at)
+entries_push (g ∷ frs) [] zero fr i h at one = (subst (λ z. Entry z i) (sym (some-injective g fr at)) one, tt)
+entries_push (g ∷ frs) (j ∷ is) zero fr i h at one = absurd h
+entries_push (g ∷ frs) [] (suc k) fr i h at one = absurd h
+entries_push (g ∷ frs) (j ∷ is) (suc k) fr i h at one = (h.0, entries_push frs is k fr i h.1 at one)
+
+-- The place of the data, from the places of the two image chunks.
+located : (d : List ℕ) (alph : Option Chunk) (bits : Chunk) (fr : Frame) (s : Span) → Located d alph bits fr → FragmentOf fr s.offset s.size → Covers alph bits s
+located d alph bits fr s l g =
+    let im = l.0 in
+    let al = l.1 in
+    let e0 : g.0 ≡ im = some-injective _ im (sym g.2 ∙ ap (λ z. get_elem? z 0) l.2) in
+    let e1 : g.1 ≡ al = some-injective _ al (sym g.3 ∙ ap (λ z. get_elem? z 1) l.2) in
+    let at : s.offset ≡ cond (ltb 0 al.size) al.offset im.offset =
+        g.4 ∙ (λ j. cond (ltb 0 (e1 j).size) (e1 j).offset (e0 j).offset) in
+    let len : s.size ≡ im.size + cond (ltb 0 al.size) (al.size + cond (ltb 0 im.offset) (im.offset - (al.offset + al.size)) 0) 0 =
+        g.5 ∙ (λ j. (e0 j).size + cond (ltb 0 (e1 j).size) ((e1 j).size + cond (ltb 0 (e0 j).offset) ((e0 j).offset - ((e1 j).offset + (e1 j).size)) 0) 0) in
+    let off : bits.off ≡ im.offset + 8 = ap (λ z. z.off) l.3 in
+    elim l.7 [
+      inl none ↦
+        let c : ltb 0 al.size ≡ false = grind (none.0) in
+        let at' : s.offset ≡ im.offset = at ∙ ap (λ b. cond b al.offset im.offset) c in
+        let len' : s.size ≡ im.size = len ∙ ap (λ b. im.size + cond b (al.size + cond (ltb 0 im.offset) (im.offset - (al.offset + al.size)) 0) 0) c ∙ omega in
+        (omega (at', off) ∙ first alph none.1, omega (at', len', off, l.4))
+    | inr some ↦
+        let pos_ : 1 ≤ al.size = omega (some.3) in
+        let c : ltb 0 al.size ≡ true = grind (pos_) in
+        let at' : s.offset ≡ al.offset = at ∙ ap (λ b. cond b al.offset im.offset) c in
+        let gap : cond (ltb 0 im.offset) (im.offset - (al.offset + al.size)) 0 ≡ 0 = no_gap (ltb 0 im.offset) (al.offset + al.size) im.offset some.4 in
+        let len' : s.size ≡ im.size + al.size =
+            len ∙ ap (λ b. im.size + cond b (al.size + cond (ltb 0 im.offset) (im.offset - (al.offset + al.size)) 0) 0) c ∙ omega (gap) in
+        (omega (at') ∙ second alph some.0 some.5, omega (at', len', off, l.4, some.4))
+    ]
+  where
+    no_gap : (b : Bool) (p q : ℕ) → p ≡ q → cond b (q - p) 0 ≡ 0
+    no_gap true p q e = omega (e)
+    no_gap false p q e = refl
+    second : {a : Chunk} (alph : Option Chunk) → alph ≡ Some a → (bits.tag ≡ VP8L → ⊥) → a.off ≡ image_start alph bits
+    second {a} None e n = absurd (none-ne-some a e)
+    second {a} (Some b) e n =
+        ap (λ z. z.off) (sym (some-injective b a e)) ∙ ap (λ c. cond c bits.off b.off) (let k : false ≡ eqb bits.tag VP8L = grind (n) in k)
+    first : (alph : Option Chunk) → (alph ≡ None) ⊎ (bits.tag ≡ VP8L) → bits.off ≡ image_start alph bits
+    first None h = refl
+    first (Some a) (inl h) = absurd (none-ne-some a (sym h))
+    first (Some a) (inr h) = ap (λ b. cond b bits.off a.off) (let e : true ≡ eqb bits.tag VP8L = grind (h) in e)
+
+listed_one : (d : List ℕ) (n : ℕ) (fr : Frame) (f : FrameInfo) (i : Listed) → FrameShown d n fr f → Entry fr i → Shows d f i
+listed_one d n fr f i sh e =
+    let c = sh.0 in
+    ( e.0 ∙ c.0, e.1 ∙ c.1, e.4 ∙ c.2, e.5 ∙ ap blend_flag c.3 ∙ blend_back f.blend, e.6 ∙ ap dispose_flag c.4 ∙ dispose_back f.dispose
+    , located d f.alph f.bits fr i.data sh.1.2 e.8
+    , λ hd. let img = sh.1.1 f.width f.height hd.0 hd.1 in (e.2 ∙ img.0, e.3 ∙ img.1) )
+  where
+    blend_back : (b : Bool) → blend_flag (blend_of b) ≡ b
+    blend_back true = refl
+    blend_back false = refl
+    dispose_back : (b : Bool) → dispose_flag (dispose_of b) ≡ b
+    dispose_back true = refl
+    dispose_back false = refl
+
+pub all_listed : (d : List ℕ) (n : ℕ) (port : List Frame) (fs : List FrameInfo) (is : List Listed) → AllShown d n port fs → Entries port is
+    → AllListed d fs is
+all_listed d n [] [] [] sh e = tt
+all_listed d n [] [] (i ∷ is) sh e = absurd e
+all_listed d n [] (f ∷ fs) is sh e = absurd sh
+all_listed d n (fr ∷ port) [] is sh e = absurd sh
+all_listed d n (fr ∷ port) (f ∷ fs) [] sh e = absurd e
+all_listed d n (fr ∷ port) (f ∷ fs) (i ∷ is) sh e = (listed_one d n fr f i sh.0 e.0, all_listed d (n + 1) port fs is sh.1 e.1)
+
+-- ---- The chunks of a still image are in the file, the 'ALPH' chunk before the bitstream chunk
+
+-- The chunks `cs` are between `p` and `stop`, one after the other.
+abbrev Climbs : (p stop : ℕ) → List Chunk → Type 0
+Climbs p stop [] = p ≤ stop
+Climbs p stop (c ∷ cs) = (p + 8 ≤ c.off) × Climbs (c.off + c.size + c.size % 2) stop cs
+
+climbs_later : (p q stop : ℕ) (cs : List Chunk) → p ≤ q → Climbs q stop cs → Climbs p stop cs
+climbs_later p q stop [] le h = omega (le, h)
+climbs_later p q stop (c ∷ cs) le h = (omega (le, h.0), h.1)
+
+climbs : (P : Chunk → Bool) {d : List ℕ} {p stop : ℕ} (cs : List Chunk) → ChunkSeq d p stop cs → Climbs p stop (filter P cs)
+climbs P [] sq = seq_le sq
+climbs P {d} {p} {stop} (c ∷ cs) sq =
+    let hd = seq_head sq in
+    let rest = climbs P {d = d} {p = next_at d p} {stop = stop} cs hd.1 in
+    go (P c) (subst (λ z. (p + 8 ≤ z.off) × (z.off + z.size + z.size % 2 ≡ next_at d p)) (sym hd.0) (omega, omega)) rest
+  where
+    go : (b : Bool) → (p + 8 ≤ c.off) × (c.off + c.size + c.size % 2 ≡ next_at d p) → Climbs (next_at d p) stop (filter P cs)
+        → Climbs p stop (cond b (c ∷ filter P cs) (filter P cs))
+    go true at h = (at.0, subst (λ z. Climbs z stop (filter P cs)) (sym at.1) h)
+    go false at h = climbs_later p (next_at d p) stop (filter P cs) (omega (at.0, at.1)) h
+
+climbs_end : (p stop : ℕ) (xs ys : List Chunk) → Climbs p stop (xs ++ ys) → (q : ℕ) × (p ≤ q) × Climbs q stop ys
+climbs_end p stop [] ys h = (p, omega, h)
+climbs_end p stop (x ∷ xs) ys h =
+    let r = climbs_end (x.off + x.size + x.size % 2) stop xs ys h.1 in
+    (r.0, omega (h.0, r.1), r.2)
+
+abbrev Inside : List ℕ → Option Chunk → Chunk → Type 0
+Inside d alph bits =
+    (8 ≤ image_start alph bits) × (image_start alph bits ≤ bits.off + bits.size + bits.size % 2) × (bits.off + bits.size + bits.size % 2 ≤ length d)
+
+inside_of : {d : List ℕ} {stop : ℕ} (q : ℕ) (alph : Option Chunk) (bits : Chunk) → stop ≤ length d → Climbs q stop (to_list alph ++ (bits ∷ []))
+    → Inside d alph bits
+inside_of {d} q None bits le h = (omega (h.0), omega, omega (h.1, le))
+inside_of {d} q (Some a) bits le h = go (eqb bits.tag VP8L)
+  where
+    go : (b : Bool) → (8 ≤ cond b bits.off a.off) × (cond b bits.off a.off ≤ bits.off + bits.size + bits.size % 2)
+        × (bits.off + bits.size + bits.size % 2 ≤ length d)
+    go true = (omega (h.0, h.1.0), omega, omega (h.1.1, le))
+    go false = (omega (h.0), omega (h.1.0), omega (h.1.1, le))
+
+pub still_inside : {d : List ℕ} {vp8x : Option VP8XInfo} {alph : Option Chunk} {bits : Chunk} → Demux d (Layout.still vp8x alph bits)
+    → Inside d alph bits
+still_inside {d} (Demux.simple c rest riff is none) =
+    let k = climbs (λ z. true) (c ∷ rest) riff.chunks in
+    (omega (k.0), omega, omega (climbs_le (c.off + c.size + c.size % 2) (8 + u32 d 4) (filter (λ z. true) rest) k.1, riff.fits))
+  where
+    climbs_le : (p stop : ℕ) (cs : List Chunk) → Climbs p stop cs → p ≤ stop
+    climbs_le p stop [] h = h
+    climbs_le p stop (c ∷ cs) h = omega (h.0, climbs_le (c.off + c.size + c.size % 2) stop cs h.1)
+still_inside {d} (Demux.still x rest iccps alph bits riff tag long canvas anim kept profiles fd) =
+    let hd = seq_head riff.chunks in
+    let k = subst (Climbs (next_at d 12) (8 + u32 d 4)) (kept ∙ append_assoc iccps (to_list alph) (bits ∷ [])) (climbs is_still_recon rest hd.1) in
+    let e = climbs_end (next_at d 12) (8 + u32 d 4) iccps (to_list alph ++ (bits ∷ [])) k in
+    inside_of e.0 alph bits riff.fits e.2

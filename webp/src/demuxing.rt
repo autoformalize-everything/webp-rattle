@@ -1,13 +1,14 @@
 //! `demux_webp` and `check_webp`: what is in a WebP file, still image or animation, without decoding an image.
 
 use dec_common::VP8StatusCode;
-use dec_webp::format_constants::{ANIM_CHUNK_SIZE, ANMF_CHUNK_SIZE, TAG_EXIF, TAG_ICCP, TAG_XMP};
+use dec_webp::format_constants::{ANIM_CHUNK_SIZE, ANMF_CHUNK_SIZE, CHUNK_HEADER_SIZE, TAG_EXIF, TAG_ICCP, TAG_XMP};
 use dec_webp::utils::{get_le24, get_le32, has_tag};
+use dec_webp::{webp_get_features, WebPBitstreamFeatures};
 use demux::demux::{synthesize_frame, webp_demux_get_chunk, WebPChunkIterator};
 use demux::{webp_demux, webp_demux_get_i, WebPDemuxer, WebPFormatFeature, WebPIterator, WebPMuxAnimBlend, WebPMuxAnimDispose};
 
 use crate::{
-    advance, check_image_data, check_still, get_byte, misplace, read_chunk, refuses, stage_is_done, Chunk, Decoding, Error, Kind, Layout, Span, Stage,
+    advance, check_image_data, check_still, get_byte, is_ok, misplace, read_chunk, refuses, stage_is_done, Chunk, Decoding, Error, Kind, Layout, Span, Stage,
     State, Warnings, SIZE_LIMIT,
 };
 
@@ -370,7 +371,9 @@ pub(crate) fn check_file(bytes: &[u8]) -> Warnings
 // ---- The demuxer
 
 #[total]
-fn blends(method: WebPMuxAnimBlend) -> bool {
+fn blends(method: WebPMuxAnimBlend) -> bool
+    ensures exact { result ≡ specs.blend_flag method }
+{
     match method {
         WebPMuxAnimBlend::Blend => true,
         WebPMuxAnimBlend::NoBlend => false,
@@ -378,7 +381,9 @@ fn blends(method: WebPMuxAnimBlend) -> bool {
 }
 
 #[total]
-fn disposes(method: WebPMuxAnimDispose) -> bool {
+fn disposes(method: WebPMuxAnimDispose) -> bool
+    ensures exact { result ≡ specs.dispose_flag method }
+{
     match method {
         WebPMuxAnimDispose::DisposeNone => false,
         WebPMuxAnimDispose::DisposeBackground => true,
@@ -398,8 +403,7 @@ fn find_chunk(dmux: &WebPDemuxer<'_>, tag: [u8; 4]) -> Option<Span>
     }
 }
 
-/// The frame of a still image, from its 'ALPH' chunk on. libwebp's demuxer leaves that chunk out if the flag for
-/// alpha in 'VP8X' is not set, but the image has it all the same: `decode_webp` uses it, as libwebp's decoder does.
+/// The frame of a still image, from its 'ALPH' chunk on.
 #[total]
 fn with_alpha(frame: FrameInfo, layout: &Layout) -> FrameInfo {
     match layout.alpha {
@@ -415,17 +419,18 @@ fn with_alpha(frame: FrameInfo, layout: &Layout) -> FrameInfo {
     }
 }
 
-/// The frames, in their order. `layout` is what `check_still` says of the file.
+/// The frames of the demuxer, in their order.
 #[total]
-fn list_frames(dmux: &WebPDemuxer<'_>, layout: &Layout) -> Vec<FrameInfo>
+fn list_frames(dmux: &WebPDemuxer<'_>) -> Vec<FrameInfo>
     requires browsable { specs.Browsable dmux.now }
+    ensures entries { specs.Entries dmux.now.frames result }
 {
     let mut frames: Vec<FrameInfo> = Vec::new();
     let mut i = 0;
     'frames: while i < dmux.frames.len() {
         let mut iter = WebPIterator::new();
         synthesize_frame(dmux, &dmux.frames[i], &mut iter);
-        let frame = FrameInfo {
+        frames.push(FrameInfo {
             x: iter.x_offset,
             y: iter.y_offset,
             width: iter.width,
@@ -435,11 +440,50 @@ fn list_frames(dmux: &WebPDemuxer<'_>, layout: &Layout) -> Vec<FrameInfo>
             dispose: disposes(iter.dispose_method),
             has_alpha: iter.has_alpha,
             data: Span { offset: iter.fragment_offset, size: iter.fragment_size },
-        };
-        frames.push(with_alpha(frame, layout));
+        });
         i += 1;
     }
     frames
+}
+
+/// The frame of a still image without a warning about its chunks: it is the canvas. `layout` is what `check_still` says of the file.
+#[total]
+fn still_frame(bytes: &[u8], layout: &Layout, has_alpha: bool) -> Option<FrameInfo>
+    requires small { length bytes.now < 2147483648 }
+    requires layout { specs.LayoutComplete bytes.now layout.now }
+    ensures right { specs.StillListed bytes.now result }
+{
+    if layout.animation || !layout.warnings.is_empty() {
+        return None;
+    }
+    let mut features = WebPBitstreamFeatures::new();
+    let status = webp_get_features(bytes, &mut features);
+    if !is_ok(status) {
+        return None;
+    }
+    let first = match layout.alpha {
+        None => layout.bitstream.offset,
+        Some(alpha) => {
+            if layout.lossy {
+                alpha.offset
+            } else {
+                layout.bitstream.offset
+            }
+        }
+    };
+    let offset = first.wrapping_sub(CHUNK_HEADER_SIZE);
+    let end = layout.bitstream.offset.wrapping_add(layout.bitstream.size).wrapping_add(layout.bitstream.size % 2);
+    Some(FrameInfo {
+        x: 0,
+        y: 0,
+        width: features.width,
+        height: features.height,
+        duration: 0,
+        blend: true,
+        dispose: false,
+        has_alpha,
+        data: Span { offset, size: end.wrapping_sub(offset) },
+    })
 }
 
 /// Lists the frames and the metadata of a WebP file. A still image has one frame, which is the canvas.
@@ -451,6 +495,9 @@ pub fn demux_webp(bytes: &[u8], mode: Decoding) -> Result<Demuxed, Error>
     ensures form { specs.FormShown (λ (o : types.demuxing-Demuxed). o.warnings) bytes.now result }
     ensures strict { specs.StrictGives (λ (o : types.demuxing-Demuxed). o.warnings) mode result }
     ensures refused { specs.OnlyStrictRefuses mode result }
+    ensures animation { specs.ListsAnimation bytes.now result }
+    ensures still { specs.ListsStill bytes.now result }
+    ensures passes { specs.ListPasses bytes.now mode result }
 {
     if bytes.len() >= SIZE_LIMIT {
         return Err(Error::TooLarge);
@@ -465,12 +512,33 @@ pub fn demux_webp(bytes: &[u8], mode: Decoding) -> Result<Demuxed, Error>
             return Err(Error::Decode(VP8StatusCode::BitstreamError));
         }
     };
+    let mut width = webp_demux_get_i(&dmux, WebPFormatFeature::CanvasWidth) as usize;
+    let mut height = webp_demux_get_i(&dmux, WebPFormatFeature::CanvasHeight) as usize;
+    let mut frames = list_frames(&dmux);
+    let layout = check_still(bytes);
+    if !layout.animation {
+        // libwebp's demuxer leaves the 'ALPH' chunk out if the flag for alpha in 'VP8X' is not set, but the image has it
+        // all the same: `decode_webp` uses it, as libwebp's decoder does.
+        let has_alpha = (layout.lossy && layout.alpha.is_some()) || (frames.len() > 0 && frames[0].has_alpha);
+        match still_frame(bytes, &layout, has_alpha) {
+            Some(frame) => {
+                width = frame.width;
+                height = frame.height;
+                frames = vec![frame];
+            }
+            None => {
+                if frames.len() > 0 {
+                    frames[0] = with_alpha(frames[0], &layout);
+                }
+            }
+        }
+    }
     Ok(Demuxed {
-        width: webp_demux_get_i(&dmux, WebPFormatFeature::CanvasWidth) as usize,
-        height: webp_demux_get_i(&dmux, WebPFormatFeature::CanvasHeight) as usize,
+        width,
+        height,
         loop_count: webp_demux_get_i(&dmux, WebPFormatFeature::LoopCount),
         background: webp_demux_get_i(&dmux, WebPFormatFeature::BackgroundColor),
-        frames: list_frames(&dmux, &check_still(bytes)),
+        frames,
         iccp: find_chunk(&dmux, TAG_ICCP),
         exif: find_chunk(&dmux, TAG_EXIF),
         xmp: find_chunk(&dmux, TAG_XMP),
