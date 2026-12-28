@@ -2,8 +2,9 @@
 with `lake env lean --run`, printed in AnTT syntax, and written as `refl` tests."""
 import os, subprocess, sys
 
-LEAN_DIR = '/var/data/diff-fuzz/webp/webp-lean'
 HERE = os.path.dirname(os.path.abspath(__file__))
+WEBP = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))  # the repository around webp-rattle/
+LEAN_DIR = WEBP + '/webp-lean'
 
 PRINTERS = r'''
 class A (α : Type) where

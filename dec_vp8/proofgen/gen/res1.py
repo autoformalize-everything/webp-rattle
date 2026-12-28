@@ -6,7 +6,8 @@ def num(k):
     return s
 bs=" ".join("b%d"%i for i in range(8))
 bt="(" + ", ".join("b%d"%i for i in range(8)) + ", sv)"
-R='/var/data/diff-fuzz/webp/webp-rattle/'
+import os
+R=os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))+'/'
 imports = open(R+'runs_tmp/P8/imports.txt').read()
 hdr = open(R+'runs_tmp/P8/gen/res1_hdr.txt').read()
 body = open(R+'runs_tmp/P8/gen/res1_a.txt').read()

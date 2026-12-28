@@ -6,7 +6,7 @@ mkdir -p runs_tmp
 log=runs_tmp/b.${WHO:-main}.log
 if [ -n "$WHO" ]; then
   verb=$1; shift
-  bazel --output_base=/home/null/.cache/bazel/webp-$WHO "$verb" --symlink_prefix=.out-$WHO/ "$@" > "$log" 2>&1
+  bazel --output_base="$HOME/.cache/bazel/webp-$WHO" "$verb" --symlink_prefix=.out-$WHO/ "$@" > "$log" 2>&1
 else
   bazel "$@" > "$log" 2>&1
 fi

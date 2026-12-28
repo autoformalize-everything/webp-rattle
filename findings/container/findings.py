@@ -1,7 +1,7 @@
 # Builds the concrete files of notes/P9.md "Findings" and runs libwebp (tools/ref_decode), the
 # port (webp_cli) and the Lean specification's parser (webp-lean) on each.
 import struct, subprocess, os, sys
-ROOT = '/var/data/diff-fuzz/webp'
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 OUT = ROOT + '/webp-rattle/runs_tmp/P9/findings'
 SRC = ROOT + '/corpus-src/libwebp-test-data/'
 

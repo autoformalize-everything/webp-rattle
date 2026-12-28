@@ -64,7 +64,7 @@ def payload (b : ByteArray) : ByteArray :=
   if b.size > 20 && b.extract 0 4 == "RIFF".toUTF8 then b.extract 20 (20 + ((b.get! 16).toNat + 256 * (b.get! 17).toNat + 65536 * (b.get! 18).toNat)) else b
 
 def readFrame (f : String) : IO ByteArray := do
-  return payload (← IO.FS.readBinFile s!"/var/data/diff-fuzz/webp/{f}")
+  return payload (← IO.FS.readBinFile s!"{(← IO.getEnv "WEBP_ROOT").getD ".."}/{f}")
 
 /-- Pseudo-random bytes. -/
 def rnd (seed n : Nat) : ByteArray := Id.run do

@@ -1,6 +1,6 @@
 # webp-rattle
 
-libwebp's decoder (`main` at `7dbad401`, 2026-12-23) ported to [Rattle](/var/data/rattle), with the WebP specification of
+libwebp's decoder (`main` at `7dbad401`, 2026-12-23) ported to [Rattle](https://github.com/anthropics/rattle), with the WebP specification of
 `../webp-lean` translated to AnTT, and proofs that tie the two together.
 
 Three things are here, and they are verified to different degrees. Read the tables below as the
@@ -109,11 +109,38 @@ function, and what is open.
 
 ## Building
 
+It needs x86-64 Linux with AVX2, `gcc`, [Bazelisk](https://bazel.build/install/bazelisk) installed as `bazel`, and the Rattle
+toolchain. Rattle publishes no built compiler, so build it once; its README says four to six hours on 12 cores with 32 GiB of
+memory, and lists what that needs (rustup, and more):
+
+```sh
+git clone https://github.com/anthropics/rattle && cd rattle
+git checkout 3237c1496bb7566637d2bacf51c67d8c984d4e56    # the version that these proofs were checked with
+(cd antt && rustup target add x86_64-unknown-linux-musl) && rattle/bootstrap.sh
+```
+
+Then say where that clone is, and build:
+
+```sh
+export RATTLE_DIR=/path/to/rattle    # the folder that holds rattle/ and antt/
+bazel build //...                    # compile and verify everything
+```
+
+Without `RATTLE_DIR` it is looked for in `../rattle`. To set it once for all, put
+`common --override_module=rattle=/path/to/rattle/rattle` in `user.bazelrc` here (git ignores that file).
+
+Shorter output, and the comparison with libwebp:
+
 ```sh
 tools/b.sh build //...                      # compile and verify everything; exit 0 is the verdict
 tools/b.sh run //CRATE:CRATE.dev -- --only PREFIX   # open goals of one crate, while proving
 tools/build_ref.sh && tools/test_all.sh     # compare with libwebp
 ```
 
-The Rattle toolchain is taken from `/var/data/rattle/rattle` (`MODULE.bazel`). `PORTING.md` has
+Paths that start with `../` (`../webp-lean`, `../FINDINGS.md`, `../libwebp`, `../fuzz`) are in the repository that this one is
+developed in, not here. The build doesn't need them; the comparisons and the test generators do. `PORTING.md` has
 the conventions of the port; `notes/` has one file per workstream.
+
+## License
+
+The BSD license of libwebp, which this is derived from (`LICENSE`), with libwebp's patent grant (`PATENTS`).

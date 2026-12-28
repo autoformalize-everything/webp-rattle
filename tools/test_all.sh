@@ -9,7 +9,7 @@
 # decoding, with tools/ref_demux.c (build it with tools/build_ref_extra.sh).
 #
 # Without arguments it runs the three corpora of PORTING.md. Build the program first:
-#   bazel --output_base=/home/null/.cache/bazel/webp-WHO build --symlink_prefix=.out-WHO/ //cli:webp_cli
+#   bazel --output_base="$HOME/.cache/bazel/webp-WHO" build --symlink_prefix=.out-WHO/ //cli:webp_cli
 # and pass it with -c (default: the newest .out-*/bin/cli/webp_cli).
 # The full list of results is left in runs_tmp/test_all.results.
 here=$(cd "$(dirname "$0")" && pwd)

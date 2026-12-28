@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Writes the goal answers of the two unpacking functions (proofs/Indexing.antt, lower part)
 from the fact names in their .dev listings (runs_tmp/P5/argb.lst, alpha.lst)."""
-import re, sys
-ROOT = '/var/data/diff-fuzz/webp/webp-rattle/'
+import os, re, sys
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))) + '/'
 
 def branches(path):
     lines = open(ROOT + path).read().split('\n')

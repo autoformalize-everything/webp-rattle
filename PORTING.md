@@ -7,9 +7,8 @@ This folder is a Bazel module that holds two translations:
   crate's `specs/` and `proofs/`.
 
 Rattle is not Rust and AnTT is not Lean. Before writing either, read
-`/var/data/rattle/skills/rattle/SKILL.md` (and its `references/`), `/var/data/rattle/rattle/docs/GUIDE.md`,
-and for `.antt` files `/var/data/rattle/skills/antt/SKILL.md`. Paths in those skills start at
-`/var/data/rattle`.
+`skills/rattle/SKILL.md` (and its `references/`) and `rattle/docs/GUIDE.md` in the Rattle repository (README.md, "Building"),
+and for `.antt` files its `skills/antt/SKILL.md`. Paths in those skills start at the root of that repository.
 
 ## Building
 
@@ -25,10 +24,10 @@ Several people work here at once, and one Bazel server serves one command at a t
 server so that nobody waits for anybody: pick a short name `WHO` and always write
 
 ```sh
-bazel --output_base=/home/null/.cache/bazel/webp-WHO build --symlink_prefix=.out-WHO/ //CRATE
+bazel --output_base="$HOME/.cache/bazel/webp-WHO" build --symlink_prefix=.out-WHO/ //CRATE
 ```
 
-Programs are then under `.out-WHO/bin/CRATE/`. A disk cache is shared (`.bazelrc`), so the
+Programs are then under `.out-WHO/bin/CRATE/`. A disk cache is shared (`user.bazelrc`), so the
 standard library is not checked again. Send long output to a file under `runs_tmp/` and read the
 file; Bazel's progress lines end in `\r`, so filter with
 `tr '\r' '\n' < runs_tmp/x.log | grep -vE '^\[|^$'`.

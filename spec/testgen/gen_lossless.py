@@ -404,8 +404,8 @@ t('decode_pixels_from_2', f'and_then (read_groups spec_prims data_2x2 0 1 [] 1) 
 
 # ---- images made by libwebp's encoder (cwebp -lossless), and two of libwebp's test vectors
 import struct, subprocess, tempfile, hashlib
-CWEBP = '/var/data/diff-fuzz/webp/build/libwebp-tools/cwebp'
-DWEBP = '/var/data/diff-fuzz/webp/build/libwebp-tools/dwebp'
+CWEBP = WEBP + '/build/libwebp-tools/cwebp'
+DWEBP = WEBP + '/build/libwebp-tools/dwebp'
 def vp8l_payload(webp):
     assert webp[:4] == b'RIFF' and webp[8:12] == b'WEBP'
     p = 12
@@ -445,7 +445,7 @@ for iname, (w, h, rgba) in IMGS.items():
         t(f'transforms_{name}', f'and_then (read_header spec_prims {name} 0) (λ hd. read_transforms spec_prims {name} hd.1 5 [] hd.0 [])',
           f'(do let (w, h, _) ← readHeader specPrims {name}; readTransforms specPrims {name} h 5 [] w []).run 0')
 for f in ('lossless_vec_1_0.webp', 'one_color_no_palette.webp'):
-    bs = vp8l_payload(open('/var/data/diff-fuzz/webp/corpus-src/libwebp-test-data/' + f, 'rb').read())
+    bs = vp8l_payload(open(WEBP + '/corpus-src/libwebp-test-data/' + f, 'rb').read())
     hdr = bs[1] | bs[2] << 8 | bs[3] << 16 | bs[4] << 24
     print(f, 'is', (hdr & 0x3fff) + 1, 'x', ((hdr >> 14) & 0x3fff) + 1, len(bs), 'bytes')
 

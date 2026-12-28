@@ -7,7 +7,7 @@
 #   tools/test_lossless.sh [-c path/to/dec_vp8l_cli] [-j 32] [-e "0 2 8"] DIR_OR_FILE...
 #
 # Without arguments it runs the three corpora of PORTING.md. Build the program first:
-#   bazel --output_base=/home/null/.cache/bazel/webp-L build --symlink_prefix=.out-L/ //dec_vp8l_cli
+#   bazel --output_base="$HOME/.cache/bazel/webp-L" build --symlink_prefix=.out-L/ //dec_vp8l_cli
 #
 # Two tests per file, one line each, "<test> <result> <file> [detail]".
 #

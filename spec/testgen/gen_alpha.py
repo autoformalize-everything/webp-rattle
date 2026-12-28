@@ -69,7 +69,7 @@ t('decode_with_other_functions', 'decode_with (λ m w h raw. [ m, w, h, length r
   'the two functions are parameters: the method, the size and the green bytes reach them')
 
 # ALPH chunks made by libwebp's encoder
-CWEBP = '/var/data/diff-fuzz/webp/build/libwebp-tools/cwebp'
+CWEBP = WEBP + '/build/libwebp-tools/cwebp'
 def chunk(webp, want):
     p = 12
     while p < len(webp):

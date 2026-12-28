@@ -7,7 +7,7 @@
 #   tools/test_lossy.sh [-c path/to/dec_vp8_cli] [-j 32] DIR_OR_FILE...
 #
 # Without arguments it runs the three corpora of PORTING.md. Build the program first:
-#   bazel --output_base=/home/null/.cache/bazel/webp-V build --symlink_prefix=.out-V/ //dec_vp8_cli
+#   bazel --output_base="$HOME/.cache/bazel/webp-V" build --symlink_prefix=.out-V/ //dec_vp8_cli
 #
 # One line per file, "<result> <file> [detail]":
 #   SAME     both wrote the same bytes (detail: the first line, "OK w h" or "ERR status")

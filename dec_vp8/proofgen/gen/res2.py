@@ -1,6 +1,6 @@
 # Generates the arithmetic lemmas of specs/Residuals.antt that go by cases of small numbers.
-import itertools
-R='/var/data/diff-fuzz/webp/webp-rattle/'
+import itertools, os
+R=os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))+'/'
 def num(k, tail="zero"):
     s=tail
     for _ in range(k): s="(suc %s)"%s
