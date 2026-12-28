@@ -1,0 +1,392 @@
+-- **The frames that an `AnimationDecoder` gives are those that the specification says the file has**, for still images and animations.
+--
+-- `animation_is_right`, at the end. The conditions on the file (`File`) are those of `port_decodes_exact` (demux/specs/Port.antt), where they
+-- are explained, with what is not proved.
+from Rattle.webp.types use
+    Decoded, Decoding, Error, Image, Warnings, animation-AnimationDecoder as AnimationDecoder, animation-AnimationFrame as AnimationFrame,
+    animation-AnimationInfo as AnimationInfo, animation-Source as Source
+from Rattle.webp.specs.Opening use Made, OpenedAnimation, OpenedStill, Opens, RefusedFor, info_of, still_info
+from Rattle.webp.specs.Playback use Advances, Given, GivesFrom, NextGives, StillFrame, canvas_of, still_of
+from Rattle.webp.specs.Shows use StillFile, image_is_given
+from Rattle.webp.specs.Walk use Clean, Contained
+from Rattle.dec_common.types use VP8StatusCode
+from Rattle.dec_webp.types use webp_dec-WebPBitstreamFeatures as Features
+from Rattle.demux.specs.Ends use EndStep, decodes_accepted, frames_few, last_of, run_at
+from Rattle.demux.specs.Exact use QuirkFree, exact_is_lib
+from Rattle.demux.specs.Mixed use mixed_animation
+from Rattle.demux.specs.Played use PlaysAll
+from Rattle.demux.specs.Port use ChunksPass, ContainerPasses
+from Rattle.demux.specs.Run use Run, canvases
+from Rattle.demux.specs.Shows use animated_shape, decoded_frames
+from Rattle.demux.specs.Times use RunTimes, TimeStep, next_small, next_timestamp, run_timestamps, stamps, timestamps
+from Rattle.demux.types use anim_decode-WebPAnimDecoder as Decoder
+from Rattle.webp_spec.specs.Container use Chunk, Demux, FrameInfo, Layout, VP8XInfo, VP8XInfo-alpha
+from Rattle.webp_spec.specs.Basic use RGBAImage
+from Rattle.webp_spec.specs.Bits use VP8L
+from Rattle.webp_spec.specs.Lossless use read_header_only
+from Rattle.webp_spec.specs.Core use if◌then◌else◌, ◌>>=◌
+from Rattle.webp_spec.specs.Decode use Output, decode_frames, decode_image, decode_layout, payload, spec_components
+from Rattle.webp_spec.specs.DecodeQuirks use lib_features_alpha
+use Rattle.webp_spec_vp8.specs.Quirks
+from Rattle.webp_spec_vp8.specs.VP8 use lossy
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], eqb, false, inl, inr, length, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌,
+    ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from std.Bool use false≢true
+from std.List use map, zip
+from std.Option use none-ne-some, some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- What is asked, and what is claimed
+
+-- `out` is the specification's output for the file `d`, which is one that libwebp decodes so.
+pub record File (d : List ℕ) (out : Output) : Type 0 where
+  pub layout : Layout
+  pub demux : Demux d layout
+  pub decodes : decode_layout (spec_components lossy) d layout ≡ Some out
+  pub quirk_free : QuirkFree d layout
+  pub container : ContainerPasses d layout
+  pub passes : ChunksPass d layout
+
+-- The frames of an output, from the time `t` on. Each has the whole canvas, and the time when it ends: the sum of the durations, in the
+-- arithmetic of libwebp (`next_timestamp`, demux/specs/Times.antt; without overflow it is the sum: `next_small`).
+abbrev pub frames_from : (W H : ℕ) → ℤ → List (ℕ × List ℕ) → List AnimationFrame
+frames_from W H t [] = []
+frames_from W H t (z ∷ rest) =
+    record { image = record { width = W; height = H; rgba = z.1 }; timestamp = next_timestamp t z.0 } ∷ frames_from W H (next_timestamp t z.0) rest
+
+abbrev pub frames_of : Output → List AnimationFrame
+frames_of out = frames_from out.width out.height (pos 0) out.frames
+
+-- `shown` are the frames that the calls of `next_frame` from `old` to `last` gave, one after the other.
+abbrev pub Calls : (old : AnimationDecoder) (shown : List AnimationFrame) (last : AnimationDecoder) → Type 0
+Calls old [] last = last ≡ old
+Calls old (f ∷ fs) last = (next : AnimationDecoder) × NextGives old next (Some (Ok f)) × Calls next fs last
+
+-- After the frames `shown` the next call gave `r`: the frames are the first ones of `out`, and `r` is the next one, or `None` when there were all.
+abbrev pub Right : Output → List AnimationFrame → Given → Type 0
+Right out shown r =
+    (shown ≡ take (length shown) (frames_of out)) × (length shown ≤ length out.frames)
+    × (length shown ≡ length out.frames → r ≡ None)
+    × (length shown < length out.frames → (f : AnimationFrame) × (r ≡ Some (Ok f)))
+
+abbrev pub RightInfo : Output → AnimationInfo → Type 0
+RightInfo out i =
+    (i.width ≡ out.width) × (i.height ≡ out.height) × (i.loop_count ≡ out.loop_count) × (i.background ≡ out.background)
+    × (i.frame_count ≡ length out.frames)
+
+abbrev pub Plays : Output → AnimationDecoder → Type 0
+Plays out dec =
+    RightInfo out dec.info
+    × ((shown : List AnimationFrame) (last : AnimationDecoder) → Calls dec shown last
+        → (new : AnimationDecoder) (r : Given) → NextGives last new r → Right out shown r)
+
+-- ---- Results
+
+none_some : {A : Type 0} {a : A} → None ≡ Some a → ⊥
+none_some {a = a} e = none-ne-some a e
+
+inside_ok : {A E : Type 0} → A → Result A E → A
+inside_ok a (Ok x) = x
+inside_ok a (Err e) = a
+
+is_ok : {A E : Type 0} → Result A E → Bool
+is_ok (Ok x) = true
+is_ok (Err e) = false
+
+abbrev ok_of : {A E : Type 0} → A → Result A E
+ok_of a = Ok a
+
+abbrev err_of : {A E : Type 0} → E → Result A E
+err_of e = Err e
+
+ok_inj : {A E : Type 0} {a b : A} → ok_of {A = A} {E = E} a ≡ ok_of b → a ≡ b
+unfolding inside_ok
+ok_inj {a = a} e = ap (inside_ok a) e
+
+err_ok : {A E : Type 0} {e : E} {b : A} → err_of {A = A} {E = E} e ≡ ok_of b → ⊥
+unfolding is_ok
+err_ok h = false≢true (ap is_ok h)
+
+-- ---- A run of an animation
+
+abbrev shot : (W H : ℕ) → List ℕ → ℤ → AnimationFrame
+shot W H c t = record { image = record { width = W; height = H; rgba = c }; timestamp = t }
+
+abbrev shots : (W H : ℕ) → List Decoder → List AnimationFrame
+shots W H [] = []
+shots W H (b ∷ rest) =
+    shot W H b.curr_frame b.prev_frame_timestamp ∷ shots W H rest
+
+abbrev Ran : (dec : AnimationDecoder) (a : Decoder) (shown : List AnimationFrame) (last : AnimationDecoder) → Type 0
+Ran dec a shown last =
+    (after : List Decoder) × Run a after × RunTimes a after × (last.source ≡ Source.Animation (last_of a after))
+    × (shown ≡ shots dec.info.width dec.info.height after)
+
+-- One call that gave a frame.
+one_call : (old new : AnimationDecoder) (a : Decoder) (f : AnimationFrame) → GivesFrom (Source.Animation a) old new (Some (Ok f))
+    → (b : Decoder) × (Run a (b ∷ [])) × (RunTimes a (b ∷ [])) × (new ≡ record old { source = Source.Animation b })
+      × (f ≡ canvas_of old b b.prev_frame_timestamp)
+one_call old new a f g = elim (le_or_lt a.next_frame a.info.frame_count) [
+      inr lt ↦ absurd (none_some (sym (g.0 lt).0))
+    | inl le ↦ let s = g.1 le in go s.0 s.1 s.3
+    ]
+  where
+    le_or_lt : (m n : ℕ) → (m ≤ n) ⊎ (n < m)
+    le_or_lt m n = omega
+    go : (b : Decoder) (t : Option ℤ) → Advances old new a b t (Some (Ok f))
+        → (b : Decoder) × (Run a (b ∷ [])) × (RunTimes a (b ∷ [])) × (new ≡ record old { source = Source.Animation b })
+          × (f ≡ canvas_of old b b.prev_frame_timestamp)
+    go b None s = absurd (err_ok (sym (some-injective _ _ s.1)))
+    go b (Some ts) s =
+        ( b, (s.2, tt), (subst (TimeStep a b) s.3.0 s.3, tt), s.1
+        , ok_inj (some-injective _ _ s.0) ∙ ap (canvas_of old b) s.3.0 )
+
+ran : (dec : AnimationDecoder) (a : Decoder) (shown : List AnimationFrame) (last : AnimationDecoder) → dec.source ≡ Source.Animation a
+    → Calls dec shown last → Ran dec a shown last
+ran dec a [] last src calls = ([], tt, tt, ap (λ z. z.source) calls ∙ src, refl)
+ran dec a (f ∷ fs) last src calls =
+    let next = calls.0 in
+    let o = one_call dec next a f (subst (λ s. GivesFrom s dec next (Some (Ok f))) src calls.1) in
+    let more = ran next o.0 fs last (ap (λ z. z.source) o.3) calls.2 in
+    ( o.0 ∷ more.0, (o.1.0, more.1), (o.2.0, more.2), more.3
+    , (λ j. o.4 j ∷ (more.4 ∙ ap (λ z. shots z.info.width z.info.height more.0) o.3) j) )
+
+-- ---- Canvases and times, side by side
+
+abbrev beside : (W H : ℕ) → List (List ℕ) → List ℤ → List AnimationFrame
+beside W H [] ts = []
+beside W H (c ∷ cs) [] = []
+beside W H (c ∷ cs) (t ∷ ts) = shot W H c t ∷ beside W H cs ts
+
+shots_beside : (W H : ℕ) (after : List Decoder) → shots W H after ≡ beside W H (canvases after) (timestamps after)
+shots_beside W H [] = refl
+shots_beside W H (b ∷ rest) = ap (λ l. shot W H b.curr_frame b.prev_frame_timestamp ∷ l) (shots_beside W H rest)
+
+beside_take : (W H n : ℕ) (cs : List (List ℕ)) (ts : List ℤ) → beside W H (take n cs) (take n ts) ≡ take n (beside W H cs ts)
+beside_take W H zero cs ts = refl
+beside_take W H (suc n) [] ts = refl
+beside_take W H (suc n) (c ∷ cs) [] = refl
+beside_take W H (suc n) (c ∷ cs) (t ∷ ts) = ap (λ l. shot W H c t ∷ l) (beside_take W H n cs ts)
+
+frames_beside : (W H : ℕ) (t : ℤ) (fs : List FrameInfo) (cs : List (List ℕ)) → length cs ≡ length fs
+    → beside W H cs (stamps t fs) ≡ frames_from W H t (zip (map (λ f. f.duration) fs) cs)
+unfolding zip
+frames_beside W H t [] [] e = refl
+frames_beside W H t [] (c ∷ cs) e = absurd (omega (e))
+frames_beside W H t (f ∷ fs) [] e = absurd (omega (e))
+frames_beside W H t (f ∷ fs) (c ∷ cs) e = ap (λ l. shot W H c (next_timestamp t f.duration) ∷ l) (frames_beside W H (next_timestamp t f.duration) fs cs (omega (e)))
+
+-- ---- The fields of an output
+
+split : {A B : Type 0} (o : Option A) (k : A → Option B) (b : B) → (o >>= k) ≡ Some b → (a : A) × (k a ≡ Some b)
+split None k b h = absurd (none-ne-some b h)
+split (Some a) k b h = (a, h)
+
+inside_some : {A : Type 0} → A → Option A → A
+inside_some a None = a
+inside_some a (Some x) = x
+
+animated_fields : (d : List ℕ) (x : VP8XInfo) (bg loops : ℕ) (frames : List FrameInfo) (out : Output)
+    → decode_layout (spec_components lossy) d (Layout.animated x bg loops frames) ≡ Some out
+    → (x.canvas_width ≡ out.width) × (x.canvas_height ≡ out.height) × (loops ≡ out.loop_count) × (bg ≡ out.background) × (true ≡ out.animated)
+unfolding decode_layout inside_some
+animated_fields d x bg loops frames out h =
+    let e = ap (inside_some out) (split (decode_frames (spec_components lossy) d frames) _ out h).1 in
+    (ap (λ z. z.width) e, ap (λ z. z.height) e, ap (λ z. z.loop_count) e, ap (λ z. z.background) e, ap (λ z. z.animated) e)
+
+still_fields : (d : List ℕ) (vp8x : Option VP8XInfo) (alph : Option Chunk) (bits : Chunk) (out : Output)
+    → decode_layout (spec_components lossy) d (Layout.still vp8x alph bits) ≡ Some out
+    → (0 ≡ out.loop_count) × (0 ≡ out.background) × (false ≡ out.animated) × ((rgba : List ℕ) × (out.frames ≡ [ (0, rgba) ]))
+unfolding decode_layout inside_some
+still_fields d vp8x alph bits out h =
+    let i = split (decode_image (spec_components lossy) d alph bits) _ out h in
+    let e = ap (inside_some out) (split (alpha_read i.0) _ out i.1).1 in
+    (ap (λ z. z.loop_count) e, ap (λ z. z.background) e, ap (λ z. z.animated) e, (i.0.rgba, ap (λ z. z.frames) (sym e)))
+  where
+    alpha_read : RGBAImage → Option Bool
+    alpha_read img =
+        elim vp8x [
+          None ↦ if eqb bits.tag VP8L then (read_header_only (payload d bits) >>= λ hdr. Some hdr.2) else Some false
+        | Some x ↦
+            if not (eqb img.width x.canvas_width) || not (eqb img.height x.canvas_height) then None else Some (VP8XInfo-alpha x)
+        ]
+
+-- ---- An animation
+
+animation_plays : {d : List ℕ} {x : VP8XInfo} {bg loops : ℕ} {frames : List FrameInfo} {out : Output} {w : Warnings} {made : Option Decoder}
+    (dec : AnimationDecoder) (a : Decoder) → Demux d (Layout.animated x bg loops frames)
+    → decode_layout (spec_components lossy) d (Layout.animated x bg loops frames) ≡ Some out → QuirkFree d (Layout.animated x bg loops frames)
+    → ChunksPass d (Layout.animated x bg loops frames) → Made d made → made ≡ Some a
+    → dec ≡ record { source = Source.Animation a; info = info_of a.info; warnings = w } → Plays out dec
+animation_plays {d} {x} {bg} {loops} {frames} {out} {w} dec a dem h free pass m is dec_is =
+    let L = Layout.animated x bg loops frames in
+    let lib = exact_is_lib L dem h free in
+    let fields = animated_fields d x bg loops frames out h in
+    let shape = animated_shape Quirks.libwebp_quirks lib in
+    let s = m.shows a is x bg loops frames dem in
+    let few = frames_few dem in
+    let len : length out.frames ≡ length frames = sym (map_len out.frames) ∙ ap (λ l. length l) shape.3 ∙ shape.1 in
+    let info : dec.info ≡ info_of a.info = ap (λ z. z.info) dec_is in
+    ( ( ap (λ i. i.width) info ∙ s.0 ∙ fields.0, ap (λ i. i.height) info ∙ s.1 ∙ fields.1, ap (λ i. i.loop_count) info ∙ s.2 ∙ fields.2
+      , ap (λ i. i.background) info ∙ s.3 ∙ fields.3, omega (ap (λ i. i.frame_count) info, s.4, few, len) )
+    , λ shown last calls new r gives.
+        let q = ran dec a shown last (ap (λ z. z.source) dec_is) calls in
+        let after = q.0 in
+        let b = last_of a after in
+        let at = run_at a after q.1 in
+        let ready = m.ready a is in
+        let next_is : b.next_frame ≡ 1 + length after = omega (at.0, ready.0) in
+        let count : b.info.frame_count ≡ length frames = ap (λ i. i.frame_count) at.1 ∙ s.4 ∙ omega (few) in
+        let n : length shown ≡ length after = ap (λ l. length l) q.4 ∙ shots_len dec.info.width dec.info.height after in
+        let g = subst (λ z. GivesFrom z last new r) q.3 gives in
+        let plays = λ (b' : Decoder) (t : Option ℤ) (e : EndStep b b' t).
+          mixed_animation {out = record out { has_alpha = lib_features_alpha d L }} dem lib pass a ready (m.shows a is) (m.target a is) after q.1 b' t e in
+        let same : length after ≤ length frames → canvases after ≡ take (length after) (map (λ z. z.1) out.frames)
+              → shown ≡ take (length shown) (frames_of out) = λ le cans.
+          let k = length after in
+          let W = dec.info.width in
+          let H = dec.info.height in
+          let times : timestamps after ≡ take k (stamps (pos 0) frames) =
+              run_timestamps {d = d} a after frames ready.0 s.5 le q.1 q.2 ∙ ap (λ t. take k (stamps t frames)) (m.zero a is) in
+          q.4 ∙ shots_beside W H after
+            ∙ (λ j. beside W H ((cans ∙ ap (take k) shape.3) j) (times j))
+            ∙ beside_take W H k shape.0 (stamps (pos 0) frames)
+            ∙ ap (take k) (frames_beside W H (pos 0) frames shape.0 shape.1 ∙ ap (frames_from W H (pos 0)) shape.2)
+            ∙ (λ j. take (sym n j)
+                (frames_from ((ap (λ i. i.width) info ∙ s.0 ∙ fields.0) j) ((ap (λ i. i.height) info ∙ s.1 ∙ fields.1) j) (pos 0) out.frames)) in
+        elim (le_or_lt b.next_frame b.info.frame_count) [
+          inr lt ↦
+            (let p = plays b None ((λ x. (refl, refl)), (λ x y. inl lt)) in
+             ( same p.1 p.0, omega (n, len, p.1), (λ e. (g.0 lt).0), (λ less. absurd (omega (less, n, len, (p.2 refl).0))) ))
+        | inl le ↦
+            (let c = g.1 le in
+             let p = plays c.0 c.1 c.2 in
+             ( same p.1 p.0, omega (n, len, p.1), (λ e. absurd (omega (e, n, len, le, next_is, count)))
+             , (λ less. gave last new b c.0 c.1 r c.3 (λ none. omega (less, n, len, (p.2 none).0))) ))
+        ] )
+  where
+    map_len : (l : List (ℕ × List ℕ)) → length (map (λ z. z.1) l) ≡ length l
+    map_len [] = refl
+    map_len (z ∷ l) = ap suc (map_len l)
+    shots_len : (W H : ℕ) (l : List Decoder) → length (shots W H l) ≡ length l
+    shots_len W H [] = refl
+    shots_len W H (b ∷ l) = ap suc (shots_len W H l)
+    le_or_lt : (m n : ℕ) → (m ≤ n) ⊎ (n < m)
+    le_or_lt m n = omega
+    gave : (old new : AnimationDecoder) (a b : Decoder) (t : Option ℤ) (r : Given) → Advances old new a b t r → (t ≡ None → ⊥)
+        → (f : AnimationFrame) × (r ≡ Some (Ok f))
+    gave old new a b None r s never = absurd (never refl)
+    gave old new a b (Some ts) r s never = (canvas_of old b ts, s.0)
+
+-- ---- A still image
+
+head_rgba : List (ℕ × List ℕ) → List ℕ
+head_rgba [] = []
+head_rgba (z ∷ l) = z.1
+
+abbrev some_of : {A : Type 0} → A → Option A
+some_of a = Some a
+
+is_strict : Decoding → Bool
+is_strict Decoding.Strict = true
+is_strict Decoding.Lenient = false
+
+not_strict : Decoding.Lenient ≡ Decoding.Strict → ⊥
+unfolding is_strict
+not_strict e = false≢true (ap is_strict e)
+
+still_plays : {d : List ℕ} {out : Output} (f : StillFile d out) (rgba : List ℕ) → length d < 2147483648 → (dec : AnimationDecoder)
+    → (0 ≡ out.loop_count) × (0 ≡ out.background) → (dec.info.width ≡ out.width) × (dec.info.height ≡ out.height)
+    → (dec.info.loop_count ≡ 0) × (dec.info.background ≡ 0) × (dec.info.frame_count ≡ 1)
+    → ((new : AnimationDecoder) (r : Given) → NextGives dec new r
+        → (q : Result AnimationFrame Error) × StillFrame d q × (r ≡ Some q) × (new.source ≡ Source.Over))
+    → out.frames ≡ [ (0, rgba) ] → Plays out dec
+unfolding head_rgba
+still_plays {d} {out} f rgba small dec none size rest first one =
+    let n : length out.frames ≡ 1 = ap (λ l. length l) one in
+    ( (size.0, size.1, rest.0 ∙ none.0, rest.1 ∙ none.1, rest.2 ∙ sym n)
+    , λ shown last calls new r gives. go n shown last calls new r gives )
+  where
+    -- The first call gives the image.
+    call : (new : AnimationDecoder) (r : Given) → NextGives dec new r
+        → (r ≡ Some (Ok (shot out.width out.height rgba (pos 0)))) × (new.source ≡ Source.Over)
+    call new r gives =
+        let c = first new r gives in
+        let s = c.1 in
+        let i = image_is_given f small Decoding.Lenient s.0 s.2 in
+        let same : i.0 ≡ rgba = ap head_rgba (sym i.1 ∙ one) in
+        elim i.2.2 [
+          inl ok ↦ (c.2 ∙ ap some_of (s.3 ∙ ap still_of ok ∙ ap (λ z. ok_of (shot out.width out.height z (pos 0))) same), c.3)
+        | inr refused ↦ absurd (not_strict refused.0)
+        ]
+    all : take 1 (frames_of out) ≡ shot out.width out.height rgba (pos 0) ∷ []
+    all = ap (λ l. take 1 (frames_from out.width out.height (pos 0) l)) one ∙ ap (λ t. shot out.width out.height rgba t ∷ []) (next_small 0 0 omega)
+    go : length out.frames ≡ 1 → (shown : List AnimationFrame) (last : AnimationDecoder) → Calls dec shown last
+        → (new : AnimationDecoder) (r : Given) → NextGives last new r → Right out shown r
+    go n [] last calls new r gives =
+        ( refl, omega, (λ e. absurd (omega (e, n)))
+        , (λ less. (_, (call new r (subst (λ z. NextGives z new r) calls gives)).0)) )
+    go n (g ∷ []) last calls new r gives =
+        let c = call calls.0 (Some (Ok g)) calls.1 in
+        let over : last.source ≡ Source.Over = ap (λ z. z.source) calls.2 ∙ c.1 in
+        let same = ok_inj (some-injective _ _ c.0) in
+        ( ap (λ z. z ∷ []) same ∙ sym all, omega (n), (λ e. (subst (λ z. GivesFrom z last new r) over gives).0)
+        , (λ less. absurd (omega (less, n))) )
+    go n (g ∷ h ∷ more) last calls new r gives =
+        let c = call calls.0 (Some (Ok g)) calls.1 in
+        absurd (none_some (sym (subst (λ z. GivesFrom z calls.0 calls.2.0 (Some (Ok h))) c.1 calls.2.1).0))
+
+-- ---- **The theorem**
+
+-- `AnimationDecoder::new` gives a decoder for the file `d` under 2 GiB, in either mode, and it plays the specification's output `out`: `info` has its size,
+-- its loop count, its background colour and the number of its frames; the calls of `next_frame` give its frames, in order and none
+-- missing, each with its pixels and its time, and then `None`. (Or `Strict` refuses the file, for a warning about its image data. That it does not, for a
+-- file that the specification decodes, is tested and not proved.)
+pub animation_is_right : {d : List ℕ} {out : Output} → File d out → length d < 2147483648 → (mode : Decoding)
+    (r : Result AnimationDecoder Error) → Opens d mode r
+    → ((w : Warnings) × Contained w × RefusedFor mode w r) ⊎ ((dec : AnimationDecoder) × (r ≡ Ok dec) × Plays out dec)
+animation_is_right {d} {out} file small mode r opens =
+    let o = opens small in
+    elim o.2 [
+      inl refused ↦ inl (o.0, o.1 file.layout file.demux, refused)
+    | inr f ↦ inr (go file.layout file.demux file.decodes file.quirk_free file.container file.passes f.0 f.1
+          (let k = f.2 out (file.layout, file.demux, file.decodes) in (k.0, k.1, k.2, k.3)) f.3)
+    ]
+  where
+    w : Warnings
+    w = (opens small).0
+    go : (L : Layout) → Demux d L → decode_layout (spec_components lossy) d L ≡ Some out → QuirkFree d L → ContainerPasses d L → ChunksPass d L
+        → (f : Features) (st : VP8StatusCode)
+        → (st ≡ VP8StatusCode.Ok) × (f.width ≡ out.width) × (f.height ≡ out.height) × (f.has_animation ≡ out.animated)
+        → (st ≢ VP8StatusCode.Ok) ⊎ (OpenedStill d w f r ⊎ OpenedAnimation d w f r) → (dec : AnimationDecoder) × (r ≡ Ok dec) × Plays out dec
+    go L dem h free box pass f st known (inl bad) = absurd (bad known.0)
+    go (Layout.still vp8x alph bits) dem h free box pass f st known (inr (inl s)) =
+        let dec : AnimationDecoder = record { source = Source.Still s.1.0; info = still_info f; warnings = w } in
+        let still : StillFile d out =
+            record { vp8x = vp8x; alph = alph; bits = bits; demux = dem; decodes = h; quirk_free = free; passes = pass } in
+        let z = still_fields d vp8x alph bits out h in
+        let one = z.3 in
+        ( dec, s.1.2
+        , still_plays still one.0 small dec (z.0, z.1) (known.1, known.2) (refl, refl, refl)
+            (λ new r g. (g.0, subst (λ l. StillFrame l g.0) s.1.1 g.1, g.2, ap (λ z. z.source) g.3)) one.1 )
+    go (Layout.still vp8x alph bits) dem h free box pass f st known (inr (inr a)) =
+        absurd (false≢true ((still_fields d vp8x alph bits out h).2 ∙ sym known.3 ∙ a.0))
+    go (Layout.animated x bg loops frames) dem h free box pass f st known (inr (inl s)) =
+        absurd (false≢true (sym s.0 ∙ known.3 ∙ sym (animated_fields d x bg loops frames out h).4))
+    go (Layout.animated x bg loops frames) dem h free box pass f st known (inr (inr a)) =
+        let L = Layout.animated x bg loops frames in
+        let ran = decoded_frames Quirks.libwebp_quirks (exact_is_lib L dem h free) in
+        let m = a.2 in
+        let n = m.passes x bg loops frames dem (decodes_accepted Quirks.libwebp_quirks dem ran.1 box) in
+        elim a.3 [
+          inl nothing ↦ absurd (none_some (sym nothing ∙ n.1))
+        | inr b ↦
+            elim b.2 [
+              inl large ↦ absurd (omega (large, small, ap (λ l. length l) (m.shows b.0 b.1 x bg loops frames dem).7))
+            | inr ok ↦
+                ( record { source = Source.Animation b.0; info = info_of b.0.info; warnings = w }, ok
+                , animation_plays {w = w} _ b.0 dem h free pass m b.1 refl )
+            ]
+        ]
