@@ -41,8 +41,9 @@ and one whose lossy frame has alpha. libwebp, the Lean decoder and the port show
 - that memory and stack suffice: a call that runs out of either aborts;
 - files of 2 GiB and more: `webp_decode_rgba`, and `get_next` for its decoder's input, require less (see "Panics");
 - anything about files that the specification refuses, or that the conditions leave out;
-- a still image given to the animation decoder;
-- `has_alpha`, times, loop counts and the background colour are not in this statement (for `has_alpha` and
+- a still image given to `webp_anim_decoder_new` (`AnimationDecoder` of the crate `webp` has a theorem for stills, see below);
+- `has_alpha`, times, loop counts and the background colour are not in this statement (all but `has_alpha` are in
+  `animation_is_right`, see "The crate `webp`"; for `has_alpha` and
   times see the table below);
 - `StreamLasts` is sufficient, not necessary: libwebp also decodes some files that miss it by a few bits. With bit counters
   in an instrumented libwebp, all 88 lossy files of libwebp's test data and 564 other valid ones meet
@@ -560,16 +561,28 @@ Proved, for every input (every function is `#[total]`):
 * `decode_webp`: the image is the one that `webp_decode_rgba` decoded. With the conditions of `port_decodes_exact` (demux/specs/Port.antt), if
   the specification decodes the file, the image is the specification's, in both modes: `image_is_right`, `image_is_given` (webp/specs/Shows.antt).
 
+* `AnimationDecoder`, for animations and stills: `animation_is_right` (webp/specs/Frames.antt). With the same conditions, if the specification
+  decodes the file, `new` gives a decoder; `info` has the specification's canvas, loop count, background and number of frames; and the calls
+  of `next_frame` give its frames in order, each with its pixels and timestamp, and then `None`. The one exception: `Strict` may still refuse the
+  file for a warning about the image data. FramesWitness.antt applies it to three whole files, so that the conditions can be met.
+* `demux_webp`, for animations: an accepted file is listed (but for the same exception), with the specification's canvas, loop count,
+  background and frames, and for each frame its place, size, duration, blending, disposal and the bytes of its data (`ListsAnimation`,
+  `ListPasses`, webp/specs/Listing.antt).
+* `demux_webp`, for stills that the specification decodes: if there is a result, it is one frame at 0, 0 of the size of the image, with the bytes of
+  its data (`ListsStill`). That there is a result is only tested: the ported demuxer has no contract for stills.
+
 Not proved:
 
-* That the frames of `AnimationDecoder` and the lists of `demux_webp` are the specification's. For animations the main theorem has this of the
-  functions below them (`webp_anim_decoder_get_next`), but there is no contract here that hands it on.
+* Of `demux_webp`: `has_alpha`, and the places of the ICC, EXIF and XMP data.
 * That an image without a warning is one that the specification decodes. The container is proved; of the image data, the code looks at the
   things that libwebp is known to let pass: uncompressed alpha data of the wrong size, the reserved bits of a lossy image, and a
   frame whose image has another size than its 'ANMF' header says. That there is nothing else is only tested.
 * That `Strict` accepts every file that the specification accepts. It does not: where libwebp refuses a file that readers may or must accept (a preprocessing of 2 or 3 in
   'ALPH', lossy data that end early, an empty last partition or one that starts with 255) both modes give `Error::Decode`. Nor is it proved that a
   warning about the image data is never wrong.
+
+For a still, `demux_webp` gives the loop count 1 and the background 0xFFFFFFFF, the defaults of libwebp's demuxer; `AnimationDecoder` gives 0 and 0, as the
+specification does. The clauses for stills do not speak of these two fields of `demux_webp`.
 
 Unlike libwebp, `demux_webp` and `AnimationDecoder` use the 'ALPH' chunk of a still whose 'VP8X' flag for alpha is not set, as `decode_webp` does.
 
