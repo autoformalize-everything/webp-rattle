@@ -1,7 +1,14 @@
--- The state of an `AnimationDecoder` between calls (`src/animation.rt`).
-from Rattle.webp.types use animation-AnimationDecoder as AnimationDecoder, animation-Source as Source
+-- The state of an `AnimationDecoder` between calls, and what a call of `next_frame` gives (`src/animation.rt`).
+from Rattle.webp.types use
+    Decoded, Decoding, Error, animation-AnimationDecoder as AnimationDecoder, animation-AnimationFrame as AnimationFrame,
+    animation-Source as Source
+from Rattle.webp.specs.Result use ImageDecoded, StillGiven
+from Rattle.demux.specs.Ends use EndStep
+from Rattle.demux.specs.Run use Call
 from Rattle.demux.specs.SafeDemux use Playable
-from RattleGenerated.Prelude use length, ⊤, ◌<◌
+from Rattle.demux.specs.Times use TimeStep
+from Rattle.demux.types use anim_decode-WebPAnimDecoder as Decoder
+from RattleGenerated.Prelude use Err, List, None, Ok, Option, Result, Some, length, pos, ℕ, ℤ, ⊤, ◌<◌, ◌≡◌, ◌≤◌
 
 abbrev pub LiveSource : Source → Type 0
 LiveSource (Source.Animation dec) = Playable dec × (length dec.demux.mem.buf.now < 2147483648)
@@ -10,3 +17,38 @@ LiveSource Source.Over = ⊤
 
 abbrev pub Live : AnimationDecoder → Type 0
 Live a = LiveSource a.source
+
+-- ---- One call
+
+abbrev pub Given : Type 0
+Given = Option (Result AnimationFrame Error)
+
+-- The frame of a still image, from what `decode_webp` returned.
+abbrev pub still_of : Result Decoded Error → Result AnimationFrame Error
+still_of (Ok q) = Ok (record { image = q.image; timestamp = pos 0 })
+still_of (Err e) = Err e
+
+-- `r` is made from what `decode_webp` gives for the file `d`, with the contract of that function.
+abbrev pub StillFrame : List ℕ → Result AnimationFrame Error → Type 0
+StillFrame d r = (q : Result Decoded Error) × ImageDecoded d q × StillGiven d Decoding.Lenient q × (r ≡ still_of q)
+
+abbrev pub canvas_of : AnimationDecoder → Decoder → ℤ → AnimationFrame
+canvas_of old a ts = record { image = record { width = old.info.width; height = old.info.height; rgba = a.curr_frame }; timestamp = ts }
+
+-- A call for the next frame of an animation: `a` and `b` are the decoder of `demux` before and after it, and `t` what it returned.
+abbrev pub Advances : (old new : AnimationDecoder) (a b : Decoder) → Option ℤ → Given → Type 0
+Advances old new a b None r = (e : Error) × (r ≡ Some (Err e))
+Advances old new a b (Some ts) r =
+    (r ≡ Some (Ok (canvas_of old b ts))) × (new ≡ record old { source = Source.Animation b }) × Call a b × TimeStep a b ts
+
+abbrev pub GivesFrom : Source → (old new : AnimationDecoder) → Given → Type 0
+GivesFrom Source.Over old new r = (r ≡ None) × (new ≡ old)
+GivesFrom (Source.Still bytes) old new r =
+    (f : Result AnimationFrame Error) × StillFrame bytes.now f × (r ≡ Some f) × (new ≡ record old { source = Source.Over })
+GivesFrom (Source.Animation a) old new r =
+    (a.info.frame_count < a.next_frame → (r ≡ None) × (new ≡ old))
+    × (a.next_frame ≤ a.info.frame_count → (b : Decoder) × (t : Option ℤ) × EndStep a b t × Advances old new a b t r)
+
+-- **What `next_frame` does.**
+abbrev pub NextGives : (old new : AnimationDecoder) → Given → Type 0
+NextGives old new r = GivesFrom old.source old new r
